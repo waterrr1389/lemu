@@ -13,6 +13,8 @@ mod origin;
 mod palette;
 mod screen;
 mod state;
+#[cfg(test)]
+mod tests;
 mod text_input;
 pub mod theme;
 mod timeline;
@@ -149,6 +151,11 @@ impl Studio {
         if w.has_ended() && self.typing != Typing::Commands {
             self.stop_typing(cx);
         }
+        // Keys would go to a present that is not shown.
+        if self.workspace.as_ref().is_some_and(Workspace::is_past) {
+            self.release_keys();
+            self.typing = Typing::Commands;
+        }
         if changed {
             cx.notify();
         }
@@ -276,7 +283,7 @@ impl Studio {
             BackToNow => past || w.is_asking(),
             Branch => past || w.frame.generation > 0,
             NextRun | PreviousRun => w.frame.runs.len() > 1,
-            DiscardRun => w.run().parent.is_some(),
+            DiscardRun => w.other_run().is_some() && !w.has_branches(),
             ForgetInputs => w.frame.scheduled > 0 && !past,
             Reset => w.frame.generation > 0,
             Watch => matches!(w.selection, Some(Location::Memory { .. })),
@@ -362,13 +369,13 @@ impl Studio {
                 );
             }
             RunToCursor => w.send(Command::RunTo(w.line())),
-            StepBack => w.look_at(w.wanted().saturating_sub(1)),
+            StepBack => w.look_at(w.recorded().saturating_sub(1)),
             ToStart => w.look_at(w.run().recording.start()),
             BackToNow => w.back_to_now(),
             RunBack => {
                 let places = w.frame.breakpoints.clone();
                 w.ask(
-                    Question::LastHit(places, w.wanted()),
+                    Question::LastHit(places, w.recorded()),
                     Otherwise::Say("Nothing stopped here before this point.".into()),
                 );
             }
@@ -383,11 +390,11 @@ impl Studio {
                 }
             }
             OverBack => {
-                let question = Question::OverBack(w.wanted());
+                let question = Question::OverBack(w.recorded());
                 w.ask(question, Otherwise::Say(CALLED_LONG_AGO.into()));
             }
             OutBack => {
-                let question = Question::OutBack(w.wanted());
+                let question = Question::OutBack(w.recorded());
                 w.ask(question, Otherwise::Say(CALLED_LONG_AGO.into()));
             }
             Branch => w.branch(w.wanted(), None, false),
@@ -401,10 +408,9 @@ impl Studio {
                 self.layout.show(Panel::Details);
             }
             DiscardRun => {
-                let run = w.run();
-                if let Some((parent, _)) = run.parent {
-                    let id = run.id;
-                    w.send(Command::Switch(parent));
+                if let Some(other) = w.other_run() {
+                    let id = w.frame.run;
+                    w.leave_run(Command::Switch(other));
                     w.send(Command::Discard(id));
                 }
             }
@@ -414,7 +420,7 @@ impl Studio {
             ZoomAll => w.show_all(),
             Reset => {
                 w.back_to_now();
-                w.send(Command::Reset);
+                w.leave_run(Command::Reset);
                 w.cursor = None;
             }
             Breakpoint => {
@@ -511,6 +517,7 @@ impl Studio {
             TypeToConsole => "This machine has no console to type to.",
             TypeToScreen | LargeScreen | ToggleScreen => "This machine has no screen.",
             LastWrite | NextWrite => "Select a register or a word in memory first.",
+            DiscardRun => "This is the only run, or others are branches of it.",
             RunBack => "Set a breakpoint or a watch to run back to.",
             _ => return None,
         })
@@ -626,9 +633,7 @@ impl Studio {
 
     fn release_keys(&mut self) {
         if let Some(w) = &mut self.workspace {
-            for code in std::mem::take(&mut w.held) {
-                w.press(code, false);
-            }
+            w.release_keys();
         }
     }
 

@@ -143,8 +143,8 @@ impl Studio {
                     .when(present, |s| s.bg(rgb(RAISED)))
                     .hover(|s| s.bg(rgb(HOVER)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(w) = &this.workspace {
-                            w.send(Command::Switch(id));
+                        if let Some(w) = &mut this.workspace {
+                            w.leave_run(Command::Switch(id));
                         }
                         cx.notify();
                     }))

@@ -5,8 +5,8 @@ use rvbranch::{Computer, Input, Isa, Snapshot, riscv::Board};
 use rvbranch_studio::engine::{
     listing::Listing,
     machine::{has_console, line},
-    past::{Answer, Moment, Past, Question, Survey, writes},
-    session::{Cause, Change, Command, Frame, Run, Session, Status},
+    past::{Answer, Moment, Past, Question, Survey, is_edited, writes},
+    session::{Cause, Change, Command, Frame, Run, RunId, Session, Status},
 };
 use std::{
     collections::{BTreeSet, HashMap},
@@ -203,6 +203,20 @@ impl Workspace {
         self.session.send(command);
     }
 
+    /// Sends a command after which another machine may be the present. Keys that
+    /// are held go up in the one that has them, and a search in its past ends.
+    pub fn leave_run(&mut self, command: Command) {
+        self.stop_searching();
+        self.release_keys();
+        self.send(command);
+    }
+
+    pub fn release_keys(&mut self) {
+        for code in std::mem::take(&mut self.held) {
+            self.press(code, false);
+        }
+    }
+
     /// The state being looked at, past or present.
     pub fn state(&self) -> &Machine {
         match &self.moment {
@@ -230,6 +244,20 @@ impl Workspace {
         run.expect("the present is one of the runs")
     }
 
+    /// The run to go to when this one is discarded: the one it came from, or any.
+    pub fn other_run(&self) -> Option<RunId> {
+        let others = self.frame.runs.iter().map(|r| r.id);
+        let parent = self.run().parent.map(|(parent, _)| parent);
+        parent.or_else(|| others.into_iter().find(|&id| id != self.frame.run))
+    }
+
+    pub fn has_branches(&self) -> bool {
+        let parents = self.frame.runs.iter().filter_map(|r| r.parent);
+        parents
+            .into_iter()
+            .any(|(parent, _)| parent == self.frame.run)
+    }
+
     /// Where the past ends. While the machine runs this is a little behind it.
     pub fn end(&self) -> u64 {
         self.run().recording.end()
@@ -247,6 +275,12 @@ impl Workspace {
     pub fn wanted(&self) -> u64 {
         let asked = self.asked.as_ref().and_then(|asked| asked.position);
         asked.unwrap_or(self.state().position())
+    }
+
+    /// Where a question about what came before begins. The recording of a
+    /// running machine ends a little before the position shown.
+    pub fn recorded(&self) -> u64 {
+        self.wanted().min(self.end())
     }
 
     /// Shows a past position, or the present if it is not in the past.
@@ -276,10 +310,19 @@ impl Workspace {
     pub fn go_to_write(&mut self, location: Location, from: u64, forward: bool) {
         let name = self.name(location);
         if !forward {
+            // The recording of a running machine ends before what is shown.
+            let from = from.min(self.end());
             let otherwise = Otherwise::Say(format!("{name} is not written before this point."));
-            return self.ask(Question::LastWrite(location, from), otherwise);
+            // Whoever stands at an edit has seen it and wants to go on.
+            let edited =
+                from == self.state().position() && is_edited(&self.run().recording, location, from);
+            let question = match edited {
+                true => Question::WriteBeforeEdit(location, from),
+                false => Question::LastWrite(location, from),
+            };
+            return self.ask(question, otherwise);
         }
-        let otherwise = Otherwise::Say(format!("{name} is not written after this point."));
+        let otherwise = Otherwise::Say(format!("{name} is not written after the next step."));
         self.ask(Question::NextWrite(location, from), otherwise);
     }
 
@@ -290,7 +333,8 @@ impl Workspace {
             .position(|r| r.id == self.frame.run)
             .unwrap_or(0);
         let step = if forward { 1 } else { runs.len() - 1 };
-        self.send(Command::Switch(runs[(at + step) % runs.len()].id));
+        let id = runs[(at + step) % runs.len()].id;
+        self.leave_run(Command::Switch(id));
     }
 
     /// Scales time around the position shown.
@@ -403,7 +447,18 @@ impl Workspace {
             return (false, None);
         };
         let Some(asked) = self.asked.take_if(|asked| asked.ticket == ticket) else {
-            return (false, None);
+            // During a drag, a place it went past is better than none until the
+            // pointer rests.
+            let dragged = self.asked.as_ref().is_some_and(|a| a.position.is_some());
+            return match answer {
+                Answer::Moment(moment)
+                    if dragged && moment.state.position() < self.frame.state.position() =>
+                {
+                    self.show_moment(*moment);
+                    (true, None)
+                }
+                _ => (false, None),
+            };
         };
         match (answer, asked.otherwise) {
             // The end of the past is the present.
@@ -415,9 +470,7 @@ impl Workspace {
                 (true, None)
             }
             (Answer::Moment(moment), _) => {
-                self.console.follow(&moment.console);
-                self.moment = Some(*moment);
-                self.follow_pc();
+                self.show_moment(*moment);
                 if !self.shows_all {
                     let position = self.state().position();
                     self.set_view(self.view.revealing(position, self.longest()));
@@ -431,6 +484,12 @@ impl Workspace {
                 (true, None)
             }
         }
+    }
+
+    fn show_moment(&mut self, moment: Moment) {
+        self.console.follow(&moment.console);
+        self.moment = Some(moment);
+        self.follow_pc();
     }
 
     // The present
@@ -646,8 +705,8 @@ impl Workspace {
         self.branch(position, Some(change), start);
     }
 
-    pub fn branch(&self, position: u64, change: Option<Change>, start: bool) {
-        self.send(Command::Branch {
+    pub fn branch(&mut self, position: u64, change: Option<Change>, start: bool) {
+        self.leave_run(Command::Branch {
             run: self.frame.run,
             position,
             change,

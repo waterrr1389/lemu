@@ -428,3 +428,89 @@ fn calls_are_stepped_over_and_out_of() {
     let hit = rig.status(Status::Paused(Cause::Breakpoint));
     assert_eq!(hit.state.pc(), RAM_BASE + 24);
 }
+
+#[test]
+fn a_run_that_is_left_shows_its_whole_past() {
+    let rig = rig(basic(), &COUNT);
+    rig.send([Command::Run]);
+    let now = rig.until(|f| f.state.position() > 1000).state.position();
+    let key = Input::Interrupt(11);
+    rig.send([
+        Command::Send(key),
+        Command::Branch {
+            run: 0,
+            position: now,
+            change: None,
+            start: false,
+        },
+    ]);
+    let shown = rig.until(|f| f.run == 1).runs[0].recording.clone();
+    rig.send([Command::Switch(0)]);
+    let back = rig.until(|f| f.run == 0);
+    assert_eq!(shown.end(), back.state.position());
+    assert_eq!(
+        shown.events().last(),
+        Some(&(shown.end(), rvbranch::history::Event::Input(key)))
+    );
+}
+
+#[test]
+fn choosing_the_present_run_leaves_it_running() {
+    let rig = rig(basic(), &COUNT);
+    rig.send([
+        Command::Run,
+        Command::Switch(0),
+        Command::Rename(0, "a".into()),
+    ]);
+    let frame = rig.until(|f| f.runs[0].name == "a" && f.state.position() > 0);
+    assert_eq!(frame.status, Status::Running);
+}
+
+#[test]
+fn branches_of_a_reset_run_stand_alone() {
+    let rig = rig(basic(), &COUNT);
+    rig.send([Command::Step(1000)]);
+    rig.until(|f| f.state.position() == 1000);
+    let branch = Command::Branch {
+        run: 0,
+        position: 500,
+        change: None,
+        start: false,
+    };
+    rig.send([branch, Command::Switch(0), Command::Reset]);
+    let reset = rig.until(|f| f.run == 0 && f.state.position() == 0);
+    assert_eq!(reset.runs[1].parent, None);
+    assert_eq!(reset.runs[1].recording.end(), 500);
+    rig.send([Command::Switch(1), Command::Discard(0)]);
+    rig.until(|f| f.runs.len() == 1 && f.run == 1);
+}
+
+#[test]
+fn stops_and_steps_survive_what_arrives_between_slices() {
+    // Calls a function that counts down for 16 million steps.
+    let program = [
+        0x0080_00ef, // jal ra, .+8
+        LOOP,
+        0x0080_0337, // lui t1, 0x800
+        0xfff3_0313, // addi t1, t1, -1
+        0xfe03_1ee3, // bnez t1, .-4
+        0x0000_8067, // ret
+    ];
+    for (code, end) in [(RAM_BASE + 4, 1 << 24), (RAM_BASE + 20, (1 << 24) - 1)] {
+        let rig = rig(basic(), &program);
+        let stops = || {
+            Command::Breakpoints(Breakpoints {
+                code: [code].into(),
+                ..Breakpoints::default()
+            })
+        };
+        rig.send([stops(), Command::StepOver]);
+        let ended = |f: &Frame| f.state.position() > 0 && f.status != Status::Running;
+        while !ended(&rig.session.frame()) {
+            rig.send([stops(), Command::Edit(Edit::Register(20, 1))]);
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        let frame = rig.session.frame();
+        assert_eq!((frame.state.pc(), frame.state.position()), (code, end + 3));
+    }
+}

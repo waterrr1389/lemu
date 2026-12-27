@@ -126,8 +126,10 @@ impl Studio {
             },
         )
         .size_full();
-        let hint = if w.is_past() || !has_keyboard(&w.frame.state) {
+        let hint = if !has_keyboard(&w.frame.state) {
             row()
+        } else if w.is_past() {
+            self.past_choices("screen-past", cx)
         } else if typing {
             row()
                 .gap_2()

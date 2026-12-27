@@ -210,6 +210,25 @@ impl Studio {
             })
     }
 
+    /// Stands where the keyboard would go to the machine: what is shown is the
+    /// past, and that cannot be typed to.
+    pub(super) fn past_choices(&self, id: &'static str, cx: &mut Context<Self>) -> Div {
+        let choice = |action, label: &'static str, cx: &mut Context<Self>| {
+            link((id, action as usize), label)
+                .px_1()
+                .tooltip(tip(actions::entry(action).title, actions::shortcut(action)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.act(action, cx);
+                }))
+        };
+        row()
+            .gap_2()
+            .child(text("To type here:", FAINT))
+            .child(choice(Action::BackToNow, "Back to now", cx))
+            .child(choice(Action::Branch, "Branch here", cx))
+    }
+
     fn menu_button(
         &self,
         action: Action,

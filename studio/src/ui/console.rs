@@ -77,6 +77,7 @@ impl Studio {
                 .gap_2()
                 .child(key_hint(actions::shortcut(Action::TypeToConsole)))
                 .child(text("to type", FAINT)),
+            _ if w.is_past() && w.takes_text() => self.past_choices("console-past", cx),
             (false, false) => row(),
         };
         let all = w.console.lines.clone();

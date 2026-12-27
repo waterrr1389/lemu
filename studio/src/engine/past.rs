@@ -21,7 +21,10 @@ pub enum Question {
     At(u64),
     /// The step that gave a location the value it has at a position.
     LastWrite(Location, u64),
-    /// The first step from a position on that writes to a location.
+    /// The same for the value it had before the edits at a position.
+    WriteBeforeEdit(Location, u64),
+    /// What writes to a location next, after the step from a position: a step
+    /// or an edit.
     NextWrite(Location, u64),
     /// Where the function goes on after the step from a position, with
     /// everything that the step calls passed over.
@@ -319,14 +322,18 @@ fn stretch(recording: &Recording<Machine>, position: u64) -> Range<u64> {
 fn answer(recording: &Recording<Machine>, question: &Question, symbols: &Arc<Symbols>) -> Answer {
     let position = match question {
         Question::At(position) => Some(*position),
-        Question::LastWrite(location, position) => {
-            match recording.last_write(*location, *position) {
-                Some(Write::Step(step)) => Some(step),
-                // The edit is part of the state at its position. Before it
-                // there is nothing to see.
-                Some(Write::Edit(position)) => Some(position),
-                Some(Write::Initial | Write::Earlier) | None => None,
-            }
+        Question::LastWrite(location, position) => last_write(recording, *location, *position),
+        Question::WriteBeforeEdit(location, position) => {
+            // Without the edits, only the step that led here comes later than
+            // the position before.
+            let before = position.checked_sub(1).filter(|&p| p >= recording.start());
+            before.and_then(|before| {
+                let step = moment(recording, before)?.next?;
+                if writes(&step, *location) {
+                    return Some(before);
+                }
+                last_write(recording, *location, before)
+            })
         }
         Question::NextWrite(location, position) => next_write(recording, *location, *position),
         Question::Over(position) => leave(recording, *position, |m| Stepper::over(m, symbols)),
@@ -346,6 +353,25 @@ fn answer(recording: &Recording<Machine>, question: &Question, symbols: &Arc<Sym
     };
     let moment = position.and_then(|position| moment(recording, position));
     moment.map_or(Answer::Nothing, |moment| Answer::Moment(Box::new(moment)))
+}
+
+fn last_write(recording: &Recording<Machine>, location: Location, position: u64) -> Option<u64> {
+    match recording.last_write(location, position)? {
+        Write::Step(step) => Some(step),
+        // The edit is part of the state at its position. Before it there is
+        // nothing to see.
+        Write::Edit(position) => Some(position),
+        Write::Initial | Write::Earlier => None,
+    }
+}
+
+/// Whether somebody set a location at a position.
+pub fn is_edited(recording: &Recording<Machine>, location: Location, position: u64) -> bool {
+    let events = recording.events();
+    let from = events.partition_point(|e| e.0 < position);
+    let here = events[from..].iter().take_while(|e| e.0 == position);
+    here.into_iter()
+        .any(|(_, event)| matches!(event, Event::Edit(edit) if location.changed_by(edit)))
 }
 
 /// Where a stepper that starts at `position` stops. The end of the recording if
@@ -386,7 +412,8 @@ fn back(
     None
 }
 
-/// The first step after the one from `position` that writes to a location.
+/// The first step after the one from `position` that writes to a location, or
+/// the edit that comes before it.
 fn next_write(recording: &Recording<Machine>, location: Location, position: u64) -> Option<u64> {
     struct Next {
         location: Location,
@@ -417,8 +444,16 @@ fn next_write(recording: &Recording<Machine>, location: Location, position: u64)
         }
     }
     let first = position.checked_add(1)?;
-    if first >= recording.end() {
-        return None;
+    let edited = recording
+        .events()
+        .iter()
+        .find_map(|(at, event)| match event {
+            Event::Edit(edit) if *at >= first && location.changed_by(edit) => Some(*at),
+            _ => None,
+        });
+    let end = edited.unwrap_or(recording.end());
+    if first >= end {
+        return edited;
     }
     let mut next = Next {
         location,
@@ -426,10 +461,10 @@ fn next_write(recording: &Recording<Machine>, location: Location, position: u64)
         first,
         writes: false,
     };
-    let machine = recording.replay(first, recording.end(), &mut next)?;
+    let machine = recording.replay(first, end, &mut next)?;
     // The last step of all is found by nobody asking after it.
     let found = next.writes && machine.position() > next.now;
-    found.then_some(next.now)
+    found.then_some(next.now).or(edited)
 }
 
 /// Listens to the steps before and after a position, and takes the state
@@ -724,5 +759,37 @@ mod tests {
         assert!(search.is_cancelled());
         assert_eq!(moment.state.position(), 5);
         assert!(asked.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn edits_are_writes_in_both_directions() {
+        let mut run = recorded(40);
+        run.edit(Edit::Register(6, 1000)).unwrap();
+        run.run(3);
+        run.edit(Edit::Register(20, 7)).unwrap();
+        run.run(5);
+        let past = past();
+        let at = |question| ask(&past, &run, question).state.position();
+        let (t1, s4) = (Location::Register(6), Location::Register(20));
+        // The step from every even position from 4 on writes t1.
+        assert_eq!(at(Question::NextWrite(t1, 38)), 40);
+        assert_eq!(at(Question::NextWrite(t1, 40)), 42);
+        assert_eq!(at(Question::NextWrite(s4, 0)), 43);
+        assert_eq!(at(Question::LastWrite(t1, 41)), 40);
+        assert_eq!(at(Question::LastWrite(s4, 48)), 43);
+        // Past an edit to what was there before it, right behind and far.
+        assert!(is_edited(run.recording(), t1, 40) && !is_edited(run.recording(), s4, 40));
+        assert_eq!(at(Question::WriteBeforeEdit(t1, 40)), 38);
+        assert_eq!(at(Question::WriteBeforeEdit(t1, 39)), 38);
+        let (ticket, _) = past.0.ask(run.recording(), Question::NextWrite(s4, 43));
+        assert!(matches!(answer_to(&past, ticket), Answer::Nothing));
+        // The last step of the recording is found, too.
+        let run = recorded(41);
+        assert_eq!(
+            ask(&past, &run, Question::NextWrite(t1, 38))
+                .state
+                .position(),
+            40
+        );
     }
 }

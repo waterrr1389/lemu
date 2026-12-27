@@ -247,7 +247,7 @@ impl Studio {
             let under = runs.iter().skip(first).take(ROWS).nth(row).map(|r| r.id);
             if let Some(id) = under.filter(|&id| id != w.frame.run) {
                 // One press chooses the run, the next one a place in it.
-                w.send(Command::Switch(id));
+                w.leave_run(Command::Switch(id));
                 return;
             }
         }

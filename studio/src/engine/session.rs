@@ -388,6 +388,13 @@ impl Worker {
                 let execution = self.origin.clone();
                 self.born += 1;
                 let born = self.born;
+                let run = self.lives[self.present].run.id;
+                // The past that its branches were made from is gone.
+                for life in &mut self.lives {
+                    if life.run.parent.is_some_and(|(parent, _)| parent == run) {
+                        life.run.parent = None;
+                    }
+                }
                 let life = self.life();
                 life.run.life = born;
                 life.execution = execution;
@@ -419,7 +426,8 @@ impl Worker {
                 start,
             } => self.branch(run, position, change, start),
             Command::Switch(run) => {
-                if let Some(index) = self.lives.iter().position(|l| l.run.id == run) {
+                let index = self.lives.iter().position(|l| l.run.id == run);
+                if let Some(index) = index.filter(|&index| index != self.present) {
                     self.pause();
                     self.present = index;
                     self.generation += 1;
@@ -446,6 +454,16 @@ impl Worker {
             status @ Status::Running => *status = Status::Paused(Cause::Asked),
             _ => {}
         }
+        // Another run may be the present before the next picture.
+        self.hand_out();
+    }
+
+    /// Lets others see the past of the present run as far as it is now.
+    fn hand_out(&mut self) {
+        let life = self.life();
+        life.run.recording = life.execution.recording().clone();
+        life.run.samples = Arc::new(life.samples.clone());
+        self.handed_out = Instant::now();
     }
 
     fn go(&mut self, goal: Goal) {
@@ -649,10 +667,7 @@ impl Worker {
             self.measured = (Instant::now(), position);
         }
         if !running || self.handed_out.elapsed() >= RECORDING {
-            let life = self.life();
-            life.run.recording = life.execution.recording().clone();
-            life.run.samples = Arc::new(life.samples.clone());
-            self.handed_out = Instant::now();
+            self.hand_out();
         }
         let state = Arc::new(self.life().execution.snapshot());
         let life = &self.lives[self.present];

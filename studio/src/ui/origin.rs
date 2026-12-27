@@ -92,47 +92,64 @@ impl Studio {
                 );
             }
         }
-        let lines = match &hop.via {
-            Via::Copy if last => {
-                let label = "Follow further back".to_owned();
-                lines.child(self.place(("further", i), label, hop.location, hop.position, cx))
-            }
-            Via::Copy => lines,
-            Via::Input { .. } => lines.child(small("Read from outside".into(), INPUT)),
-            Via::Device => lines.child(small("Read from a device".into(), MUTED)),
-            Via::Constant => lines.child(small("A constant in the program".into(), MUTED)),
-            Via::Initial => lines.child(small("There from the start".into(), MUTED)),
-            Via::Machine => lines.child(small("Counted by the machine itself".into(), MUTED)),
-            Via::Edited => lines.child(small("Set by you".into(), CHANGED)),
-            Via::Earlier => {
-                let (location, position) = (hop.location, hop.position);
-                lines.child(
-                    link(("earlier", i), "Written earlier. Search for it").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            if let Some(w) = &mut this.workspace {
-                                w.selection = Some(location);
-                                w.go_to_write(location, position, false);
-                            }
-                            cx.notify();
-                        },
-                    )),
-                )
-            }
-            Via::Computed { at, sources } => {
-                let links = sources.iter().enumerate().map(|(k, &(from, value))| {
-                    let label = format!("{} = {}", w.name(from), w.readable(value));
-                    // An instruction reads at most a handful of values.
-                    self.place(("source", i * 16 + k), label, from, *at, cx)
-                });
-                lines.child(
-                    row()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(small("made from".into(), FAINT))
-                        .children(links),
-                )
-            }
-        };
+        let lines =
+            match &hop.via {
+                Via::Copy if last => {
+                    let label = "Follow further back".to_owned();
+                    lines.child(self.place(("further", i), label, hop.location, hop.position, cx))
+                }
+                Via::Copy => lines,
+                Via::Input { .. } => lines.child(small("Read from outside".into(), INPUT)),
+                Via::Device => lines.child(small("Read from a device".into(), MUTED)),
+                Via::Constant => lines.child(small("A constant in the program".into(), MUTED)),
+                Via::Initial => lines.child(small("There from the start".into(), MUTED)),
+                Via::Machine => lines.child(small("Counted by the machine itself".into(), MUTED)),
+                Via::Edited => {
+                    let (location, position) = (hop.location, hop.position);
+                    let here = position == w.state().position();
+                    lines
+                        .child(small("Set by you".into(), CHANGED))
+                        .when(here, |s| {
+                            s.child(link(("before", i), "What wrote it before").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = &mut this.workspace {
+                                        w.selection = Some(location);
+                                        w.go_to_write(location, position, false);
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                }
+                Via::Earlier => {
+                    let (location, position) = (hop.location, hop.position);
+                    lines.child(
+                        link(("earlier", i), "Written earlier. Search for it").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = &mut this.workspace {
+                                    w.selection = Some(location);
+                                    w.go_to_write(location, position, false);
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                }
+                Via::Computed { at, sources } => {
+                    let links = sources.iter().enumerate().map(|(k, &(from, value))| {
+                        let label = format!("{} = {}", w.name(from), w.readable(value));
+                        // An instruction reads at most a handful of values.
+                        self.place(("source", i * 16 + k), label, from, *at, cx)
+                    });
+                    lines.child(
+                        row()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(small("made from".into(), FAINT))
+                            .children(links),
+                    )
+                }
+            };
         // A rail joins the hops into one path.
         div()
             .flex()

@@ -39,7 +39,8 @@ impl Location {
         }
     }
 
-    pub(super) fn changed_by(&self, edit: &Edit) -> bool {
+    /// Whether an edit gives this location a value, perhaps the one it had.
+    pub fn changed_by(&self, edit: &Edit) -> bool {
         match (self, edit) {
             (Self::Register(a), Edit::Register(b, _)) => a == b,
             (Self::Control(a), Edit::Control(b, _)) => a == b,
