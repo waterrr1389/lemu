@@ -146,7 +146,7 @@ int main(void)
 				siginfo_t ended = {0};
 
 				syscall(__NR_waitid, P_ALL, 0, &ended, WEXITED, 0);
-				right += ended.si_status;
+				right += ended.si_code == CLD_EXITED && ended.si_status == 1;
 			}
 			printf("%d of %d processes computed right\n", right, count);
 		} else if (!strcmp(line, "mount")) {
