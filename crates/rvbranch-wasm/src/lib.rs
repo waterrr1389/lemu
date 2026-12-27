@@ -205,6 +205,12 @@ pub extern "C" fn rv_last_memory_write(addr: u64, size: u8) -> *const u8 {
     give(session(|s| s.last_write(Location::Memory { addr, size })).into_bytes())
 }
 
+/// See [`Session::failure`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_failure() -> *const u8 {
+    give(session(|s| s.failure()).into_bytes())
+}
+
 /// The address that the text in the buffer names, as a number in hexadecimal,
 /// or nothing.
 #[unsafe(no_mangle)]

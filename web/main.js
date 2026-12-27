@@ -263,6 +263,7 @@ function showMessage() {
   }
   $("message").textContent = text;
   $("message").className = stop?.kind === "fault" ? "bad" : stop ? "end" : "";
+  $("why").hidden = running || !(stop?.kind === "fault" || stop?.failed);
   const asks = stop?.kind === "answer" && !running;
   if (asks && $("answer").hidden) setTimeout(() => $("value").focus());
   $("answer").hidden = !asks;
@@ -406,6 +407,25 @@ function select(place) {
   showCause();
 }
 
+const placeName = ({ register, addr }) =>
+  register ? REGISTERS[register] : engine.label(addr) || `the word at ${hex(addr, digits())}`;
+
+// Shows a place as it was at another position, where a value came from it.
+function follow(position, place) {
+  if (place?.addr !== undefined) {
+    place = { addr: place.addr & ~3n };
+    memoryStart = place.addr & ~0xfn;
+  }
+  selection = place;
+  go(position);
+}
+
+function findCause() {
+  const failure = engine.failure();
+  if (failure) follow(failure.position, failure.source);
+  else notify("No instruction failed; the program ended by itself");
+}
+
 function selectedValue() {
   if (selection.register) return state.registers[selection.register];
   const bytes = engine.memory(selection.addr, 4);
@@ -424,7 +444,7 @@ function showCause() {
   const { register, addr } = selection;
   const value = selectedValue();
   const label = addr === undefined ? "" : engine.label(addr);
-  $("selected").textContent = register ? REGISTERS[register] : label || `Word at ${hex(addr, digits())}`;
+  $("selected").textContent = register || label ? placeName(selection) : `Word at ${hex(addr, digits())}`;
   const signed = BigInt.asIntN(register ? state.bits : 32, value);
   const described = element("p", "mono", `0x${hex(value, 1)}  ${signed}`);
   const meaning = engine.label(value);
@@ -435,12 +455,24 @@ function showCause() {
   if (write.kind === "start") {
     parts.push(element("p", "quiet", "It has not changed since the start."));
   } else {
-    const how = write.kind === "edit" ? "You changed it" : "Written by the step";
-    parts.push(element("p", "", `${how} at position ${grouped(write.position)}.`));
-    const there = element("button", "", write.kind === "edit" ? "Go there" : "Go to that instruction");
+    const at = grouped(write.position);
+    if (write.kind === "edit") {
+      parts.push(element("p", "", `You changed it at position ${at}.`));
+    } else {
+      const where = write.place ? ` in ${write.place}` : "";
+      parts.push(element("p", "", `Written at position ${at}${where}:`));
+      if (write.text) parts.push(element("p", "mono", write.text));
+    }
+    const there = element("button", "", "Go there");
     there.disabled = write.position === state.position;
     there.onclick = () => go(write.position);
     parts.push(there);
+    const { source } = write;
+    if (source) {
+      const from = element("button", "", `Follow it to ${placeName(source)}`);
+      from.onclick = () => follow(write.position, source);
+      parts.push(from);
+    }
   }
   box.replaceChildren(...parts);
   if (document.activeElement !== $("new")) $("new").value = `0x${hex(value, 1)}`;
@@ -524,6 +556,7 @@ $("file").onchange = async () => {
   if ($("file").files[0]) await openFile($("file").files[0]);
   $("file").value = "";
 };
+$("why").onclick = findCause;
 $("link").onclick = copyLink;
 $("save").onclick = saveFile;
 $("run").onclick = () => setRunning(!running);

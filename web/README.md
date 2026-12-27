@@ -14,9 +14,10 @@ Then open <http://localhost:8000>. Three programs are included; ELF files, flat
 images and saved executions can be opened or dropped on the page.
 
 - **Small system with a bug** has three tasks, a timer and a shell. Type
-  `rename 1 primefinder`: the kernel panics a little later. Enter `tasks+0x101c`
-  as the address in *Memory*, select the word there, which is the pointer to the
-  next task, and go to the instruction that wrote it.
+  `rename 1 primefinder`: the kernel panics a little later. *Find the cause*
+  goes to the instruction that failed. From there, *Follow it to* leads from the
+  bad address to the pointer it was read from, and to the instruction that
+  overwrote the pointer.
 - **Snake** draws on the screen and is played with the arrow keys. Pause it and
   click a pixel to find the instruction that drew it.
 - **Sensor monitor** waits for numbers. Its source is in `studio/demo`.

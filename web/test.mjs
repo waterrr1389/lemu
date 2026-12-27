@@ -84,6 +84,8 @@ async function evaluate(expression) {
   return result.value;
 }
 
+const follow = () => evaluate(`[...document.querySelectorAll("#cause button")]
+  .find((button) => button.textContent.startsWith("Follow")).click()`);
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 
 async function until(what, expression, limit = 10_000) {
@@ -151,18 +153,17 @@ const scenarios = {
     assert.match(await text("#message"), /exit code 1/);
     const end = await position();
 
-    // The pointer to the next task, after the name of the task that was renamed.
-    await evaluate(`{
-      document.querySelector("#address").value = "tasks+0x101c";
-      document.querySelector("#goto").requestSubmit();
-    }`);
-    await evaluate(`[...document.querySelectorAll("#memory .word")]
-      .find((word) => word.textContent === "00726564").click()`);
-    assert.match(await text("#cause"), /Written by the step at position/);
+    // From the instruction that failed, by way of the pointer it used, to the
+    // one that broke the pointer.
+    await click("#why");
+    assert.ok(await position() < end);
     await picture("cause");
+    await follow();
+    assert.equal(await text("#selected"), "tasks+0x101c");
+    assert.match(await text("#cause"), /in rename/);
+    await picture("pointer");
     await click("#cause button");
     assert.match(await text("#place"), /^rename/);
-    assert.ok(await position() < end);
     assert.equal(await evaluate(consoleShows("kernel panic")), false);
     await picture("past");
 
@@ -180,6 +181,12 @@ const scenarios = {
   },
 
   async "a link opens at the same position"() {
+    await pick("system.elf");
+    await until("the prompt", consoleShows("\n> "));
+    await type("rename 1 primefinder\r");
+    await until("the panic", consoleShows("kernel panic: exception 5"));
+    await click("#why");
+    await follow();
     await click("#cause button");
     const [there, shown] = [await position(), await text("#registers")];
     await click("#link");
@@ -216,7 +223,7 @@ const scenarios = {
       const at = { clientX: box.left + 2, clientY: box.top + 2 };
       document.querySelector("#screen").dispatchEvent(new MouseEvent("click", at));
     }`);
-    assert.match(await text("#cause"), /0x2a323a.*Written by the step/);
+    assert.match(await text("#cause"), /0x2a323a.*Written at position/);
     await click("#cause button");
     assert.match(await text("#place"), /^restart/);
     await picture("snake");

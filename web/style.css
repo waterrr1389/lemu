@@ -59,7 +59,8 @@ h1 { margin-right: 12px; }
 #position { width: 118px; text-align: right; font: 12px var(--mono); }
 #end { min-width: 110px; font: 12px var(--mono); }
 
-#message { margin: 0; padding: 8px 16px; min-height: 36px; color: var(--quiet); }
+.message { display: flex; align-items: center; gap: 12px; min-height: 40px; padding: 6px 16px; }
+#message { margin: 0; color: var(--quiet); }
 #message.bad { color: var(--bad); }
 #message.end { color: var(--text); }
 #answer { display: flex; align-items: center; gap: 8px; padding: 0 16px 8px; }
@@ -138,6 +139,7 @@ section:focus-within > h2 { color: var(--accent); }
 #cause { padding: 0 16px 10px; overflow: auto; }
 #cause p { margin: 0 0 8px; }
 #cause .mono { color: var(--text); }
+#cause button { margin: 0 8px 8px 0; }
 #change { display: flex; gap: 8px; padding: 0 16px 12px; }
 #new { flex: 1; min-width: 0; font: 12px var(--mono); }
 

@@ -3,15 +3,24 @@
 
 use crate::json::{Json, array, hex};
 use rvbranch::{
-    Computer, Edit, Event, Execution, Input, Location, Machine, Origin, Program, Recording, Saved,
-    Stop, Wait, Write,
-    riscv::{Device, disassemble},
+    AccessKind, Computer, Edit, Event, Execution, Input, Location, Machine, Origin, Program,
+    Recording, Saved, Step, Stop, Wait, Write,
+    riscv::{
+        Device, disassemble,
+        inst::{Inst, Op},
+    },
 };
 
 /// Memory for going back quickly. A page has 4 GiB at most, often less.
 const SNAPSHOTS: u64 = 256 << 20;
 /// Longest execution that is opened: some ten seconds in a browser.
 const LONGEST: u64 = 1 << 30;
+
+/// Control registers that hold the address of a trap handler.
+const MTVEC: u16 = 0x305;
+const STVEC: u16 = 0x105;
+/// Causes of the exceptions that a program raises on purpose.
+const ENVIRONMENT_CALLS: std::ops::RangeInclusive<u64> = 8..=11;
 
 pub struct Session {
     origin: Origin,
@@ -239,7 +248,12 @@ impl Session {
             ),
             Some(Stop::Fault(trap)) => ("fault", format!("Stopped: {trap}.")),
         };
-        Json::object().text("kind", kind).text("text", &text).end()
+        let failed = matches!(self.stop, Some(Stop::Halted(1..)));
+        Json::object()
+            .text("kind", kind)
+            .text("text", &text)
+            .raw("failed", failed)
+            .end()
     }
 
     /// Instructions around the next one: about `before` ahead of it, and
@@ -274,15 +288,7 @@ impl Session {
     }
 
     fn instruction(&self, addr: u64) -> Option<(u32, usize)> {
-        let mut bytes = [0; 4];
-        if !self.machine().read(addr, &mut bytes[..2]) {
-            return None;
-        }
-        if bytes[0] & 3 != 3 {
-            return Some((u32::from_le_bytes(bytes), 2));
-        }
-        let whole = self.machine().read(addr, &mut bytes);
-        whole.then_some((u32::from_le_bytes(bytes), 4))
+        instruction_in(self.machine(), addr)
     }
 
     /// An address from which decoding one instruction after the other arrives
@@ -309,7 +315,8 @@ impl Session {
             .unwrap_or(pc)
     }
 
-    /// The step that gave a place its present value.
+    /// What gave a place its present value, and if one other place decided
+    /// about that value, which.
     pub fn last_write(&self, location: Location) -> String {
         let write = self.recording().last_write(location, self.position());
         let (kind, position) = match write {
@@ -317,10 +324,91 @@ impl Session {
             Some(Write::Edit(position)) => ("edit", position),
             Some(Write::Initial) | None => ("start", self.recording().start()),
         };
+        let json = Json::object().text("kind", kind).raw("position", position);
+        let step = matches!(write, Some(Write::Step(_)))
+            .then(|| self.step_at(position))
+            .flatten();
+        let Some((step, inst)) = step else {
+            return json.end();
+        };
+        let place = self.label(step.pc);
+        let json = json.maybe("place", place.as_deref());
+        let Some(inst) = inst else {
+            return json.end();
+        };
+        let json = json.text("text", &self.text(&inst, step.pc));
+        let source = match (location, inst.op) {
+            (Location::Register(_), Op::Load { .. }) => {
+                let load = step.accesses.iter().find(|a| a.kind == AccessKind::Load);
+                load.map(|load| Json::object().hex("addr", load.addr).end())
+            }
+            (Location::Register(_), Op::Imm(..)) => register(inst.rs1),
+            (Location::Memory { .. }, Op::Store { .. }) => register(inst.rs2),
+            _ => None,
+        };
+        json.raw("source", source.unwrap_or("null".into())).end()
+    }
+
+    /// The last instruction up to here that raised an exception other than an
+    /// environment call, and the register that held its address, if it was a
+    /// load, store or jump. `null` if there is none.
+    pub fn failure(&self) -> String {
+        let found = if matches!(self.stop, Some(Stop::Fault(_))) {
+            Some(self.position())
+        } else {
+            self.last_exception()
+        };
+        let Some(position) = found else {
+            return "null".into();
+        };
+        let inst = self.recording().at(position).and_then(|machine| {
+            let (raw, _) = instruction_in(&machine, machine.pc())?;
+            Inst::decode(raw, machine.xlen())
+        });
+        let base = inst.and_then(|inst| match inst.op {
+            Op::Load { .. } | Op::Store { .. } | Op::Jalr => register(inst.rs1),
+            _ => None,
+        });
         Json::object()
-            .text("kind", kind)
             .raw("position", position)
+            .raw("source", base.unwrap_or("null".into()))
             .end()
+    }
+
+    /// The position of the last step that raised an exception.
+    fn last_exception(&self) -> Option<u64> {
+        let mut before = self.position() + 1;
+        loop {
+            // The state right after one is at the handler. Whether the handler
+            // was entered by an exception, only the step itself tells.
+            let entered = self.recording().rfind(before, |machine| {
+                let handler = |vector| machine.control(vector).map(|v| v & !3);
+                [MTVEC, STVEC].map(handler).contains(&Some(machine.pc()))
+            })?;
+            let position = entered.checked_sub(1)?;
+            if let Some((step, _)) = self.step_at(position)
+                && let Some(trap) = step.trap
+                && !trap.interrupt
+                && !ENVIRONMENT_CALLS.contains(&trap.cause)
+            {
+                return Some(position);
+            }
+            before = entered;
+        }
+    }
+
+    /// What the step from a past position did, and its instruction.
+    fn step_at(&self, position: u64) -> Option<(Step, Option<Inst>)> {
+        let mut machine = self.recording().at(position)?;
+        let step = Step::take(&mut machine).ok()?;
+        let inst = step.inst.and_then(|i| Inst::decode(i.0, machine.xlen()));
+        Some((step, inst))
+    }
+
+    fn text(&self, inst: &Inst, pc: u64) -> String {
+        let label = |to| self.program.symbols.label(to);
+        inst.disassemble(pc, self.machine().xlen(), label)
+            .to_string()
     }
 
     /// The address that a text names: a symbol or a number in hexadecimal, or
@@ -341,6 +429,24 @@ impl Session {
     pub fn label(&self, addr: u64) -> Option<String> {
         self.program.symbols.label(addr)
     }
+}
+
+/// The bytes of the instruction at an address, and how many there are.
+fn instruction_in(machine: &Machine, addr: u64) -> Option<(u32, usize)> {
+    let mut bytes = [0; 4];
+    if !machine.read(addr, &mut bytes[..2]) {
+        return None;
+    }
+    if bytes[0] & 3 != 3 {
+        return Some((u32::from_le_bytes(bytes), 2));
+    }
+    let whole = machine.read(addr, &mut bytes);
+    whole.then_some((u32::from_le_bytes(bytes), 4))
+}
+
+/// A register as the origin of a value. `zero` is none.
+fn register(index: u8) -> Option<String> {
+    (index != 0).then(|| Json::object().raw("register", index).end())
 }
 
 #[cfg(test)]
@@ -386,6 +492,18 @@ mod tests {
         session.go(position);
         assert_eq!(session.position(), position);
         assert!(session.state().contains(r#""place":"rename"#));
+
+        // From the panic there, without knowing the address.
+        session.go(session.recording().end());
+        let failure = session.failure();
+        let number = |json: &str, name: &str| {
+            let (_, rest) = json.split_once(&format!("\"{name}\":")).unwrap();
+            let digits = rest.split([',', '}']).next().unwrap();
+            digits.parse::<u64>().unwrap()
+        };
+        session.go(number(&failure, "position"));
+        let base = Location::Register(number(&failure, "register") as u8);
+        assert!(session.last_write(base).contains(&format!("{next:x}")));
     }
 
     #[test]

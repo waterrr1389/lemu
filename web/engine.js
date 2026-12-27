@@ -3,6 +3,11 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+function withSource(found) {
+  if (found?.source?.addr) found.source.addr = BigInt(`0x${found.source.addr}`);
+  return found;
+}
+
 export class Engine {
   static async load(url) {
     const response = await fetch(url);
@@ -131,12 +136,19 @@ export class Engine {
     return this.text(this.wasm.rv_set_word(addr, Number(BigInt.asUintN(32, value))));
   }
 
+  // Both return { kind, position, place, text, source }: what wrote a value, and
+  // the { register } or { addr } it came from, if that is one place.
   lastRegisterWrite(index) {
-    return JSON.parse(this.text(this.wasm.rv_last_register_write(index)));
+    return withSource(JSON.parse(this.text(this.wasm.rv_last_register_write(index))));
   }
 
   lastMemoryWrite(addr, size) {
-    return JSON.parse(this.text(this.wasm.rv_last_memory_write(addr, size)));
+    return withSource(JSON.parse(this.text(this.wasm.rv_last_memory_write(addr, size))));
+  }
+
+  // The last instruction that failed and what held its address, or null.
+  failure() {
+    return withSource(JSON.parse(this.text(this.wasm.rv_failure())));
   }
 
   // The address of a symbol or hexadecimal number, or null.
