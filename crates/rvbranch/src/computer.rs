@@ -162,6 +162,12 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     /// A register that controls the machine. `None` if there is none with this
     /// number.
     fn control(&self, index: u16) -> Option<u64>;
+    /// The control register that holds what this one shows. Some are only
+    /// another name for a register, or for parts of it, and then a write of one
+    /// is a write of the other.
+    fn whole(&self, control: u16) -> u16 {
+        control
+    }
     /// Changes a control register, which may keep only some of the bits. False
     /// if there is none with this number.
     fn set_control(&mut self, index: u16, value: u64) -> bool;

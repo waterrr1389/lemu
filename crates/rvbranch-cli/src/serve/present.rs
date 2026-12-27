@@ -84,6 +84,7 @@ fn access(access: &Access) -> Value {
         AccessKind::Load => "read",
         AccessKind::Store => "wrote",
         AccessKind::PageTable => "wrote_page_table",
+        AccessKind::Transfer => "device_wrote_memory",
         AccessKind::DeviceLoad => "read_device",
         AccessKind::DeviceStore => "wrote_device",
         AccessKind::Input => "input",

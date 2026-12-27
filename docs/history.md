@@ -84,6 +84,11 @@ are processors for them.
 Steps are counted when they complete. An instruction that waits for an answer,
 or that stops the machine with a fault, has not happened.
 
+Memory is asked about by physical address, because a program may use a place
+under several others. `Computer::translate` tells what an address means at some
+position. What the machine writes besides the instruction, such as marks in page
+tables or the data of a disk, belongs to the step in which it happens.
+
 ## Traces
 
 A trace has no answer for what happened before its window, and says so: the last

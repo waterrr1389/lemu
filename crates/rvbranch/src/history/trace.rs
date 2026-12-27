@@ -48,7 +48,7 @@ pub enum Via {
         /// Index in [`Trace::inputs`].
         index: usize,
     },
-    /// Read from a device.
+    /// Read from a device, or written to memory by one.
     Device,
     /// Made by an instruction from nothing but itself.
     Constant,
@@ -122,6 +122,7 @@ struct Index {
     moved: Vec<(u32, u64)>,
     /// Values by register, over time.
     register_values: Vec<Vec<(Time, u64)>>,
+    /// Of those that are not part of another one.
     control_values: AddressMap<Vec<(Time, u64)>>,
     memory: MemoryIndex,
     visits: AddressMap<Vec<u64>>,
@@ -236,7 +237,7 @@ impl Index {
                 AccessKind::Input => self.inputs.push(position),
                 AccessKind::Output => self.outputs.push(position),
                 AccessKind::Load | AccessKind::DeviceLoad | AccessKind::DeviceStore => {}
-                AccessKind::Store | AccessKind::PageTable => {
+                AccessKind::Store | AccessKind::PageTable | AccessKind::Transfer => {
                     stored = true;
                     let (addr, size) = (access.addr, access.size.into());
                     self.memory
@@ -248,6 +249,7 @@ impl Index {
             self.stores.push(position);
         }
         for &(_, control, _) in &self.controls[controls..] {
+            let control = computer.whole(control);
             // What it holds now, not what was written, can be recognized later.
             let value = computer.control(control).unwrap_or(0);
             let values = self.control_values.entry(control.into()).or_default();
@@ -398,6 +400,7 @@ impl Index {
                 }
             }
             Edit::Control(control, _) => {
+                let control = computer.whole(control);
                 let value = computer.control(control).unwrap_or(0);
                 let values = self.control_values.entry(control.into()).or_default();
                 values.push((time, value));
@@ -653,15 +656,19 @@ impl<C: Computer> Trace<C> {
         }
     }
 
+    fn accesses(&self, step: usize) -> &[Access] {
+        let first = self.index.steps[step].accesses as usize;
+        let next = self.index.steps.get(step + 1);
+        let end = next.map_or(self.index.accesses.len(), |s| s.accesses as usize);
+        &self.index.accesses[first..end]
+    }
+
     /// Whether what happened at `time` left a value in some of these bytes.
     fn writes_memory(&self, time: Time, addr: u64, size: u8) -> bool {
         let location = Location::Memory { addr, size };
         match time.step() {
             Some(step) => {
-                let record = self.index.steps[step].accesses as usize;
-                let next = self.index.steps.get(step + 1);
-                let end = next.map_or(self.index.accesses.len(), |s| s.accesses as usize);
-                let mut accesses = self.index.accesses[record..end].iter();
+                let mut accesses = self.accesses(step).iter();
                 accesses.any(|access| location.written_by(access))
             }
             None => {
@@ -670,13 +677,14 @@ impl<C: Computer> Trace<C> {
                 self.events[first..]
                     .iter()
                     .take_while(|e| e.0 == position)
-                    .any(|(_, event)| matches!(event, Event::Edit(e) if location.changed_by(e)))
+                    .any(|(_, event)| matches!(event, Event::Edit(e) if location.changed_by(e, self.start())))
             }
         }
     }
 
     fn last_time(&self, location: Location, at: usize) -> Option<Time> {
         let visible = Time::visible(at);
+        let location = location.whole(self.start());
         let last = |values: &[(Time, u64)]| {
             let last = seen(values, visible).checked_sub(1)?;
             Some(values[last].0)
@@ -725,7 +733,7 @@ impl<C: Computer> Trace<C> {
             let steps = values.iter().filter_map(|v| v.0.step());
             steps.map(|i| self.position(i)).collect()
         };
-        match location {
+        match location.whole(self.start()) {
             Location::Register(register) => {
                 let values = self.index.register_values.get(usize::from(register));
                 values.map_or(vec![], |values| steps(values))
@@ -764,7 +772,7 @@ impl<C: Computer> Trace<C> {
             && hops.len() < MAX_HOPS
             && let Some(value) = self.value(location, self.position(at))
         {
-            let (arrived, step, via, source) = self.arrival(location, at, value);
+            let (arrived, step, via, source) = self.arrival(location, at);
             hops.push(Hop {
                 position: self.position(arrived),
                 step: step.map(|step| self.position(step)),
@@ -783,7 +791,6 @@ impl<C: Computer> Trace<C> {
         &self,
         location: Location,
         at: usize,
-        value: u64,
     ) -> (usize, Option<usize>, Via, Option<(Location, usize)>) {
         let time = self.last_time(location, at);
         if let Location::Memory { addr, size } = location
@@ -793,12 +800,13 @@ impl<C: Computer> Trace<C> {
             let step = time.and_then(Time::step);
             return (at, step, self.computed(at, &parts), None);
         }
-        if let Location::Control(control) = location {
+        if let Location::Control(control) = location.whole(self.start()) {
+            let value = self.value(Location::Control(control), self.position(at));
             let written = time.and_then(|time| {
                 let values = &self.index.control_values[&control.into()];
                 Some(values[seen(values, time).checked_sub(1)?].1)
             });
-            if written.or(self.start().control(control)) != Some(value) {
+            if written.or(self.start().control(control)) != value {
                 return (at, None, Via::Machine, None);
             }
         }
@@ -827,6 +835,20 @@ impl<C: Computer> Trace<C> {
     /// How step `i` made the value it left in a location.
     fn effect(&self, location: Location, i: usize) -> (Via, Option<(Location, usize)>) {
         let results = self.index.explain(self.start(), i).results;
+        let holder = location.whole(self.start());
+        let part = results
+            .iter()
+            .find(|(to, _)| *to != location && to.whole(self.start()) == holder);
+        if let (Location::Control(_), Some((_, origin))) = (location, part) {
+            // Written under another name, which stands for other parts of it.
+            let mut from = match origin {
+                Derivation::Copy(from) => vec![*from],
+                Derivation::Computed(from) => from.clone(),
+                _ => vec![],
+            };
+            from.push(holder);
+            return (self.computed(i, &from), None);
+        }
         let hit = results
             .into_iter()
             .rev()
@@ -838,7 +860,10 @@ impl<C: Computer> Trace<C> {
             });
         // Traps and devices write without an instruction that says so.
         let Some((to, origin)) = hit else {
-            return (Via::Machine, None);
+            let mut accesses = self.accesses(i).iter();
+            let by_device =
+                accesses.any(|a| a.kind == AccessKind::Transfer && location.written_by(a));
+            return (if by_device { Via::Device } else { Via::Machine }, None);
         };
         // A copy keeps the low bytes; bytes further up are a part of the value.
         let starts_lower = match (to, location) {

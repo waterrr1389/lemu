@@ -185,6 +185,7 @@ pub fn describe(w: &Workspace, step: &Step) -> Option<String> {
         return Some(match access.kind {
             AccessKind::Store | AccessKind::DeviceStore => format!("{place} = {value}"),
             AccessKind::Load | AccessKind::DeviceLoad => format!("reads {value} from {place}"),
+            AccessKind::Transfer => format!("a device writes {place} = {value}"),
             AccessKind::PageTable => format!("marks {place} = {value}"),
             AccessKind::Input => format!("reads {value} from outside"),
             AccessKind::Output => format!("prints {:?}", char::from(access.value as u8)),

@@ -580,6 +580,16 @@ impl Computer for Machine {
     fn set_control(&mut self, index: u16, value: u64) -> bool {
         self.set_csr(index, value)
     }
+    fn whole(&self, control: u16) -> u16 {
+        match control {
+            0x100 => 0x300,                   // sstatus, mstatus
+            0x104 => 0x304,                   // sie, mie
+            0x144 => 0x344,                   // sip, mip
+            0xc00 | 0xc02 => control - 0x100, // cycle and instret
+            0xc80 | 0xc82 => control - 0x100, // their upper halves
+            _ => control,
+        }
+    }
     fn controls(&self) -> Vec<(u16, String)> {
         // The read-only ones show other registers or never change, and these
         // are always zero.

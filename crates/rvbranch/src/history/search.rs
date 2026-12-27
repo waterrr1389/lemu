@@ -2,7 +2,7 @@
 //! end backwards, one stretch between two snapshots at a time.
 
 use super::recording::{Edit, Event, Recording, Replay};
-use crate::{Access, AccessKind, Computer, Location, Observer};
+use crate::{Access, Computer, Location, Observer};
 use std::ops::Range;
 
 /// What gave a location the value it has at some position.
@@ -27,23 +27,28 @@ pub(super) fn overlap(a: (u64, u64), b: (u64, u64)) -> bool {
 impl Location {
     /// Whether an access leaves a new value in it.
     pub(super) fn written_by(&self, access: &Access) -> bool {
-        let writes = !matches!(
-            access.kind,
-            AccessKind::Load | AccessKind::DeviceLoad | AccessKind::Input
-        );
         match *self {
-            Self::Memory { addr, size } if writes => {
+            Self::Memory { addr, size } if access.kind.writes() => {
                 overlap((access.addr, access.size.into()), (addr, size.into()))
             }
             _ => false,
         }
     }
 
+    /// The place that holds this one, see [`Computer::whole`]. Every write of
+    /// this place is reported as one of that place, too.
+    pub fn whole<C: Computer>(self, computer: &C) -> Self {
+        match self {
+            Self::Control(control) => Self::Control(computer.whole(control)),
+            place => place,
+        }
+    }
+
     /// Whether an edit gives this location a value, perhaps the one it had.
-    pub fn changed_by(&self, edit: &Edit) -> bool {
+    pub fn changed_by<C: Computer>(&self, edit: &Edit, computer: &C) -> bool {
         match (self, edit) {
             (Self::Register(a), Edit::Register(b, _)) => a == b,
-            (Self::Control(a), Edit::Control(b, _)) => a == b,
+            (&Self::Control(a), &Edit::Control(b, _)) => computer.whole(a) == computer.whole(b),
             (
                 &Self::Memory { addr, size },
                 &Edit::Memory {
@@ -231,27 +236,29 @@ impl<C: Computer> Recording<C> {
     }
 
     /// What gave `location` the value it has at `position`; for memory, any
-    /// byte of it. A write of the value already there counts. Devices that
-    /// change memory by themselves are not steps of this kind and are missed.
-    /// `None` if the position is not in the recording, or if this was
+    /// byte of it. A write of the value already there counts, and so does one
+    /// that a device or the marking of page tables did during a step. `None`
+    /// if the position is not in the recording, or if this was
     /// [cancelled](Self::with_progress).
     pub fn last_write(&self, location: Location, position: u64) -> Option<WrittenBy> {
         if !(self.start()..=self.end()).contains(&position) {
             return None;
         }
+        let computer = self.first();
+        let location = location.whole(computer);
         let events = self.events();
         let edited = events[..events.partition_point(|e| e.0 <= position)]
             .iter()
             .rev()
             .find_map(|(at, event)| match event {
-                Event::Edit(edit) if location.changed_by(edit) => Some(*at),
+                Event::Edit(edit) if location.changed_by(edit, computer) => Some(*at),
                 _ => None,
             });
         // A step from the position of the edit comes after it.
         let since = edited.unwrap_or(self.start());
         let step = self.last_step(since..position, |effect| match effect {
             Effect::Register(index) => location == Location::Register(index),
-            Effect::Control(index) => location == Location::Control(index),
+            Effect::Control(index) => location == Location::Control(index).whole(computer),
             Effect::Access(access) => location.written_by(access),
         });
         if self.is_cancelled() {

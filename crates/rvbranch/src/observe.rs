@@ -30,11 +30,6 @@ pub trait Observer<C: ?Sized> {
     fn access(&mut self, access: Access) {
         let _ = access;
     }
-    /// A device wrote `bytes` to memory at the physical address `addr`, by
-    /// itself.
-    fn transfer(&mut self, addr: u64, bytes: &[u8]) {
-        let _ = (addr, bytes);
-    }
     /// A control register was written, by an instruction or by entering a
     /// [`trap`](Self::trap). `value` is what was written, before the register
     /// dropped the bits it does not have.
@@ -80,6 +75,22 @@ pub enum AccessKind {
     /// The machine noted in a page table that a page has been used. The value
     /// is the new entry.
     PageTable,
+    /// A device wrote to memory by itself, such as a disk. Long ones are
+    /// reported in parts.
+    Transfer,
+}
+
+impl AccessKind {
+    /// Whether it leaves something in a place, instead of getting it from
+    /// there.
+    pub fn writes(self) -> bool {
+        !matches!(self, Self::Load | Self::DeviceLoad | Self::Input)
+    }
+
+    /// Whether the instruction made the access, and not the machine besides it.
+    pub(crate) fn by_instruction(self) -> bool {
+        !matches!(self, Self::PageTable | Self::Transfer)
+    }
 }
 
 /// An exception or interrupt, with the numbers the architecture gives it.

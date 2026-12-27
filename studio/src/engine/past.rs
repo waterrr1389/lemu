@@ -75,7 +75,10 @@ impl Moment {
 }
 
 fn changes_memory(kind: AccessKind) -> bool {
-    matches!(kind, AccessKind::Store | AccessKind::PageTable)
+    matches!(
+        kind,
+        AccessKind::Store | AccessKind::PageTable | AccessKind::Transfer
+    )
 }
 
 /// Whether a step wrote to a location, perhaps the value it had.
@@ -375,7 +378,7 @@ pub fn is_edited(recording: &Recording<Machine>, location: Location, position: u
     let from = events.partition_point(|e| e.0 < position);
     let here = events[from..].iter().take_while(|e| e.0 == position);
     here.into_iter()
-        .any(|(_, event)| matches!(event, Event::Edit(edit) if location.changed_by(edit)))
+        .any(|(_, event)| matches!(event, Event::Edit(edit) if location.changed_by(edit, recording.first())))
 }
 
 /// Where a stepper that starts at `position` stops. The end of the recording if
@@ -447,12 +450,15 @@ fn next_write(recording: &Recording<Machine>, location: Location, position: u64)
             }
         }
     }
+    let location = location.whole(recording.first());
     let first = position.checked_add(1)?;
     let edited = recording
         .events()
         .iter()
         .find_map(|(at, event)| match event {
-            Event::Edit(edit) if *at >= first && location.changed_by(edit) => Some(*at),
+            Event::Edit(edit) if *at >= first && location.changed_by(edit, recording.first()) => {
+                Some(*at)
+            }
             _ => None,
         });
     let end = edited.unwrap_or(recording.end());

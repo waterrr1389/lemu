@@ -2,7 +2,7 @@
 //! backwards.
 
 use super::{execution::Execution, recording::Recording, search::overlap};
-use crate::{Access, AccessKind, Computer, Observer, Stop};
+use crate::{Access, Computer, Observer, Stop};
 use std::collections::BTreeSet;
 
 /// Which accesses a [`Watch`] is interested in.
@@ -16,7 +16,9 @@ pub enum Accesses {
     All,
 }
 
-/// A range of addresses whose accesses are looked for.
+/// A range of addresses whose accesses are looked for. They are physical, so a
+/// range that a program uses under other addresses has to be
+/// [translated](Computer::translate) first, page by page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Watch {
     /// First address.
@@ -29,13 +31,9 @@ pub struct Watch {
 
 impl Watch {
     fn matches(&self, access: &Access) -> bool {
-        let reads = matches!(
-            access.kind,
-            AccessKind::Load | AccessKind::DeviceLoad | AccessKind::Input
-        );
         let wanted = match self.accesses {
-            Accesses::Reads => reads,
-            Accesses::Writes => !reads,
+            Accesses::Reads => !access.kind.writes(),
+            Accesses::Writes => access.kind.writes(),
             Accesses::All => true,
         };
         wanted && overlap((access.addr, access.size.into()), (self.addr, self.size))

@@ -241,7 +241,16 @@ class Access:
     @property
     def kind(
         self,
-    ) -> Literal["load", "store", "device load", "device store", "input", "output"]: ...
+    ) -> Literal[
+        "load",
+        "store",
+        "device load",
+        "device store",
+        "input",
+        "output",
+        "page table",
+        "transfer",
+    ]: ...
 
 @final
 class Write:

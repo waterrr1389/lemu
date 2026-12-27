@@ -207,6 +207,11 @@ impl<C: Computer> Recording<C> {
         self.marks[0].position
     }
 
+    /// The machine at the first position.
+    pub fn first(&self) -> &C {
+        &self.marks[0].state
+    }
+
     /// The last position, which is the present of the machine it belongs to.
     pub fn end(&self) -> u64 {
         self.end

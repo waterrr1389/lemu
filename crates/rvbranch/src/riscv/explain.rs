@@ -31,8 +31,11 @@ pub(super) fn explain(step: &Step, xlen: Xlen, maker: &dyn Fn(u8) -> Option<u32>
     let Some(inst) = inst.filter(|_| step.trap.is_none()) else {
         return Explanation::default();
     };
+    // Marks in page tables come between the accesses that the instruction means.
+    let accesses = step.accesses.iter().copied();
+    let accesses: Vec<_> = accesses.filter(|a| a.kind.by_instruction()).collect();
     let mut hart = Tracker {
-        accesses: &step.accesses,
+        accesses: &accesses,
         xlen,
         maker,
         found: Explanation::default(),
@@ -91,17 +94,8 @@ impl Tracker<'_> {
     /// The accesses of the next load or store. There are several if it crosses
     /// a page.
     fn claim(&mut self, reads: bool) -> &[Access] {
-        let kind = |a: &Access| {
-            matches!(
-                a.kind,
-                AccessKind::Load | AccessKind::DeviceLoad | AccessKind::Input
-            )
-        };
-        let count = self
-            .accesses
-            .iter()
-            .take_while(|a| kind(a) == reads)
-            .count();
+        let accesses = self.accesses.iter();
+        let count = accesses.take_while(|a| a.kind.writes() != reads).count();
         let (claimed, rest) = self.accesses.split_at(count);
         self.accesses = rest;
         claimed
