@@ -40,6 +40,7 @@ const MEMORY_LIMIT: u64 = 64 << 30;
 pub struct Source {
     /// Name of the program file.
     pub name: String,
+    /// Its contents.
     pub file: Vec<u8>,
     /// Name of a [`Board`].
     pub board: String,
@@ -73,6 +74,7 @@ impl Source {
 /// An execution and a position in it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Saved {
+    /// What the machine was made from.
     pub source: Source,
     /// What happened to the machine, by position.
     pub events: Vec<(u64, Event<Input>)>,
@@ -125,6 +127,8 @@ impl Saved {
         Ok((program, execution))
     }
 
+    /// The contents of a file, for [`from_bytes`](Self::from_bytes). They include
+    /// the program.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Writer(MAGIC.to_vec());
         out.number(VERSION);

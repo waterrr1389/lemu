@@ -16,7 +16,10 @@ pub const REGISTERS: [&str; 32] = [
 /// A disassembled instruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Asm {
+    /// The operation, such as `addi`. Common special cases have the names that
+    /// assemblers know, such as `li` or `ret`.
     pub mnemonic: String,
+    /// Its operands, separated by commas; may be empty.
     pub operands: String,
     /// Destination of a direct branch or jump.
     pub target: Option<u64>,

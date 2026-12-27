@@ -6,6 +6,7 @@ use crate::Program;
 /// A machine that programs are commonly built for.
 #[derive(Debug)]
 pub struct Board {
+    /// What it is called, for [`find`](Self::find) and for people.
     pub name: &'static str,
     /// What it has, in a few words.
     pub about: &'static str,
@@ -13,6 +14,7 @@ pub struct Board {
 }
 
 impl Board {
+    /// Every board. The first one is for programs that ask for no other.
     pub const ALL: &[Self] = &[
         Self {
             name: "basic",
@@ -35,10 +37,13 @@ impl Board {
         },
     ];
 
+    /// The board with this name.
     pub fn find(name: &str) -> Option<&'static Self> {
         Self::ALL.iter().find(|board| board.name == name)
     }
 
+    /// What it is made of, to make a machine from or to change first.
+    /// [`Program::adapt`] sets the width and the instructions of a program.
     pub fn config(&self) -> Config {
         (self.config)()
     }

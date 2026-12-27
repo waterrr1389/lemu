@@ -11,10 +11,15 @@ use std::{ops::Range, sync::Arc};
 /// file says about the machine it is for.
 #[derive(Clone, Debug)]
 pub struct Program {
+    /// The name it was loaded with, usually that of its file. The
+    /// [board](Self::board) may follow from it.
     pub name: String,
     /// Address of the first instruction.
     pub entry: u64,
+    /// What to put into memory before it starts.
     pub segments: Vec<Segment>,
+    /// Names for its addresses as the program uses them, which are virtual ones
+    /// if it translates addresses. A flat image has none.
     pub symbols: Arc<Symbols>,
     /// Width and compressed instructions, if the file tells.
     built_for: Option<(Xlen, bool)>,
@@ -23,8 +28,11 @@ pub struct Program {
 /// A part of memory that the program fills. Past `data` it is zero.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Segment {
+    /// Physical address of the first byte.
     pub addr: u64,
+    /// The first bytes, at most `size` of them.
     pub data: Vec<u8>,
+    /// Size in memory.
     pub size: u64,
 }
 
