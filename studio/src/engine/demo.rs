@@ -1,7 +1,7 @@
 //! The built-in example: a sensor monitor (`demo/monitor.c`) whose window
 //! overflows into its alarm limit when a frame claims one sample too many.
 
-use rvbranch::{Edit, Program, Trace};
+use legacy::{Edit, Program, Trace};
 
 const ELF: &[u8] = include_bytes!("../../demo/monitor.elf");
 
@@ -48,7 +48,7 @@ pub fn demo_fork(trace: &Trace) -> (usize, Edit) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rvbranch::{Location, Outcome, SymbolKind, Via, compare};
+    use legacy::{Location, Outcome, SymbolKind, Via, compare};
     use std::sync::Arc;
 
     #[test]

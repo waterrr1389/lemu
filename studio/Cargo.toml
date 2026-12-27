@@ -7,7 +7,8 @@ edition = "2024"
 anyhow = "1"
 gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
-rvbranch = { path = "../legacy", package = "rvbranch-legacy" }
+legacy = { path = "../legacy", package = "rvbranch-legacy" }
+rvbranch = { path = "../crates/rvbranch" }
 
 # A package of its own wherever the repository is checked out.
 [workspace]
@@ -17,4 +18,7 @@ debug = 0
 
 # Recording and scrubbing execute guest code, so they stay fast in every build.
 [profile.dev.package.rvbranch-legacy]
+opt-level = 3
+
+[profile.dev.package.rvbranch]
 opt-level = 3
