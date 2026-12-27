@@ -9,7 +9,7 @@ mod qemu;
 
 use qemu::Qemu;
 use rvbranch::{
-    Access, Computer, Config, Machine, Observer, Stop, Trap,
+    Access, AccessKind, Computer, Config, Machine, Observer, Stop, Trap,
     riscv::{
         RAM_BASE, Xlen, csr_name, disassemble,
         inst::{Op, System, TABLE},
@@ -134,8 +134,13 @@ impl Hart {
         Qemu::start(bits, &cpu, MEGABYTES)
     }
 
-    fn csrs(self) -> &'static [u16] {
-        if self.supervisor { SUPERVISOR } else { CSRS }
+    fn csrs(self) -> Vec<u16> {
+        if !self.supervisor {
+            return CSRS.to_vec();
+        }
+        // The half of menvcfg that says who marks pages.
+        let marks = if self.bits() == 32 { 0x31a } else { 0x30a };
+        [&[marks], SUPERVISOR].concat()
     }
 
     /// The bits of a CSR that both harts have. QEMU keeps many that belong to
@@ -147,6 +152,8 @@ impl Hart {
                 0x303 | 0x144 | 0x104 => 0x222,
                 0x304 | 0x344 => 0xaaa,
                 0x10a => 1,
+                0x30a => 1 << 61 | 1,
+                0x31a => 1 << 29,
                 _ => u64::MAX,
             };
         }
@@ -160,6 +167,9 @@ impl Hart {
     /// A value that leads somewhere more often than a random one.
     fn csr_value(self, csr: u16, random: &mut Random) -> u64 {
         match csr {
+            0x30a | 0x31a if random.one_in(3) => 0,
+            0x30a => 1 << 61,
+            0x31a => 1 << 29,
             0x305 => random.code() | u64::from(random.one_in(4)),
             0x105 => self.virtual_code(random) | u64::from(random.one_in(4)),
             0x341 | 0x141 => self.virtual_code(random) | random.below(4),
@@ -330,7 +340,7 @@ impl Hart {
                 let csr = match random.below(4) {
                     0 => random.pick(READ_ONLY),
                     1 if self.supervisor => random.pick(ALIASES),
-                    _ => random.pick(self.csrs()),
+                    _ => random.pick(&self.csrs()),
                 };
                 put(20, 12, csr.into());
                 let mask = self.comparable(csr);
@@ -367,7 +377,7 @@ impl Hart {
             (-28i32 as u32) << 20 | 0x2_8293, // addi t0, t0, -28
         ];
         let mut slots = 0;
-        for &csr in self.csrs() {
+        for csr in self.csrs() {
             put(
                 TABLES + 8 * slots,
                 &self.csr_value(csr, random).to_le_bytes(),
@@ -428,6 +438,9 @@ struct Last {
     control: Option<(u16, u64)>,
     /// Whether it reached memory that is not part of the program.
     outside: bool,
+    /// Where it loaded and stored, if it did.
+    loaded: Option<u64>,
+    stored: Option<std::ops::Range<u64>>,
 }
 
 impl Observer<Machine> for Last {
@@ -437,6 +450,13 @@ impl Observer<Machine> for Last {
     fn access(&mut self, access: Access) {
         self.outside |=
             access.addr.wrapping_sub(RAM_BASE) >= SIZE as u64 && access.addr >= RAM_BASE;
+        match access.kind {
+            AccessKind::Load => self.loaded = Some(access.addr),
+            AccessKind::Store => {
+                self.stored = Some(access.addr..access.addr + u64::from(access.size));
+            }
+            _ => {}
+        }
     }
     fn control(&mut self, index: u16, value: u64) {
         // Of several, the first is the one that the instruction names.
@@ -497,15 +517,26 @@ fn round(hart: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
         if stop != Stop::Limit {
             break;
         }
-        // QEMU stores and yet reports a failure if the sizes differ.
+        // QEMU stores and yet reports a failure if the sizes differ. It also
+        // compares values, and so fails when the hart itself has stored to the
+        // place since. The manual allows both, success and failure.
         let size = last.raw >> 12 & 7;
         let mixed = match last.raw & 0xf800_007f {
             0x1000_002f => {
-                reserved = Some(size);
+                reserved = last.loaded.map(|addr| (size, addr, false));
                 false
             }
-            0x1800_002f => reserved.take().is_some_and(|reserved| reserved != size),
-            _ => false,
+            0x1800_002f => reserved
+                .take()
+                .is_some_and(|(reserved, _, overwritten)| reserved != size || overwritten),
+            _ => {
+                if let (Some((size, addr, overwritten)), Some(stored)) =
+                    (&mut reserved, &last.stored)
+                {
+                    *overwritten |= stored.start < *addr + (1 << *size) && *addr < stored.end;
+                }
+                false
+            }
         };
         // Without the extension for more interrupts, QEMU takes the one with the
         // lowest number first and not the one that the manual says.
@@ -538,7 +569,7 @@ fn round(hart: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
         }
         let interesting = last.trap.is_some() || last.raw & 0x7f == 0x73;
         if steps >= setup && (interesting || steps == STEPS || !different.is_empty()) {
-            for &csr in hart.csrs() {
+            for csr in hart.csrs() {
                 let mask = hart.comparable(csr);
                 let ours = machine.csr(csr).unwrap();
                 let theirs = qemu.csr(csr).unwrap_or(ours);

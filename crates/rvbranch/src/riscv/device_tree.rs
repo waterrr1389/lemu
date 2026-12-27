@@ -108,7 +108,7 @@ fn extensions(config: &Config) -> Vec<&'static str> {
     }
     names.extend(["zicntr", "zicsr", "zifencei"]);
     if config.supervisor {
-        names.push("sstc");
+        names.extend(["sstc", "svadu"]);
     }
     names
 }

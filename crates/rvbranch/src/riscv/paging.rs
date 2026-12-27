@@ -164,6 +164,9 @@ impl Machine {
                 marked |= DIRTY;
             }
             if marked != entry {
+                if !self.csrs.marks_pages() {
+                    return fault;
+                }
                 if !self.csrs.pmp.allows(addr, size, Use::Store, SUPERVISOR) {
                     return Err(usage.access_fault());
                 }

@@ -55,6 +55,9 @@ const EXCEPTIONS: u64 = 0xb3ff;
 const TM: u64 = 1 << 1;
 /// STCE in `menvcfg`: supervisor mode has a timer of its own.
 const STCE: u64 = 1 << 63;
+/// ADUE in `menvcfg`: the hart sets the accessed and dirty bits in page tables
+/// itself, instead of leaving it to software by a page fault.
+const ADUE: u64 = 1 << 61;
 /// FIOM, which makes fences stronger. Ours are as strong as possible.
 const FIOM: u64 = 1;
 
@@ -92,9 +95,11 @@ pub(super) struct Csrs {
 
 impl Csrs {
     /// `pmp` is the number of entries for protected memory.
-    pub fn new(pmp: u8) -> Self {
+    pub fn new(pmp: u8, supervisor: bool) -> Self {
         Self {
             mstatus: MPP,
+            // Programs that do not know of the bit get along with this.
+            menvcfg: if supervisor { ADUE } else { 0 },
             stimecmp: u64::MAX,
             pmp: Pmp::new(pmp),
             ..Self::default()
@@ -104,6 +109,10 @@ impl Csrs {
     /// When the timer of supervisor mode goes off, if it is in use.
     pub fn supervisor_timer(&self) -> Option<u64> {
         (self.menvcfg & STCE != 0).then_some(self.stimecmp)
+    }
+
+    pub fn marks_pages(&self) -> bool {
+        self.menvcfg & ADUE != 0
     }
 }
 
@@ -286,7 +295,7 @@ impl Machine {
                 } else {
                     set_high(c.menvcfg)
                 };
-                c.menvcfg = wanted & (FIOM | if supervisor { STCE } else { 0 });
+                c.menvcfg = wanted & (FIOM | if supervisor { STCE | ADUE } else { 0 });
             }
             0x10a => c.senvcfg = value & FIOM,
             0x14d => c.stimecmp = set_low(c.stimecmp),

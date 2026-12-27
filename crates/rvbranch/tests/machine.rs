@@ -356,3 +356,46 @@ fn a_copy_goes_on_from_address_zero_like_the_machine() {
     m.step().unwrap();
     assert_eq!(m.register(10), 1);
 }
+
+#[test]
+fn page_faults_ask_software_for_marks_unless_the_hart_makes_them() {
+    let (table, page) = (RAM_BASE + 0x1000, 0x4000_0000);
+    let config = Config {
+        supervisor: true,
+        ..rv64()
+    };
+    // ld a1, 0(a0) and sd a1, 0(a0)
+    let mut m = machine(config, &[0x0005_3583, 0x00b5_3023]);
+    // Gigabyte pages: the code's own, marked, and one to read and write.
+    let entry = |addr: u64, flags: u64| (addr >> 12 << 10 | flags).to_le_bytes();
+    assert!(m.write(table + 2 * 8, &entry(RAM_BASE, 0xcf)));
+    assert!(m.write(table + 8, &entry(RAM_BASE, 0x07)));
+    m.set_register(10, page + 0x2000);
+    m.set_control(0x180, 8 << 60 | table >> 12);
+    m.set_control(0x305, RAM_BASE + 0x100);
+    assert!(m.set_privilege(1));
+
+    let marks = |m: &Machine| {
+        let mut entry = [0; 8];
+        assert!(m.read(table + 8, &mut entry));
+        entry[0]
+    };
+    for software in [false, true] {
+        let mut m = m.clone();
+        if software {
+            m.set_control(0x30a, 0);
+        }
+        for (cause, marked) in [(13, 0x47), (15, 0xc7)] {
+            let step = Step::take(&mut m).unwrap();
+            if software {
+                let trap = step.trap.unwrap();
+                assert_eq!((trap.cause, trap.value), (cause, page + 0x2000));
+                assert_eq!(marks(&m), 0x07);
+                m.set_privilege(1);
+                m.set_pc(step.pc + 4);
+            } else {
+                assert_eq!((step.trap, marks(&m)), (None, marked));
+            }
+        }
+    }
+}

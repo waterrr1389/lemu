@@ -280,7 +280,7 @@ impl Machine {
             pc: first.0,
             regs: [0; 32],
             privilege: MACHINE,
-            csrs: Csrs::new(config.pmp),
+            csrs: Csrs::new(config.pmp, config.supervisor),
             reservation: None,
             ram: Ram::new(ram),
             devices: config
