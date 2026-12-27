@@ -37,7 +37,7 @@ pub struct Options {
     /// Run to the end; without this, the debugger opens
     #[arg(short, long)]
     batch: bool,
-    /// Write the first instructions that are executed to this file
+    /// Write the first instructions that are executed to this file, in batch mode
     #[arg(short, long, value_name = "FILE")]
     log: Option<PathBuf>,
     /// Take the symbols from this ELF file
@@ -56,6 +56,13 @@ const LOGGED: u64 = 10_000;
 pub fn run(options: &Options) -> Result<ExitCode, String> {
     let mut loaded = load(options)?;
     if !options.batch {
+        if !options.console.is_empty() {
+            return Err(
+                "--limit, --input, --screen, --screenshot and --realtime need --batch; \
+                        the debugger has commands for the same"
+                    .into(),
+            );
+        }
         return debug::open(loaded);
     }
     let started = Instant::now();

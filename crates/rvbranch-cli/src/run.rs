@@ -66,6 +66,16 @@ pub struct ConsoleOptions {
     realtime: bool,
 }
 
+impl ConsoleOptions {
+    pub fn is_empty(&self) -> bool {
+        self.limit.is_none()
+            && self.input.is_none()
+            && !self.screen
+            && self.screenshot.is_none()
+            && !self.realtime
+    }
+}
+
 /// How a run ended.
 pub struct Ended {
     /// The exit code of the program, if it had one.

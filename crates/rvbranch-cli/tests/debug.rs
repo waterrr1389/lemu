@@ -288,3 +288,14 @@ fn a_call_that_took_long_is_still_one_step_back() {
         ],
     );
 }
+
+#[test]
+fn options_that_the_debugger_would_ignore_are_refused() {
+    let output = Command::new(env!("CARGO_BIN_EXE_rvbranch"))
+        .args(["nemu", "--limit", "5"])
+        .arg(program("ignored.bin"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("need --batch"));
+}

@@ -9,4 +9,8 @@ RVFLAGS ?=
 run:
 	@$(RVBRANCH) nemu $(ARGS) $(RVFLAGS) $(IMG)
 
-.PHONY: run
+# `make gdb` in AM. The debugger here takes the place of GDB.
+gdb:
+	@$(RVBRANCH) nemu $(filter-out -b --batch,$(ARGS)) $(IMG)
+
+.PHONY: run gdb

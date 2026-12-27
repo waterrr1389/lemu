@@ -37,6 +37,12 @@ meson test -C build-rvbranch
 
 - `-b`, `-l FILE`, `-e FILE` and the image mean the same. The log holds the
   first 10,000 instructions, as with NEMU's preset for its trace.
+- Without `-b`, as with `make ARCH=riscv32-nemu debug`, commands are read. Those
+  of NEMU's debugger work, and `help` lists many more; most of them go back in
+  time. `make gdb` opens the same debugger, not GDB. No log is written then.
+- `-d` and `-p` do not exist: `rvbranch` does not load another reference to
+  compare itself with. The other way round, it can be the reference, see
+  [differential testing](../crates/rvbranch-difftest/README.md).
 - The exit code is 0 if the program ended with `a0 == 0`, and 1 otherwise.
 - The serial line is standard output, not standard error, and it also passes on
   what is typed.
