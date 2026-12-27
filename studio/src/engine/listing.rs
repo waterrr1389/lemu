@@ -1,8 +1,8 @@
 //! The program as rows of instructions.
 
 use super::machine::instruction_len;
-use rvbranch::{Machine, Symbols};
-use std::ops::Range;
+use rvbranch::{Machine, Scope, Symbols};
+use std::{collections::BTreeSet, ops::Range};
 
 /// Instructions added around code that the program did not declare.
 const FOUND: usize = 64;
@@ -24,6 +24,7 @@ pub struct Listing {
 impl Listing {
     pub fn new(state: &Machine, symbols: &Symbols) -> Self {
         let mut listing = Self::default();
+        let names = symbols.scope(state);
         for range in symbols.code() {
             // Data between functions must not shift the ones after it.
             let mut starts = symbols.functions().map(|f| f.addr).peekable();
@@ -33,7 +34,7 @@ impl Listing {
                 let Some(len) = instruction_len(state, addr) else {
                     break;
                 };
-                listing.push(addr, symbols);
+                listing.push(addr, &names);
                 let next = addr + u64::from(len);
                 addr = starts.peek().map_or(next, |&start| next.min(start));
             }
@@ -41,8 +42,8 @@ impl Listing {
         listing
     }
 
-    fn push(&mut self, addr: u64, symbols: &Symbols) {
-        if symbols.function_at(addr).is_some_and(|f| f.addr == addr) {
+    fn push(&mut self, addr: u64, names: &Scope<Machine>) {
+        if names.function_at(addr).is_some_and(|f| f.addr == addr) {
             self.rows.push(Row {
                 addr,
                 is_instruction: false,
@@ -92,18 +93,25 @@ impl Listing {
     /// Some instructions from `addr` on, and where they end.
     fn found(addr: u64, state: &Machine, symbols: &Symbols) -> (Self, u64) {
         let mut found = Self::default();
+        let names = symbols.scope(state);
         // As in the whole listing, a function begins where it says.
-        let starts = symbols.functions().map(|f| f.addr);
-        let mut starts = starts.skip_while(|&start| start <= addr).peekable();
+        let reach = addr..addr.saturating_add(4 * FOUND as u64);
+        let programs = names.programs().map(|program| program.symbols());
+        let starts: BTreeSet<u64> = std::iter::once(symbols)
+            .chain(programs)
+            .flat_map(Symbols::functions)
+            .map(|function| function.addr)
+            .filter(|start| reach.contains(start) && names.function_at(*start).is_some())
+            .collect();
         let mut at = addr;
         for _ in 0..FOUND {
-            while starts.next_if(|&start| start <= at).is_some() {}
             let Some(len) = instruction_len(state, at) else {
                 break;
             };
-            found.push(at, symbols);
+            found.push(at, &names);
             let next = at.saturating_add(len.into());
-            at = starts.peek().map_or(next, |&start| next.min(start));
+            let start = starts.range(at + 1..).next();
+            at = start.map_or(next, |&start| next.min(start));
         }
         (found, at)
     }

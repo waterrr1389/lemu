@@ -57,7 +57,7 @@ impl Studio {
     }
 
     /// What the machine is doing, in words.
-    fn activity(&self, w: &Workspace) -> (u32, String) {
+    fn activity(&self, w: &View) -> (u32, String) {
         match &w.frame.status {
             Status::Running => (OK, "Running".into()),
             Status::Paused(Cause::Start) => (MUTED, "Ready to start".into()),
@@ -148,11 +148,15 @@ impl Studio {
                 })
             })
             .child(left)
-            .children(self.workspace.as_ref().map(|w| self.controls(w, cx)))
+            .children(
+                self.workspace
+                    .as_ref()
+                    .map(|w| self.controls(&w.view(), cx)),
+            )
             .child(right)
     }
 
-    fn controls(&self, w: &Workspace, cx: &mut Context<Self>) -> Div {
+    fn controls(&self, w: &View, cx: &mut Context<Self>) -> Div {
         let running = w.wants_to_run();
         let (tone, activity) = self.activity(w);
         let past = w.is_past();
@@ -336,7 +340,7 @@ impl Studio {
             .border_color(rgb(LINE))
             .text_size(px(11.5));
         let message = self.message.clone();
-        let Some(w) = &self.workspace else {
+        let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
             return bar.children(message.map(|m| text(m, CHANGED)));
         };
         if let Some(at) = w.searching() {

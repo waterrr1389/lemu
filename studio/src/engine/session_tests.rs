@@ -1,7 +1,7 @@
 use super::*;
 use rvbranch::{
     Config, Program,
-    history::{Accesses, Watch},
+    history::{Accesses, Breakpoints, Watch},
     riscv::{Board, RAM_BASE},
 };
 
@@ -153,7 +153,7 @@ fn breakpoints_stop_every_time_and_are_left_again() {
         ..Breakpoints::default()
     };
     // The machine already stands there, so the first stop is the next visit.
-    rig.send([Command::Breakpoints(stops), Command::Run]);
+    rig.send([Command::Stops(stops.into()), Command::Run]);
     let met = Status::Paused(Cause::Breakpoint);
     assert_eq!(rig.status(met.clone()).state.position(), 2);
     rig.send([Command::Run]);
@@ -179,7 +179,7 @@ fn a_store_to_a_watched_address_stops_after_it() {
         watches: vec![watch(0x8000_1000, 4), watch(0x8000_1006, 1)],
         ..Breakpoints::default()
     };
-    rig.send([Command::Breakpoints(stops), Command::Run]);
+    rig.send([Command::Stops(stops.into()), Command::Run]);
     let frame = rig.until(|f| matches!(f.status, Status::Paused(Cause::Watched(_))));
     let Status::Paused(Cause::Watched(access)) = frame.status else {
         unreachable!()
@@ -543,7 +543,7 @@ fn calls_are_stepped_over_and_out_of() {
     };
     rig.send([
         Command::Reset,
-        Command::Breakpoints(inside),
+        Command::Stops(inside.into()),
         Command::StepOver,
     ]);
     let hit = rig.status(Status::Paused(Cause::Breakpoint));
@@ -620,10 +620,13 @@ fn stops_and_steps_survive_what_arrives_between_slices() {
     for (code, end) in [(RAM_BASE + 4, 1 << 24), (RAM_BASE + 20, (1 << 24) - 1)] {
         let rig = rig(basic(), &program);
         let stops = || {
-            Command::Breakpoints(Breakpoints {
-                code: [code].into(),
-                ..Breakpoints::default()
-            })
+            Command::Stops(
+                Breakpoints {
+                    code: [code].into(),
+                    ..Breakpoints::default()
+                }
+                .into(),
+            )
         };
         rig.send([stops(), Command::StepOver]);
         let ended = |f: &Frame| f.state.position() > 0 && f.status != Status::Running;

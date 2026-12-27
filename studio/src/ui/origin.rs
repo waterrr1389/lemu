@@ -1,7 +1,10 @@
 //! Where a value came from, and the calls around the place looked at.
 
 use super::{widgets::*, *};
-use rvbranch::history::{Hop, Trace, Via};
+use rvbranch::{
+    history::{Hop, Trace, Via},
+    riscv,
+};
 
 /// Hops shown at first: the newest ones, and the one where the value was made.
 const HOPS: usize = 3;
@@ -11,7 +14,7 @@ const CALLS: usize = 12;
 
 impl Studio {
     /// The chain of copies behind the selected value, newest first.
-    pub(super) fn origin(&self, w: &Workspace, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn origin(&self, w: &View, cx: &mut Context<Self>) -> Option<Div> {
         let location = w.selection?;
         let survey = w.survey()?;
         let trace = &survey.trace;
@@ -53,7 +56,7 @@ impl Studio {
 
     fn hop(
         &self,
-        w: &Workspace,
+        w: &View,
         trace: &Trace<Machine>,
         (i, last): (usize, bool),
         hop: &Hop,
@@ -71,15 +74,17 @@ impl Studio {
             Via::Edited => Some(hop.position),
             _ => step,
         };
+        let life = w.run().life;
+        let done = step.and_then(|step| trace.step(step));
+        let at = step.unwrap_or(hop.position);
+        let title = format!(
+            "{} = {}",
+            w.name_in(at, done.as_ref(), hop.location),
+            w.readable_at(life, at, hop.value)
+        );
         let title = row()
             .gap_2()
-            .child(
-                mono(
-                    format!("{} = {}", w.name(hop.location), w.readable(hop.value)),
-                    TEXT,
-                )
-                .truncate(),
-            )
+            .child(mono(title, TEXT).truncate())
             .child(div().flex_1())
             .children(there.map(|position| {
                 if position == w.state().position() {
@@ -92,20 +97,23 @@ impl Studio {
         let mut lines = column().flex_1().min_w_0().pb_2().child(title);
 
         if let Some(step) = step
-            && let Some(done) = trace.step(step)
+            && let Some(done) = &done
         {
-            if let Some(line) = w.line_at(done.pc) {
-                let code = format!("{} {}", line.asm.mnemonic, line.asm.operands);
+            if let Some((raw, _)) = done.inst {
+                let label = |to| w.names.label(life, step, to);
+                let asm = riscv::disassemble(raw, done.pc, w.state().xlen(), label);
+                let code = format!("{} {}", asm.mnemonic, asm.operands);
                 lines = lines.child(mono(code, MUTED).text_size(px(11.5)).truncate());
             }
-            lines = lines.child(small(format!("in {}", w.label(done.pc)), FAINT));
+            lines = lines.child(small(format!("in {}", w.label_at(step, done.pc)), FAINT));
             // A stray write is explained by its address, not by its value.
             let stores = done.accesses.iter().any(|a| a.kind == AccessKind::Store);
             if stores
                 && matches!(hop.location, Location::Memory { .. })
                 && let Some(&(from, value)) = trace.sources(step).first()
             {
-                let label = format!("{} = {}", w.name(from), w.readable(value));
+                let name = w.name_in(step, Some(done), from);
+                let label = format!("{name} = {}", w.readable_at(life, step, value));
                 lines = lines.child(
                     row()
                         .gap_1()
@@ -159,7 +167,8 @@ impl Studio {
                 }
                 Via::Computed { at, sources } => {
                     let links = sources.iter().enumerate().map(|(k, &(from, value))| {
-                        let label = format!("{} = {}", w.name(from), w.readable(value));
+                        let name = w.name_in(*at, done.as_ref(), from);
+                        let label = format!("{name} = {}", w.readable_at(life, *at, value));
                         // An instruction reads at most a handful of values.
                         self.place(("source", i * 16 + k), label, from, *at, cx)
                     });
@@ -218,7 +227,7 @@ impl Studio {
     }
 
     /// The functions that are being executed, innermost first.
-    pub(super) fn calls(&self, w: &Workspace, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn calls(&self, w: &View, cx: &mut Context<Self>) -> Option<Div> {
         let survey = w.survey()?;
         let trace = &survey.trace;
         let stack = trace.call_stack(w.state().position());
@@ -228,7 +237,8 @@ impl Studio {
         }
         let shown = stack.iter().rev().take(CALLS).enumerate();
         let rows = shown.map(|(i, frame)| {
-            let name = trace.function_name(frame.func);
+            let known = w.names.function(w.run().life, frame.start, frame.func);
+            let name = known.unwrap_or_else(|| trace.function_name(frame.func));
             let call = frame.start.checked_sub(1);
             let call = call.filter(|_| !frame.partial && frame.start > trace.begin());
             row()

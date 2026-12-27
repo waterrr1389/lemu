@@ -28,7 +28,7 @@ impl Studio {
             .overflow_y_scroll()
             .track_scroll(&self.details.scroll)
             .pb_3();
-        let Some(w) = &self.workspace else {
+        let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
             return panel;
         };
         let runs = (w.frame.runs.len() > 1).then(|| self.runs(w, cx));
@@ -48,7 +48,7 @@ impl Studio {
         panel.children(parts)
     }
 
-    fn value(&self, w: &Workspace, cx: &mut Context<Self>) -> Div {
+    fn value(&self, w: &View, cx: &mut Context<Self>) -> Div {
         let section = column().child(header("Value"));
         let Some(location) = w.selection else {
             return section.child(
@@ -99,7 +99,7 @@ impl Studio {
                 Some(input) => typed(input, "Enter changes the machine now."),
                 None => {
                     let watched = matches!(location, Location::Memory { addr, size }
-                    if w.frame.breakpoints.watches.iter().any(|watch| {
+                    if w.frame.stops.places.watches.iter().any(|watch| {
                         (watch.addr, watch.size) == (addr, u64::from(size))
                     }));
                     row()
@@ -134,7 +134,7 @@ impl Studio {
     }
 
     /// Every run, with branches below the run they came from.
-    fn runs(&self, w: &Workspace, cx: &mut Context<Self>) -> Div {
+    fn runs(&self, w: &View, cx: &mut Context<Self>) -> Div {
         let mut list = column().px_3();
         let runs = &w.frame.runs;
         let children = |parent: Option<usize>| {
@@ -244,31 +244,44 @@ impl Studio {
         any.then(|| column().children(dropped).children(coming))
     }
 
-    fn stops(&self, w: &Workspace, cx: &mut Context<Self>) -> Div {
-        let stops = &w.frame.breakpoints;
+    fn stops(&self, w: &View, cx: &mut Context<Self>) -> Div {
+        let stops = &w.frame.stops;
         let mut list = column().px_3();
-        for &addr in &stops.code {
-            list = list.child(
-                stop_row(("breakpoint", addr), w.label(addr))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(w) = &mut this.workspace {
-                            w.cursor = Some(addr);
-                            w.show_code(addr);
-                        }
-                        cx.notify();
-                    }))
-                    .child(remove(("remove-breakpoint", addr)).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            if let Some(w) = &mut this.workspace {
-                                w.toggle_breakpoint(addr);
-                            }
-                            cx.notify();
-                        },
-                    ))),
-            );
+        for &addr in &stops.places.code {
+            let owners = stops.owners.get(&addr);
+            let owners: Vec<Option<&String>> = match owners {
+                Some(owners) => owners.iter().map(Some).collect(),
+                None => vec![None],
+            };
+            for (i, owner) in owners.into_iter().enumerate() {
+                let label = match owner {
+                    Some(owner) => {
+                        let mut programs = w.symbols.programs().iter();
+                        let program = programs.find(|program| program.name() == owner);
+                        let name = program.and_then(|p| p.symbols().label(addr));
+                        let name = name.unwrap_or_else(|| format!("0x{}", w.address(addr)));
+                        format!("{owner}: {name}")
+                    }
+                    None => w.label(addr),
+                };
+                let owner = owner.cloned();
+                let id = addr.wrapping_mul(8).wrapping_add(i as u64);
+                list = list.child(
+                    stop_row(("breakpoint", id), label)
+                        .on_click(cx.listener(move |this, _, _, cx| this.show_code(addr, cx)))
+                        .child(remove(("remove-breakpoint", id)).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(w) = &mut this.workspace {
+                                    w.change_stops(|s| s.toggle(addr, owner.as_deref()));
+                                }
+                                cx.notify();
+                            },
+                        ))),
+                );
+            }
         }
-        for watch in &stops.watches {
+        for watch in &stops.places.watches {
             let (addr, size) = (watch.addr, watch.size);
             list = list.child(
                 stop_row(("watch", addr), format!("write to {}", w.label(addr)))
@@ -298,7 +311,7 @@ impl Studio {
         })
     }
 
-    fn about(&self, w: &Workspace) -> Div {
+    fn about(&self, w: &View) -> Div {
         let mut lines = column().px_3().gap(px(2.));
         if let Some(about) = w.source.about {
             lines = lines.child(text(about, MUTED).pb_2());
@@ -325,7 +338,12 @@ impl Studio {
             Some(size) => format!("disk of {}", readable(size)),
             None => "no disk in it".into(),
         });
-        section("Machine").child(lines.children(disk.map(|disk| text(disk, FAINT))))
+        let names = w.source.names.iter().map(|file| {
+            let label = format!("names from {}", file.name);
+            text(label, FAINT).truncate()
+        });
+        let disk = disk.map(|disk| text(disk, FAINT));
+        section("Machine").child(lines.children(disk).children(names))
     }
 }
 
@@ -371,10 +389,10 @@ fn typed(input: &Field, help: &'static str) -> Div {
         })
 }
 
-fn value_lines(w: &Workspace, value: u64, location: Location) -> impl IntoElement {
+fn value_lines(w: &View, value: u64, location: Location) -> impl IntoElement {
     let bits = w.bits(location);
     let signed = (value << (64 - bits)) as i64 >> (64 - bits);
-    let name = w.program.symbols.label(value);
+    let name = w.scope.label(value).filter(|_| value >= SMALL);
     let mut also = vec![];
     if name.is_none() {
         also.push(signed.to_string());

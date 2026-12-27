@@ -11,3 +11,4 @@ pub mod pace;
 pub mod past;
 pub mod samples;
 pub mod session;
+pub mod stops;

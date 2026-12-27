@@ -56,7 +56,7 @@ impl Studio {
 
     fn state_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let content = div().id("state").flex_1().min_h_0().overflow_y_scroll();
-        let Some(w) = &self.workspace else {
+        let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
             return content;
         };
         let (cells, name) = match w.tab {
@@ -92,7 +92,7 @@ impl Studio {
 
     fn register(
         &self,
-        w: &Workspace,
+        w: &View,
         label: &str,
         location: Location,
         name: f32,
@@ -137,12 +137,18 @@ impl Studio {
             )
             .child(text(w.hex(value), color).flex_shrink_0())
             .child(
-                text(w.annotation(value), FAINT)
-                    .flex_1()
-                    .min_w_0()
-                    .pl_2()
-                    .text_right()
-                    .truncate(),
+                text(
+                    match is_pc {
+                        true => w.scope.label(value).unwrap_or_default(),
+                        false => w.annotation(value),
+                    },
+                    FAINT,
+                )
+                .flex_1()
+                .min_w_0()
+                .pl_2()
+                .text_right()
+                .truncate(),
             )
     }
 }

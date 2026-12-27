@@ -4,7 +4,7 @@ use super::*;
 use core::prelude::v1::test;
 use gpui::TestAppContext;
 use rvbranch::{Input, history::Event};
-use rvbranch_studio::engine::examples::EXAMPLES;
+use rvbranch_studio::engine::{examples::EXAMPLES, session::Cause};
 use std::time::{Duration, Instant};
 
 /// Counts in t1 forever.
@@ -24,6 +24,7 @@ fn rig<'a>(cx: &'a mut TestAppContext, board: &str, steps: u64) -> Rig<'a> {
         disk: None,
         answers: vec![],
         about: None,
+        names: vec![],
     };
     let mut rig = open(cx, source, board);
     if steps > 0 {
@@ -35,7 +36,7 @@ fn rig<'a>(cx: &'a mut TestAppContext, board: &str, steps: u64) -> Rig<'a> {
 
 fn open<'a>(cx: &'a mut TestAppContext, source: Source, board: &str) -> Rig<'a> {
     cx.executor().allow_parking();
-    let window = cx.add_window(|window, cx| Studio::new(vec![], window, cx));
+    let window = cx.add_window(|window, cx| Studio::new(Files::default(), window, cx));
     let prepared = Prepared::new(source, Board::find(board)).unwrap();
     let mut rig = Rig { window, cx };
     rig.with(|studio, cx| studio.workspace = Some(Workspace::new(prepared, cx).unwrap()));
@@ -307,7 +308,7 @@ fn a_program_and_its_disk_are_told_apart() {
         [kernel.clone(), disk.clone()],
         [disk.clone(), kernel.clone()],
     ] {
-        let source = Source::read(&paths).unwrap();
+        let source = Files::from(paths.to_vec()).read().unwrap();
         assert_eq!(source.name, "kernel");
         assert_eq!(source.disk.as_deref(), Some(&[7; 1024][..]));
         let prepared = Prepared::new(source.clone(), None).unwrap();
@@ -315,14 +316,23 @@ fn a_program_and_its_disk_are_told_apart() {
         assert!(Prepared::new(source, Board::find("basic")).is_err());
     }
     assert!(
-        Source::read(std::slice::from_ref(&kernel))
+        Files::from(vec![kernel.clone()])
+            .read()
             .unwrap()
             .disk
             .is_none()
     );
-    assert!(Source::read(&[kernel.clone(), kernel.clone()]).is_err());
-    assert!(Source::read(&[disk.clone(), other.clone()]).is_err());
-    assert!(Source::read(&[kernel, disk, other]).is_err());
+    assert!(
+        Files::from([kernel.clone(), kernel.clone()].to_vec())
+            .read()
+            .is_err()
+    );
+    assert!(
+        Files::from([disk.clone(), other.clone()].to_vec())
+            .read()
+            .is_err()
+    );
+    assert!(Files::from([kernel, disk, other].to_vec()).read().is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -335,6 +345,7 @@ fn a_sleeping_machine_is_found_where_it_is_paused(cx: &mut TestAppContext) {
         disk: None,
         answers: vec![],
         about: None,
+        names: vec![],
     };
     let mut rig = open(cx, source, breakout.board);
     // So slow that it stands still after the head start that every machine has.
@@ -392,7 +403,7 @@ fn keys_do_nothing_after_a_click_into_the_console_of_the_past(cx: &mut TestAppCo
             assert_eq!(w.state().position(), 500);
             assert_eq!(w.frame.state.position(), 1000);
             assert!(w.is_past() && !w.is_asking());
-            assert!(w.frame.breakpoints.is_empty());
+            assert!(w.frame.stops.is_empty());
             assert_eq!(typed(w, 0), "");
         });
         rig.act(choice);
@@ -478,4 +489,157 @@ fn the_comparison_is_found_and_brought_into_view(cx: &mut TestAppContext) {
     rig.with(|_, cx| cx.notify());
     let (seen, after) = place(&mut rig);
     assert!(seen, "{after:?}");
+}
+
+#[test]
+fn arguments_name_a_program_and_further_names() {
+    let read = |args: &[&str]| Files::from_args(args.iter().map(Into::into));
+    let files = read(&["a.elf", "--symbols", "k", "d.img", "--user-symbols", "u"]).unwrap();
+    assert_eq!(files.opened, [Path::new("a.elf"), Path::new("d.img")]);
+    assert_eq!(files.names, [("k".into(), false), ("u".into(), true)]);
+    assert!(read(&["a.elf", "--symbol", "k"]).is_err());
+    assert!(read(&["a.elf", "--symbols"]).is_err());
+    assert!(read(&["--symbols", "k"]).is_err());
+    assert!(read(&[]).unwrap().opened.is_empty());
+}
+
+#[gpui::test]
+fn a_file_that_cannot_be_opened_is_told_until_another_is(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let missing = Files::from(vec!["/nonexistent/program".into()]);
+    let window = cx.add_window(|window, cx| Studio::new(missing, window, cx));
+    let mut rig = Rig { window, cx };
+    rig.cx.run_until_parked();
+    press(&mut rig, "x space escape");
+    let mut shown = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    shown.run_until_parked();
+    assert!(shown.debug_bounds("failed").is_some());
+    rig.with(|studio, cx| {
+        let example = &EXAMPLES[0];
+        let source = Source {
+            name: example.name.into(),
+            bytes: example.file.into(),
+            disk: None,
+            answers: vec![],
+            about: None,
+            names: vec![],
+        };
+        studio.open_source(source, None, cx);
+        assert_eq!(studio.failed, None);
+    });
+    rig.cx.run_until_parked();
+    rig.with(|studio, _| assert!(studio.workspace.is_some()));
+}
+
+/// One of the examples, stripped of its names, as something that is loaded.
+fn nameless(name: &str) -> (Source, NameFile) {
+    let example = EXAMPLES.iter().find(|e| e.name == name).unwrap();
+    let program = Program::load(name, example.file).unwrap();
+    let mut image = vec![];
+    for segment in &program.segments {
+        image.resize((segment.addr - 0x8000_0000) as usize, 0);
+        image.extend_from_slice(&segment.data);
+    }
+    let source = Source {
+        name: "image".into(),
+        bytes: image.into(),
+        disk: None,
+        answers: vec![],
+        about: None,
+        names: vec![],
+    };
+    let names = NameFile {
+        name: name.into(),
+        bytes: example.file.into(),
+        user: true,
+    };
+    (source, names)
+}
+
+fn give_names(rig: &mut Rig, files: Vec<NameFile>) {
+    rig.with(|studio, _| {
+        let w = studio.workspace();
+        let mut symbols = Symbols::clone(&w.symbols);
+        for file in &files {
+            file.add_to(&mut symbols).unwrap();
+        }
+        let listing = Listing::new(w.state(), &symbols);
+        w.take_names(files, Arc::new(symbols), listing);
+    });
+}
+
+#[gpui::test]
+fn names_count_where_their_program_runs(cx: &mut TestAppContext) {
+    let (source, calculator) = nameless("calculator.elf");
+    let (_, breakout) = nameless("breakout.elf");
+    let elf = Program::load("calculator", &calculator.bytes).unwrap();
+    let main = elf.symbols.find("main").unwrap().addr;
+    let mut rig = open(cx, source, "nemu");
+    let label = |rig: &mut Rig| rig.with(|s, _| s.workspace().view().label(main));
+    assert_eq!(label(&mut rig), format!("{main:#x}"));
+    give_names(&mut rig, vec![breakout, calculator]);
+    assert_eq!(label(&mut rig), "main");
+
+    // A breakpoint of the program that is not here does not stop it.
+    rig.with(|studio, _| {
+        let w = studio.workspace();
+        w.change_stops(|stops| stops.toggle(main, Some("breakout.elf")));
+        w.send(Command::Run);
+    });
+    rig.until(|w| matches!(w.frame.status, Status::Waiting { .. }) || w.end() > 10_000);
+    rig.act(Action::Reset);
+    rig.until(|w| w.frame.state.position() == 0);
+    rig.with(|studio, _| {
+        let w = studio.workspace();
+        // It is added to the program that is here, whose code this is.
+        w.toggle_breakpoint(main);
+        assert_eq!(w.frame.stops.owners[&main].len(), 2);
+        w.send(Command::Run);
+    });
+    rig.until(|w| w.frame.status == Status::Paused(Cause::Breakpoint));
+    rig.with(|studio, _| assert_eq!(studio.workspace().state().pc(), main));
+
+    // The past makes the same difference.
+    let there = rig.with(|studio, _| studio.workspace().state().position());
+    rig.with(|studio, _| studio.workspace().send(Command::Step(100)));
+    rig.until(|w| w.state().position() == there + 100);
+    rig.act(Action::RunBack);
+    rig.until(|w| !w.is_asking());
+    rig.with(|studio, _| {
+        let w = studio.workspace();
+        assert_eq!(w.state().position(), there);
+        w.back_to_now();
+        w.toggle_breakpoint(main);
+    });
+    rig.act(Action::RunBack);
+    rig.until(|w| !w.is_asking());
+    rig.with(|studio, _| assert!(!studio.workspace().is_past()));
+}
+
+#[gpui::test]
+fn another_position_is_named_in_its_own_state(cx: &mut TestAppContext) {
+    let (source, calculator) = nameless("calculator.elf");
+    let elf = Program::load("calculator", &calculator.bytes).unwrap();
+    let main = elf.symbols.find("main").unwrap().addr;
+    let mut rig = open(cx, source, "nemu");
+    give_names(&mut rig, vec![calculator]);
+    rig.with(|studio, _| studio.workspace().send(Command::Step(10)));
+    rig.until(|w| w.state().position() == 10);
+    // Another program takes its place, as when a process is replaced.
+    let edit = Edit::Memory {
+        addr: main,
+        bytes: vec![0; 64],
+    };
+    rig.with(|studio, _| studio.workspace().send(Command::Edit(edit)));
+    rig.until(|w| w.view().label(main) != "main");
+    rig.with(|studio, cx| {
+        let view = studio.workspace().view();
+        assert_eq!(view.label(main), format!("{main:#x}"));
+        // Asked for now, known later.
+        assert_eq!(view.label_at(5, main), format!("{main:#x}"));
+        drop(view);
+        studio.order_names(cx);
+    });
+    rig.cx.run_until_parked();
+    rig.with(|studio, _| assert_eq!(studio.workspace().view().label_at(5, main), "main"));
 }

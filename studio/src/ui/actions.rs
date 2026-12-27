@@ -6,6 +6,8 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Open,
+    AddNames,
+    AddProgramNames,
     Welcome,
     ChooseMachine,
     ChooseSpeed,
@@ -131,6 +133,8 @@ table! {
     }
     "Window": {
         Open "Open a program" ["cmd-o"];
+        AddNames "Add names from a kernel or firmware file" [];
+        AddProgramNames "Add names from a program that the system runs" [];
         Welcome "Examples" ["cmd-e"];
         Palette "All commands" ["cmd-p", "cmd-k"];
         ToggleRegisters "Registers" ["cmd-1"];

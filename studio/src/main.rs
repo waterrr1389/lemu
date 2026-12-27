@@ -2,10 +2,22 @@ mod ui;
 
 use gpui::{prelude::*, *};
 use std::process::ExitCode;
-use ui::Studio;
+use ui::{Files, Studio};
+
+const USAGE: &str = "\
+Usage: rvbranch-studio [PROGRAM [DISK]] [--symbols FILE]... [--user-symbols FILE]...
+
+  --symbols FILE       names of a kernel or firmware that the program loads
+  --user-symbols FILE  names of a program that runs in processes";
 
 fn main() -> ExitCode {
-    let paths = std::env::args_os().skip(1).map(Into::into).collect();
+    let files = match Files::from_args(std::env::args_os().skip(1)) {
+        Ok(files) => files,
+        Err(problem) => {
+            eprintln!("{problem}\n\n{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
     gpui_platform::application()
         .with_assets(ui::assets::Assets)
         .run(move |cx| {
@@ -33,7 +45,7 @@ fn main() -> ExitCode {
                     app_id: Some("rvbranch-studio".into()),
                     ..Default::default()
                 },
-                move |window, cx| cx.new(|cx| Studio::new(paths, window, cx)),
+                move |window, cx| cx.new(|cx| Studio::new(files, window, cx)),
             );
             cx.spawn(async move |_| {
                 if let Err(error) = opening.await {

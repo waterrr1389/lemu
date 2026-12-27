@@ -6,11 +6,11 @@ pub const ROW: f32 = 19.;
 
 impl Studio {
     pub(super) fn memory_panel(&self, cx: &mut Context<Self>) -> Div {
-        let Some(w) = &self.workspace else {
+        let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
             return column();
         };
         let bounds = w.memory_bounds.clone();
-        let place = w.program.symbols.object_at(w.memory_top);
+        let place = w.scope.object_at(w.seen_at(w.memory_top));
         column()
             .flex_1()
             .overflow_hidden()
@@ -38,7 +38,7 @@ impl Studio {
             )
     }
 
-    fn memory_lines(&self, w: &Workspace, cx: &mut Context<Self>) -> Vec<Div> {
+    fn memory_lines(&self, w: &View, cx: &mut Context<Self>) -> Vec<Div> {
         // The first frame has no measured height yet; extra rows are clipped.
         let rows = match w.memory_rows() {
             1 => 24,
@@ -52,14 +52,14 @@ impl Studio {
             .collect()
     }
 
-    fn memory_line(&self, w: &Workspace, addr: u64, first: bool, cx: &mut Context<Self>) -> Div {
+    fn memory_line(&self, w: &View, addr: u64, first: bool, cx: &mut Context<Self>) -> Div {
         let mut data = [0; 16];
         w.state().read(addr, &mut data);
         let selected = match w.selection {
             Some(Location::Memory { addr, size }) => addr..addr + u64::from(size),
             _ => 0..0,
         };
-        let watches = &w.frame.breakpoints.watches;
+        let watches = &w.frame.stops.places.watches;
         let mut line = row()
             .h(px(ROW))
             .flex_shrink_0()
@@ -110,15 +110,21 @@ impl Studio {
                 '·'
             }
         };
-        let symbols = &w.program.symbols;
+        let symbols = &w.symbols;
+        // Objects begin at other places than lines do.
+        let words = (addr..addr + 16).step_by(4).map(|at| w.seen_at(at));
+        let seen = words
+            .into_iter()
+            .find(|seen| !(addr..addr + 16).contains(seen));
+        let addr = seen.map_or(addr, |seen| seen & !15);
         let mut names: Vec<_> = symbols
             .objects()
             .filter(|s| (addr..addr + 16).contains(&s.addr))
             .map(|s| s.name.clone())
             .collect();
         // A long object names its first visible row too.
-        if first && names.is_empty() && symbols.object_at(addr).is_some() {
-            names.extend(symbols.label(addr));
+        if first && names.is_empty() && w.scope.object_at(addr).is_some() {
+            names.extend(w.scope.label(addr));
         }
         let note = if names.is_empty() {
             // Dots alone would say nothing.

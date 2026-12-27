@@ -219,7 +219,11 @@ cd studio
 cargo run --release --locked                      # choose an example, such as xv6
 cargo run --release --locked -- path/to/prog.elf
 cargo run --release --locked -- kernel fs.img      # an operating system and its disk
+cargo run --release --locked -- linux.elf disk.img --symbols vmlinux --user-symbols init
 ```
+
+The last line adds the names of a kernel that another file loads, and of a program
+that it runs. A breakpoint in such a program stops in its processes only.
 
 On Linux it needs a Vulkan driver. It has not been tried on macOS.
 

@@ -5,10 +5,10 @@
 //! latest question only: whoever drags through time is interested in where they
 //! are now. In between it surveys the steps around the place looked at.
 
-use super::{console::Console, session::Change};
+use super::{console::Console, session::Change, stops::Stops};
 use rvbranch::{
     Access, AccessKind, Computer, Location, Machine, Observer, Snapshot, Step, Symbols, Trap,
-    history::{Breakpoints, Edit, Event, Progress, Recording, Stepper, Trace, WrittenBy},
+    history::{Edit, Event, Hit, Progress, Recording, Stepper, Trace, WrittenBy},
 };
 use std::{
     ops::Range,
@@ -36,9 +36,9 @@ pub enum Question {
     /// The step that called the function.
     OutBack(u64),
     /// The last reason to stop before a position.
-    LastHit(Breakpoints, u64),
+    LastHit(Stops, u64),
     /// The first reason to stop after a position.
-    NextHit(Breakpoints, u64),
+    NextHit(Stops, u64),
 }
 
 /// A past state, and what is known about it.
@@ -154,7 +154,7 @@ struct Desk {
 }
 
 struct Shared {
-    symbols: Arc<Symbols>,
+    symbols: Mutex<Arc<Symbols>>,
     desk: Mutex<Desk>,
     arrived: Condvar,
     /// Called after every answer, from the thread that found it.
@@ -170,7 +170,7 @@ impl Past {
         changed: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
         let shared = Arc::new(Shared {
-            symbols,
+            symbols: Mutex::new(symbols),
             desk: Mutex::default(),
             arrived: Condvar::new(),
             changed: Box::new(changed),
@@ -207,6 +207,17 @@ impl Past {
         });
         self.0.arrived.notify_one();
         (desk.tickets, progress)
+    }
+
+    /// Takes other names for the same program. What was surveyed with the old
+    /// ones is forgotten.
+    pub fn rename(&self, symbols: Arc<Symbols>) {
+        *self.0.symbols.lock().expect("no panics inside") = symbols;
+        let mut desk = self.0.desk.lock().expect("no panics inside");
+        if let Some(survey) = &desk.surveying {
+            survey.cancel();
+        }
+        desk.survey = None;
     }
 
     /// Gives up on whatever was asked.
@@ -258,6 +269,10 @@ impl Drop for Past {
 }
 
 impl Shared {
+    fn symbols(&self) -> Arc<Symbols> {
+        self.symbols.lock().expect("no panics inside").clone()
+    }
+
     fn work(&self) {
         loop {
             let mut desk = self.desk.lock().expect("no panics inside");
@@ -278,7 +293,7 @@ impl Shared {
             desk.current = Some((request.progress.clone(), quick));
             drop(desk);
 
-            let answer = answer(&request.recording, &request.question, &self.symbols);
+            let answer = answer(&request.recording, &request.question, &self.symbols());
             let mut desk = self.desk.lock().expect("no panics inside");
             desk.current = None;
             if !request.progress.is_cancelled() {
@@ -296,7 +311,7 @@ impl Shared {
         drop(desk);
         let recording = order.recording.with_progress(progress);
         let steps = stretch(&recording, order.position);
-        let trace = Trace::new(&recording, steps, self.symbols.clone());
+        let trace = Trace::new(&recording, steps, self.symbols());
         let survey = trace.map(|trace| Survey {
             life: order.life,
             trace,
@@ -351,15 +366,35 @@ fn answer(recording: &Recording<Machine>, question: &Question, symbols: &Arc<Sym
         Question::OutBack(position) => back(recording, *position, symbols, |t| {
             t.step_out(*position, false)
         }),
-        Question::LastHit(places, position) => {
-            recording.last_hit(*position, places).map(|hit| hit.step)
-        }
-        Question::NextHit(places, position) => {
-            recording.next_hit(*position, places).map(|hit| hit.step)
-        }
+        Question::LastHit(stops, position) => own_hit(recording, stops, symbols, |last| {
+            recording.last_hit(last.unwrap_or(*position), &stops.places)
+        }),
+        Question::NextHit(stops, position) => own_hit(recording, stops, symbols, |last| {
+            recording.next_hit(last.unwrap_or(*position), &stops.places)
+        }),
     };
     let moment = position.and_then(|position| moment(recording, position));
     moment.map_or(Answer::Nothing, |moment| Answer::Moment(Box::new(moment)))
+}
+
+/// Asks for the hit after the last one until one counts in its process.
+fn own_hit(
+    recording: &Recording<Machine>,
+    stops: &Stops,
+    symbols: &Symbols,
+    next: impl Fn(Option<u64>) -> Option<Hit>,
+) -> Option<u64> {
+    let mut last = None;
+    loop {
+        let hit = next(last)?;
+        if stops.owners.is_empty() || hit.access.is_some() {
+            return Some(hit.step);
+        }
+        if !stops.is_foreign(&recording.at(hit.step)?, symbols) {
+            return Some(hit.step);
+        }
+        last = Some(hit.step);
+    }
 }
 
 fn last_write(recording: &Recording<Machine>, location: Location, position: u64) -> Option<u64> {
@@ -565,6 +600,7 @@ fn moment(recording: &Recording<Machine>, position: u64) -> Option<Moment> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rvbranch::history::Breakpoints;
     use rvbranch::{Input, Program, history::Execution};
     use std::{
         sync::mpsc::{Receiver, channel},
@@ -681,11 +717,11 @@ mod tests {
             code: [BASE + 16].into(),
             ..Breakpoints::default()
         };
-        let hit = ask(&past, &run, Question::LastHit(places.clone(), 100));
+        let hit = ask(&past, &run, Question::LastHit(places.clone().into(), 100));
         assert_eq!((hit.state.position(), hit.state.pc()), (98, BASE + 16));
-        let before = ask(&past, &run, Question::LastHit(places.clone(), 98));
+        let before = ask(&past, &run, Question::LastHit(places.clone().into(), 98));
         assert_eq!(before.state.position(), 96);
-        let after = ask(&past, &run, Question::NextHit(places, 96));
+        let after = ask(&past, &run, Question::NextHit(places.into(), 96));
         assert_eq!(after.state.position(), 98);
         let write = Question::LastWrite(Location::Register(10), 100);
         assert_eq!(ask(&past, &run, write).state.position(), 1);

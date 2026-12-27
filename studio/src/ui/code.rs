@@ -30,7 +30,7 @@ pub fn reveal(scroll: &UniformListScrollHandle, row: usize) {
 
 impl Studio {
     pub(super) fn code_panel(&self, width: f32, cx: &mut Context<Self>) -> Div {
-        let Some(w) = &self.workspace else {
+        let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
             return column();
         };
         let encoded = width >= SPACIOUS;
@@ -39,7 +39,7 @@ impl Studio {
             "code",
             count,
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                let Some(w) = &this.workspace else {
+                let Some(w) = &this.workspace.as_ref().map(Workspace::view) else {
                     return vec![];
                 };
                 let rows = w.listing.rows().get(range).unwrap_or_default();
@@ -50,7 +50,7 @@ impl Studio {
         )
         .track_scroll(&w.code_scroll)
         .flex_1();
-        let function = w.program.symbols.function_at(w.state().pc());
+        let function = w.function_at(w.state().pc());
         column()
             .flex_1()
             .child(
@@ -59,16 +59,10 @@ impl Studio {
             .child(list)
     }
 
-    fn code_row(
-        &self,
-        w: &Workspace,
-        row: Row,
-        encoded: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn code_row(&self, w: &View, row: Row, encoded: bool, cx: &mut Context<Self>) -> AnyElement {
         let addr = row.addr;
         if !row.is_instruction {
-            let function = w.program.symbols.function_at(addr);
+            let function = w.function_at(addr);
             return widgets::row()
                 .h(px(ROW))
                 .pl(px(30.))
@@ -85,7 +79,7 @@ impl Studio {
         let past = w.is_past();
         let faulted = next && !past && matches!(w.frame.status, Status::Fault { .. });
         let selected = w.cursor == Some(addr);
-        let stops = w.frame.breakpoints.code.contains(&addr);
+        let stops = w.frame.stops.stops_at(addr, w.state(), &w.symbols);
         // The colour of the past is the same everywhere.
         let (tone, ground) = match (faulted, past) {
             (true, _) => (ERROR, 0x321c1c),
@@ -163,7 +157,7 @@ impl Studio {
             .into_any_element()
     }
     /// What the next instruction did when it was executed, known in the past.
-    fn effect(&self, w: &Workspace) -> Option<Div> {
+    fn effect(&self, w: &View) -> Option<Div> {
         let step = w.moment()?.next.as_ref()?;
         let label = describe(w, step)?;
         Some(
@@ -177,7 +171,7 @@ impl Studio {
 }
 
 /// The most telling thing that a step did.
-pub fn describe(w: &Workspace, step: &Step) -> Option<String> {
+pub fn describe(w: &View, step: &Step) -> Option<String> {
     if let Some(trap) = step.trap {
         let kind = if trap.interrupt {
             "interrupt"

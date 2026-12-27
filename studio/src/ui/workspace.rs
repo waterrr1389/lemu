@@ -1,12 +1,13 @@
 //! An open program: its machine, and how it is being looked at.
 
 use super::{screen::ScreenView, text_input::TextInput, viewport::Viewport, *};
-use rvbranch::{Computer, Input, Isa, Snapshot, riscv::Board};
+use rvbranch::{Computer, Input, Isa, Snapshot, Symbols, riscv::Board};
 use rvbranch_studio::engine::{
     listing::Listing,
-    machine::{has_console, line, takes_disk},
+    machine::{has_console, takes_disk},
     past::{Answer, Moment, Past, Question, Survey, is_edited, writes},
     session::{Cause, Change, Command, Frame, Run, RunId, Session, Status},
+    stops::Stops,
 };
 use std::{
     collections::{BTreeSet, HashMap},
@@ -23,6 +24,8 @@ pub struct Source {
     /// Answers the program will ask for, if they are known in advance.
     pub answers: Vec<u64>,
     pub about: Option<&'static str>,
+    /// Files with further names.
+    pub names: Vec<NameFile>,
 }
 
 /// Everything that takes time to prepare, done before it is shown.
@@ -34,12 +37,52 @@ pub struct Prepared {
     pub listing: Listing,
 }
 
-impl Source {
+/// What to open.
+#[derive(Default)]
+pub struct Files {
     /// A program, which may come with a disk. Files that are chosen together
     /// arrive in any order, so the program has to be recognizable then.
-    pub fn read(paths: &[PathBuf]) -> Result<Self, String> {
+    pub opened: Vec<PathBuf>,
+    /// Files with further names, and whether they run in processes.
+    pub names: Vec<(PathBuf, bool)>,
+}
+
+impl From<Vec<PathBuf>> for Files {
+    fn from(opened: Vec<PathBuf>) -> Self {
+        let names = vec![];
+        Self { opened, names }
+    }
+}
+
+impl Files {
+    /// Understands the arguments of the program.
+    pub fn from_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Self, String> {
+        let mut files = Self::default();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            let user = match arg.to_str() {
+                Some("--symbols") => false,
+                Some("--user-symbols") => true,
+                Some(option) if option.starts_with("--") => {
+                    return Err(format!("There is no option {option}"));
+                }
+                _ => {
+                    files.opened.push(arg.into());
+                    continue;
+                }
+            };
+            let path = args.next().ok_or("A file has to follow the option")?;
+            files.names.push((path.into(), user));
+        }
+        if files.opened.is_empty() && !files.names.is_empty() {
+            return Err("Names belong to a program, which is missing".into());
+        }
+        Ok(files)
+    }
+
+    pub fn read(&self) -> Result<Source, String> {
         let mut files = Vec::new();
-        for path in paths {
+        for path in &self.opened {
             let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
             files.push((path, bytes));
         }
@@ -52,13 +95,16 @@ impl Source {
         if disk.is_some() && elves != 1 {
             return Err("Of a program and its disk, exactly one has to be an ELF file".into());
         }
+        let names = self.names.iter();
+        let names = names.map(|(path, user)| NameFile::read(path, *user));
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        Ok(Self {
+        Ok(Source {
             name: name.into_owned(),
             bytes: bytes.into(),
             disk: disk.map(|(_, bytes)| bytes.into()),
             answers: vec![],
             about: None,
+            names: names.collect::<Result<_, _>>()?,
         })
     }
 }
@@ -66,7 +112,10 @@ impl Source {
 impl Prepared {
     pub fn new(source: Source, board: Option<&'static Board>) -> Result<Self, String> {
         let name = &source.name;
-        let program = Program::load(name, &source.bytes).map_err(|e| format!("{name}: {e}"))?;
+        let mut program = Program::load(name, &source.bytes).map_err(|e| format!("{name}: {e}"))?;
+        for file in &source.names {
+            file.add_to(Arc::make_mut(&mut program.symbols))?;
+        }
         let with_disk = || Board::ALL.iter().find(|board| takes_disk(board));
         let board = board
             .or_else(|| source.disk.as_ref().and_then(|_| with_disk()))
@@ -110,7 +159,9 @@ pub enum StateTab {
 pub struct Workspace {
     pub source: Source,
     pub board: &'static Board,
-    pub program: Arc<Program>,
+    /// Every name that is known, also from other files than the program.
+    pub symbols: Arc<Symbols>,
+    pub names: Rc<Names>,
     pub session: Session,
     pub frame: Arc<Frame>,
     /// The state when the machine last stood still, and the one before that:
@@ -202,14 +253,17 @@ impl Workspace {
         let memory_top = program
             .symbols
             .objects()
-            .next()
-            .map_or(program.entry, |object| object.addr);
-        let entries = program.symbols.functions().map(|f| f.addr);
-        let tints = entries.zip((0..).map(function_tint)).collect();
+            .map(|object| object.addr)
+            // Those of a kernel may be somewhere else until it runs.
+            .find(|&addr| frame.state.read(addr, &mut [0]))
+            .unwrap_or(program.entry);
+        let symbols = program.symbols.clone();
         let mut workspace = Self {
             source,
             board,
-            program: Arc::new(program),
+            tints: Rc::new(tints(&symbols)),
+            names: Rc::new(Names::new(symbols.clone())),
+            symbols,
             session,
             settled: (frame.generation, frame.state.clone()),
             before: None,
@@ -225,7 +279,6 @@ impl Workspace {
             timeline_bounds: Rc::default(),
             frame,
             listing: Rc::new(listing),
-            tints: Rc::new(tints),
             code_scroll: UniformListScrollHandle::new(),
             cursor: None,
             selection: None,
@@ -240,6 +293,27 @@ impl Workspace {
         };
         workspace.follow_pc();
         Ok(workspace)
+    }
+
+    /// This, with the names that count in the state shown.
+    pub fn view(&self) -> View<'_> {
+        View::new(self)
+    }
+
+    /// Takes other names, and the listing that shows them.
+    pub fn take_names(&mut self, files: Vec<NameFile>, symbols: Arc<Symbols>, listing: Listing) {
+        self.source.names.extend(files);
+        self.send(Command::Symbols(symbols.clone()));
+        self.tints = Rc::new(tints(&symbols));
+        self.names = Rc::new(Names::new(symbols.clone()));
+        self.listing = Rc::new(listing);
+        self.stop_searching();
+        self.past.rename(symbols.clone());
+        self.symbols = symbols;
+        self.survey = None;
+        self.ordered = None;
+        self.follow_pc();
+        self.order_survey();
     }
 
     pub fn send(&self, command: Command) {
@@ -351,7 +425,7 @@ impl Workspace {
 
     /// Goes to the step that writes a location, before or after a position.
     pub fn go_to_write(&mut self, location: Location, from: u64, forward: bool) {
-        let name = self.name(location);
+        let name = self.view().name(location);
         if !forward {
             // The recording of a running machine ends before what is shown.
             let from = from.min(self.end());
@@ -637,9 +711,12 @@ impl Workspace {
             Some(moment) => &moment.state,
             None => &self.frame.state,
         };
-        let symbols = &self.program.symbols;
-        if !self.listing.fits(addr, state, symbols) {
-            Rc::make_mut(&mut self.listing).include(addr, state, symbols);
+        let symbols = &self.symbols;
+        let function = symbols.scope(&**state).function_at(addr).map(|f| f.addr);
+        for start in function.into_iter().chain([addr]) {
+            if !self.listing.fits(start, state, symbols) {
+                Rc::make_mut(&mut self.listing).include(start, state, symbols);
+            }
         }
         if let Some(row) = self.listing.find(addr) {
             code::reveal(&self.code_scroll, row);
@@ -674,12 +751,12 @@ impl Workspace {
         self.cursor.unwrap_or(self.state().pc())
     }
 
-    pub fn change_stops(&mut self, change: impl FnOnce(&mut Breakpoints)) {
-        let mut stops = self.frame.breakpoints.clone();
+    pub fn change_stops(&mut self, change: impl FnOnce(&mut Stops)) {
+        let mut stops = self.frame.stops.clone();
         change(&mut stops);
-        self.send(Command::Breakpoints(stops.clone()));
+        self.send(Command::Stops(stops.clone()));
         // Shown at once; the machine may be busy with a slice.
-        Arc::make_mut(&mut self.frame).breakpoints = stops;
+        Arc::make_mut(&mut self.frame).stops = stops;
     }
 
     pub fn toggle_watch(&mut self, addr: u64, size: u64) {
@@ -689,19 +766,22 @@ impl Workspace {
             accesses: Accesses::Writes,
         };
         self.change_stops(
-            |stops| match stops.watches.iter().position(|w| *w == watch) {
-                Some(at) => drop(stops.watches.remove(at)),
-                None => stops.watches.push(watch),
+            |stops| match stops.places.watches.iter().position(|w| *w == watch) {
+                Some(at) => drop(stops.places.watches.remove(at)),
+                None => stops.places.watches.push(watch),
             },
         );
     }
 
+    /// Adds or removes a breakpoint. In a program with names of its own it
+    /// counts in the processes of that program.
     pub fn toggle_breakpoint(&mut self, addr: u64) {
-        self.change_stops(|stops| {
-            if !stops.code.remove(&addr) {
-                stops.code.insert(addr);
-            }
-        });
+        let view = self.view();
+        let mut programs = view.scope.programs();
+        let owner = programs.find(|program| program.symbols().code_at(addr).is_some());
+        let owner = owner.map(|program| program.name().to_owned());
+        drop(programs);
+        self.change_stops(|stops| stops.toggle(addr, owner.as_deref()));
     }
 
     /// Whether the machine runs, or would if it did not have to wait.
@@ -760,51 +840,6 @@ impl Workspace {
         });
     }
 
-    /// What a branch was made to try.
-    pub fn describe(&self, change: &Change) -> String {
-        match change {
-            Change::Answer(value) => format!("input {}", self.readable(*value)),
-            Change::Edit(Edit::Register(index, value)) => {
-                let name = self.name(Location::Register(*index));
-                format!("{name} = {}", self.readable(*value))
-            }
-            Change::Edit(Edit::Control(number, value)) => {
-                let name = self.name(Location::Control(*number));
-                format!("{name} = {}", self.readable(*value))
-            }
-            Change::Edit(Edit::Pc(pc)) => format!("continued at {}", self.label(*pc)),
-            Change::Edit(Edit::Memory { addr, bytes }) => {
-                let mut value = [0; 8];
-                let len = bytes.len().min(8);
-                value[..len].copy_from_slice(&bytes[..len]);
-                let value = self.readable(u64::from_le_bytes(value));
-                format!("{} = {value}", self.label(*addr))
-            }
-        }
-    }
-
-    pub fn line_at(&self, addr: u64) -> Option<rvbranch_studio::engine::machine::Line> {
-        line(self.state(), addr, &self.program.symbols)
-    }
-
-    pub fn name(&self, location: Location) -> String {
-        match location {
-            Location::Register(index) => self.isa.registers[usize::from(index)].into(),
-            Location::Control(number) => {
-                let controls = self.state().controls();
-                let found = controls.into_iter().find(|(n, _)| *n == number);
-                found.map_or(format!("control {number:#x}"), |(_, name)| name)
-            }
-            Location::Memory { addr, .. } => self.label(addr),
-        }
-    }
-
-    /// The name of an address, or the address.
-    pub fn label(&self, addr: u64) -> String {
-        let name = self.program.symbols.label(addr);
-        name.unwrap_or_else(|| format!("0x{}", self.address(addr)))
-    }
-
     /// An address as wide as those of a small machine. Most of a large one's
     /// address space is empty, and so would be the front of each address.
     pub fn address(&self, addr: u64) -> String {
@@ -814,26 +849,6 @@ impl Workspace {
     /// Fixed-width hexadecimal for a machine word.
     pub fn hex(&self, value: u64) -> String {
         format!("{value:0w$x}", w = usize::from(self.isa.word) * 2)
-    }
-
-    /// Small values in decimal, addresses by name, the rest in hexadecimal.
-    pub fn readable(&self, value: u64) -> String {
-        if value < 100_000 {
-            return value.to_string();
-        }
-        let name = self.program.symbols.label(value);
-        name.unwrap_or_else(|| format!("{value:#x}"))
-    }
-
-    /// What a word means, when that is not obvious from the digits.
-    pub fn annotation(&self, value: u64) -> String {
-        let shift = 64 - 8 * u32::from(self.isa.word);
-        let signed = (value << shift) as i64 >> shift;
-        if (10..100_000).contains(&value) || (-100_000..0).contains(&signed) {
-            signed.to_string()
-        } else {
-            self.program.symbols.label(value).unwrap_or_default()
-        }
     }
 
     pub fn memory_rows(&self) -> usize {
@@ -862,6 +877,13 @@ impl Workspace {
             self.scroll_memory((addr & !15).saturating_sub(32));
         }
     }
+}
+
+fn tints(symbols: &Symbols) -> HashMap<u64, Tint> {
+    let programs = symbols.programs().iter().map(|p| p.symbols());
+    let functions = programs.chain([symbols]).flat_map(Symbols::functions);
+    let entries = functions.map(|function| function.addr);
+    entries.zip((0..).map(function_tint)).collect()
 }
 
 fn value_in(state: &Machine, location: Location) -> Option<u64> {

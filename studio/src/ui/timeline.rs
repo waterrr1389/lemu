@@ -49,6 +49,7 @@ struct Scene {
     view: Viewport,
     tints: Rc<HashMap<u64, Tint>>,
     symbols: Arc<rvbranch::Symbols>,
+    names: Rc<Names>,
     /// Calls that are laid out, and the room for them.
     survey: Option<Arc<Survey>>,
     calls: f32,
@@ -78,7 +79,7 @@ impl Studio {
     }
 
     pub(super) fn timeline(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let w = self.workspace.as_ref()?;
+        let w = &self.workspace.as_ref()?.view();
         // The present run is always among those that fit.
         let runs = &w.frame.runs;
         let at = runs.iter().position(|r| r.id == w.frame.run).unwrap_or(0);
@@ -96,7 +97,7 @@ impl Studio {
                 // Between two samples, nobody knows without looking.
                 let points = w.run().samples.points();
                 let known = points.binary_search_by_key(&position, |point| point.0);
-                let place = known.map_or(String::new(), |i| w.label(points[i].1));
+                let place = known.map_or(String::new(), |i| w.label_at(position, points[i].1));
                 Some((x, position, place))
             });
         let scene = Scene {
@@ -106,7 +107,8 @@ impl Studio {
             past: w.is_past().then(|| w.state().position()),
             view: w.view,
             tints: w.tints.clone(),
-            symbols: w.program.symbols.clone(),
+            symbols: w.symbols.clone(),
+            names: w.names.clone(),
             writes: match (w.any_survey(), w.selection) {
                 (Some(survey), Some(location)) => survey.trace.writes(location),
                 _ => vec![],
@@ -179,7 +181,7 @@ impl Studio {
     }
 
     /// The call under the pointer, by name and length.
-    fn call_under(&self, w: &Workspace, at: Point<Pixels>, position: u64) -> Option<String> {
+    fn call_under(&self, w: &View, at: Point<Pixels>, position: u64) -> Option<String> {
         let trace = &w.any_survey()?.trace;
         let rows = w.frame.runs.len().clamp(1, ROWS);
         let top = f32::from(w.timeline_bounds.get().origin.y) + RULER + ROW * rows as f32;
@@ -193,10 +195,9 @@ impl Studio {
         let stack = trace.call_stack(position);
         let frame = stack.get(depth)?;
         let steps = count(frame.end - frame.start);
-        Some(format!(
-            "{}, {steps} steps",
-            trace.function_name(frame.func)
-        ))
+        let name = w.names.function(w.run().life, frame.start, frame.func);
+        let name = name.unwrap_or_else(|| trace.function_name(frame.func));
+        Some(format!("{name}, {steps} steps"))
     }
 
     fn plot_x(&self, w: &Workspace, at: Point<Pixels>) -> f32 {
@@ -259,7 +260,9 @@ impl Studio {
     }
 
     fn seek(&mut self, x: f32, cx: &mut Context<Self>) {
-        let Some(w) = &self.workspace else { return };
+        let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
+            return;
+        };
         let position = self.scrub(w, x);
         if let Some(w) = &mut self.workspace
             && position != w.wanted()
@@ -456,7 +459,7 @@ impl Scene {
             }
             let top = RULER + self.runs.len() as f32 * ROW;
             if let Some(survey) = &self.survey {
-                self.paint_calls(&survey.trace, top, &mut pen, width);
+                self.paint_calls(survey, top, &mut pen, width);
             }
         });
         self.paint_playhead(&mut pen, width, height);
@@ -618,7 +621,8 @@ impl Scene {
         }
     }
 
-    fn paint_calls(&self, trace: &Trace<Machine>, top: f32, pen: &mut Pen, width: f32) {
+    fn paint_calls(&self, survey: &Survey, top: f32, pen: &mut Pen, width: f32) {
+        let trace = &survey.trace;
         let first = outermost(trace, self.view);
         let lanes = (self.calls / CALL) as usize;
         let x = |at: u64| self.view.x(at as f64, width).clamp(0., width);
@@ -656,7 +660,8 @@ impl Scene {
                 let room = to.min(width) - from.max(0.) - 8.;
                 if room > 30. {
                     let style = label(tint.text, 10.5, room);
-                    let name = trace.function_name(frame.func);
+                    let known = self.names.function(survey.life, frame.start, frame.func);
+                    let name = known.unwrap_or_else(|| trace.function_name(frame.func));
                     pen.text(&name, from.max(0.) + 4., y, CALL - 1., style);
                 }
             }

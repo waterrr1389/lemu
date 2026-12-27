@@ -1,7 +1,7 @@
 //! Questions a window asks a RISC-V machine.
 
 use rvbranch::{
-    Computer, Machine, Symbols,
+    Computer, Machine,
     riscv::{self, Asm, Board, Device},
 };
 use std::time::Duration;
@@ -78,14 +78,15 @@ pub fn instruction_len(machine: &Machine, addr: u64) -> Option<u8> {
     read_code(machine, addr, &mut first).then(|| if first[0] & 3 == 3 { 4 } else { 2 })
 }
 
-pub fn line(machine: &Machine, addr: u64, symbols: &Symbols) -> Option<Line> {
+/// The instruction at `addr`. `label` names the places it leads to.
+pub fn line(machine: &Machine, addr: u64, label: impl Fn(u64) -> Option<String>) -> Option<Line> {
     let len = instruction_len(machine, addr)?;
     let mut bytes = [0; 4];
     if !read_code(machine, addr, &mut bytes[..usize::from(len)]) {
         return None;
     }
     let raw = u32::from_le_bytes(bytes);
-    let asm = riscv::disassemble(raw, addr, machine.xlen(), |to| symbols.label(to));
+    let asm = riscv::disassemble(raw, addr, machine.xlen(), label);
     Some(Line { raw, len, asm })
 }
 
@@ -122,7 +123,7 @@ mod tests {
         for (control, value) in [(0x180, 0x8008_0001), (0x341, MAPPED + 4), (0x300, 0x800)] {
             assert!(machine.set_control(control, value));
         }
-        let shown = |machine: &Machine, addr| line(machine, addr, &Symbols::default());
+        let shown = |machine: &Machine, addr| line(machine, addr, |_| None);
         assert_eq!(shown(&machine, MAPPED + 4), None);
         let _ = machine.run(1);
         assert_eq!(machine.pc(), MAPPED + 4);

@@ -25,6 +25,7 @@ impl Studio {
                             disk: example.disk.map(Into::into),
                             answers: (example.answers)(),
                             about: Some(example.about),
+                            names: vec![],
                         };
                         this.open_source(source, Board::find(example.board), cx);
                     }))

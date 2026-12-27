@@ -9,10 +9,11 @@ use super::{
     machine::{elapsed, has_disk, ticks},
     pace::{Pace, Speed},
     samples::Samples,
+    stops::Stops,
 };
 use rvbranch::{
     Access, Computer, Input, Machine, Observer, Snapshot, Stop, Symbols, Trap, Wait,
-    history::{Breakpoints, Edit, Event, Execution, Lookout, Recording, Stepper},
+    history::{Edit, Event, Execution, Lookout, Recording, Stepper},
 };
 use std::{
     collections::BTreeSet,
@@ -36,7 +37,7 @@ const LONGEST_SLICE: u64 = 20_000_000;
 /// Identifies a run as long as the session lasts.
 pub type RunId = usize;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Command {
     Run,
     /// Runs until the program counter is at this address again.
@@ -50,7 +51,9 @@ pub enum Command {
     Speed(Speed),
     Send(Input),
     Edit(Edit),
-    Breakpoints(Breakpoints),
+    Stops(Stops),
+    /// Takes other names for the same program.
+    Symbols(Arc<Symbols>),
     /// Makes a new run out of the past of one, and makes it the present. Without
     /// a change it is there for other input: what somebody typed later in the old
     /// run does not arrive in it.
@@ -151,7 +154,7 @@ pub struct Frame {
     pub speed: Speed,
     /// Steps per second, as measured lately. Zero unless running.
     pub rate: f64,
-    pub breakpoints: Breakpoints,
+    pub stops: Stops,
     /// Why the last command had no effect.
     pub refusal: Option<String>,
 }
@@ -228,7 +231,7 @@ impl Session {
             console: Console::default(),
             speed,
             rate: 0.,
-            breakpoints: Breakpoints::default(),
+            stops: Stops::default(),
             refusal: None,
         };
         let shared = Arc::new(Shared {
@@ -246,7 +249,7 @@ impl Session {
             born: 0,
             inbox,
             shared: shared.clone(),
-            breakpoints: Breakpoints::default(),
+            stops: Stops::default(),
             goal: None,
             lookout: None,
             stepper: None,
@@ -389,7 +392,7 @@ struct Worker {
     inbox: Receiver<Command>,
     shared: Arc<Shared>,
     pace: Pace,
-    breakpoints: Breakpoints,
+    stops: Stops,
     /// Present as long as somebody wants the machine to run, also while it
     /// waits for something.
     goal: Option<Goal>,
@@ -504,10 +507,11 @@ impl Worker {
                 self.generation += 1;
             }
             Command::Speed(speed) => self.keep_pace(speed),
-            Command::Breakpoints(breakpoints) => {
-                self.breakpoints = breakpoints;
+            Command::Stops(stops) => {
+                self.stops = stops;
                 self.look_out();
             }
+            Command::Symbols(symbols) => self.symbols = symbols,
             Command::Send(input) => {
                 // Whoever types does not want to be interrupted by what was
                 // typed another time.
@@ -606,7 +610,7 @@ impl Worker {
 
     /// Prepares for the reasons to stop, from the present position on.
     fn look_out(&mut self) {
-        let mut places = self.breakpoints.clone();
+        let mut places = self.stops.places.clone();
         if let Some(Goal::Address(addr)) = self.goal {
             places.code.insert(addr);
         }
@@ -735,9 +739,10 @@ impl Worker {
             samples: &mut life.samples,
             deadline,
             late: false,
+            arrived: false,
         };
         let stop = life.execution.run_with(limit, &mut guard);
-        let late = guard.late;
+        let (late, arrived) = (guard.late, guard.arrived);
         let took = began.elapsed();
         let steps = life.execution.position() - from;
         let output = life.execution.take_output();
@@ -754,6 +759,11 @@ impl Worker {
             Stop::Limit => Status::Paused(Cause::Asked),
             // The machine waits for the host now, not for a person.
             Stop::Met if late => Status::Running,
+            // Goes on from a breakpoint that belongs to another process.
+            Stop::Met if !arrived && self.is_foreign() => {
+                self.look_out();
+                Status::Running
+            }
             Stop::Met => Status::Paused(self.cause()),
             Stop::Halted(code) => Status::Halted(code),
             Stop::Fault(trap) => Status::Fault {
@@ -778,12 +788,22 @@ impl Worker {
         self.show(!running);
     }
 
+    /// Whether the lookout stopped at a breakpoint of a program that does not
+    /// run here.
+    fn is_foreign(&self) -> bool {
+        let machine = self.machine();
+        let hit = self.lookout.as_ref().and_then(Lookout::hit);
+        self.goal != Some(Goal::Address(machine.pc()))
+            && hit.is_some_and(|hit| hit.access.is_none())
+            && self.stops.is_foreign(machine, &self.symbols)
+    }
+
     /// What the lookout stopped for.
     fn cause(&self) -> Cause {
         let hit = self.lookout.as_ref().and_then(Lookout::hit);
         match hit.and_then(|hit| hit.access) {
             Some(access) => Cause::Watched(access),
-            None if self.breakpoints.code.contains(&self.machine().pc()) => Cause::Breakpoint,
+            None if self.stops.places.code.contains(&self.machine().pc()) => Cause::Breakpoint,
             None => Cause::Asked,
         }
     }
@@ -819,7 +839,7 @@ impl Worker {
             console: life.console.clone(),
             speed: self.pace.speed(),
             rate: self.rate,
-            breakpoints: self.breakpoints.clone(),
+            stops: self.stops.clone(),
             refusal: self.refusal.clone(),
         };
         self.shown = Instant::now();
@@ -837,15 +857,17 @@ struct Guard<'a> {
     /// In ticks of the machine's clock, because it is compared at every step.
     deadline: Option<u64>,
     late: bool,
+    /// Whether the stepper reached its end.
+    arrived: bool,
 }
 
 impl Observer<Machine> for Guard<'_> {
     #[inline]
     fn stop(&mut self, machine: &Machine) -> bool {
         // Both have to hear about every step.
-        let arrived = self.stepper.as_mut().is_some_and(|s| s.stop(machine));
+        self.arrived = self.stepper.as_mut().is_some_and(|s| s.stop(machine));
         let hit = self.lookout.as_mut().is_some_and(|l| l.stop(machine));
-        if arrived || hit {
+        if self.arrived || hit {
             return true;
         }
         self.late = self.deadline.is_some_and(|end| machine.time() > end);

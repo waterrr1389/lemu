@@ -119,7 +119,7 @@ impl Drop for Comparing {
 }
 
 impl Studio {
-    pub(super) fn comparison(&self, w: &Workspace, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn comparison(&self, w: &View, cx: &mut Context<Self>) -> Option<Div> {
         let (present, other) = (w.run(), w.compared_with()?);
         let name = |run: &Run| {
             row()
@@ -220,7 +220,7 @@ impl Studio {
         let values = all.iter().take(LISTED).enumerate().map(|(i, value)| {
             let (location, a, b) = *value;
             let shown = |value, run: &Run| {
-                mono(w.readable(value), 0)
+                mono(w.readable_at(run.life, run.recording.end(), value), 0)
                     .text_color(run_color(run.id))
                     .flex_1()
                     .min_w_0()

@@ -1,6 +1,7 @@
 //! Every command, symbol and address, found by typing a part of it.
 
 use super::{widgets::*, *};
+use rvbranch::Symbol;
 
 const SHOWN: usize = 12;
 
@@ -22,6 +23,8 @@ enum Go {
     Act(Action),
     Code(u64),
     Memory(u64, u8),
+    /// Toggles a breakpoint in one of the programs that a system runs.
+    Stop(usize, u64),
 }
 
 /// How well `text` matches: words in the order typed, earlier is better.
@@ -61,16 +64,16 @@ impl Studio {
                 }
             }
         }
-        if let Some(w) = &self.workspace
+        if let Some(w) = &self.workspace.as_ref().map(Workspace::view)
             && !(palette.commands && query.is_empty())
         {
-            let symbols = &w.program.symbols;
+            let symbols = &w.symbols;
             let hex = query.strip_prefix("0x").unwrap_or(&query);
             if let Ok(addr) = u64::from_str_radix(hex, 16)
                 && let place = w.state().translate(addr).unwrap_or(addr)
                 && w.state().read(place, &mut [0])
             {
-                let detail = symbols.label(addr).unwrap_or_default();
+                let detail = w.scope.label(addr).unwrap_or_default();
                 let in_memory = match place == addr {
                     true => detail.clone(),
                     false => format!("really at 0x{}", w.address(place)),
@@ -106,22 +109,48 @@ impl Studio {
                     ));
                 }
             }
-            for object in symbols.objects() {
-                if let Some(at) = score(&object.name, &query) {
-                    let size = match object.size {
-                        8.. => u8::min(8, w.isa.word),
-                        4.. => 4,
-                        2.. => 2,
-                        _ => 1,
+            let object = |object: &Symbol, program: Option<&str>| {
+                let at = score(&object.name, &query)?;
+                let size = match object.size {
+                    8.. => u8::min(8, w.isa.word),
+                    4.. => 4,
+                    2.. => 2,
+                    _ => 1,
+                };
+                // Memory is shown where it is, not where the program sees it.
+                let place = w.state().translate(object.addr).unwrap_or(object.addr);
+                let bytes = format!("{} bytes", object.size);
+                let found = Found {
+                    label: object.name.clone(),
+                    detail: match program {
+                        Some(program) => format!("{bytes} in {program}"),
+                        None => bytes,
+                    },
+                    go: Go::Memory(place, size),
+                };
+                Some((at + 1, found))
+            };
+            found.extend(symbols.objects().filter_map(|o| object(o, None)));
+            for (index, program) in symbols.programs().iter().enumerate() {
+                let name = program.name();
+                let here = program.is_in(w.state());
+                for function in program.symbols().functions() {
+                    let Some(at) = score(&function.name, &query) else {
+                        continue;
                     };
-                    found.push((
-                        at + 1,
-                        Found {
-                            label: object.name.clone(),
-                            detail: format!("{} bytes", object.size),
-                            go: Go::Memory(object.addr, size),
-                        },
-                    ));
+                    let (detail, go) = match here {
+                        true => (format!("function in {name}"), Go::Code(function.addr)),
+                        false => (
+                            format!("breakpoint in {name}, which does not run here now"),
+                            Go::Stop(index, function.addr),
+                        ),
+                    };
+                    let label = function.name.clone();
+                    found.push((at + 1, Found { label, detail, go }));
+                }
+                if here {
+                    let objects = program.symbols().objects();
+                    found.extend(objects.filter_map(|o| object(o, Some(name))));
                 }
             }
         }
@@ -164,10 +193,12 @@ impl Studio {
                 self.layout.show(Panel::Memory);
                 self.select(Location::Memory { addr, size }, cx);
             }
-            Go::Code(addr) => {
-                if let Some(w) = &mut self.workspace {
-                    w.cursor = Some(addr);
-                    w.show_code(addr);
+            Go::Code(addr) => self.show_code(addr, cx),
+            Go::Stop(index, addr) => {
+                if let Some(w) = &mut self.workspace
+                    && let Some(program) = w.symbols.programs().get(index).cloned()
+                {
+                    w.change_stops(|stops| stops.toggle(addr, Some(program.name())));
                 }
             }
         }

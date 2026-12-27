@@ -9,6 +9,7 @@ mod details;
 mod frame;
 mod layout;
 mod memory;
+mod names;
 mod origin;
 mod palette;
 mod screen;
@@ -27,21 +28,29 @@ mod workspace;
 use actions::Action;
 use gpui::{prelude::*, *};
 use layout::{Layout, Panel, Split};
+use names::{NameFile, Names, SMALL, View};
 use rvbranch::{
-    AccessKind, Computer, Location, Machine, Program, Step, Wait,
+    AccessKind, Computer, Location, Machine, Program, Step, Symbols, Wait,
     history::{Accesses, Breakpoints, Edit, Execution, Progress, Watch},
     riscv::Board,
 };
 use rvbranch_studio::engine::{
     keys::{machine_key, terminal_bytes},
-    machine::{board_with, has_keyboard},
+    listing::Listing,
+    machine::{Line, board_with, has_keyboard, line},
     pace::Speed,
     past::Question,
-    session::{Command, Status},
+    session::{Change, Command, Status},
 };
-use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 use text_input::{TextInput, parse_value};
 use theme::*;
+pub use workspace::Files;
 use workspace::{Otherwise, Prepared, Source, Workspace};
 
 /// Where the keyboard goes.
@@ -111,7 +120,7 @@ const LOST: &str = "That position has not been recorded.";
 const CALLED_LONG_AGO: &str = "That call began more than two million steps before.";
 
 impl Studio {
-    pub fn new(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(files: Files, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         // A key released in another window is never reported here.
@@ -143,8 +152,8 @@ impl Studio {
             title: String::new(),
             focus,
         };
-        if !paths.is_empty() {
-            studio.open(paths, cx);
+        if !files.opened.is_empty() {
+            studio.open(files, cx);
         }
         studio
     }
@@ -176,21 +185,27 @@ impl Studio {
 
     // Opening
 
-    fn choose_file(&mut self, cx: &mut Context<Self>) {
+    /// Has files chosen, and passes them on.
+    fn choose_files(
+        &mut self,
+        prompt: &'static str,
+        then: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Open".into()),
+            prompt: Some(prompt.into()),
         });
         cx.spawn(async move |this, cx| {
             let chosen = paths.await;
             this.update(cx, |this, cx| match chosen {
-                Ok(Ok(Some(paths))) => this.open(paths, cx),
+                Ok(Ok(Some(paths))) => then(this, paths, cx),
                 Ok(Err(e)) => {
                     eprintln!("Cannot show a file dialog: {e:#}");
                     this.say(
-                        "No file dialog is available here. Drop a file on the window instead.",
+                        "No file dialog is available here. Name the files on the command line.",
                         cx,
                     );
                 }
@@ -201,12 +216,67 @@ impl Studio {
         .detach();
     }
 
+    fn choose_file(&mut self, cx: &mut Context<Self>) {
+        let then = |this: &mut Self, paths, cx: &mut Context<Self>| {
+            this.open(Files::from(paths), cx);
+        };
+        self.choose_files("Open", then, cx);
+    }
+
+    fn choose_names(&mut self, user: bool, cx: &mut Context<Self>) {
+        let then = move |this: &mut Self, paths: Vec<PathBuf>, cx: &mut Context<Self>| {
+            let names = paths.into_iter().map(|path| (path, user)).collect();
+            this.add_names(names, cx);
+        };
+        self.choose_files("Add names", then, cx);
+    }
+
+    /// Reads further names in the background and gives them to what is open.
+    fn add_names(&mut self, paths: Vec<(PathBuf, bool)>, cx: &mut Context<Self>) {
+        let Some(w) = &self.workspace else { return };
+        let mut symbols = Symbols::clone(&w.symbols);
+        let state = w.state().clone();
+        let ticket = self.opened;
+        self.opening = Some("Reading names".into());
+        let work = cx.background_spawn(async move {
+            let mut files = vec![];
+            for (path, user) in paths {
+                let file = NameFile::read(&path, user)?;
+                file.add_to(&mut symbols)?;
+                files.push(file);
+            }
+            let listing = Listing::new(&state, &symbols);
+            Ok::<_, String>((files, Arc::new(symbols), listing))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            this.update(cx, |this, cx| {
+                // Something else may have been opened meanwhile.
+                if ticket != this.opened {
+                    return;
+                }
+                this.opening = None;
+                match (result, &mut this.workspace) {
+                    (Ok((files, symbols, listing)), Some(w)) => {
+                        w.take_names(files, symbols, listing);
+                    }
+                    (Err(problem), _) => this.message = Some(problem.into()),
+                    _ => {}
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// Opens a program, which may come with its disk.
-    fn open(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let names = paths.iter().filter_map(|path| path.file_name());
+    fn open(&mut self, files: Files, cx: &mut Context<Self>) {
+        let names = files.opened.iter().filter_map(|path| path.file_name());
         let names: Vec<_> = names.map(|name| name.to_string_lossy()).collect();
         let name = names.join(" and ");
-        self.prepare(name, move || Prepared::new(Source::read(&paths)?, None), cx);
+        self.prepare(name, move || Prepared::new(files.read()?, None), cx);
     }
 
     fn open_source(
@@ -249,9 +319,7 @@ impl Studio {
                         this.palette = None;
                         this.large_screen = false;
                     }
-                    Err(problem) if this.workspace.is_none() => {
-                        this.failed = Some(problem.into());
-                    }
+                    Err(problem) if this.workspace.is_none() => this.failed = Some(problem.into()),
                     Err(problem) => this.message = Some(problem.into()),
                 }
                 cx.notify();
@@ -280,7 +348,7 @@ impl Studio {
             Run | Step | StepOver | StepOut | RunToCursor => !ended,
             StepBack | ToStart => w.wanted() > w.run().recording.start(),
             OverBack | OutBack => w.wanted() > w.run().recording.start(),
-            RunBack => w.wanted() > 0 && !w.frame.breakpoints.is_empty(),
+            RunBack => w.wanted() > 0 && !w.frame.stops.is_empty(),
             LastWrite | NextWrite => w.selection.is_some(),
             BackToNow => past || w.is_asking(),
             Branch => past || w.frame.generation > 0,
@@ -290,7 +358,7 @@ impl Studio {
             KeepInputs => w.run().dropped.is_some_and(|ahead| ahead > 0),
             Reset => w.frame.generation > 0,
             Watch => matches!(w.selection, Some(Location::Memory { .. })),
-            ClearStops => !w.frame.breakpoints.is_empty(),
+            ClearStops => !w.frame.stops.is_empty(),
             Change => w.selection.is_some_and(|s| s != Location::Register(0)),
             SetPc => w.cursor.is_some() && !past,
             SendInterrupt => !past,
@@ -312,6 +380,9 @@ impl Studio {
         cx.notify();
         match action {
             Open => return self.choose_file(cx),
+            AddNames | AddProgramNames if self.workspace.is_some() => {
+                return self.choose_names(action == AddProgramNames, cx);
+            }
             Palette => return self.open_palette(true, cx),
             GoTo if self.workspace.is_some() => return self.open_palette(false, cx),
             Help => {
@@ -333,7 +404,7 @@ impl Studio {
             // In the past, running and stepping follow the record. At its end
             // they go on in the present.
             Run if past => {
-                let places = w.frame.breakpoints.clone();
+                let places = w.frame.stops.clone();
                 if places.is_empty() {
                     w.back_to_now();
                     w.send(Command::Run);
@@ -365,7 +436,8 @@ impl Studio {
                 let places = Breakpoints {
                     code: [line].into(),
                     ..Breakpoints::default()
-                };
+                }
+                .into();
                 w.ask(
                     Question::NextHit(places, w.wanted()),
                     Otherwise::Go(Command::RunTo(line)),
@@ -376,7 +448,7 @@ impl Studio {
             ToStart => w.look_at(w.run().recording.start()),
             BackToNow => w.back_to_now(),
             RunBack => {
-                let places = w.frame.breakpoints.clone();
+                let places = w.frame.stops.clone();
                 w.ask(
                     Question::LastHit(places, w.recorded()),
                     Otherwise::Say("Nothing stopped here before this point.".into()),
@@ -508,7 +580,7 @@ impl Studio {
             ToggleScreen => self.layout.toggle(Panel::Screen),
             ToggleTimeline => self.layout.toggle(Panel::Timeline),
             ResetLayout => self.layout = Layout::default(),
-            Open | Palette | GoTo | Help | Quit => {}
+            Open | AddNames | AddProgramNames | Palette | GoTo | Help | Quit => {}
         }
     }
 
@@ -540,6 +612,17 @@ impl Studio {
         self.typing = Typing::Commands;
         self.field = None;
         self.large_screen = false;
+    }
+
+    fn show_code(&mut self, addr: u64, cx: &mut Context<Self>) {
+        if let Some(w) = &mut self.workspace {
+            w.cursor = Some(addr);
+            w.show_code(addr);
+            if w.listing.find(addr).is_none() {
+                self.message = Some("There is no code at this address now.".into());
+            }
+        }
+        cx.notify();
     }
 
     fn select(&mut self, location: Location, cx: &mut Context<Self>) {
@@ -914,7 +997,7 @@ impl Render for Studio {
             .on_key_up(cx.listener(|this, event, _, _| this.key_up(event)))
             .on_modifiers_changed(cx.listener(|this, event, _, _| this.modifiers(event)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.open(paths.paths().to_vec(), cx);
+                this.open(Files::from(paths.paths().to_vec()), cx);
             }))
             .child(self.toolbar(window, cx))
             .children(time)
@@ -925,6 +1008,7 @@ impl Render for Studio {
                 self.status_bar(cx)
                     .when(bottom, |s| s.rounded_b(frame::RADIUS)),
             )
+            .child(self.name_watcher(cx))
             .children(self.menu_overlay(cx))
             .children(self.palette_overlay(cx))
             .children(self.help.then(|| self.help_overlay(cx)));
