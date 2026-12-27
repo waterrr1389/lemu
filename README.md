@@ -36,7 +36,9 @@ python3 -m http.server --directory web 8000
 Open <http://localhost:8000>. The first program is a small system with a shell
 and a bug: type `rename 1 primefinder`, watch the kernel panic, and find the
 instruction that broke its task list. In Snake, pause and click a pixel to see
-what drew it. xv6 is in the list too. [More about the page](web/README.md).
+what drew it. In xv6, type a few commands and click one of them above the
+console: you are back before it was typed and can type another, and both futures
+are kept. [More about the page](web/README.md).
 
 ## Run a program
 
