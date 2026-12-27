@@ -45,12 +45,17 @@ pub fn offset(text: &str) -> Result<u64, String> {
 /// The contents of a floating point register for a decimal number: a double, or
 /// with the suffix `f` a single, which has ones above it.
 pub fn float(text: &str) -> Option<u64> {
-    let text = text.trim();
+    let mut text = text.trim().to_ascii_lowercase();
+    // Within digits it separates them, and elsewhere it belongs to a name.
+    let unsigned = text.trim_start_matches(['+', '-']);
+    if unsigned.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+        text = text.replace('_', "");
+    }
     // `inf` and `nan` end in no digit, but `0xf` does not begin a number.
     if text.starts_with("0x") || text.starts_with("0b") {
         return None;
     }
-    let single = text.strip_suffix('f').filter(|rest| *rest != "in");
+    let single = text.strip_suffix('f').filter(|rest| !rest.ends_with("in"));
     match single {
         Some(single) => {
             let number: f32 = single.parse().ok()?;
@@ -83,7 +88,13 @@ mod tests {
         assert_eq!(float("-2"), Some((-2_f64).to_bits()));
         assert_eq!(float("1.5f"), Some(0xffff_ffff_3fc0_0000));
         assert_eq!(float("inf"), Some(f64::INFINITY.to_bits()));
-        for expression in ["0x3f", "a0", "fa0", "1 + 1", "", "f"] {
+        assert_eq!(float("-inf"), Some(f64::NEG_INFINITY.to_bits()));
+        assert_eq!(float("inff"), Some(0xffff_ffff_7f80_0000));
+        assert_eq!(float("1_000"), Some(1000_f64.to_bits()));
+        assert_eq!(float("-Inf"), Some(f64::NEG_INFINITY.to_bits()));
+        assert_eq!(float("-1_0.5f"), Some(0xffff_ffff_c128_0000));
+        // The last two are names that programs have.
+        for expression in ["0x3f", "a0", "fa0", "1 + 1", "", "f", "_1", "__infinity"] {
             assert_eq!(float(expression), None, "{expression}");
         }
     }
