@@ -1,7 +1,7 @@
 //! Properties of the RISC-V machine that conformance programs do not reach.
 
 use rvbranch::{
-    Access, AccessKind, Computer, Config, Input, Machine, Observer, Stop, Trap, Wait,
+    Access, AccessKind, Computer, Config, Input, Machine, Observer, Step, Stop, Trap, Wait,
     riscv::{
         Device, Ebreak, RAM_BASE, Xlen,
         device::{Clint, STEPS_PER_TICK},
@@ -230,4 +230,36 @@ fn values_from_outside_fit_the_registers() {
     assert_eq!(m.csr(0xb02), Some(5));
     m.run(1);
     assert_eq!(m.csr(0xb02), Some(6));
+}
+
+#[test]
+fn a_step_can_be_taken_with_everything_it_did() {
+    // amoadd.w a0, a1, (a2); csrrw a3, mscratch, a1; ecall
+    let mut m = machine(Config::default(), &[0x00b6_252f, 0x3405_96f3, 0x73]);
+    assert!(m.write(RAM_BASE + 0x100, &40u32.to_le_bytes()));
+    m.set_register(11, 2);
+    m.set_register(12, RAM_BASE + 0x100);
+    let access = |kind, value| Access {
+        addr: RAM_BASE + 0x100,
+        value,
+        size: 4,
+        kind,
+    };
+    let step = Step::take(&mut m).unwrap();
+    assert_eq!((step.pc, step.next), (RAM_BASE, RAM_BASE + 4));
+    assert_eq!(step.inst, Some((0x00b6_252f, 4)));
+    assert_eq!(step.registers, [(10, 40)]);
+    assert_eq!(
+        step.accesses,
+        [access(AccessKind::Load, 40), access(AccessKind::Store, 42)]
+    );
+    let step = Step::take(&mut m).unwrap();
+    assert_eq!(
+        (step.registers, step.controls),
+        (vec![(13, 0)], vec![(0x340, 2)])
+    );
+    // The handler at address zero cannot be fetched.
+    let before = m.clone();
+    assert!(matches!(Step::take(&mut m), Err(Stop::Fault(_))));
+    assert!(m == before);
 }

@@ -3,6 +3,8 @@
 //! Traces, watchpoints, differential testing and statistics all listen to the
 //! same events. A run without an observer is compiled without them.
 
+use crate::{Computer, Stop};
+
 /// Follows execution. Every method has an empty default.
 ///
 /// Events belong to the step that is about to complete; a step that stops the
@@ -71,4 +73,59 @@ pub struct Trap {
     pub cause: u64,
     /// Further information, such as the address or instruction at fault.
     pub value: u64,
+}
+
+/// Everything one step did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Step {
+    /// Address of the instruction, or of the one that an interrupt came before.
+    pub pc: u64,
+    /// First bytes and length of the instruction, as in [`Observer::fetch`].
+    /// `None` if it was not executed: an interrupt came before it, or there is
+    /// no such instruction.
+    pub inst: Option<(u32, u8)>,
+    /// Registers and the values they got.
+    pub registers: Vec<(u8, u64)>,
+    pub accesses: Vec<Access>,
+    /// Control registers and what was written to them.
+    pub controls: Vec<(u16, u64)>,
+    pub trap: Option<Trap>,
+    /// Where execution continues.
+    pub next: u64,
+}
+
+impl Step {
+    /// Executes one step and tells what it did. If the computer stops instead,
+    /// the step has not happened.
+    pub fn take<C: Computer>(computer: &mut C) -> Result<Self, Stop<C::Trap>> {
+        let mut step = Self {
+            pc: computer.pc(),
+            ..Self::default()
+        };
+        match computer.run_with(1, &mut step) {
+            Stop::Limit => {
+                step.next = computer.pc();
+                Ok(step)
+            }
+            stop => Err(stop),
+        }
+    }
+}
+
+impl<C: ?Sized> Observer<C> for Step {
+    fn fetch(&mut self, _: u64, raw: u32, len: u8) {
+        self.inst = Some((raw, len));
+    }
+    fn register(&mut self, index: u8, value: u64) {
+        self.registers.push((index, value));
+    }
+    fn access(&mut self, access: Access) {
+        self.accesses.push(access);
+    }
+    fn control(&mut self, index: u16, value: u64) {
+        self.controls.push((index, value));
+    }
+    fn trap(&mut self, trap: Trap, _: u64) {
+        self.trap = Some(trap);
+    }
 }

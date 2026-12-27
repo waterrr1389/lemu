@@ -11,7 +11,7 @@ pub mod riscv;
 mod symbols;
 
 pub use computer::{Computer, Screen, Snapshot, Stop, Wait};
-pub use observe::{Access, AccessKind, Observer, Trap};
+pub use observe::{Access, AccessKind, Observer, Step, Trap};
 pub use program::{Program, Segment};
 pub use riscv::{Config, Input, Machine};
 pub use symbols::{Symbol, SymbolKind, Symbols};

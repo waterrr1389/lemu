@@ -1,7 +1,7 @@
 //! One RISC-V computer.
 
 use super::{
-    csr::{Csrs, INTERRUPTS, MACHINE, MEI, MIE, MPIE, MPP, MSI, MTI},
+    csr::{Csrs, INTERRUPTS, MACHINE, MEI, MIE, MPIE, MPP, MSI, MTI, USER},
     device::{Clint, Device, STEPS_PER_TICK},
     inst::{Inst, Xlen},
 };
@@ -227,6 +227,16 @@ impl Machine {
     /// 0 for user mode, 3 for machine mode.
     pub fn privilege(&self) -> u8 {
         self.privilege
+    }
+
+    /// False if the hart does not have this level.
+    pub fn set_privilege(&mut self, level: u8) -> bool {
+        if ![USER, MACHINE].contains(&level) {
+            return false;
+        }
+        self.privilege = level;
+        self.changed();
+        true
     }
 
     /// Exit code, once the program has ended.
