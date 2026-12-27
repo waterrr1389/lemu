@@ -162,8 +162,17 @@ impl<'a> Names<'a> {
     }
 }
 
+/// Operators, parentheses and brackets around a value at most. Each takes room
+/// on the stack.
+const DEEPEST: usize = 100;
+/// Values in an expression at most, for the same reason: `1+1+1` is as deep a
+/// tree as `1+(1+1)`.
+const LONGEST: usize = 1000;
+
 struct Parser<'a> {
     text: &'a str,
+    depth: usize,
+    values: usize,
     rest: &'a str,
     names: &'a Names<'a>,
 }
@@ -182,6 +191,8 @@ pub fn parse(text: &str, names: &Names) -> Result<Expr, String> {
 pub fn parse_prefix<'a>(text: &'a str, names: &'a Names<'a>) -> Result<(Expr, &'a str), String> {
     let mut parser = Parser {
         text,
+        depth: 0,
+        values: 0,
         rest: text.trim_start(),
         names,
     };
@@ -212,9 +223,9 @@ impl Parser<'_> {
         loop {
             let found = operators.iter().find(|(token, _)| {
                 // `&` must not take half of `&&`, and `<` not half of `<<`.
-                let double = matches!(*token, "&" | "|" | "<" | ">")
-                    && self.rest[token.len().min(self.rest.len())..].starts_with(token);
-                self.rest.starts_with(token) && !double
+                let doubles = matches!(*token, "&" | "|" | "<" | ">");
+                let after = self.rest.strip_prefix(token);
+                after.is_some_and(|after| !(doubles && after.starts_with(token)))
             });
             let Some((token, op)) = found else {
                 return Ok(left);
@@ -226,6 +237,17 @@ impl Parser<'_> {
     }
 
     fn unary(&mut self) -> Result<Expr, String> {
+        if self.depth == DEEPEST || self.values == LONGEST {
+            return Err("this expression is too long or nested too deeply".into());
+        }
+        self.values += 1;
+        self.depth += 1;
+        let value = self.value();
+        self.depth -= 1;
+        value
+    }
+
+    fn value(&mut self) -> Result<Expr, String> {
         if self.take("*") {
             return Ok(Expr::Load(self.unary()?.into(), self.names.word));
         }
@@ -496,6 +518,26 @@ mod tests {
             let value = parse(text, &names).and_then(|expr| expr.eval(&machine));
             let error = value.unwrap_err();
             assert!(error.contains(expected), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn whatever_is_typed_gives_an_answer() {
+        let (symbols, machine) = (symbols(), machine());
+        let names = Names::new(&machine, &symbols);
+        for text in ["a0，1", "é", "1 é", "u8[é]"] {
+            assert!(parse(text, &names).is_err(), "{text}");
+        }
+        for depth in [99, 100, 100_000] {
+            let nested = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
+            assert_eq!(parse(&nested, &names).is_ok(), depth < 100, "{depth}");
+        }
+        for terms in [1000, 1001, 1_000_000] {
+            let sum = parse(&vec!["1"; terms].join("+"), &names);
+            assert_eq!(
+                sum.is_ok_and(|sum| sum.eval(&machine).is_ok()),
+                terms == 1000
+            );
         }
     }
 }
