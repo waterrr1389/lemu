@@ -1,7 +1,7 @@
 //! A live machine that remembers its past.
 
 use super::recording::{Edit, Event, Part, Recording};
-use crate::{Computer, Observer, Stop, Wait};
+use crate::{Computer, Observer, Snapshot, Stop, Wait};
 use std::collections::VecDeque;
 
 /// Position of an input that is kept until a read asks for it.
@@ -101,6 +101,12 @@ impl<C: Computer> Execution<C> {
 
     pub fn recording(&self) -> &Recording<C> {
         &self.recording
+    }
+
+    /// The present, set aside to look at while this goes on. It shares its
+    /// memory, so that one can be taken for every picture of a running machine.
+    pub fn snapshot(&mut self) -> Snapshot<C> {
+        Snapshot::of(&mut self.machine)
     }
 
     #[cfg(test)]
