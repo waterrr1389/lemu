@@ -80,10 +80,6 @@ impl Ram {
         }
     }
 
-    pub fn range(&self) -> std::ops::Range<u64> {
-        self.base..self.base + self.size
-    }
-
     /// Offset of `addr` if `len` bytes from there are all in this RAM.
     #[inline]
     pub fn offset(&self, addr: u64, len: usize) -> Option<usize> {
