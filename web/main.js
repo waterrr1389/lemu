@@ -285,19 +285,24 @@ function setRunning(value) {
   if (running) {
     codeAt = null;
     stopSearch();
-    last = { at: performance.now(), time: state.time };
+    keepTimeFromHere();
     requestAnimationFrame(frame);
   }
   refresh();
 }
 
-let last;
+let last;                 // when the two clocks were compared, and the time on the machine's
+
+function keepTimeFromHere() {
+  last = { at: performance.now(), time: state.time };
+}
 
 // The machine's clock follows the real one, as far as the page is fast enough.
 function frame() {
   if (!running) return;
   const now = performance.now();
-  const due = last.time + Math.min(now - last.at, 100) * (CLOCK / 1000);
+  // One that fell behind does not hurry to catch up.
+  const due = Math.min(last.time + (now - last.at) * (CLOCK / 1000), state.time + CLOCK / 10);
   let goes = true;
   // A machine that slept is ahead of the real clock, which has to catch up.
   if (due > state.time) {
@@ -776,7 +781,10 @@ function change(event) {
 function afterInput(taken) {
   if (!taken) notify("This machine does not listen to that");
   refresh();
-  if (taken) setRunning(true);
+  if (!taken) return;
+  // Its clock may have been put on to the end of a long sleep, which is over now.
+  keepTimeFromHere();
+  setRunning(true);
 }
 
 function typeInto(event) {
@@ -805,6 +813,7 @@ function key(event, down) {
   if (down) held.add(name);
   if (engine.sendKey(name, down)) {
     refresh();
+    keepTimeFromHere();
     setRunning(true);
   }
 }
