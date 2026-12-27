@@ -250,6 +250,14 @@ def test_saved_executions(system):
         rvbranch.Machine.open(data, limit=10)
 
 
+def test_saving_keeps_what_has_not_arrived():
+    machine = rvbranch.Machine(SUM)
+    machine.answer(40, 2)
+    machine.run(1)
+    opened = rvbranch.Machine.open(machine.save())
+    assert opened.run().code == 42
+
+
 def test_the_screen():
     machine = rvbranch.Machine(SNAKE, board="nemu")
     while machine.screen().frames < 2:

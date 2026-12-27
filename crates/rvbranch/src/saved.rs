@@ -17,8 +17,13 @@
 //!     5 register: number, value     6 control register: number, value
 //!     7 pc: value                   8 memory: address, bytes
 //!     9 bus error: 0
-//! end  position  digest (8 bytes, little-endian)
+//! end  position
+//! number of inputs that had not arrived yet, then each like an event;
+//!     answers kept until a read asks for them are at 2^64 - 1
+//! digest (8 bytes, little-endian)
 //! ```
+//!
+//! Version 1 has no inputs that had not arrived.
 
 use crate::{
     Computer, Edit, Event, Execution, Input, Machine, Program,
@@ -26,7 +31,7 @@ use crate::{
 };
 
 const MAGIC: &[u8] = b"RVBRANCH";
-const VERSION: u64 = 1;
+const VERSION: u64 = 2;
 /// The most RAM a machine is given. Even untouched memory costs a little.
 const MEMORY_LIMIT: u64 = 64 << 30;
 
@@ -75,6 +80,9 @@ pub struct Saved {
     pub end: u64,
     /// The instant that somebody wanted to show.
     pub position: u64,
+    /// What will arrive when it runs on from there, as in
+    /// [`Execution::scheduled`].
+    pub scheduled: Vec<(u64, Input)>,
     /// Follows from the state at the end, to find out if another version
     /// executes the program differently.
     digest: u64,
@@ -88,6 +96,7 @@ impl Saved {
             events: execution.recording().events().to_vec(),
             end: execution.position(),
             position,
+            scheduled: execution.scheduled().cloned().collect(),
             digest: digest(execution),
         }
     }
@@ -102,11 +111,16 @@ impl Saved {
             ));
         }
         let (program, machine) = self.origin.machine()?;
-        let execution = Execution::repeat(machine, self.events.iter().cloned(), self.end)?;
+        let mut execution = Execution::repeat(machine, self.events.iter().cloned(), self.end)?;
         if digest(&execution) != self.digest {
             return Err(
                 "this version executes the program differently from the one that saved it".into(),
             );
+        }
+        for (position, input) in &self.scheduled {
+            if !execution.schedule(*position, *input) {
+                return Err(format!("this machine cannot take {input:?}"));
+            }
         }
         Ok((program, execution))
     }
@@ -119,15 +133,12 @@ impl Saved {
         out.bytes(self.origin.board.as_bytes());
         out.number(self.origin.rv64.into());
         out.number(self.origin.memory.unwrap_or(0));
-        out.number(self.events.len() as u64);
-        let mut last = 0;
-        for (position, event) in &self.events {
-            out.number(position - last);
-            last = *position;
-            out.event(event);
-        }
+        out.events(&self.events);
         out.number(self.end);
         out.number(self.position);
+        let scheduled = self.scheduled.iter().cloned();
+        let scheduled: Vec<_> = scheduled.map(|(at, i)| (at, Event::Input(i))).collect();
+        out.events(&scheduled);
         out.0.extend(self.digest.to_le_bytes());
         out.0
     }
@@ -139,12 +150,11 @@ impl Saved {
             .strip_prefix(MAGIC)
             .ok_or("this is not a saved execution")?;
         let mut from = Reader(rest);
-        match from.number() {
-            Some(VERSION) => {}
-            Some(version) => return Err(format!("format {version} is newer than this version")),
-            None => return Err(DAMAGED.into()),
+        let version = from.number().ok_or(DAMAGED)?;
+        if version > VERSION {
+            return Err(format!("format {version} is newer than this version"));
         }
-        from.saved().ok_or_else(|| DAMAGED.into())
+        from.saved(version).ok_or_else(|| DAMAGED.into())
     }
 }
 
@@ -184,6 +194,16 @@ impl Writer {
     fn bytes(&mut self, bytes: &[u8]) {
         self.number(bytes.len() as u64);
         self.0.extend(bytes);
+    }
+
+    fn events(&mut self, events: &[(u64, Event<Input>)]) {
+        self.number(events.len() as u64);
+        let mut last = 0;
+        for (position, event) in events {
+            self.number(position - last);
+            last = *position;
+            self.event(event);
+        }
     }
 
     fn event(&mut self, event: &Event<Input>) {
@@ -249,6 +269,16 @@ impl<'a> Reader<'a> {
         String::from_utf8(self.bytes()?.into()).ok()
     }
 
+    fn events(&mut self) -> Option<Vec<(u64, Event<Input>)>> {
+        let mut events = vec![];
+        let mut position = 0u64;
+        for _ in 0..self.number()? {
+            position = position.checked_add(self.number()?)?;
+            events.push((position, self.event()?));
+        }
+        Some(events)
+    }
+
     fn event(&mut self) -> Option<Event<Input>> {
         let input = match self.take(1)?[0] {
             0 => Input::Answer(self.number()?),
@@ -278,7 +308,7 @@ impl<'a> Reader<'a> {
         Some(Event::Input(input))
     }
 
-    fn saved(&mut self) -> Option<Saved> {
+    fn saved(&mut self, version: u64) -> Option<Saved> {
         let origin = Origin {
             name: self.text()?,
             file: self.bytes()?.into(),
@@ -290,20 +320,25 @@ impl<'a> Reader<'a> {
             },
             memory: Some(self.number()?).filter(|&size| size > 0),
         };
-        let mut events = vec![];
-        let mut position = 0u64;
-        for _ in 0..self.number()? {
-            position = position.checked_add(self.number()?)?;
-            events.push((position, self.event()?));
-        }
+        let events = self.events()?;
+        let end = self.number()?;
+        let position = self.number()?;
+        let scheduled = if version >= 2 { self.events()? } else { vec![] };
+        // Edits cannot be scheduled.
+        let scheduled = scheduled.into_iter().map(|(at, event)| match event {
+            Event::Input(input) => Some((at, input)),
+            Event::Edit(_) => None,
+        });
+        let last = events.last().map_or(0, |event| event.0);
         let saved = Saved {
             origin,
             events,
-            end: self.number()?,
-            position: self.number()?,
+            end,
+            position,
+            scheduled: scheduled.collect::<Option<_>>()?,
             digest: u64::from_le_bytes(self.take(8)?.try_into().ok()?),
         };
-        let complete = self.0.is_empty() && position <= saved.end && saved.position <= saved.end;
+        let complete = self.0.is_empty() && last <= end && position <= end;
         complete.then_some(saved)
     }
 }
@@ -356,6 +391,39 @@ mod tests {
         assert_eq!(opened.recording().output(), b"F");
         assert!(opened.recording().at(3) == run.recording().at(3));
         assert!(read.open(3).is_err());
+    }
+
+    #[test]
+    fn what_has_not_arrived_yet_still_arrives() {
+        let origin = example().1.origin;
+        let mut run = Execution::new(origin.machine().unwrap().1);
+        assert!(run.schedule(2, Input::Answer(40)));
+        assert!(run.schedule(4, Input::Interrupt(7)));
+        assert!(run.provide(Input::Answer(30)));
+        run.run(1);
+        let saved = Saved::new(origin, &run, 1);
+        assert_eq!(saved.scheduled.len(), 3);
+
+        let read = Saved::from_bytes(&saved.to_bytes()).unwrap();
+        assert_eq!(read, saved);
+        let (_, mut opened) = read.open(1000).unwrap();
+        assert!(opened.scheduled().eq(run.scheduled()));
+        assert_eq!(opened.run(100), run.run(100));
+        assert!(opened.machine() == run.machine());
+        assert_eq!(opened.recording().output(), b"F");
+    }
+
+    #[test]
+    fn the_first_version_is_still_read() {
+        let (_, saved) = example();
+        let mut bytes = saved.to_bytes();
+        assert!(saved.scheduled.is_empty());
+        // The empty list is one zero in front of the digest.
+        assert_eq!(bytes.remove(bytes.len() - 9), 0);
+        bytes[MAGIC.len()] = 1;
+        assert_eq!(Saved::from_bytes(&bytes).unwrap(), saved);
+        bytes[MAGIC.len()] = 3;
+        assert!(Saved::from_bytes(&bytes).unwrap_err().contains("newer"));
     }
 
     #[test]
