@@ -111,6 +111,9 @@ pub struct Reads {
 pub struct Names<'a> {
     pub symbols: &'a Symbols,
     pub registers: &'static [&'static str],
+    /// How many of them are not for floating point: those that also have the
+    /// names x0, x1 and so on.
+    numbered: usize,
     pub controls: Vec<(u16, String)>,
     /// Bytes of a register.
     pub word: u8,
@@ -128,6 +131,10 @@ impl<'a> Names<'a> {
         Self {
             symbols,
             registers: isa.registers,
+            numbered: (0..)
+                .zip(isa.registers)
+                .take_while(|(i, _)| !isa.is_float(*i))
+                .count(),
             controls: computer.controls(),
             word: isa.word,
             here: symbols
@@ -195,18 +202,20 @@ impl<'a> Names<'a> {
     }
 
     pub fn register(&self, name: &str) -> Option<u8> {
-        let numbered = |prefix| name.strip_prefix(prefix)?.parse::<usize>().ok();
+        let numbered = || {
+            let index = name.strip_prefix('x')?.parse::<usize>().ok();
+            index.filter(|&index| index < self.numbered)
+        };
         let index = self
             .registers
             .iter()
             .position(|register| *register == name)
-            .or_else(|| numbered("x"))
+            .or_else(numbered)
             .or_else(|| {
                 (name == "fp")
                     .then(|| self.register("s0"))?
                     .map(usize::from)
-            })
-            .filter(|&index| index < self.registers.len())?;
+            })?;
         u8::try_from(index).ok()
     }
 
@@ -699,6 +708,20 @@ mod tests {
                 terms == 1000
             );
         }
+    }
+
+    #[test]
+    fn floating_point_registers_are_not_numbered_as_the_others() {
+        let config = Config {
+            float: true,
+            ..Config::default()
+        };
+        let machine = Machine::new(config).unwrap();
+        let symbols = Symbols::default();
+        let names = Names::new(&machine, &symbols);
+        assert_eq!(names.register("x31"), Some(31));
+        assert_eq!(names.register("x32"), None);
+        assert_eq!(names.register("fa0"), Some(42));
     }
 
     #[test]
