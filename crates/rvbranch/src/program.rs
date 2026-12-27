@@ -143,6 +143,11 @@ impl Program {
     }
 
     /// A new machine about to execute the program.
+    ///
+    /// The configuration decides, also against the file: code can be tried on
+    /// another width or without compressed instructions. A program that was not
+    /// built for that may compute something else without any error, so use
+    /// [`adapt`](Self::adapt) unless that is the intention.
     pub fn machine_with(&self, config: Config) -> Result<Machine, String> {
         let compressed = config.compressed;
         let mut machine = Machine::new(config)?;
