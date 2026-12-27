@@ -402,6 +402,28 @@ fn addresses_are_those_of_the_program() {
 }
 
 #[test]
+fn a_value_may_be_wider_than_the_registers() {
+    let monitor = concat!(env!("CARGO_MANIFEST_DIR"), "/../../studio/demo/monitor.elf");
+    let (text, _) = debug_with(
+        &["--machine", "virt"],
+        Path::new(monitor),
+        "set fa0 = 1.5\nprint fa0 >> 32\nprint fa0 + 0xffffffff\nprint a0 - 1\n\
+         set u64[0x80300000] = 0xffffffff\nprint u64[0x80300000]\n",
+    );
+    assert_order(
+        &text,
+        &[
+            "> print fa0 >> 32\n0x3ff80000 = 1073217536\n",
+            "> print fa0 + 0xffffffff\n0x3ff80000ffffffff = 4609434222908669951\n",
+            "> print a0 - 1\n0xffffffff = 4294967295 = -1\n",
+            // It is negative only as a number of 32 bits.
+            "u64[0x80300000] = 0xffffffff = 4294967295\n",
+            "> print u64[0x80300000]\n0xffffffff = 4294967295\n",
+        ],
+    );
+}
+
+#[test]
 fn a_stop_never_asks_about_the_memory_of_another_process() {
     let demo = concat!(env!("CARGO_MANIFEST_DIR"), "/../../studio/demo");
     let monitor = format!("{demo}/monitor.elf");

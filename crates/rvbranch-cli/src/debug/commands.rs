@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{load::SymbolFile, number, picture};
 use rvbranch::{
-    Accesses, Computer, Input, Machine, Symbols, WrittenBy,
+    Accesses, Computer, Input, Location, Machine, Symbols, WrittenBy,
     history::Stepper,
     riscv::{float, nemu::key_code},
 };
@@ -334,6 +334,9 @@ u32[...], u64[...] are other sizes. If the program translates addresses, all of
 these are its own; p8[...] to p64[...] take physical ones. `$a0` is the register
 even if a symbol has that name. A floating point register stands for its bits;
 `set fa0 = 1.5` gives it a number, and 1.5f one of single precision.
+Numbers have as many bits as a register. Where registers have 32, those from
+u64[...], floating point registers and `step` have 64, and so has what is
+computed from them.
 
 Going back never loses anything. A change in the past begins another future,
 and the machine as it was is kept under a name of its own; see `machines`.";
@@ -1102,7 +1105,8 @@ fn set(debugger: &mut Debugger, text: &str) -> Result<String, String> {
         Some(location) => subject.value(location).unwrap_or_default(),
         None => subject.machine().pc(),
     };
-    let shown = subject.in_words(shown, location);
+    let wide = matches!(location, Some(Location::Memory { size: 8, .. }));
+    let shown = subject.in_words(shown, wide, location);
     Ok(debugger.changed(kept, format!("{place} = {shown}")))
 }
 

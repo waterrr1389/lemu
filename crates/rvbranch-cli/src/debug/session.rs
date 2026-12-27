@@ -116,17 +116,22 @@ impl Subject {
             Expr::Register(register) => Some(Location::Register(register)),
             _ => None,
         };
-        Ok(self.in_words(expression.eval(self.machine())?, register))
+        let (value, wide) = expression.value(self.machine())?;
+        Ok(self.in_words(value, wide, register))
     }
 
-    /// The same for a value that is in a `location`, if it is in any.
-    pub fn in_words(&self, value: u64, location: Option<Location>) -> String {
+    /// The same for a value that is in a `location`, if it is in any. It may be
+    /// `wide`: of 64 bits although registers have fewer.
+    pub fn in_words(&self, value: u64, wide: bool, location: Option<Location>) -> String {
         let machine = self.machine();
         match location {
             Some(Location::Register(register)) if machine.isa().is_float(register) => {
                 describe::held(register, value, machine)
             }
-            _ => describe::value(value, machine, &self.scope()),
+            _ => {
+                let bits = if wide { 64 } else { machine.bits() };
+                describe::value(value, bits, &self.scope())
+            }
         }
     }
 

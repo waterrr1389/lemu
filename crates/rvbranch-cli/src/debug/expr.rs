@@ -430,21 +430,31 @@ fn number(word: &str) -> Result<u64, String> {
 
 impl Expr {
     pub fn eval<C: Computer>(&self, computer: &C) -> Result<u64, String> {
-        let bits = 8 * u32::from(computer.isa().word);
-        let narrow = |value: u64| value & u64::MAX >> (64 - bits);
+        self.value(computer).map(|(value, _)| value)
+    }
+
+    /// The value, and whether it has 64 bits although registers have fewer. What
+    /// is computed from it has as many, as in C.
+    pub fn value<C: Computer>(&self, computer: &C) -> Result<(u64, bool), String> {
+        let word = 8 * u32::from(computer.isa().word);
+        let bits = |wide| if wide { 64 } else { word };
+        let narrow = |value: u64, wide| value & u64::MAX >> (64 - bits(wide));
+        let truth = |holds| (u64::from(holds), false);
         Ok(match self {
-            Self::Number(value) | Self::Local(value, _) => *value,
-            Self::Register(index) => computer.register(*index),
-            Self::Control(index) => computer.control(*index).unwrap_or(0),
-            Self::Pc => computer.pc(),
-            Self::Step => computer.position(),
+            Self::Number(value) | Self::Local(value, _) => {
+                (*value, narrow(*value, false) != *value)
+            }
+            Self::Register(index) => (computer.register(*index), computer.isa().is_float(*index)),
+            Self::Control(index) => (computer.control(*index).unwrap_or(0), false),
+            Self::Pc => (computer.pc(), false),
+            Self::Step => (computer.position(), true),
             Self::Load(addr, size) => {
                 let addr = addr.eval(computer)?;
                 let mut bytes = [0; 8];
                 if !memory::read(computer, addr, &mut bytes[..usize::from(*size)]) {
                     return Err(format!("there is no memory at {addr:#x}"));
                 }
-                u64::from_le_bytes(bytes)
+                (u64::from_le_bytes(bytes), *size == 8)
             }
             Self::LoadPhysical(addr, size) => {
                 let addr = addr.eval(computer)?;
@@ -452,40 +462,51 @@ impl Expr {
                 if !computer.read(addr, &mut bytes[..usize::from(*size)]) {
                     return Err(format!("there is no memory at physical {addr:#x}"));
                 }
-                u64::from_le_bytes(bytes)
+                (u64::from_le_bytes(bytes), *size == 8)
             }
-            Self::Not(value) => u64::from(value.eval(computer)? == 0),
-            Self::Invert(value) => narrow(!value.eval(computer)?),
-            Self::Negate(value) => narrow(value.eval(computer)?.wrapping_neg()),
+            Self::Not(value) => truth(value.eval(computer)? == 0),
+            Self::Invert(value) => {
+                let (value, wide) = value.value(computer)?;
+                (narrow(!value, wide), wide)
+            }
+            Self::Negate(value) => {
+                let (value, wide) = value.value(computer)?;
+                (narrow(value.wrapping_neg(), wide), wide)
+            }
             Self::Binary(op, left, right) => {
-                let left = left.eval(computer)?;
+                let (left, left_wide) = left.value(computer)?;
                 // The right side may only make sense if the left one holds:
                 // `p != 0 && *p == 3`.
                 match op {
-                    Op::And if left == 0 => return Ok(0),
-                    Op::Or if left != 0 => return Ok(1),
+                    Op::And if left == 0 => return Ok(truth(false)),
+                    Op::Or if left != 0 => return Ok(truth(true)),
                     _ => {}
                 }
-                let right = right.eval(computer)?;
+                let (right, right_wide) = right.value(computer)?;
+                let wide = left_wide || right_wide;
+                let number = |value| (narrow(value, wide), wide);
                 match op {
-                    Op::Or | Op::And => u64::from(right != 0),
-                    Op::BitOr => left | right,
-                    Op::BitXor => left ^ right,
-                    Op::BitAnd => left & right,
-                    Op::Equal => u64::from(left == right),
-                    Op::Unequal => u64::from(left != right),
-                    Op::Less => u64::from(left < right),
-                    Op::LessEqual => u64::from(left <= right),
-                    Op::Greater => u64::from(left > right),
-                    Op::GreaterEqual => u64::from(left >= right),
-                    Op::ShiftLeft if right < bits.into() => narrow(left << right),
-                    Op::ShiftRight if right < bits.into() => left >> right,
-                    Op::ShiftLeft | Op::ShiftRight => 0,
-                    Op::Add => narrow(left.wrapping_add(right)),
-                    Op::Subtract => narrow(left.wrapping_sub(right)),
-                    Op::Multiply => narrow(left.wrapping_mul(right)),
-                    Op::Divide => left.checked_div(right).ok_or("division by zero")?,
-                    Op::Remainder => left.checked_rem(right).ok_or("division by zero")?,
+                    Op::Or | Op::And => truth(right != 0),
+                    Op::BitOr => number(left | right),
+                    Op::BitXor => number(left ^ right),
+                    Op::BitAnd => number(left & right),
+                    Op::Equal => truth(left == right),
+                    Op::Unequal => truth(left != right),
+                    Op::Less => truth(left < right),
+                    Op::LessEqual => truth(left <= right),
+                    Op::Greater => truth(left > right),
+                    Op::GreaterEqual => truth(left >= right),
+                    // How far it is shifted does not make the number wider.
+                    Op::ShiftLeft | Op::ShiftRight if right >= bits(left_wide).into() => {
+                        (0, left_wide)
+                    }
+                    Op::ShiftLeft => (narrow(left << right, left_wide), left_wide),
+                    Op::ShiftRight => (left >> right, left_wide),
+                    Op::Add => number(left.wrapping_add(right)),
+                    Op::Subtract => number(left.wrapping_sub(right)),
+                    Op::Multiply => number(left.wrapping_mul(right)),
+                    Op::Divide => number(left.checked_div(right).ok_or("division by zero")?),
+                    Op::Remainder => number(left.checked_rem(right).ok_or("division by zero")?),
                 }
             }
         })
@@ -627,6 +648,13 @@ mod tests {
             // What the left side excludes is not asked.
             ("0 && *0", 0),
             ("1 || 1 / 0", 1),
+            // Some values have 64 bits also here.
+            ("u64[counter] >> 24", 0x11),
+            ("u64[counter] << 8", 0x11_2233_4400),
+            ("~u64[counter] >> 32", 0xffff_ffff),
+            ("0x100000000 - 1 + 1", 1 << 32),
+            ("*counter << 8", 0x2233_4400),
+            ("1 << u64[counter + 4]", 1),
         ] {
             let value = parse(text, &names).and_then(|expr| expr.eval(&machine));
             assert_eq!(value, Ok(expected), "{text}");

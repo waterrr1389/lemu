@@ -348,9 +348,8 @@ pub fn steps(count: u64) -> String {
     format!("{} {unit}", grouped(count))
 }
 
-/// A value in the notations people look for.
-pub fn value(value: u64, machine: &Machine, symbols: &Scope<Machine>) -> String {
-    let bits = machine.bits();
+/// A value of so many bits in the notations people look for.
+pub fn value(value: u64, bits: u32, symbols: &Scope<Machine>) -> String {
     let signed = (value << (64 - bits)) as i64 >> (64 - bits);
     let mut text = format!("{value:#x} = {value}");
     if signed < 0 {
