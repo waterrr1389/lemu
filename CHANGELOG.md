@@ -19,7 +19,8 @@ may change the interface.
 - Cheap snapshots and forks, and observers of everything an instruction does.
 - Ready machines for programs built for AM on NEMU and on NPC.
 - A machine for operating systems, `virt`, with the addresses of QEMU's: interrupt
-  controller, 16550 serial line, virtio disk and devicetree. It boots xv6 and Linux. The
+  controller, 16550 serial line, virtio disk and devicetree. It boots xv6 and Linux,
+  also a distribution, Alpine. The
   disk belongs to the machine: every fork and every past state has its own
   (`--disk` on the command line, `disk=` in Python).
 - `rvbranch run`, `rvbranch nemu`, and `rvbranch debug`, which goes backwards too.

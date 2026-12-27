@@ -203,8 +203,9 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 ## What is not there yet
 
-- Vectors, which some Linux distributions want. [A small Linux](crates/rvbranch/tests/linux/README.md)
-  boots to a shell.
+- Vectors, which some Linux distributions want. [Alpine](crates/rvbranch/tests/alpine/README.md)
+  does without and runs from its own packages.
+- A network card.
 - More than one hart.
 - A second architecture. AArch64 is next.
 
