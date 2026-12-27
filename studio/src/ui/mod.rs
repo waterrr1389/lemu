@@ -100,6 +100,8 @@ pub struct Studio {
     /// The screen fills the window.
     large_screen: bool,
     message: Option<SharedString>,
+    /// Why the first screen is still there although something was to be opened.
+    failed: Option<SharedString>,
     title: String,
     focus: FocusHandle,
 }
@@ -137,6 +139,7 @@ impl Studio {
             help: false,
             large_screen: false,
             message: None,
+            failed: None,
             title: String::new(),
             focus,
         };
@@ -226,6 +229,7 @@ impl Studio {
     ) {
         self.opening = Some(format!("Opening {name}").into());
         self.message = None;
+        self.failed = None;
         self.menu = None;
         self.opened += 1;
         let ticket = self.opened;
@@ -244,6 +248,9 @@ impl Studio {
                         this.field = None;
                         this.palette = None;
                         this.large_screen = false;
+                    }
+                    Err(problem) if this.workspace.is_none() => {
+                        this.failed = Some(problem.into());
                     }
                     Err(problem) => this.message = Some(problem.into()),
                 }

@@ -63,6 +63,11 @@ impl Studio {
                         .child(self.button(Action::Open, "Open a program…", cx))
                         .child(key_hint(actions::shortcut(Action::Open))),
                 )
+                .children(
+                    self.failed
+                        .clone()
+                        .map(|why| text(why, ERROR).debug_selector(|| "failed".into()).pb_3()),
+                )
                 .child(
                     text("Or try one of these", FAINT)
                         .pt_3()
