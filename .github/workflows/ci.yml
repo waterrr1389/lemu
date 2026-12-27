@@ -41,6 +41,8 @@ jobs:
       - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
+      # What decides whether a downloaded program may run on the host.
+      - run: python3 -I crates/rvbranch/tests/alpine/test_verify.py
 
   oldest-rust:
     runs-on: ubuntu-latest
