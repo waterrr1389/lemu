@@ -40,8 +40,9 @@ pub type RunId = usize;
 #[derive(Clone, Debug)]
 pub enum Command {
     Run,
-    /// Runs until the program counter is at this address again.
-    RunTo(u64),
+    /// Runs until it is at one of these places again, or has another reason to
+    /// stop.
+    RunTo(Stops),
     Pause,
     Step(u64),
     StepOver,
@@ -250,6 +251,7 @@ impl Session {
             inbox,
             shared: shared.clone(),
             stops: Stops::default(),
+            target: Stops::default(),
             goal: None,
             lookout: None,
             stepper: None,
@@ -287,7 +289,8 @@ impl Session {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Goal {
     Forever,
-    Address(u64),
+    /// One of the places in [`Worker::target`].
+    Target,
     Position(u64),
     /// The end of the step or function that the stepper follows.
     Call,
@@ -393,6 +396,8 @@ struct Worker {
     shared: Arc<Shared>,
     pace: Pace,
     stops: Stops,
+    /// Where to run to.
+    target: Stops,
     /// Present as long as somebody wants the machine to run, also while it
     /// waits for something.
     goal: Option<Goal>,
@@ -469,7 +474,10 @@ impl Worker {
     fn obey(&mut self, command: Command) {
         match command {
             Command::Run => self.go(Goal::Forever),
-            Command::RunTo(addr) => self.go(Goal::Address(addr)),
+            Command::RunTo(target) => {
+                self.target = target;
+                self.go(Goal::Target);
+            }
             Command::Step(steps) => {
                 let end = self.machine().position().saturating_add(steps);
                 self.go(Goal::Position(end));
@@ -611,8 +619,8 @@ impl Worker {
     /// Prepares for the reasons to stop, from the present position on.
     fn look_out(&mut self) {
         let mut places = self.stops.places.clone();
-        if let Some(Goal::Address(addr)) = self.goal {
-            places.code.insert(addr);
+        if self.goal == Some(Goal::Target) {
+            places.code.extend(&self.target.places.code);
         }
         self.lookout = (!places.is_empty()).then(|| places.lookout(self.machine()));
     }
@@ -788,14 +796,17 @@ impl Worker {
         self.show(!running);
     }
 
-    /// Whether the lookout stopped at a breakpoint of a program that does not
-    /// run here.
+    /// Whether the lookout stopped at a place in a program that does not run
+    /// here.
     fn is_foreign(&self) -> bool {
-        let machine = self.machine();
         let hit = self.lookout.as_ref().and_then(Lookout::hit);
-        self.goal != Some(Goal::Address(machine.pc()))
-            && hit.is_some_and(|hit| hit.access.is_none())
-            && self.stops.is_foreign(machine, &self.symbols)
+        let targeted = self.goal == Some(Goal::Target) && self.is_at(&self.target);
+        hit.is_some_and(|hit| hit.access.is_none()) && !targeted && !self.is_at(&self.stops)
+    }
+
+    fn is_at(&self, stops: &Stops) -> bool {
+        let machine = self.machine();
+        stops.stops_at(machine.pc(), machine, &self.symbols)
     }
 
     /// What the lookout stopped for.
@@ -803,7 +814,7 @@ impl Worker {
         let hit = self.lookout.as_ref().and_then(Lookout::hit);
         match hit.and_then(|hit| hit.access) {
             Some(access) => Cause::Watched(access),
-            None if self.stops.places.code.contains(&self.machine().pc()) => Cause::Breakpoint,
+            None if self.is_at(&self.stops) => Cause::Breakpoint,
             None => Cause::Asked,
         }
     }

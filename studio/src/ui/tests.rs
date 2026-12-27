@@ -609,6 +609,20 @@ fn names_count_where_their_program_runs(cx: &mut TestAppContext) {
     rig.until(|w| matches!(w.frame.status, Status::Waiting { .. }) || w.end() > 10_000);
     rig.act(Action::Reset);
     rig.until(|w| w.frame.state.position() == 0);
+    // Nor does running to a line of it.
+    rig.with(|studio, _| {
+        let w = studio.workspace();
+        w.send(Command::RunTo(w.frame.stops.clone()));
+    });
+    rig.until(|w| matches!(w.frame.status, Status::Waiting { .. }) || w.end() > 10_000);
+    rig.act(Action::Reset);
+    rig.until(|w| w.frame.state.position() == 0);
+    // The line belongs to the program that is here.
+    rig.with(|studio, _| studio.workspace().cursor = Some(main));
+    rig.act(Action::RunToCursor);
+    rig.until(|w| w.frame.status == Status::Paused(Cause::Asked) && w.state().pc() == main);
+    rig.act(Action::Reset);
+    rig.until(|w| w.frame.state.position() == 0);
     rig.with(|studio, _| {
         let w = studio.workspace();
         // It is added to the program that is here, whose code this is.

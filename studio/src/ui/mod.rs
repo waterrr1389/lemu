@@ -31,7 +31,7 @@ use layout::{Layout, Panel, Split};
 use names::{NameFile, Names, SMALL, View};
 use rvbranch::{
     AccessKind, Computer, Location, Machine, Program, Step, Symbols, Wait,
-    history::{Accesses, Breakpoints, Edit, Execution, Progress, Watch},
+    history::{Accesses, Edit, Execution, Progress, Watch},
     riscv::Board,
 };
 use rvbranch_studio::engine::{
@@ -432,18 +432,13 @@ impl Studio {
             StepOver => w.send(Command::StepOver),
             StepOut => w.send(Command::StepOut),
             RunToCursor if past => {
-                let line = w.line();
-                let places = Breakpoints {
-                    code: [line].into(),
-                    ..Breakpoints::default()
-                }
-                .into();
+                let target = w.target();
                 w.ask(
-                    Question::NextHit(places, w.wanted()),
-                    Otherwise::Go(Command::RunTo(line)),
+                    Question::NextHit(target.clone(), w.wanted()),
+                    Otherwise::Go(Command::RunTo(target)),
                 );
             }
-            RunToCursor => w.send(Command::RunTo(w.line())),
+            RunToCursor => w.send(Command::RunTo(w.target())),
             StepBack => w.look_at(w.recorded().saturating_sub(1)),
             ToStart => w.look_at(w.run().recording.start()),
             BackToNow => w.back_to_now(),

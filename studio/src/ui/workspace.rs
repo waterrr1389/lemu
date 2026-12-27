@@ -786,12 +786,24 @@ impl Workspace {
     /// Adds or removes a breakpoint. In a program with names of its own it
     /// counts in the processes of that program.
     pub fn toggle_breakpoint(&mut self, addr: u64) {
+        let owner = self.owner(addr);
+        self.change_stops(|stops| stops.toggle(addr, owner.as_deref()));
+    }
+
+    /// The selected line as a place to run to, in the program that it shows.
+    pub fn target(&self) -> Stops {
+        let line = self.line();
+        let mut target = Stops::default();
+        target.toggle(line, self.owner(line).as_deref());
+        target
+    }
+
+    /// The program with names of its own that has code at `addr` here.
+    fn owner(&self, addr: u64) -> Option<String> {
         let view = self.view();
         let mut programs = view.scope.programs();
         let owner = programs.find(|program| program.symbols().code_at(addr).is_some());
-        let owner = owner.map(|program| program.name().to_owned());
-        drop(programs);
-        self.change_stops(|stops| stops.toggle(addr, owner.as_deref()));
+        owner.map(|program| program.name().to_owned())
     }
 
     /// Whether the machine runs, or would if it did not have to wait.

@@ -191,7 +191,9 @@ fn a_store_to_a_watched_address_stops_after_it() {
 #[test]
 fn running_to_an_address_and_changing_the_present() {
     let rig = rig(basic(), &[COUNT[0], LOOP]);
-    rig.send([Command::RunTo(RAM_BASE + 4)]);
+    let mut target = Stops::default();
+    target.toggle(RAM_BASE + 4, None);
+    rig.send([Command::RunTo(target)]);
     let frame = rig.status(Status::Paused(Cause::Asked));
     assert_eq!(frame.state.pc(), RAM_BASE + 4);
     rig.send([
