@@ -164,7 +164,7 @@ pub fn follow(
         fs::write(path, picture::png(&screen)).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     let stop = stop?;
-    let (status, reason) = describe(stop);
+    let (status, reason) = describe(stop, run.machine());
     Ok(Ended {
         halted: match stop {
             Some(Stop::Halted(code)) => Some(code),
@@ -201,7 +201,7 @@ impl Clock {
 }
 
 /// The exit status and the words for an end; `None` is Ctrl+C.
-fn describe(stop: Option<Stop<Exception>>) -> (u8, String) {
+fn describe(stop: Option<Stop<Exception>>, machine: &Machine) -> (u8, String) {
     match stop {
         // The low bits are all a process can pass on; a failure must not
         // become a success.
@@ -222,6 +222,8 @@ fn describe(stop: Option<Stop<Exception>>) -> (u8, String) {
         Some(Stop::Fault(trap)) => {
             let hint = load::board_for(&trap)
                 .map(|(other, what)| format!(" (--machine {other} has {what})"));
+            let off = load::float_is_off(&trap, machine);
+            let hint = hint.or_else(|| off.then(|| format!(" ({})", load::FLOAT_IS_OFF)));
             (exit::FAULT, format!("{trap}{}", hint.unwrap_or_default()))
         }
         Some(Stop::Met) | None => (exit::INTERRUPTED, "interrupted".into()),

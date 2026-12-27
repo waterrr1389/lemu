@@ -472,7 +472,7 @@ fn run(server: &mut Server, arguments: &Arguments) -> Outcome {
         })
     };
     let mut result = present::here(subject);
-    let mut why = stopped(&reason, limit);
+    let mut why = stopped(&reason, limit, subject.machine());
     if reason == Reason::Limit && !points.is_empty() {
         why += " without a stop; `run` again goes on";
     }
@@ -499,7 +499,7 @@ fn run(server: &mut Server, arguments: &Arguments) -> Outcome {
 }
 
 /// Why a movement ended, and what can be done about it.
-fn stopped(reason: &Reason, limit: u64) -> String {
+fn stopped(reason: &Reason, limit: u64, machine: &rvbranch::Machine) -> String {
     use rvbranch::{Stop, Wait};
     match reason {
         Reason::Hit(_) => "at a stop".into(),
@@ -513,7 +513,7 @@ fn stopped(reason: &Reason, limit: u64) -> String {
                 Stop::Fault(_) => "; `trace`, `stack` and `origin` show how it came to this",
                 _ => "",
             };
-            describe::stop(stop) + hint
+            describe::stop(stop, machine) + hint
         }
     }
 }
@@ -562,7 +562,10 @@ fn step(server: &mut Server, arguments: &Arguments) -> Outcome {
     }
     let mut result = present::here(subject);
     if reason != Reason::Limit {
-        result.insert("stopped".into(), stopped(&reason, steps).into());
+        result.insert(
+            "stopped".into(),
+            stopped(&reason, steps, subject.machine()).into(),
+        );
     }
     let after = subject.timeline.position();
     if (1..=LISTED).contains(&after.saturating_sub(before)) {
@@ -592,7 +595,10 @@ fn registers(server: &mut Server, arguments: &Arguments) -> Outcome {
     let subject = server.choose(arguments)?;
     let machine = subject.machine();
     let names = machine.isa().registers.iter().zip(0..);
-    let registers = names.map(|(name, i)| ((*name).into(), hex(machine.register(i))));
+    let registers = names.map(|(name, i)| {
+        let value = describe::held(i, machine.register(i), machine);
+        ((*name).into(), value.into())
+    });
     let controls = machine.controls().into_iter();
     let controls = controls.filter_map(|(number, name)| Some((name, machine.control(number)?)));
     let controls = controls.filter(|(_, value)| *value != 0);
@@ -608,8 +614,8 @@ fn evaluate(server: &mut Server, arguments: &Arguments) -> Outcome {
     let mut result = Map::new();
     for text in arguments.expressions("expressions")? {
         // One that fails does not hide the others.
-        let value = match subject.eval(&text) {
-            Ok(value) => describe::value(value, subject.machine(), &subject.scope()).into(),
+        let value = match subject.show(&text) {
+            Ok(value) => value.into(),
             Err(error) => json!({"error": error}),
         };
         result.insert(text, value);
@@ -800,8 +806,8 @@ fn origin(server: &mut Server, arguments: &Arguments) -> Outcome {
         .origin(location, &interrupted)
         .ok_or("interrupted")?;
     let origins = origins.iter().map(|origin| {
-        let (place, how) = describe::origin(origin, subject);
-        let mut result = json!({"place": place, "value": hex(origin.hop.value), "how": how});
+        let (place, value, how) = describe::origin(origin, subject);
+        let mut result = json!({"place": place, "value": value, "how": how});
         if let Some(done) = &origin.done {
             result["step"] = present::step(subject, done);
         }
@@ -817,8 +823,11 @@ fn change(server: &mut Server, arguments: &Arguments) -> Outcome {
     if let Some(set) = arguments.get("set") {
         let set = set.as_object().ok_or("`set` is an object: {\"a0\": 5}")?;
         for (place, value) in set {
-            let value = subject.eval(&expression("set", value)?)?;
-            edits.push(subject.assignment(place, value)?);
+            let value = match value {
+                Value::Number(number) => number.to_string(),
+                value => expression("set", value)?,
+            };
+            edits.push(subject.assign(place, &value)?);
         }
     }
     let mut inputs = vec![];

@@ -9,7 +9,7 @@ use rvbranch::{
     Access, AccessKind, Computer, DiskTransfer, Location, Machine, Scope, Step, Stop, Symbols,
     Wait,
     history::{Comparison, Via},
-    riscv::{Exception, disassemble},
+    riscv::{Exception, disassemble, float},
 };
 
 /// An address with its name, if it has one.
@@ -88,6 +88,15 @@ pub fn other_accesses(step: &Step) -> impl Iterator<Item = &Access> {
     step.accesses.iter().filter(move |access| !of_disk(access))
 }
 
+/// What a register holds: its bits, and for floating point the number.
+pub fn held(register: u8, value: u64, machine: &Machine) -> String {
+    if machine.isa().is_float(register) {
+        format!("{value:#x} = {}", float::text(value))
+    } else {
+        format!("{value:#x}")
+    }
+}
+
 /// What a step did: `a0 = 0x5, wrote 0x5 to 0x80000100 (4 bytes)`.
 pub fn effects(step: &Step, machine: &Machine, symbols: &Scope<Machine>) -> String {
     let isa = machine.isa();
@@ -114,8 +123,9 @@ pub fn effects(step: &Step, machine: &Machine, symbols: &Scope<Machine>) -> Stri
     }
     for (index, value) in &step.registers {
         parts.push(format!(
-            "{} = {value:#x}",
-            isa.registers[usize::from(*index)]
+            "{} = {}",
+            isa.registers[usize::from(*index)],
+            held(*index, *value, machine)
         ));
     }
     if let Some(trap) = step.trap {
@@ -145,8 +155,9 @@ pub fn step(done: &Done, symbols: &Symbols) -> String {
     line.trim_end().into()
 }
 
-/// Where a value has been and how it got there, with the names of the time.
-pub fn origin(origin: &Origins, subject: &Subject) -> (String, String) {
+/// Where a value has been, the value, and how it got there, with the names of
+/// the time.
+pub fn origin(origin: &Origins, subject: &Subject) -> (String, String, String) {
     let hop = &origin.hop;
     let (machine, step) = match &origin.done {
         Some(done) => (&*done.machine, Some(&done.step)),
@@ -155,8 +166,16 @@ pub fn origin(origin: &Origins, subject: &Subject) -> (String, String) {
     let symbols = subject.symbols().scope(machine);
     (
         location(hop.location, step, machine, &symbols),
+        held_at(hop.location, hop.value, machine),
         via(&hop.via, step, machine, &symbols),
     )
+}
+
+fn held_at(location: Location, value: u64, machine: &Machine) -> String {
+    match location {
+        Location::Register(register) => held(register, value, machine),
+        _ => format!("{value:#x}"),
+    }
 }
 
 /// The address by which a step used a place in memory.
@@ -204,7 +223,8 @@ fn via(via: &Via, step: Option<&Step>, machine: &Machine, symbols: &Scope<Machin
         Via::Constant => "a constant in the program".into(),
         Via::Computed { sources, .. } => {
             let sources = sources.iter().map(|(place, value)| {
-                format!("{} = {value:#x}", location(*place, step, machine, symbols))
+                let value = held_at(*place, *value, machine);
+                format!("{} = {value}", location(*place, step, machine, symbols))
             });
             let sources: Vec<_> = sources.collect();
             if sources.is_empty() {
@@ -265,7 +285,8 @@ pub fn comparison(result: &Comparison, (a, b): (&Subject, &Subject)) -> String {
     }
     for (index, x, y) in &end.registers {
         let name = machine.isa().registers[usize::from(*index)];
-        say(format!("  {name}: {}", pair((*x, *y))));
+        let (x, y) = (held(*index, *x, machine), held(*index, *y, machine));
+        say(format!("  {name}: {x}, {y}"));
     }
     for (index, x, y) in &end.controls {
         let name = location(Location::Control(*index), None, machine, symbols);
@@ -296,7 +317,7 @@ fn physical(addr: u64, symbols: &Scope<Machine>, machine: &Machine) -> String {
 }
 
 /// Why a machine does not go on by itself.
-pub fn stop(stop: &Stop<Exception>) -> String {
+pub fn stop(stop: &Stop<Exception>, machine: &Machine) -> String {
     match stop {
         Stop::Met => "stopped".into(),
         Stop::Limit => "the step limit was reached".into(),
@@ -308,6 +329,8 @@ pub fn stop(stop: &Stop<Exception>) -> String {
         Stop::Fault(trap) => {
             let board = load::board_for(trap);
             let hint = board.map(|(board, what)| format!("; the machine `{board}` has {what}"));
+            let off = load::float_is_off(trap, machine);
+            let hint = hint.or_else(|| off.then(|| format!("; {}", load::FLOAT_IS_OFF)));
             format!(
                 "{trap}, and there is no handler{}",
                 hint.unwrap_or_default()

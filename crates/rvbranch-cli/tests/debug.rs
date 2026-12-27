@@ -443,3 +443,40 @@ fn a_request_to_end_is_followed_at_the_prompt_and_in_a_run() {
         );
     }
 }
+
+#[test]
+fn floating_point_registers_hold_numbers() {
+    let path = file("float.bin");
+    let image: Vec<u8> = [
+        0x0000_22b7_u32, // lui t0, 2
+        0x3002_a073,     // csrs mstatus, t0
+        0x02b5_7653,     // fadd.d fa2, fa0, fa1
+        0x0010_0073,     // ebreak
+    ]
+    .iter()
+    .flat_map(|word| word.to_le_bytes())
+    .collect();
+    std::fs::write(&path, image).unwrap();
+    let (text, _) = debug_with(
+        &["--machine", "virt"],
+        &path,
+        "registers\nset fa0 = 1.5\nset fa1 = 0x4000000000000000\nset fa3 = 0.5f\n\
+         watch fa2\ncontinue\ntrace 1\nprint fa2\nregisters fa3\nfloats\n",
+    );
+    let registers = text.split("> set").next().unwrap();
+    assert!(registers.contains("t6") && !registers.contains("fa0"));
+    assert_order(
+        &text,
+        &[
+            "fa0 = 0x3ff8000000000000 = 1.5",
+            "fa1 = 0x4000000000000000 = 2.0",
+            "fa3 = 0xffffffff3f000000 = 0.5f",
+            "fa2 went from 0x0 = 0.0 to 0x400c000000000000 = 3.5",
+            "fadd.d fa2, fa0, fa1",
+            "fa2 = 0x400c000000000000 = 3.5",
+            "> print fa2\n0x400c000000000000 = 3.5",
+            "> registers fa3\n0xffffffff3f000000 = 0.5f",
+            "fa2  400c000000000000 3.5",
+        ],
+    );
+}

@@ -10,7 +10,9 @@ use super::{
 };
 use crate::{load::SymbolFile, number, picture};
 use rvbranch::{
-    Accesses, Computer, Input, Machine, Symbols, WrittenBy, history::Stepper, riscv::nemu::key_code,
+    Accesses, Computer, Input, Machine, Symbols, WrittenBy,
+    history::Stepper,
+    riscv::{float, nemu::key_code},
 };
 use std::{fmt::Write as _, path::Path, sync::Arc};
 
@@ -152,7 +154,18 @@ const GROUPS: &[(&str, &[Command])] = &[
     (
         "Looking",
         &[
-            command(&["registers", "regs", "r"], "", "the registers", registers),
+            command(
+                &["registers", "regs", "r"],
+                "[NAME]",
+                "the registers, or one of them",
+                registers,
+            ),
+            command(
+                &["floats", "fregs"],
+                "",
+                "the floating point registers",
+                floats,
+            ),
             command(&["csrs"], "", "the control registers", controls),
             command(
                 &["print", "p"],
@@ -317,8 +330,9 @@ Expressions have the operators of C. Values are unsigned. Names are registers
 (a0, x10, pc, mepc), symbols, which stand for their address, and `step`, the
 position. `*counter` is the word at that address, and u8[...], u16[...],
 u32[...], u64[...] are other sizes. If the program translates addresses, all of
-these are its own; p8[...] to p64[...] take physical ones. `$a0` is the register even if a symbol has
-that name.
+these are its own; p8[...] to p64[...] take physical ones. `$a0` is the register
+even if a symbol has that name. A floating point register stands for its bits;
+`set fa0 = 1.5` gives it a number, and 1.5f one of single precision.
 
 Going back never loses anything. A change in the past begins another future,
 and the machine as it was is kept under a name of its own; see `machines`.";
@@ -705,15 +719,37 @@ fn columns(cells: &[(String, u64)], digits: usize) -> String {
     text
 }
 
-fn registers(debugger: &mut Debugger, _: &str) -> Result<String, String> {
+fn registers(debugger: &mut Debugger, name: &str) -> Result<String, String> {
+    if !name.is_empty() {
+        return print(debugger, name);
+    }
     let machine = debugger.subject().machine();
-    let names = machine.isa().registers;
-    let cells = names
-        .iter()
-        .zip(0..)
-        .map(|(name, i)| ((*name).into(), machine.register(i)));
+    let isa = machine.isa();
+    let cells = isa.registers.iter().zip(0..);
+    let cells = cells.filter(|(_, i)| !isa.is_float(*i));
+    let cells = cells.map(|(name, i)| ((*name).into(), machine.register(i)));
     let text = columns(&cells.collect::<Vec<_>>(), machine.bits() as usize / 4);
     Ok(text + "pc   " + &debugger.here())
+}
+
+fn floats(debugger: &mut Debugger, _: &str) -> Result<String, String> {
+    let machine = debugger.subject().machine();
+    let isa = machine.isa();
+    let floats = isa.registers.iter().zip(0..);
+    let floats: Vec<_> = floats.filter(|(_, i)| isa.is_float(*i)).collect();
+    if floats.is_empty() {
+        return Err("this machine has no floating point".into());
+    }
+    let mut text = String::new();
+    for row in floats.chunks(2) {
+        let row = row.iter().map(|(name, i)| {
+            let bits = machine.register(*i);
+            format!("{name:<4} {bits:016x} {:<24}", float::text(bits))
+        });
+        let row = row.collect::<Vec<_>>().join(" ");
+        let _ = writeln!(text, "{}", row.trim_end());
+    }
+    Ok(text)
 }
 
 fn controls(debugger: &mut Debugger, _: &str) -> Result<String, String> {
@@ -727,9 +763,7 @@ fn controls(debugger: &mut Debugger, _: &str) -> Result<String, String> {
 }
 
 fn print(debugger: &mut Debugger, text: &str) -> Result<String, String> {
-    let subject = debugger.subject();
-    let value = subject.eval(needed(text, "an expression")?)?;
-    Ok(describe::value(value, subject.machine(), &subject.scope()))
+    debugger.subject().show(needed(text, "an expression")?)
 }
 
 fn examine(debugger: &mut Debugger, text: &str) -> Result<String, String> {
@@ -905,8 +939,8 @@ fn origin(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     let origins = origins.ok_or("interrupted")?;
     let mut out = String::new();
     for origin in &origins {
-        let (place, via) = describe::origin(origin, subject);
-        let _ = writeln!(out, "{place} = {:#x}: {via}", origin.hop.value);
+        let (place, value, via) = describe::origin(origin, subject);
+        let _ = writeln!(out, "{place} = {value}: {via}");
         if let Some(done) = &origin.done {
             let _ = writeln!(out, "{}", describe::step(done, subject.symbols()));
         }
@@ -1036,13 +1070,15 @@ fn symbols(debugger: &mut Debugger, text: &str) -> Result<String, String> {
 }
 
 fn info(debugger: &mut Debugger, what: &str) -> Result<String, String> {
+    let (what, name) = what.split_once(char::is_whitespace).unwrap_or((what, ""));
     match what {
-        "r" | "registers" => registers(debugger, ""),
+        "r" | "registers" => registers(debugger, name.trim()),
+        "f" | "float" => floats(debugger, ""),
         "b" | "w" | "break" | "breakpoints" | "watchpoints" => stops(debugger, ""),
         "csr" | "csrs" => controls(debugger, ""),
         "s" | "machines" => machines(debugger, ""),
         "functions" | "symbols" => symbols(debugger, ""),
-        _ => Err("there are `info` r, b, csr, functions and machines".into()),
+        _ => Err("there are `info` r, float, b, csr, functions and machines".into()),
     }
 }
 
@@ -1053,8 +1089,7 @@ fn set(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     let (_, rest) = expr::parse_prefix(needed(text, "a place and a value")?, &names)?;
     let value = rest.strip_prefix('=').ok_or(usage)?;
     let place = text[..text.len() - rest.len()].trim();
-    let value = expr::parse(value, &names)?.eval(subject.machine())?;
-    let edit = subject.assignment(place, value)?;
+    let edit = subject.assign(place, value)?;
     let location = subject.location(place).ok();
     drop(names);
     let kept = debugger
@@ -1062,11 +1097,11 @@ fn set(debugger: &mut Debugger, text: &str) -> Result<String, String> {
         .change(debugger.current, |timeline| timeline.edit(edit))?;
     let subject = debugger.subject();
     // Read back, because a register may not keep all bits.
-    let kept_value = match location {
-        Some(location) => subject.value(location).unwrap_or(value),
+    let shown = match location {
+        Some(location) => subject.value(location).unwrap_or_default(),
         None => subject.machine().pc(),
     };
-    let shown = describe::value(kept_value, subject.machine(), &subject.scope());
+    let shown = subject.in_words(shown, location);
     Ok(debugger.changed(kept, format!("{place} = {shown}")))
 }
 

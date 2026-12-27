@@ -3,8 +3,8 @@
 use crate::number;
 use clap::Args;
 use rvbranch::{
-    Edit, Execution, Machine, Program, Saved, Source, Symbols,
-    riscv::{Board, Exception},
+    Computer, Edit, Execution, Machine, Program, Saved, Source, Symbols,
+    riscv::{Board, Exception, inst::Inst},
 };
 use std::{path::PathBuf, sync::Arc};
 
@@ -113,6 +113,32 @@ pub fn board_for(trap: &Exception) -> Option<(&'static str, &'static str)> {
     };
     Some((Board::ALL.iter().find(has)?.name, "a device there"))
 }
+
+/// Whether an instruction failed because the program has not turned floating
+/// point on.
+pub fn float_is_off(trap: &Exception, machine: &Machine) -> bool {
+    const FS: u64 = 3 << 13;
+    let raw = trap.0.value as u32;
+    let uses = || {
+        let inst = Inst::decode(raw, machine.xlen())?;
+        let name = inst.encoding().name;
+        // Those of memory order are the only others with this letter. The flags
+        // and the rounding mode are the control registers from 1 to 3.
+        let float = name.starts_with('f') && !name.starts_with("fence");
+        Some(float || name.starts_with("csr") && (1..=3).contains(&inst.imm))
+    };
+    let off = machine
+        .control(0x300)
+        .is_some_and(|mstatus| mstatus & FS == 0);
+    let has = machine
+        .isa()
+        .is_float(machine.isa().registers.len() as u8 - 1);
+    trap.0.cause == 2 && has && off && uses() == Some(true)
+}
+
+/// What to do then.
+pub const FLOAT_IS_OFF: &str = "floating point is off until the program sets FS in mstatus, as with `csrs mstatus, t0` \
+     and 0x2000 in t0";
 
 /// Whether an instruction exists only on a hart with supervisor mode.
 fn needs_supervisor(raw: u32) -> bool {

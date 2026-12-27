@@ -109,6 +109,27 @@ impl Subject {
         self.parse(text)?.eval(self.machine())
     }
 
+    /// The value of an expression in the notations people look for.
+    pub fn show(&self, text: &str) -> Result<String, String> {
+        let expression = self.parse(text)?;
+        let register = match expression {
+            Expr::Register(register) => Some(Location::Register(register)),
+            _ => None,
+        };
+        Ok(self.in_words(expression.eval(self.machine())?, register))
+    }
+
+    /// The same for a value that is in a `location`, if it is in any.
+    pub fn in_words(&self, value: u64, location: Option<Location>) -> String {
+        let machine = self.machine();
+        match location {
+            Some(Location::Register(register)) if machine.isa().is_float(register) => {
+                describe::held(register, value, machine)
+            }
+            _ => describe::value(value, machine, &self.scope()),
+        }
+    }
+
     /// `PLACE [if CONDITION]`
     pub fn code_point(&self, text: &str) -> Result<Kind, String> {
         let names = self.names().anywhere();
@@ -300,8 +321,20 @@ impl Subject {
         }
     }
 
+    /// The edit for `PLACE = VALUE`. A floating point register takes a number,
+    /// or its bits as an expression that is not a decimal number.
+    pub fn assign(&self, place: &str, value: &str) -> Result<Edit, String> {
+        if let Expr::Register(register) = self.parse(place)?
+            && self.machine().isa().is_float(register)
+            && let Some(bits) = number::float(value)
+        {
+            return Ok(Edit::Register(register, bits));
+        }
+        self.assignment(place, self.eval(value)?)
+    }
+
     /// The edit that gives a location a value.
-    pub fn assignment(&self, place: &str, value: u64) -> Result<Edit, String> {
+    fn assignment(&self, place: &str, value: u64) -> Result<Edit, String> {
         if let Expr::Pc = self.parse(place)? {
             return Ok(Edit::Pc(value));
         }
@@ -536,7 +569,7 @@ impl Subject {
             Reason::Start => "This is the start of the recording.".into(),
             Reason::Interrupted => "Interrupted.".into(),
             Reason::Stopped(stop) => {
-                let text = describe::stop(stop);
+                let text = describe::stop(stop, self.machine());
                 let mut letters = text.chars();
                 let first = letters.next().map(|c| c.to_ascii_uppercase());
                 let hint = match stop {
@@ -549,8 +582,14 @@ impl Subject {
             Reason::Hit(hit) => {
                 let point = points.iter().find(|point| point.id == hit.id);
                 let text = point.map_or("", |point| &point.text);
-                let show = |value: Option<u64>| {
-                    value.map_or("unreadable".into(), |value| format!("{value:#x}"))
+                let register = match point.map(|point| &point.kind) {
+                    Some(Kind::Change(Expr::Register(register))) => Some(*register),
+                    _ => None,
+                };
+                let show = |value: Option<u64>| match (value, register) {
+                    (None, _) => "unreadable".into(),
+                    (Some(value), Some(r)) => describe::held(r, value, self.machine()),
+                    (Some(value), None) => format!("{value:#x}"),
                 };
                 match &hit.detail {
                     Detail::Reached => format!("Stopped at {}: {text}", hit.id),

@@ -118,10 +118,12 @@ pub fn step(subject: &Subject, done: &Done) -> Value {
         Value::Object(values.collect())
     };
     if !step.registers.is_empty() {
-        let written = step.registers.iter();
-        let written =
-            written.map(|(r, value)| (machine.isa().registers[usize::from(*r)].into(), *value));
-        result.insert("registers".into(), values(written.collect()));
+        let written = step.registers.iter().map(|(register, value)| {
+            let name = machine.isa().registers[usize::from(*register)];
+            let value = describe::held(*register, *value, machine);
+            (name.into(), value.into())
+        });
+        result.insert("registers".into(), Value::Object(written.collect()));
     }
     let accesses = describe::other_accesses(step).map(|a| access(a, &symbols));
     let accesses: Vec<_> = accesses.collect();
@@ -214,7 +216,8 @@ fn difference(end: &Difference, a: &Subject, b: &Subject) -> Value {
     }
     for (index, x, y) in &end.registers {
         let name = machine.isa().registers[usize::from(*index)];
-        out.insert(name.into(), json!([hex(*x), hex(*y)]));
+        let held = |value| describe::held(*index, value, machine);
+        out.insert(name.into(), json!([held(*x), held(*y)]));
     }
     for (index, x, y) in &end.controls {
         let name = describe::location(Location::Control(*index), None, machine, &symbols);

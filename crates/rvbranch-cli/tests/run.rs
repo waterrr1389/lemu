@@ -268,3 +268,21 @@ fn a_machine_that_has_what_is_missing_is_named() {
         assert!(!said.contains("--machine"), "{said}");
     }
 }
+
+#[test]
+fn floating_point_that_was_not_turned_on_is_explained() {
+    // fadd.d fa0, fa0, fa1; csrr t0, fcsr
+    for instruction in [0x02b5_7553, 0x0030_22f3] {
+        let ended = run(
+            &program("float-off.bin", &[instruction], 0),
+            &["-m", "virt"],
+            "",
+        );
+        let said = text(&ended.stderr);
+        assert!(said.contains("floating point is off"), "{said}");
+    }
+    // Turned on, but there is no such instruction.
+    let code = [0x0000_22b7, 0x3002_a073, 0xffff_ffff];
+    let ended = run(&program("float-on.bin", &code, 0), &["-m", "virt"], "");
+    assert!(!text(&ended.stderr).contains("floating point"));
+}

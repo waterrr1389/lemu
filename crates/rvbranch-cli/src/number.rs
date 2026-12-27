@@ -42,6 +42,24 @@ pub fn offset(text: &str) -> Result<u64, String> {
     }
 }
 
+/// The contents of a floating point register for a decimal number: a double, or
+/// with the suffix `f` a single, which has ones above it.
+pub fn float(text: &str) -> Option<u64> {
+    let text = text.trim();
+    // `inf` and `nan` end in no digit, but `0xf` does not begin a number.
+    if text.starts_with("0x") || text.starts_with("0b") {
+        return None;
+    }
+    let single = text.strip_suffix('f').filter(|rest| *rest != "in");
+    match single {
+        Some(single) => {
+            let number: f32 = single.parse().ok()?;
+            Some(u64::from(number.to_bits()) | 0xffff_ffff << 32)
+        }
+        None => Some(text.parse::<f64>().ok()?.to_bits()),
+    }
+}
+
 /// Digits in groups of three.
 pub fn grouped(number: u64) -> String {
     let digits = number.to_string();
@@ -58,6 +76,17 @@ pub fn grouped(number: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floating_point_numbers_are_told_from_expressions() {
+        assert_eq!(float("1.5"), Some(1.5_f64.to_bits()));
+        assert_eq!(float("-2"), Some((-2_f64).to_bits()));
+        assert_eq!(float("1.5f"), Some(0xffff_ffff_3fc0_0000));
+        assert_eq!(float("inf"), Some(f64::INFINITY.to_bits()));
+        for expression in ["0x3f", "a0", "fa0", "1 + 1", "", "f"] {
+            assert_eq!(float(expression), None, "{expression}");
+        }
+    }
 
     #[test]
     fn numbers_are_read_as_written() {
