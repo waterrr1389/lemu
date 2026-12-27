@@ -3,7 +3,7 @@
 
 use rvbranch::{
     Access, AccessKind, Computer, Config, Input, Machine, Step,
-    riscv::{Device, Ebreak, RAM_BASE},
+    riscv::{Device, Ebreak, Misaligned, RAM_BASE},
 };
 use rvbranch_difftest::{
     Cause, Claim, Field, Reference,
@@ -388,4 +388,79 @@ fn a_wait_for_an_interrupt_is_one_instruction_for_both() {
         (state.pc, state.gpr[10], state.gpr[11]),
         (0x8000_000c, 1, 1)
     );
+}
+
+/// `mtvec` of the tests that raise exceptions.
+const HANDLER: u64 = RAM_BASE + 0x40;
+
+fn exception(cause: u64, value: u64) -> Claim {
+    Claim {
+        trap: Some(Some(Cause {
+            interrupt: false,
+            cause,
+            value: Some(value),
+        })),
+        accesses: Some(vec![]),
+        next: Some(HANDLER),
+        ..Claim::default()
+    }
+}
+
+#[test]
+fn a_bus_error_is_an_answer_of_a_device() {
+    let at_device = DEVICE + 4;
+    let with = |instruction: u32, address: u64| {
+        let mut reference = reference_for(&[instruction]);
+        assert!(reference.machine.set_csr(0x305, HANDLER));
+        reference.machine.set_register(14, address);
+        reference
+    };
+    const LOAD: u32 = 0x0007_2503; // lw a0, 0(a4)
+    const STORE: u32 = 0x00a7_2023; // sw a0, 0(a4)
+    for (instruction, cause) in [(LOAD, 5), (STORE, 7)] {
+        let mut reference = with(instruction, at_device);
+        let result = reference.check(&exception(cause, at_device));
+        result.unwrap_or_else(|e| panic!("{e}"));
+
+        // The address is checked although the access did not happen.
+        let wrong = with(instruction, at_device).check(&exception(cause, DEVICE));
+        assert_eq!(wrong.unwrap_err().fields, [Field::Trap]);
+
+        // RAM does not fail, and no error is left behind for later.
+        let mut reference = with(instruction, RAM_BASE + 0x100);
+        let wrong = reference.check(&exception(cause, RAM_BASE + 0x100));
+        assert!(wrong.unwrap_err().fields.contains(&Field::Trap));
+        let mut correct = with(instruction, RAM_BASE + 0x100).machine;
+        Step::take(&mut correct).unwrap();
+        assert!(reference.machine == correct);
+
+        // Where there is nothing, both fault by themselves.
+        let mut reference = with(instruction, 0x40);
+        let result = reference.check(&exception(cause, 0x40));
+        result.unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+#[test]
+fn a_design_may_trap_on_misaligned_accesses_if_it_says_so() {
+    let address = RAM_BASE + 0x101;
+    let check = |misaligned| {
+        let mut reference = Reference::new(Config {
+            misaligned,
+            ..config()
+        })
+        .unwrap();
+        // lw a0, 0(a4)
+        assert!(
+            reference
+                .machine
+                .write(RAM_BASE, &0x0007_2503_u32.to_le_bytes())
+        );
+        assert!(reference.machine.set_csr(0x305, HANDLER));
+        reference.machine.set_register(14, address);
+        reference.check(&exception(4, address))
+    };
+    check(Misaligned::Trap).unwrap_or_else(|e| panic!("{e}"));
+    let error = check(Misaligned::Complete).unwrap_err();
+    assert!(error.fields.contains(&Field::Trap));
 }

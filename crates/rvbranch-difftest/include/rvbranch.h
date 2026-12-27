@@ -43,6 +43,9 @@ typedef struct {
 typedef struct {
   uint32_t xlen;    /* 32 or 64 */
   bool compressed;  /* whether the design has compressed instructions */
+  /* Whether a misaligned load or store in RAM raises an exception. If not, it
+   * has to succeed. */
+  bool misaligned_traps;
   const rvb_range *ram;
   size_t ram_count;
   /* Loads from here take their value from the design. */
@@ -125,9 +128,9 @@ bool rvb_set_privilege(rvb_ref *ref, uint32_t level);
  * a design (misa, mvendorid, ...) get their value from rd_value. So does the
  * failure of a store-conditional, which a design may choose.
  *
- * Two things a correct design may do are reported as mistakes: raising an
- * exception for a misaligned load or store in RAM, which the reference always
- * completes, and an access fault because a device answered with a bus error.
+ * A load or store access fault at a device means that the device answered with
+ * a bus error, which is an input like any other answer. An access that ends
+ * with an exception does not count for access_count.
  *
  * EBREAK is a breakpoint exception; a harness that ends there does not report
  * it. */

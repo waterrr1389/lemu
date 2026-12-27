@@ -73,6 +73,9 @@ pub struct Reference {
     pub machine: Machine,
 }
 
+const LOAD_FAULT: u64 = 5;
+const STORE_FAULT: u64 = 7;
+
 /// Registers that count time, show interrupt lines, or identify the design.
 /// Their values do not follow from the instructions, so a read of one is an
 /// input.
@@ -112,6 +115,9 @@ impl Reference {
         let before = self.machine.pc();
         let step = match claim.trap {
             Some(Some(cause)) if cause.interrupt => self.interrupt(cause.cause),
+            Some(Some(cause)) if matches!(cause.cause, LOAD_FAULT | STORE_FAULT) => {
+                self.access_fault(claim, cause.cause)
+            }
             _ => self.execute(claim),
         };
         let step = step.map_err(|(fields, reason)| {
@@ -177,6 +183,31 @@ impl Reference {
                 Err(stop) => return Err((vec![], format!("the reference cannot go on: {stop:?}"))),
             }
         }
+    }
+
+    /// The design raised an access fault: by itself, or because a device
+    /// answered with an error. The machine takes that answer only if it is
+    /// needed and explains the fault; otherwise it executes the instruction.
+    fn access_fault(&mut self, claim: &Claim, cause: u64) -> Result<Step, (Vec<Field>, String)> {
+        for bus_error in [false, true] {
+            // Tried on a copy, because an error that nothing takes would wait
+            // for a later access.
+            let mut machine = self.machine.snapshot().fork();
+            if bus_error && !machine.send(Input::BusError) {
+                break;
+            }
+            match Step::take(&mut machine) {
+                Ok(step) if step.trap.is_some_and(|t| !t.interrupt && t.cause == cause) => {
+                    self.machine = machine;
+                    return Ok(step);
+                }
+                Err(Stop::Fault(trap)) if trap.0.cause == cause => {
+                    return Err((vec![Field::Trap], self.no_handler(trap)));
+                }
+                _ => {}
+            }
+        }
+        self.execute(claim)
     }
 
     fn next_is_store_conditional(&self) -> bool {

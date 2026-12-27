@@ -3,7 +3,7 @@
 use crate::{Cause, Claim, Field, Mismatch, Reference};
 use rvbranch::{
     Access, AccessKind, Computer, Config, Machine, Step,
-    riscv::{Device, Ebreak, Xlen},
+    riscv::{Device, Ebreak, Misaligned, Xlen},
 };
 use std::ffi::{CString, c_char};
 
@@ -34,6 +34,7 @@ pub struct RvbRange {
 pub struct RvbConfig {
     xlen: u32,
     compressed: bool,
+    misaligned_traps: bool,
     ram: *const RvbRange,
     ram_count: usize,
     devices: *const RvbRange,
@@ -222,10 +223,14 @@ unsafe fn new(config: &RvbConfig) -> Result<Reference, String> {
     Reference::new(Config {
         xlen,
         compressed: config.compressed,
+        misaligned: if config.misaligned_traps {
+            Misaligned::Trap
+        } else {
+            Misaligned::Complete
+        },
         ebreak: Ebreak::Trap,
         ram: ram.iter().map(|r| (r.base, r.size)).collect(),
         devices: devices.collect(),
-        ..Config::default()
     })
 }
 
