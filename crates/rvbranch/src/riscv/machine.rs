@@ -793,6 +793,14 @@ impl Computer for Machine {
         let place = self.ram.offset(addr, len as usize);
         place.is_some_and(|place| self.ram.unwritten_since(&earlier.ram, place, len as usize))
     }
+    fn disk_unwritten_since(&self, earlier: &Self, offset: u64, len: u64) -> bool {
+        self.devices.iter().zip(&earlier.devices).all(|devices| {
+            match (&devices.0.1, &devices.1.1) {
+                (Device::Disk(now), Device::Disk(then)) => now.unwritten_since(then, offset, len),
+                _ => true,
+            }
+        })
+    }
     fn unshared(&self, other: &Self) -> u64 {
         let devices = self.devices.iter().zip(&other.devices);
         let disks = devices.map(|devices| match (&devices.0.1, &devices.1.1) {

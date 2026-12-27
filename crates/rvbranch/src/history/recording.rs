@@ -1,6 +1,6 @@
 //! What it takes to get every past state back.
 
-use crate::{Access, Computer, Observer, Snapshot, Stop, Trap};
+use crate::{Access, Computer, DiskTransfer, Observer, Snapshot, Stop, Trap};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
@@ -567,6 +567,10 @@ impl<C: Computer, O: Observer<C>> Observer<C> for Part<'_, O> {
     #[inline(always)]
     fn access(&mut self, access: Access) {
         self.observer.access(access);
+    }
+    #[inline(always)]
+    fn disk(&mut self, moved: DiskTransfer) {
+        self.observer.disk(moved);
     }
     #[inline(always)]
     fn control(&mut self, index: u16, value: u64) {

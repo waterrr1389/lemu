@@ -77,7 +77,7 @@ pub use history::{
     Lookout, Progress, Recording, Repeat, Search, Sought, Stepper, Trace, Via, Watch, WrittenBy,
     compare, compare_machines,
 };
-pub use observe::{Access, AccessKind, Observer, Step, Trap};
+pub use observe::{Access, AccessKind, DiskTransfer, Observer, Step, Trap};
 pub use program::{Program, Segment};
 pub use riscv::{Config, Input, Machine};
 pub use saved::{Opening, Saved, Source};

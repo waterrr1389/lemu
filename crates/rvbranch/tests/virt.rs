@@ -1,8 +1,8 @@
 //! The machine for operating systems: devices, hart and memory together.
 
 use rvbranch::{
-    Computer, Config, Edit, Event, Execution, Input, Location, Machine, Observer, Program, Stop,
-    Trap, Wait, WrittenBy,
+    Computer, Config, DiskTransfer, Edit, Event, Execution, Input, Location, Machine, Observer,
+    Program, Sought, Step, Stop, Trap, Wait, WrittenBy,
     history::{Trace, Via},
     riscv::{Device, Ebreak, RAM_BASE, Xlen, csr_number, device::Disk},
 };
@@ -255,6 +255,75 @@ fn a_word_from_the_disk_is_traced_to_the_request() {
     let hops = trace.origin(Location::Register(A2), run.position());
     let last = hops.last().unwrap();
     assert_eq!((last.step, &last.via), (Some(end - 1), &Via::Device));
+}
+
+#[test]
+fn a_place_on_the_disk_is_traced_to_the_request_that_wrote_it() {
+    const BUFFER: u64 = RAM_BASE + 0x5000;
+    let mut run = Execution::new(machine(&[EBREAK]));
+    start_disk(&mut run);
+    let mut writes = vec![];
+    for (count, sector, to_disk) in [
+        (1, 3, true),
+        (2, 5, true),
+        (3, 3, false),
+        (4, 3, true),
+        (5, 5, false),
+        (6, 9, true),
+    ] {
+        transfer(&mut run, count, sector, BUFFER, to_disk);
+        let step = run.position() - 1;
+        if to_disk {
+            writes.push((step, sector));
+        }
+        let mut machine = run.recording().at(step).unwrap();
+        let moved = DiskTransfer {
+            offset: 512 * sector,
+            addr: BUFFER,
+            len: 512,
+            to_disk,
+        };
+        assert_eq!(Step::take(&mut machine).unwrap().disk, [moved]);
+    }
+    let end = run.position();
+    let trace = Trace::new(run.recording(), 0..end, Default::default()).unwrap();
+    assert_eq!(trace.step(writes[0].0).unwrap().disk.len(), 1);
+    assert_eq!(trace.step(0).unwrap().disk, []);
+
+    let last_write = |run: &Execution<Machine>, before, offset, len, part| {
+        let sought = Sought::Disk { offset, len };
+        let mut search = run.recording().search(sought, 0..before);
+        loop {
+            if let Some(found) = search.run(part) {
+                break found;
+            }
+        }
+    };
+    for before in 0..=end {
+        for (offset, len) in [(1536, 4), (3071, 1), (2048, 512), (4604, 8)] {
+            let sectors = offset / 512..=(offset + len - 1) / 512;
+            let expected = writes
+                .iter()
+                .rfind(|write| write.0 < before && sectors.contains(&write.1));
+            let found = last_write(&run, before, offset, len, 3);
+            assert_eq!(found, expected.map(|write| write.0), "{offset} {before}");
+        }
+    }
+
+    // With snapshots in between, some stretches cannot have it.
+    let sleep = |run: &mut Execution<Machine>| {
+        write(run, RAM_BASE + 0x900, &0x0000_006fu32.to_le_bytes()); // j .
+        run.edit(Edit::Pc(RAM_BASE + 0x900)).unwrap();
+        assert_eq!(run.run(5_000_000), Stop::Limit);
+    };
+    sleep(&mut run);
+    transfer(&mut run, 7, 11, BUFFER, true);
+    let late = run.position() - 1;
+    sleep(&mut run);
+    let end = run.position();
+    for (sector, expected) in [(11, Some(late)), (3, Some(writes[2].0)), (12, None)] {
+        assert_eq!(last_write(&run, end, 512 * sector, 512, 1 << 20), expected);
+    }
 }
 
 #[test]

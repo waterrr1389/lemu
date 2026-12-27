@@ -2,6 +2,7 @@
 //! connected by memory-mapped registers (4.2) and one split queue (2.7).
 
 use super::device::{Loaded, Stored, part};
+use crate::DiskTransfer;
 use crate::memory::{PAGE, Ram};
 use std::fmt;
 
@@ -88,7 +89,15 @@ impl Default for Queue {
 struct Broken;
 
 /// Bytes that a device writes to memory, and where.
-pub(super) type Writes = Vec<(u64, Vec<u8>)>;
+type Writes = Vec<(u64, Vec<u8>)>;
+
+/// What serving a request amounts to.
+pub(super) struct Served {
+    /// What has to be written to memory.
+    pub writes: Writes,
+    /// What moved between the disk and memory.
+    pub moved: Vec<DiskTransfer>,
+}
 
 /// The parts of a request: address and length.
 #[derive(Default)]
@@ -220,6 +229,15 @@ impl Disk {
         }
     }
 
+    /// Whether nothing was written to these bytes of the disk since `earlier`.
+    pub(super) fn unwritten_since(&self, earlier: &Self, offset: u64, len: u64) -> bool {
+        let (Some(a), Some(b)) = (&self.contents, &earlier.contents) else {
+            return false;
+        };
+        let place = a.0.offset(offset, len as usize);
+        place.is_some_and(|place| a.0.unwritten_since(&b.0, place, len as usize))
+    }
+
     /// Whether it asks for an interrupt.
     pub(super) fn interrupt(&self) -> bool {
         self.interrupts != 0
@@ -321,7 +339,7 @@ impl Disk {
     /// Serves the next request, if one waits, and gives what has to be written
     /// to `ram` before it is called again. A driver makes at most [`QUEUE`] wait,
     /// but a request can overwrite the queue and so make another one, forever.
-    pub(super) fn serve(&mut self, ram: &Ram) -> Option<Writes> {
+    pub(super) fn serve(&mut self, ram: &Ram) -> Option<Served> {
         let running = self.status & (DRIVER_OK | NEEDS_RESET) == DRIVER_OK;
         if !running || !self.queue.ready {
             return None;
@@ -333,7 +351,7 @@ impl Disk {
         })
     }
 
-    fn serve_next(&mut self, ram: &Ram) -> Result<Option<Writes>, Broken> {
+    fn serve_next(&mut self, ram: &Ram) -> Result<Option<Served>, Broken> {
         const NO_INTERRUPT: u16 = 1;
         let queue = &self.queue;
         let slot = u64::from(queue.served % queue.size);
@@ -353,15 +371,15 @@ impl Disk {
         let (readable, writable) = queue.request(ram, head)?;
         let served = queue.served.wrapping_add(1);
 
-        let (mut writes, written) = self.execute(ram, &readable, &writable)?;
+        let (mut answer, written) = self.execute(ram, &readable, &writable)?;
         let used = u64::from(head) | written << 32;
-        writes.push((entry, used.to_le_bytes().into()));
-        writes.push((count, served.to_le_bytes().into()));
+        answer.writes.push((entry, used.to_le_bytes().into()));
+        answer.writes.push((count, served.to_le_bytes().into()));
         self.queue.served = served;
         if !quiet {
             self.interrupts |= USED;
         }
-        Ok(Some(writes))
+        Ok(Some(answer))
     }
 
     /// Gives what to write to memory, and how many bytes of the request that
@@ -371,7 +389,7 @@ impl Disk {
         ram: &Ram,
         readable: &Parts,
         writable: &Parts,
-    ) -> Result<(Writes, u64), Broken> {
+    ) -> Result<(Served, u64), Broken> {
         const HEADER: u64 = 16;
         const DONE: u8 = 0;
         const FAILED: u8 = 1;
@@ -398,12 +416,27 @@ impl Disk {
             (fits && len.is_multiple_of(SECTOR)).then_some(offset as usize)
         };
         let mut data = vec![];
+        let mut moved = vec![];
+        let mut report = |place: usize, parts: &Parts, skip, len, to_disk| {
+            let mut offset = place as u64;
+            moved.extend(parts.slice(skip, len).map(|(addr, len)| {
+                let len = len as u64;
+                offset += len;
+                DiskTransfer {
+                    offset: offset - len,
+                    addr,
+                    len,
+                    to_disk,
+                }
+            }));
+        };
         let outcome = match kind[0..4] {
             // Read.
             [0, 0, 0, 0] => match place(room) {
                 Some(place) => {
                     data.resize(room as usize, 0);
                     disk.read(place, &mut data);
+                    report(place, writable, 0, room, false);
                     DONE
                 }
                 None => FAILED,
@@ -412,6 +445,7 @@ impl Disk {
             [1, 0, 0, 0] => match place(sent) {
                 Some(place) => {
                     let _ = disk.write(place, &readable.read(ram, HEADER, sent)?);
+                    report(place, readable, HEADER, sent, true);
                     DONE
                 }
                 None => FAILED,
@@ -437,7 +471,7 @@ impl Disk {
         let last = writable.slice(room, 1).map(|(addr, _)| addr);
         writes.extend(last.map(|addr| (addr, vec![outcome])));
         let filled = data.len() as u64;
-        Ok((writes, filled + u64::from(filled == room)))
+        Ok((Served { writes, moved }, filled + u64::from(filled == room)))
     }
 }
 
@@ -458,6 +492,8 @@ mod tests {
         ram: Ram,
         disk: Disk,
         requests: u16,
+        /// Bytes that went from or to the disk.
+        moved: u64,
     }
 
     impl Driver {
@@ -468,6 +504,7 @@ mod tests {
                 ram: Ram::new([(BASE, 1 << 20)]),
                 disk: Disk::new(&image),
                 requests: 0,
+                moved: 0,
             };
             driver.start(!0);
             driver
@@ -534,9 +571,17 @@ mod tests {
         fn notify(&mut self) -> usize {
             assert!(matches!(self.disk.store(0x50, 0), Stored::Notify));
             let mut served = 0;
-            while let Some(writes) = self.disk.serve(&self.ram) {
-                for (addr, bytes) in writes {
+            while let Some(answer) = self.disk.serve(&self.ram) {
+                for (addr, bytes) in answer.writes {
                     self.write(addr, &bytes);
+                }
+                for moved in answer.moved {
+                    let len = moved.len as usize;
+                    let (mut there, mut here) = (vec![0; len], vec![0; len]);
+                    assert!(self.disk.read(moved.offset, &mut there));
+                    assert!(read(&self.ram, moved.addr, &mut here).is_ok());
+                    assert_eq!(there, here, "{moved:?}");
+                    self.moved += moved.len;
                 }
                 served += 1;
             }
@@ -637,6 +682,7 @@ mod tests {
         }
         assert_eq!(driver.request(0, 1, 512, WRITE), (0, 513));
         assert_eq!(driver.read(DATA), [7]);
+        assert_eq!(driver.moved, 1024 + 20 * 512 + 512);
     }
 
     #[test]

@@ -8,8 +8,8 @@ use super::{
     search::{WrittenBy, overlap},
 };
 use crate::{
-    Access, AccessKind, Computer, Derivation, Explanation, Flow, Location, Observer, Step, Symbols,
-    Trap,
+    Access, AccessKind, Computer, Derivation, DiskTransfer, Explanation, Flow, Location, Observer,
+    Step, Symbols, Trap,
 };
 use std::{ops::Range, sync::Arc};
 
@@ -115,6 +115,8 @@ struct Index {
     steps: Vec<Record>,
     registers: Vec<(u8, u64)>,
     accesses: Vec<Access>,
+    /// What a disk moved, by step.
+    disk: Vec<(u32, DiskTransfer)>,
     controls: Vec<(u32, u16, u64)>,
     traps: Vec<(u32, Trap)>,
     /// Steps after which an edit moved the program counter, with the address
@@ -189,6 +191,7 @@ impl Index {
             registers: vec![],
             accesses: vec![],
             controls: vec![],
+            disk: vec![],
             traps: vec![],
             moved: vec![],
             register_values: vec![vec![]; isa.registers.len()],
@@ -329,12 +332,18 @@ impl Index {
             });
         let at = i as u32;
         let controls = self.controls.partition_point(|c| c.0 < at);
+        let disk = self.disk.partition_point(|d| d.0 < at);
         let trap = self.traps.binary_search_by_key(&at, |t| t.0).ok();
         Step {
             pc: record.pc,
             inst: (record.len > 0).then_some((record.raw, record.len)),
             registers: self.registers[record.registers as usize..ends.0].to_vec(),
             accesses: self.accesses[record.accesses as usize..ends.1].to_vec(),
+            disk: self.disk[disk..]
+                .iter()
+                .take_while(|d| d.0 == at)
+                .map(|d| d.1)
+                .collect(),
             controls: self.controls[controls..]
                 .iter()
                 .take_while(|c| c.0 == at)
@@ -435,6 +444,9 @@ impl<C: Computer> Observer<C> for Index {
     }
     fn control(&mut self, index: u16, value: u64) {
         self.controls.push((self.steps.len() as u32, index, value));
+    }
+    fn disk(&mut self, moved: DiskTransfer) {
+        self.disk.push((self.steps.len() as u32, moved));
     }
     fn trap(&mut self, trap: Trap, _: u64) {
         self.trap = Some(trap);

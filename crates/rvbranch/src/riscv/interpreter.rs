@@ -646,12 +646,15 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
                 devices,
                 ..
             } = &mut *self.machine;
-            let writes = devices.iter_mut().find_map(|(range, device)| match device {
+            let served = devices.iter_mut().find_map(|(range, device)| match device {
                 Device::Disk(disk) if range.contains(&phys) => disk.serve(ram),
                 _ => None,
             });
-            let Some(writes) = writes else { break };
-            for (addr, bytes) in writes {
+            let Some(served) = served else { break };
+            for moved in served.moved {
+                self.observer.disk(moved);
+            }
+            for (addr, bytes) in served.writes {
                 let place = ram.offset(addr, bytes.len()).expect("the disk checks this");
                 if ram.write(place, &bytes) {
                     self.tables.changed(place, bytes.len(), ram, caches);

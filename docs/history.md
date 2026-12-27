@@ -80,8 +80,8 @@ are processors for them.
   position for which any condition on the machine holds.
 - With `with_progress`, another thread can follow a search and cancel it. A
   cancelled question has the answer `None`, never a wrong one.
-- `search` looks in parts for the last write, the last execution of an
-  instruction or the last trap. It is for callers with a single thread, such as
+- `search` looks in parts for the last write, also one to the disk, the last
+  execution of an instruction or the last trap. It is for callers with a single thread, such as
   a web page. `Repeat` and `Saved::opening` build an execution again in parts.
 
 A search for a write to memory skips the stretches in which nothing wrote to its
@@ -94,7 +94,9 @@ or that stops the machine with a fault, has not happened.
 Memory is asked about by physical address, because a program may use a place
 under several others. `Computer::translate` tells what an address means at some
 position. What the machine writes besides the instruction, such as marks in page
-tables or the data of a disk, belongs to the step in which it happens.
+tables or the data of a disk, belongs to the step in which it happens. `Step::disk`
+tells which bytes moved between disk and memory, so that data can be followed
+from one to the other.
 
 ## Traces
 

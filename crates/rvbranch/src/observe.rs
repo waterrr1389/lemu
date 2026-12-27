@@ -31,6 +31,11 @@ pub trait Observer<C: ?Sized> {
     fn access(&mut self, access: Access) {
         let _ = access;
     }
+    /// A disk exchanged bytes with memory. Those that reached memory are also
+    /// reported as [accesses](Self::access).
+    fn disk(&mut self, moved: DiskTransfer) {
+        let _ = moved;
+    }
     /// A control register was written, by an instruction or by entering a
     /// [`trap`](Self::trap). `value` is what was written, before the register
     /// dropped the bits it does not have.
@@ -46,6 +51,19 @@ pub trait Observer<C: ?Sized> {
 
 /// Runs without looking.
 impl<C: ?Sized> Observer<C> for () {}
+
+/// Bytes that went from a disk to memory or the other way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DiskTransfer {
+    /// Place of the first byte on the disk.
+    pub offset: u64,
+    /// Its physical address in memory.
+    pub addr: u64,
+    /// How many there are.
+    pub len: u64,
+    /// Whether they were written to the disk.
+    pub to_disk: bool,
+}
 
 /// One access to memory or to a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -124,6 +142,8 @@ pub struct Step {
     pub registers: Vec<(u8, u64)>,
     /// Accesses in the order in which they happened.
     pub accesses: Vec<Access>,
+    /// What a disk exchanged with memory.
+    pub disk: Vec<DiskTransfer>,
     /// Control registers and what was written to them.
     pub controls: Vec<(u16, u64)>,
     /// The exception that ended it, or the interrupt that it consisted of.
@@ -160,6 +180,9 @@ impl<C: ?Sized> Observer<C> for Step {
     }
     fn access(&mut self, access: Access) {
         self.accesses.push(access);
+    }
+    fn disk(&mut self, moved: DiskTransfer) {
+        self.disk.push(moved);
     }
     fn control(&mut self, index: u16, value: u64) {
         self.controls.push((index, value));

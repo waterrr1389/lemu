@@ -221,6 +221,11 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
         let _ = (earlier, addr, len);
         false
     }
+    /// The same for `len` bytes on the disk from `offset` on.
+    fn disk_unwritten_since(&self, earlier: &Self, offset: u64, len: u64) -> bool {
+        let _ = (earlier, offset, len);
+        false
+    }
     /// About how many bytes keeping this computer costs next to `other`, an
     /// older copy of it.
     fn unshared(&self, other: &Self) -> u64 {

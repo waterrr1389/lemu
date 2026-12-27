@@ -2,7 +2,7 @@
 //! end backwards, one stretch between two snapshots at a time.
 
 use super::recording::{Edit, Event, Recording, Replay};
-use crate::{Access, Computer, Location, Observer, Trap};
+use crate::{Access, Computer, DiskTransfer, Location, Observer, Trap};
 use std::ops::Range;
 
 /// What gave a location the value it has at some position.
@@ -78,6 +78,7 @@ enum Effect<'a> {
     Register(u8),
     Control(u16),
     Access(&'a Access),
+    Disk(&'a DiskTransfer),
 }
 
 impl<C: Computer, F: Fn(Effect) -> bool> Observer<C> for LastStep<F> {
@@ -109,6 +110,10 @@ impl<C: Computer, F: Fn(Effect) -> bool> Observer<C> for LastStep<F> {
     #[inline]
     fn access(&mut self, access: Access) {
         self.does |= (self.matches)(Effect::Access(&access));
+    }
+    #[inline]
+    fn disk(&mut self, moved: DiskTransfer) {
+        self.does |= (self.matches)(Effect::Disk(&moved));
     }
 }
 
@@ -172,10 +177,15 @@ impl<C: Computer> Recording<C> {
         search(&mut replay, stretch).filter(|_| !self.is_cancelled())
     }
 
+    /// The machine at a mark and at the next one, if there is one.
+    fn states_around(&self, mark: usize) -> Option<(&C, &C)> {
+        self.state_of(mark).zip(self.state_of(mark + 1))
+    }
+
     /// Whether nothing between a mark and the next one wrote to this memory. If
     /// it is false, something may have.
     pub(super) fn unwritten_after(&self, mark: usize, addr: u64, size: u64) -> bool {
-        let states = self.state_of(mark).zip(self.state_of(mark + 1));
+        let states = self.states_around(mark);
         states.is_some_and(|(earlier, next)| next.unwritten_since(earlier, addr, size))
     }
 
@@ -359,6 +369,13 @@ pub enum Sought {
     /// It gave this location a value, as for [`Recording::last_write`]. Edits
     /// are not steps, see [`Recording::last_edit`].
     Write(Location),
+    /// It wrote to one of these bytes of the disk.
+    Disk {
+        /// Place of the first one.
+        offset: u64,
+        /// How many.
+        len: u64,
+    },
     /// It executed the instruction at this address.
     Fetch(u64),
     /// It took a trap for which this is true.
@@ -401,6 +418,12 @@ impl<C: Computer> Search<C> {
                 Effect::Access(access) => location.written_by(access),
                 _ => false,
             }),
+            Sought::Disk { offset, len } => self.run_for(steps, |effect| match effect {
+                Effect::Disk(moved) => {
+                    moved.to_disk && overlap((moved.offset, moved.len), (offset, len))
+                }
+                _ => false,
+            }),
             Sought::Fetch(addr) => self.run_for(
                 steps,
                 |effect| matches!(effect, Effect::Fetch(pc) if pc == addr),
@@ -425,9 +448,19 @@ impl<C: Computer> Search<C> {
                 let Some((mark, range)) = next else {
                     return Some(None);
                 };
-                if let Sought::Write(Location::Memory { addr, size }) = self.sought
-                    && self.recording.unwritten_after(mark, addr, size.into())
-                {
+                let unwritten = match self.sought {
+                    Sought::Write(Location::Memory { addr, size }) => {
+                        self.recording.unwritten_after(mark, addr, size.into())
+                    }
+                    Sought::Disk { offset, len } => {
+                        let states = self.recording.states_around(mark);
+                        states.is_some_and(|(earlier, next)| {
+                            next.disk_unwritten_since(earlier, offset, len)
+                        })
+                    }
+                    _ => false,
+                };
+                if unwritten {
                     self.end = range.start;
                     continue;
                 }
