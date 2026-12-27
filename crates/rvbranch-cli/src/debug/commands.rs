@@ -8,8 +8,12 @@ use super::{
     timeline::Reason,
 };
 use crate::{number, picture};
-use rvbranch::{Accesses, Computer, Input, Watch, Write, riscv::nemu::key_code};
-use std::{fmt::Write as _, path::Path};
+use rvbranch::{
+    Accesses, Computer, Input, Machine, Symbols, Watch, Write,
+    history::{Stepper, Via},
+    riscv::nemu::key_code,
+};
+use std::{fmt::Write as _, path::Path, sync::Arc};
 
 /// The text to show, or `None` to end the debugger.
 type Outcome = Result<Option<String>, String>;
@@ -54,6 +58,18 @@ const GROUPS: &[(&str, &[Command])] = &[
                 cont,
             ),
             command(
+                &["next", "n", "ni"],
+                "[N]",
+                "the same, but with calls as one step",
+                next,
+            ),
+            command(
+                &["out", "finish", "fin"],
+                "",
+                "run until this function has returned",
+                out,
+            ),
+            command(
                 &["until", "u"],
                 "PLACE | CONDITION",
                 "run to an address, or until something holds",
@@ -64,6 +80,18 @@ const GROUPS: &[(&str, &[Command])] = &[
                 "[N]",
                 "go back N instructions",
                 back,
+            ),
+            command(
+                &["back-next", "rn", "reverse-next"],
+                "[N]",
+                "the same, but with calls as one step",
+                back_next,
+            ),
+            command(
+                &["back-out", "reverse-finish"],
+                "",
+                "go back to where this function was called",
+                back_out,
             ),
             command(
                 &["reverse", "rc", "reverse-continue"],
@@ -158,6 +186,18 @@ const GROUPS: &[(&str, &[Command])] = &[
                 last,
             ),
             command(
+                &["origin", "why"],
+                "LOCATION",
+                "where the value there came from, copy by copy",
+                origin,
+            ),
+            command(
+                &["stack", "bt", "backtrace", "where"],
+                "",
+                "the calls that led here",
+                stack,
+            ),
+            command(
                 &["output"],
                 "",
                 "what the program has printed up to here",
@@ -219,6 +259,12 @@ const GROUPS: &[(&str, &[Command])] = &[
             ),
             command(&["machines", "forks"], "", "list the machines", machines),
             command(&["switch"], "NAME", "look at another machine", switch),
+            command(
+                &["compare"],
+                "NAME",
+                "where another machine took another way, and what differs",
+                compare,
+            ),
             command(&["save"], "FILE", "write the whole run to a file", save),
         ],
     ),
@@ -350,6 +396,38 @@ impl Debugger {
         self.arrived(&reason, points)
     }
 
+    fn step_calls(
+        &mut self,
+        times: u64,
+        stepper: fn(&Machine, &Arc<Symbols>) -> Stepper,
+    ) -> Result<String, String> {
+        let points = self.points.clone();
+        let mut reason = Reason::Limit;
+        for _ in 0..times {
+            let subject = &mut self.session.subjects[self.current];
+            let mut attached = Attached::new(subject.timeline.execution());
+            let stepper = stepper(subject.machine(), &subject.program.symbols);
+            let timeline = &mut subject.timeline;
+            reason = timeline.step(stepper, &points, &self.interrupted, |run| {
+                attached.exchange(run);
+            });
+            attached.close();
+            if reason != Reason::Limit {
+                break;
+            }
+        }
+        Ok(self.arrived(&reason, &points))
+    }
+
+    /// False at the start.
+    fn step_back(&mut self, out: bool) -> Result<bool, String> {
+        let subject = &mut self.session.subjects[self.current];
+        let before = subject.timeline.position();
+        let to = subject.step_back(out, &self.interrupted)?;
+        subject.timeline.go_to(to)?;
+        Ok(to < before)
+    }
+
     fn arrived(&self, reason: &Reason, points: &[Point]) -> String {
         let explanation = self.subject().explain(reason, points);
         let line = if explanation.is_empty() { "" } else { "\n" };
@@ -429,6 +507,28 @@ fn cont(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     let limit = count(text, u64::MAX)?;
     let points = debugger.points.clone();
     Ok(debugger.forward(limit, &points))
+}
+
+fn next(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    debugger.step_calls(count(text, 1)?, Stepper::over)
+}
+
+fn out(debugger: &mut Debugger, _: &str) -> Result<String, String> {
+    debugger.step_calls(1, Stepper::out)
+}
+
+fn back_next(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    for _ in 0..count(text, 1)? {
+        if !debugger.step_back(false)? {
+            break;
+        }
+    }
+    Ok(debugger.here())
+}
+
+fn back_out(debugger: &mut Debugger, _: &str) -> Result<String, String> {
+    debugger.step_back(true)?;
+    Ok(debugger.here())
 }
 
 fn until(debugger: &mut Debugger, text: &str) -> Result<String, String> {
@@ -747,20 +847,12 @@ fn list(debugger: &mut Debugger, text: &str) -> Result<String, String> {
 fn trace(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     let count = count(text, 10)?.min(10_000);
     let subject = debugger.subject();
-    let mut out = String::new();
-    for (position, step) in subject.recent(count) {
-        let machine = subject.machine();
-        let raw = step.inst.map_or(0, |inst| inst.0);
-        let name = |addr| subject.symbols().label(addr);
-        let asm = match step.inst {
-            Some(_) => rvbranch::riscv::disassemble(raw, step.pc, machine.xlen(), name).to_string(),
-            None => String::new(),
-        };
-        let place = describe::place(step.pc, subject.symbols());
-        let effects = describe::effects(&step, machine);
-        let _ = writeln!(out, "{position:>8}  {place:<34} {asm:<28} {effects}");
-    }
-    Ok(out)
+    let steps = subject.recent(count, &debugger.interrupted);
+    let steps = steps.ok_or("interrupted")?.into_iter();
+    let lines = steps.map(|(position, step)| {
+        describe::step(position, &step, subject.machine(), subject.symbols()) + "\n"
+    });
+    Ok(lines.collect())
 }
 
 fn last(debugger: &mut Debugger, text: &str) -> Result<String, String> {
@@ -789,6 +881,65 @@ fn last(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     debugger.marks.insert("last".into(), position);
     let position = number::grouped(position);
     Ok(format!("At {position}: {line}\n`goto last` goes there."))
+}
+
+fn origin(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let subject = debugger.subject();
+    let location = subject.location(needed(text, "a register or a place in memory")?)?;
+    let origins = subject.origin(location, &debugger.interrupted);
+    let origins = origins.ok_or("interrupted")?;
+    let machine = subject.machine();
+    let mut out = String::new();
+    for origin in &origins {
+        let hop = &origin.hop;
+        let place = describe::location(hop.location, machine, subject.symbols());
+        let via = describe::via(&hop.via, machine, subject.symbols());
+        let _ = writeln!(out, "{place} = {:#x}: {via}", hop.value);
+        let stepped = !matches!(hop.via, Via::Initial | Via::Edited | Via::Earlier);
+        if let Some(step) = origin.step.as_ref().filter(|_| stepped) {
+            let step = describe::step(hop.position - 1, step, machine, subject.symbols());
+            let _ = writeln!(out, "{step}");
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("{text} cannot be read here"));
+    }
+    Ok(out)
+}
+
+fn stack(debugger: &mut Debugger, _: &str) -> Result<String, String> {
+    let subject = debugger.subject();
+    let calls = subject.call_stack(&debugger.interrupted);
+    let mut out = String::new();
+    for (depth, call) in calls.ok_or("interrupted")?.iter().enumerate() {
+        let place = describe::place(call.pc, subject.symbols());
+        let _ = write!(
+            out,
+            "#{depth:<3} {:<20} {place:<34} at {}",
+            call.function,
+            number::grouped(call.position)
+        );
+        if call.frame.trap {
+            out += ", entered by a trap";
+        }
+        if call.frame.partial {
+            out += ", began before the steps that are looked at here, so its callers are not known";
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn compare(debugger: &mut Debugger, name: &str) -> Result<String, String> {
+    let other = debugger
+        .session
+        .find(needed(name, "the name of a machine")?)?;
+    let (a, b) = (debugger.subject(), &debugger.session.subjects[other]);
+    let result = a.timeline.ask(&debugger.interrupted, |recording| {
+        rvbranch::history::compare(recording, b.timeline.recording())
+    });
+    let result = result.ok_or("they have no position in common, or this was interrupted")?;
+    Ok(describe::comparison(&result, (a, b)))
 }
 
 fn output(debugger: &mut Debugger, _: &str) -> Result<String, String> {

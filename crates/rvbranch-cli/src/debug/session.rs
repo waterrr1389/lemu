@@ -8,7 +8,10 @@ use super::{
     timeline::{Reason, Timeline},
 };
 use crate::load::Loaded;
-use rvbranch::{Edit, Execution, Location, Machine, Origin, Program, Step, Stop, Symbols, Write};
+use rvbranch::{
+    Edit, Execution, Location, Machine, Origin, Program, Step, Stop, Symbols, Write,
+    history::{Frame, Hop, Trace, Via},
+};
 use std::{
     path::Path,
     sync::{Arc, atomic::AtomicBool},
@@ -22,6 +25,27 @@ pub struct Subject {
     pub timeline: Timeline,
     /// Where it was forked: the name of the other one, and the position.
     pub parent: Option<(String, u64)>,
+}
+
+/// Steps that are indexed at once for questions about calls and origins. Each
+/// takes some 100 bytes.
+const WINDOW: u64 = 1 << 20;
+/// Longest way of a value that is followed.
+const MAX_HOPS: usize = 256;
+
+/// An open call.
+pub struct Call {
+    pub function: String,
+    /// Where it is: the present instruction, or the one that made the next call.
+    pub pc: u64,
+    pub position: u64,
+    pub frame: Frame,
+}
+
+/// A place a value has been, and the step that brought it there.
+pub struct Origins {
+    pub hop: Hop,
+    pub step: Option<Step>,
 }
 
 /// Something that gave a value to a location.
@@ -153,19 +177,120 @@ impl Subject {
         })
     }
 
-    /// The steps before the present position, oldest first.
-    pub fn recent(&self, count: u64) -> Vec<(u64, Step)> {
+    /// What the program did shortly before a position, indexed. `None` if
+    /// interrupted.
+    fn trace(&self, end: u64, steps: u64, interrupted: &AtomicBool) -> Option<Trace<Machine>> {
+        let start = self.timeline.recording().start();
+        let window = end.saturating_sub(steps).max(start)..end;
+        self.timeline.ask(interrupted, |recording| {
+            Trace::new(recording, window, self.program.symbols.clone())
+        })
+    }
+
+    /// The open calls here, innermost first, with the place each one is at.
+    /// `None` if interrupted.
+    pub fn call_stack(&self, interrupted: &AtomicBool) -> Option<Vec<Call>> {
+        let position = self.timeline.position();
+        let trace = self.trace(position, WINDOW, interrupted)?;
+        let mut at = position;
+        let frames = trace.call_stack(position).into_iter().rev();
+        let calls = frames.map(|frame| {
+            let pc = trace.state(at).map_or(0, |state| state.pc());
+            let call = Call {
+                function: trace.function_name(frame.func),
+                pc,
+                position: at,
+                frame,
+            };
+            // The step before the frame began is the call.
+            at = frame.start.saturating_sub(1).max(trace.begin());
+            call
+        });
+        Some(calls.collect())
+    }
+
+    /// The position a step back over or out of a call leads to. An error if it
+    /// is too far back to be found this way.
+    pub fn step_back(&self, out: bool, interrupted: &AtomicBool) -> Result<u64, String> {
+        let position = self.timeline.position();
+        let trace = self
+            .trace(position, WINDOW, interrupted)
+            .ok_or("interrupted")?;
+        let to = if out {
+            trace.step_out(position, false)
+        } else {
+            trace.step_over(position, false)
+        };
+        if to == trace.begin() && to > self.timeline.recording().start() {
+            return Err(format!(
+                "that call began more than {} ago; go there with `break` and `reverse`",
+                describe::steps(WINDOW)
+            ));
+        }
+        Ok(to)
+    }
+
+    /// Where the value in a location came from: every place it was copied from,
+    /// the latest first, until it was computed or read. `None` if interrupted.
+    pub fn origin(&self, location: Location, interrupted: &AtomicBool) -> Option<Vec<Origins>> {
+        let (mut location, mut position) = (location, self.timeline.position());
+        let mut all: Vec<Origins> = vec![];
+        loop {
+            let trace = self.trace(position, WINDOW, interrupted)?;
+            let mut hops = trace.origin(location, position);
+            let last = hops
+                .last()
+                .map(|hop| (hop.location, hop.position, hop.via.clone()));
+            // Traces cover little; what is older is found with a search for the
+            // step to begin the next one at.
+            let write = match last {
+                Some((place, at, Via::Earlier)) => {
+                    location = place;
+                    let write = self
+                        .timeline
+                        .ask(interrupted, |r| r.last_write(place, at))?;
+                    hops.pop();
+                    Some(write)
+                }
+                _ => None,
+            };
+            let changed = |position, via| Hop {
+                position,
+                location,
+                value: trace.value(location, trace.begin()).unwrap_or(0),
+                via,
+            };
+            let next = match write {
+                Some(Write::Step(step)) => Some(step + 1),
+                Some(Write::Edit(at)) => {
+                    hops.push(changed(at, Via::Edited));
+                    None
+                }
+                Some(_) => {
+                    hops.push(changed(self.timeline.recording().start(), Via::Initial));
+                    None
+                }
+                None => None,
+            };
+            let hops = hops.into_iter().map(|hop| {
+                let step = hop.position.checked_sub(1).and_then(|at| trace.step(at));
+                Origins { hop, step }
+            });
+            all.extend(hops);
+            match next {
+                Some(next) if all.len() < MAX_HOPS => position = next,
+                _ => return Some(all),
+            }
+        }
+    }
+
+    /// The steps before the present position, oldest first. `None` if
+    /// interrupted.
+    pub fn recent(&self, count: u64, interrupted: &AtomicBool) -> Option<Vec<(u64, Step)>> {
         let end = self.timeline.position();
-        let start = end
-            .saturating_sub(count)
-            .max(self.timeline.recording().start());
-        (start..end)
-            .filter_map(|position| {
-                // Nearby positions are cheap: replaying starts at a snapshot.
-                let mut machine = self.timeline.recording().at(position)?;
-                Some((position, Step::take(&mut machine).ok()?))
-            })
-            .collect()
+        let trace = self.trace(end, count, interrupted)?;
+        let steps = trace.begin()..end;
+        Some(steps.filter_map(|at| Some((at, trace.step(at)?))).collect())
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {

@@ -162,3 +162,90 @@ fn nemu_without_batch_takes_the_commands_of_its_debugger() {
         ],
     );
 }
+
+/// `main` calls `twice` with 21, which calls `add`; the sum is stored and
+/// loaded again.
+const CALLS: [u32; 19] = [
+    0x8000_1137, // 00: lui sp, 0x80001
+    0x0100_00ef, // 04: jal main
+    0x0000_0013, // 08: nop
+    0x0010_0073, // 0c: ebreak
+    0x0000_0013, // 10: nop
+    0xff01_0113, // 14: main: addi sp, sp, -16
+    0x0011_2623, // 18: sw ra, 12(sp)
+    0x0150_0513, // 1c: li a0, 21
+    0x0140_00ef, // 20: jal twice
+    0x00a1_2423, // 24: sw a0, 8(sp)
+    0x0081_2503, // 28: lw a0, 8(sp)
+    0x00c1_2083, // 2c: lw ra, 12(sp)
+    0x0000_8067, // 30: ret
+    0x0000_8293, // 34: twice: mv t0, ra
+    0x0005_0593, // 38: mv a1, a0
+    0x0080_00ef, // 3c: jal add
+    0x0002_8067, // 40: jr t0
+    0x00b5_0533, // 44: add: add a0, a0, a1
+    0x0000_8067, // 48: ret
+];
+
+#[test]
+fn calls_are_steps_and_values_have_origins() {
+    let path = file("calls.bin");
+    // The jump to main lands on its nop.
+    let image = CALLS.iter().flat_map(|word| word.to_le_bytes());
+    std::fs::write(&path, image.collect::<Vec<_>>()).unwrap();
+    let (text, output) = debug(
+        &path,
+        "break 0x80000044\ncontinue\nstack\nout\nout\nstep 2\norigin a0\nback-next 3\n\
+         back-out\ngoto 0\nnext 2\nout\n",
+    );
+    assert_order(
+        &text,
+        &[
+            "Stopped at 1",
+            "> stack\n#0 ",
+            "0x80000044",
+            "#1 ",
+            "0x8000003c",
+            "#2 ",
+            "0x80000020",
+            "#3 ",
+            "0x80000004",
+            "> out\n0x80000040",
+            "> out\n0x80000024",
+            "> origin a0\na0 = 0x2a: copied",
+            "lw a0, 8(sp)",
+            "= 0x2a: copied",
+            "sw a0, 8(sp)",
+            "a0 = 0x2a: computed from a0 = 0x15, a1 = 0x15",
+            "add a0, a0, a1",
+            // Over the call of twice, to where it is made.
+            "> back-next 3\n0x80000020",
+            "> back-out\n0x80000004",
+            "> next 2\nStopped at 1",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{text}");
+}
+
+#[test]
+fn two_futures_are_compared_where_they_part() {
+    let (text, _) = debug(
+        &program("comparing.bin"),
+        "continue\nanswer 3\nstep\nfork other\nset a0 = 1\ncontinue\nswitch main\ncontinue\ncompare other\n\
+         compare main\n",
+    );
+    assert_order(
+        &text,
+        &[
+            "The same history up to 2.",
+            "First step with another effect:",
+            "main ",
+            "a0 = 0x6",
+            "other ",
+            "a0 = 0x2",
+            "At their ends (main, other):",
+            "a0: 0xc, 0x4",
+            "main and main are the same.",
+        ],
+    );
+}

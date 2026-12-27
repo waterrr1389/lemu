@@ -1,8 +1,10 @@
 //! Machines and steps in words.
 
+use super::session::Subject;
 use crate::number::grouped;
 use rvbranch::{
-    Access, AccessKind, Computer, Machine, Step, Stop, Symbols, Wait,
+    Access, AccessKind, Computer, Location, Machine, Step, Stop, Symbols, Wait,
+    history::{Comparison, Via},
     riscv::{Exception, disassemble},
 };
 
@@ -43,7 +45,7 @@ pub fn access(access: &Access) -> String {
     } = access;
     match access.kind {
         AccessKind::Load => format!("read {value:#x} from {addr:#x}"),
-        AccessKind::Store => format!("wrote {value:#x} to {addr:#x} ({size} bytes)"),
+        AccessKind::Store => format!("wrote {value:#x} to {addr:#x} ({})", bytes((*size).into())),
         AccessKind::DeviceLoad => format!("read {value:#x} from the device at {addr:#x}"),
         AccessKind::DeviceStore => format!("wrote {value:#x} to the device at {addr:#x}"),
         AccessKind::Input => format!("got {value:#x} from outside at {addr:#x}"),
@@ -79,6 +81,126 @@ pub fn effects(step: &Step, machine: &Machine) -> String {
     parts.join(", ")
 }
 
+/// One line for a step: position, place, instruction and effects.
+pub fn step(position: u64, step: &Step, machine: &Machine, symbols: &Symbols) -> String {
+    let asm = step.inst.map_or(String::new(), |(raw, _)| {
+        disassemble(raw, step.pc, machine.xlen(), |to| symbols.label(to)).to_string()
+    });
+    let place = place(step.pc, symbols);
+    let effects = effects(step, machine);
+    let line = format!("{position:>8}  {place:<34} {asm:<28} {effects}");
+    line.trim_end().into()
+}
+
+pub fn location(location: Location, machine: &Machine, symbols: &Symbols) -> String {
+    match location {
+        Location::Register(index) => machine.isa().registers[usize::from(index)].into(),
+        Location::Control(index) => {
+            let controls = machine.controls();
+            let name = controls.into_iter().find(|control| control.0 == index);
+            name.map_or_else(
+                || format!("control register {index:#x}"),
+                |control| control.1,
+            )
+        }
+        Location::Memory { addr, size } => {
+            format!("{} at {}", bytes(size.into()), place(addr, symbols))
+        }
+    }
+}
+
+/// How a value got to a place.
+pub fn via(via: &Via, machine: &Machine, symbols: &Symbols) -> String {
+    match via {
+        Via::Copy => "copied from the next".into(),
+        Via::Input { .. } => "came from outside".into(),
+        Via::Device => "read from a device".into(),
+        Via::Constant => "a constant in the program".into(),
+        Via::Computed { sources, .. } => {
+            let sources = sources.iter().map(|(place, value)| {
+                format!("{} = {value:#x}", location(*place, machine, symbols))
+            });
+            let sources: Vec<_> = sources.collect();
+            if sources.is_empty() {
+                "computed".into()
+            } else {
+                format!("computed from {}", sources.join(", "))
+            }
+        }
+        Via::Initial => "there from the start".into(),
+        Via::Earlier => "older than what was looked at".into(),
+        Via::Edited => "changed by hand".into(),
+        Via::Machine => "changed by the machine itself".into(),
+    }
+}
+
+/// Where two machines parted, and what differs at their ends.
+pub fn comparison(result: &Comparison, (a, b): (&Subject, &Subject)) -> String {
+    const MOST: usize = 16;
+    let mut text = String::new();
+    let mut say = |line: String| text += &(line + "\n");
+    if result.end.equal {
+        return format!("{} and {} are the same.", a.name, b.name);
+    }
+    match result.shared {
+        Some(position) => say(format!("The same history up to {}.", grouped(position))),
+        None => say("They differ from the start.".into()),
+    }
+    let step_of = |subject: &Subject, position: u64| {
+        let mut machine = subject.timeline.recording().at(position)?;
+        let step = Step::take(&mut machine).ok()?;
+        let line = self::step(position, &step, &machine, subject.symbols());
+        Some(format!("  {:<10} {line}", subject.name))
+    };
+    for (position, what) in [
+        (result.diverged, "First step with another effect:"),
+        (result.split, "Last step before they go different ways:"),
+    ] {
+        if let Some(position) = position {
+            say(what.into());
+            for subject in [a, b] {
+                if let Some(line) = step_of(subject, position) {
+                    say(line);
+                }
+            }
+        }
+    }
+    if result.output {
+        say("They printed different things.".into());
+    }
+    let end = &result.end;
+    let (machine, symbols) = (a.machine(), a.symbols());
+    say(format!("At their ends ({}, {}):", a.name, b.name));
+    let pair = |(x, y): (u64, u64)| format!("{x:#x}, {y:#x}");
+    if let Some((x, y)) = end.position {
+        say(format!("  position: {}, {}", grouped(x), grouped(y)));
+    }
+    if let Some(values) = end.pc {
+        say(format!("  pc: {}", pair(values)));
+    }
+    for (index, x, y) in &end.registers {
+        let name = machine.isa().registers[usize::from(*index)];
+        say(format!("  {name}: {}", pair((*x, *y))));
+    }
+    for (index, x, y) in &end.controls {
+        let name = location(Location::Control(*index), machine, symbols);
+        say(format!("  {name}: {}", pair((*x, *y))));
+    }
+    for range in end.memory.iter().take(MOST) {
+        let size = range.end - range.start;
+        say(format!(
+            "  memory: {} at {}",
+            bytes(size),
+            place(range.start, symbols)
+        ));
+    }
+    if end.memory.len() > MOST {
+        let left = end.memory.len() - MOST;
+        say(format!("  and {left} more ranges of memory"));
+    }
+    text
+}
+
 /// Why a machine does not go on by itself.
 pub fn stop(stop: &Stop<Exception>) -> String {
     match stop {
@@ -91,6 +213,10 @@ pub fn stop(stop: &Stop<Exception>) -> String {
         }
         Stop::Fault(trap) => format!("{trap}, and there is no handler"),
     }
+}
+
+fn bytes(count: u64) -> String {
+    format!("{count} {}", if count == 1 { "byte" } else { "bytes" })
 }
 
 pub fn steps(count: u64) -> String {

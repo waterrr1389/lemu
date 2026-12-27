@@ -2,7 +2,8 @@
 
 use super::stops::{Hit, Lookout, Point};
 use rvbranch::{
-    Computer, Edit, Event, Execution, Input, Machine, Progress, Recording, Stop, riscv::Exception,
+    Access, Computer, Edit, Event, Execution, Input, Machine, Observer, Progress, Recording, Stop,
+    Trap, history::Stepper, riscv::Exception,
 };
 use std::{
     sync::{
@@ -23,11 +24,49 @@ pub struct Timeline {
     past: Option<Box<Machine>>,
 }
 
+/// Listens to a run for points, and for the end of a step over or out.
+struct Listener<'a> {
+    lookout: Lookout<'a>,
+    stepper: Option<Stepper>,
+    arrived: bool,
+}
+
+impl Observer<Machine> for Listener<'_> {
+    #[inline]
+    fn stop(&mut self, machine: &Machine) -> bool {
+        if let Some(stepper) = &mut self.stepper {
+            self.arrived |= stepper.stop(machine);
+        }
+        self.lookout.stop(machine) || self.arrived
+    }
+    #[inline]
+    fn fetch(&mut self, pc: u64, raw: u32, len: u8) {
+        if let Some(stepper) = &mut self.stepper {
+            Observer::<Machine>::fetch(stepper, pc, raw, len);
+        }
+    }
+    #[inline]
+    fn register(&mut self, index: u8, value: u64) {
+        Observer::<Machine>::register(&mut self.lookout, index, value);
+    }
+    #[inline]
+    fn access(&mut self, access: Access) {
+        Observer::<Machine>::access(&mut self.lookout, access);
+    }
+    #[inline]
+    fn trap(&mut self, trap: Trap, to: u64) {
+        if let Some(stepper) = &mut self.stepper {
+            Observer::<Machine>::trap(stepper, trap, to);
+        }
+    }
+}
+
 /// Why a movement ended.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reason {
     Hit(Hit),
-    /// As many steps as were asked for.
+    /// It got where it was meant to: as many steps as were asked for, or over
+    /// or out of a call.
     Limit,
     /// The machine cannot go on by itself.
     Stopped(Stop<Exception>),
@@ -123,38 +162,67 @@ impl Timeline {
         limit: u64,
         points: &[Point],
         interrupted: &AtomicBool,
+        live: impl FnMut(&mut Execution<Machine>),
+    ) -> Reason {
+        self.follow(limit, points, None, interrupted, live)
+    }
+
+    /// The same, but also ends where a stepper does.
+    pub fn step(
+        &mut self,
+        stepper: Stepper,
+        points: &[Point],
+        interrupted: &AtomicBool,
+        live: impl FnMut(&mut Execution<Machine>),
+    ) -> Reason {
+        self.follow(u64::MAX, points, Some(stepper), interrupted, live)
+    }
+
+    fn follow(
+        &mut self,
+        limit: u64,
+        points: &[Point],
+        stepper: Option<Stepper>,
+        interrupted: &AtomicBool,
         mut live: impl FnMut(&mut Execution<Machine>),
     ) -> Reason {
         let start = self.position();
         let target = start.saturating_add(limit);
-        let mut lookout = Lookout::first(points, start, self.edits());
+        let mut listener = Listener {
+            lookout: Lookout::first(points, start, self.edits()),
+            stepper,
+            arrived: false,
+        };
         if self.is_past() {
             let to = target.min(self.end());
             let machine = cancellable(interrupted, |progress| {
                 let recording = self.recording().with_progress(progress);
-                recording.replay(start, to, &mut lookout)
+                recording.replay(start, to, &mut listener)
             });
             let Some(machine) = machine else {
                 return Reason::Interrupted;
             };
             self.past = (machine.position() < self.end()).then(|| machine.into());
-            if let Some(hit) = lookout.hit {
+            if let Some(hit) = listener.lookout.hit {
                 return Reason::Hit(hit);
             }
-            if self.position() == target {
+            if listener.arrived || self.position() == target {
                 return Reason::Limit;
             }
         }
         loop {
             let left = target - self.end();
-            let stop = if points.is_empty() {
+            let stop = if points.is_empty() && listener.stepper.is_none() {
                 self.run.run(left.min(SLICE))
             } else {
-                self.run.run_with(left.min(SLICE), &mut lookout)
+                self.run.run_with(left.min(SLICE), &mut listener)
             };
             live(&mut self.run);
-            if let Some(hit) = lookout.hit {
+            if let Some(hit) = listener.lookout.hit {
                 return Reason::Hit(hit);
+            }
+            if listener.arrived {
+                return Reason::Limit;
             }
             match stop {
                 Stop::Limit if self.end() == target => return Reason::Limit,
@@ -298,7 +366,7 @@ fn refused(input: &Input) -> String {
 #[cfg(test)]
 mod tests {
     use super::{super::expr, super::stops::Kind, *};
-    use rvbranch::{Access, Accesses, Config, Program, Step, Symbols, Watch};
+    use rvbranch::{Accesses, Config, Program, Step, Symbols, Watch};
 
     const BASE: u64 = 0x8000_0000;
 

@@ -69,7 +69,8 @@ $ rvbranch debug program.elf
 (main at 0) watch *counter          stop after a step that changes the word
 (main at 0) continue
 (main at 81,204) reverse            back to the change before
-(main at 80,711) last a0            which step wrote a0 last?
+(main at 80,711) stack              the calls that led here
+(main at 80,711) origin a0          where its value came from, copy by copy
 (main at 80,711) back 3             three instructions back
 (main at 80,708) set a0 = 5         begins another future; the old one is kept
 (main at 80,708) save bug.rvbranch  the whole run, for later or for others
