@@ -583,7 +583,7 @@ mod tests {
             (0x3a0, 0x1f),
             (0x180, 8 << 60 | root >> 12),
         ] {
-            assert!(machine.set_csr(csr, value));
+            assert!(machine.set_control(csr, value));
         }
         machine.set_register(8, 1 << 17 | 1 << 11);
         Timeline::new(Execution::new(machine))

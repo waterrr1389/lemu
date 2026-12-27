@@ -78,10 +78,10 @@ mod tests {
         for (index, page) in [(1, 8), (2, 9), (3, 5)] {
             assert!(machine.write(table(3, index), &entry(page, 0xc7)));
         }
-        assert!(machine.set_csr(PMPADDR0, u64::MAX));
-        assert!(machine.set_csr(PMPCFG0, 0x1f));
-        assert!(machine.set_csr(SATP, 8 << 60 | (RAM_BASE + PAGE) >> 12));
-        assert!(machine.set_csr(MSTATUS, 1 << 17 | 1 << 11));
+        assert!(machine.set_control(PMPADDR0, u64::MAX));
+        assert!(machine.set_control(PMPCFG0, 0x1f));
+        assert!(machine.set_control(SATP, 8 << 60 | (RAM_BASE + PAGE) >> 12));
+        assert!(machine.set_control(MSTATUS, 1 << 17 | 1 << 11));
         machine
     }
 

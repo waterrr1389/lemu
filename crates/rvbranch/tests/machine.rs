@@ -94,7 +94,7 @@ fn input_that_nothing_takes_is_refused() {
 #[test]
 fn sleep_ends_with_a_timer_or_something_from_outside() {
     let mut m = machine(Config::default(), &[WFI, NOP, EBREAK]);
-    assert!(m.set_csr(0x304, 1 << 11 | 1 << 7));
+    assert!(m.set_control(0x304, 1 << 11 | 1 << 7));
     // The timer is not set. WFI completes, and nothing runs after it.
     for _ in 0..2 {
         assert_eq!(m.run(9), Stop::Waiting(Wait::Interrupt));
@@ -111,7 +111,7 @@ fn sleep_ends_with_a_timer_or_something_from_outside() {
     assert_eq!(m.run(9), Stop::Halted(0));
     // Changing what the hart listens to can wake it too.
     let mut m = asleep;
-    assert!(m.send(Input::Interrupt(3)) && m.set_csr(0x304, 1 << 3));
+    assert!(m.send(Input::Interrupt(3)) && m.set_control(0x304, 1 << 3));
     assert_eq!(m.run(9), Stop::Halted(0));
 }
 
@@ -128,7 +128,7 @@ fn sleep_moves_the_clock_to_the_timer() {
         }
     };
     let mut m = machine(set(1000), &[WFI, EBREAK]);
-    assert!(m.set_csr(0x304, 1 << 7));
+    assert!(m.set_control(0x304, 1 << 7));
     assert_eq!(m.run(1), Stop::Limit);
     assert_eq!(m.time(), 1000);
     assert_eq!(m.run(9), Stop::Halted(0));
@@ -143,7 +143,7 @@ fn a_timer_works_after_the_clock_was_set_back() {
     );
     m.set_pc(RAM_BASE + 12);
     m.run(50 * STEPS_PER_TICK);
-    assert!(m.set_csr(0x304, 1 << 7) && m.set_csr(0x305, RAM_BASE));
+    assert!(m.set_control(0x304, 1 << 7) && m.set_control(0x305, RAM_BASE));
     m.set_pc(RAM_BASE);
     m.set_register(5, 0x0200_bff8);
     m.set_register(6, 0x0200_4000);
@@ -175,7 +175,7 @@ fn writing_the_upper_half_of_a_software_interrupt_keeps_the_lower() {
     m.set_register(5, 0x0200_0000);
     m.set_register(11, 1);
     m.run(2);
-    assert_eq!(m.csr(0x344), Some(1 << 3));
+    assert_eq!(m.control(0x344), Some(1 << 3));
 }
 
 #[test]
@@ -221,11 +221,11 @@ fn values_from_outside_fit_the_registers() {
     let mut m = machine(Config::default(), &[NOP]);
     m.set_pc(0x1_8000_0001);
     assert_eq!(m.pc(), RAM_BASE);
-    assert!(m.set_csr(0x340, u64::MAX) && m.set_csr(0xb02, 5));
-    assert_eq!(m.csr(0x340), Some(0xffff_ffff));
-    assert_eq!(m.csr(0xb02), Some(5));
+    assert!(m.set_control(0x340, u64::MAX) && m.set_control(0xb02, 5));
+    assert_eq!(m.control(0x340), Some(0xffff_ffff));
+    assert_eq!(m.control(0xb02), Some(5));
     m.run(1);
-    assert_eq!(m.csr(0xb02), Some(6));
+    assert_eq!(m.control(0xb02), Some(6));
 }
 
 #[test]
@@ -287,7 +287,7 @@ fn the_outside_can_answer_with_a_bus_error() {
     let handler = [0x3410_2373, 0x0043_0313, 0x3413_1073, 0x3020_0073u32];
     let handler: Vec<u8> = handler.iter().flat_map(|i| i.to_le_bytes()).collect();
     assert!(m.write(RAM_BASE + 0x100, &handler));
-    assert!(m.set_csr(0x305, RAM_BASE + 0x100) && m.set_csr(0x300, 3 << 11));
+    assert!(m.set_control(0x305, RAM_BASE + 0x100) && m.set_control(0x300, 3 << 11));
     let answers = [
         Input::BusError,
         Input::Answer(1),

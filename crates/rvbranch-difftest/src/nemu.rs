@@ -75,7 +75,7 @@ fn by_csr_instruction(step: &Step, xlen: Xlen) -> bool {
 /// Executes one step under the convention that was chosen.
 fn step(machine: &mut Machine) -> Result<Step, Stop<Exception>> {
     static HINT: Once = Once::new();
-    let before = machine.csr(MSTATUS).unwrap_or(0);
+    let before = machine.control(MSTATUS).unwrap_or(0);
     let step = match Step::take(machine) {
         // WFI may end for any reason, and the harness counts it as one instruction.
         Err(Stop::Waiting(Wait::Interrupt)) => {
@@ -84,10 +84,10 @@ fn step(machine: &mut Machine) -> Result<Step, Stop<Exception>> {
         }
         step => step?,
     };
-    let after = machine.csr(MSTATUS).unwrap_or(0);
+    let after = machine.control(MSTATUS).unwrap_or(0);
     if after != before && !by_csr_instruction(&step, machine.xlen()) {
         if keeps_mstatus() {
-            machine.set_csr(MSTATUS, before);
+            machine.set_control(MSTATUS, before);
         } else {
             HINT.call_once(|| {
                 complain(&format!(
@@ -123,7 +123,7 @@ fn with<T: Default>(f: impl FnOnce(&mut Machine) -> T) -> T {
 }
 
 fn export(machine: &Machine) -> State {
-    let csr = |number| machine.csr(number).unwrap_or(0) as u32;
+    let csr = |number| machine.control(number).unwrap_or(0) as u32;
     State {
         gpr: std::array::from_fn(|i| machine.register(i as u8) as u32),
         pc: machine.pc() as u32,
@@ -149,7 +149,7 @@ fn import(machine: &mut Machine, state: &State) {
         (MEPC, state.mepc),
         (MCAUSE, state.mcause),
     ] {
-        machine.set_csr(number, value.into());
+        machine.set_control(number, value.into());
     }
     machine.set_pc(state.pc.into());
 }

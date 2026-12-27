@@ -57,7 +57,7 @@ fn commits(mistake: Option<&Mistake>) -> Vec<(Claim, State)> {
     load(&mut design);
     assert!(design.send(Input::Answer(ANSWER)));
     // Its cycles are its own.
-    assert!(design.set_csr(0xb00, 123_456));
+    assert!(design.set_control(0xb00, 123_456));
     let run = (0..PROGRAM.len()).map(|i| {
         let mut claim = claim(&Step::take(&mut design).unwrap());
         if let Some(mistake) = mistake
@@ -87,7 +87,7 @@ fn claim(step: &Step) -> Claim {
 }
 
 fn state(machine: &Machine) -> State {
-    let csr = |number| machine.csr(number).unwrap() as u32;
+    let csr = |number| machine.control(number).unwrap() as u32;
     State {
         gpr: std::array::from_fn(|i| machine.register(i as u8) as u32),
         pc: machine.pc() as u32,
@@ -265,10 +265,10 @@ fn interrupts_are_inputs_that_must_be_possible() {
     }
     // mie is 0x80000014: only bits that exist are kept, so none is enabled.
     assert!(reference.check(&interrupt(7)).is_err());
-    assert!(reference.machine.set_csr(0x304, 1 << 7));
+    assert!(reference.machine.set_control(0x304, 1 << 7));
     let step = reference.check(&interrupt(7)).unwrap();
     assert_eq!(step.next, RAM_BASE + 0x14);
-    assert_eq!(reference.machine.csr(0x341), Some(RAM_BASE + 0x2c));
+    assert_eq!(reference.machine.control(0x341), Some(RAM_BASE + 0x2c));
     // The design goes on as if there had been none.
     let missed = reference.check(&last.0).unwrap_err();
     assert!(missed.fields.contains(&Field::Pc), "{missed}");
@@ -413,7 +413,7 @@ fn a_bus_error_is_an_answer_of_a_device() {
     let at_device = DEVICE + 4;
     let with = |instruction: u32, address: u64| {
         let mut reference = reference_for(&[instruction]);
-        assert!(reference.machine.set_csr(0x305, HANDLER));
+        assert!(reference.machine.set_control(0x305, HANDLER));
         reference.machine.set_register(14, address);
         reference
     };
@@ -458,7 +458,7 @@ fn a_design_may_trap_on_misaligned_accesses_if_it_says_so() {
                 .machine
                 .write(RAM_BASE, &0x0007_2503_u32.to_le_bytes())
         );
-        assert!(reference.machine.set_csr(0x305, HANDLER));
+        assert!(reference.machine.set_control(0x305, HANDLER));
         reference.machine.set_register(14, address);
         reference.check(&exception(4, address))
     };
@@ -474,7 +474,7 @@ fn a_device_may_refuse_the_first_access_after_a_sleep() {
         0x0007_a503, // lw a0, 0(a5)
     ]);
     reference.machine.set_register(15, DEVICE);
-    assert!(reference.machine.set_csr(0x305, RAM_BASE + 0x40));
+    assert!(reference.machine.set_control(0x305, RAM_BASE + 0x40));
     reference.check(&Claim::default()).unwrap();
     let fault = Claim {
         trap: Some(Some(Cause {

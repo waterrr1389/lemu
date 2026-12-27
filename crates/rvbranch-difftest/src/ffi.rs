@@ -399,7 +399,7 @@ pub extern "C" fn rvb_set_register(reference: &mut RvbRef, index: u32, value: u6
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rvb_csr(reference: &mut RvbRef, number: u32, value: *mut u64) -> bool {
     let number16 = u16::try_from(number).ok();
-    let found = number16.and_then(|number| reference.reference.machine.csr(number));
+    let found = number16.and_then(|number| reference.reference.machine.control(number));
     match found {
         // SAFETY: promised by the caller.
         Some(found) => unsafe { value.write(found) },
@@ -411,7 +411,7 @@ pub unsafe extern "C" fn rvb_csr(reference: &mut RvbRef, number: u32, value: *mu
 #[unsafe(no_mangle)]
 pub extern "C" fn rvb_set_csr(reference: &mut RvbRef, number: u32, value: u64) -> bool {
     let machine = &mut reference.reference.machine;
-    let done = u16::try_from(number).is_ok_and(|number| machine.set_csr(number, value));
+    let done = u16::try_from(number).is_ok_and(|number| machine.set_control(number, value));
     if !done {
         reference.say(&format!("there is no CSR {number:#x}"));
     }

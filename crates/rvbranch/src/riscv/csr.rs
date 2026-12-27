@@ -129,7 +129,7 @@ impl Machine {
     }
 
     /// The value of a CSR, or `None` if this hart does not have it.
-    pub fn csr(&self, csr: u16) -> Option<u64> {
+    pub(super) fn csr(&self, csr: u16) -> Option<u64> {
         let c = &self.csrs;
         let rv32 = self.xlen == Xlen::Rv32;
         let low = |counter: u64| if rv32 { counter & 0xffff_ffff } else { counter };
@@ -236,7 +236,7 @@ impl Machine {
 
     /// Writes a CSR; bits it does not have are dropped. False if this hart
     /// does not have it.
-    pub fn set_csr(&mut self, csr: u16, value: u64) -> bool {
+    pub(super) fn set_csr(&mut self, csr: u16, value: u64) -> bool {
         self.set_csr_at(self.steps, csr, value)
     }
 

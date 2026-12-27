@@ -650,7 +650,7 @@ fn round(hart: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
     let mut different = vec![];
     while steps < STEPS && different.is_empty() {
         let mut last = Last::default();
-        let waiting = machine.csr(0x344).unwrap() & machine.csr(0x304).unwrap();
+        let waiting = machine.control(0x344).unwrap() & machine.control(0x304).unwrap();
         let stop = machine.run_with(1, &mut last);
         let text = match last.raw {
             0 => String::new(),
@@ -704,7 +704,7 @@ fn round(hart: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
         let same = last.float.is_none() && !last.flags;
         if hart.float && last.raw & 0x7f == 0x53 && same {
             let state = |mstatus: Option<u64>| mstatus.unwrap() >> 13 & 3;
-            if state(machine.csr(0x300)) != 3 && state(qemu.csr(0x300)) == 3 {
+            if state(machine.control(0x300)) != 3 && state(qemu.csr(0x300)) == 3 {
                 break;
             }
         }
@@ -725,7 +725,7 @@ fn round(hart: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
             }
         }
         if hart.float && last.raw & 0x7f == 0x53 {
-            let ours = machine.csr(0x003).unwrap();
+            let ours = machine.control(0x003).unwrap();
             // It cannot be read while floating point is off.
             let theirs = qemu.csr(0x003).unwrap_or(ours);
             if ours != theirs {
@@ -740,7 +740,7 @@ fn round(hart: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
         if steps >= setup && (interesting || steps == STEPS || !different.is_empty()) {
             for csr in hart.csrs() {
                 let mask = hart.comparable(csr);
-                let ours = machine.csr(csr).unwrap();
+                let ours = machine.control(csr).unwrap();
                 let theirs = qemu.csr(csr).unwrap_or(ours);
                 let (ours, theirs) = (ours & mask, theirs & mask);
                 if ours != theirs {

@@ -309,7 +309,7 @@ impl Reference {
             self.machine = machine;
             return Ok(step);
         }
-        let csr = |number| self.machine.csr(number).unwrap_or(0);
+        let csr = |number| self.machine.control(number).unwrap_or(0);
         Err((
             vec![Field::Trap],
             format!(

@@ -121,11 +121,11 @@ fn another_number_in_the_past_leads_to_another_future() {
     for xlen in [Xlen::Rv32, Xlen::Rv64] {
         let before = run(xlen);
         let mut run = before.fork_at(DIVIDE).unwrap();
-        assert_eq!(run.machine().csr(0x003), Some(0));
+        assert_eq!(run.machine().control(0x003), Some(0));
         run.edit(Edit::Register(FA0 + 1, 2.5f64.to_bits())).unwrap();
         run.run(100);
         assert_eq!(run.machine().registers()[A0 as usize], 4);
-        assert_eq!(run.machine().csr(0x003), Some(0), "10 / 2.5 is exact");
+        assert_eq!(run.machine().control(0x003), Some(0), "10 / 2.5 is exact");
         let found = compare(before.recording(), run.recording()).unwrap();
         let registers: Vec<_> = found.end.registers.iter().map(|r| r.0).collect();
         assert_eq!(registers, [A0 as u8, FA0 + 1, FA0 + 2, FA0 + 3]);
@@ -146,8 +146,11 @@ fn floating_point_is_there_only_if_it_is_asked_for() {
     assert_eq!(with.isa().registers.len(), 64);
     assert_eq!(with.isa().registers[usize::from(FA0)], "fa0");
     assert!(with.isa().is_float(FA0) && !with.isa().is_float(A0 as u8));
-    assert_eq!((without.csr(0x003), with.csr(0x003)), (None, Some(0)));
+    assert_eq!(
+        (without.control(0x003), with.control(0x003)),
+        (None, Some(0))
+    );
     let extensions = 1 << 5 | 1 << 3;
-    assert_eq!(without.csr(0x301).unwrap() & extensions, 0);
-    assert_eq!(with.csr(0x301).unwrap() & extensions, extensions);
+    assert_eq!(without.control(0x301).unwrap() & extensions, 0);
+    assert_eq!(with.control(0x301).unwrap() & extensions, extensions);
 }
