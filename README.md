@@ -36,7 +36,7 @@ python3 -m http.server --directory web 8000
 Open <http://localhost:8000>. The first program is a small system with a shell
 and a bug: type `rename 1 primefinder`, watch the kernel panic, and find the
 instruction that broke its task list. In Snake, pause and click a pixel to see
-what drew it. [More about the page](web/README.md).
+what drew it. xv6 is in the list too. [More about the page](web/README.md).
 
 ## Run a program
 
@@ -56,6 +56,17 @@ run as they are, with keyboard and screen in the terminal:
 rvbranch run snake-riscv32-nemu.elf --screen
 rvbranch run litenes-riscv32-nemu.elf --limit 400M --screenshot litenes.png
 ```
+
+Operating systems run on `virt`, a machine with the devices and addresses of
+QEMU's. [xv6](https://github.com/mit-pdos/xv6-riscv) is included and is at its
+shell in about a second:
+
+```sh
+rvbranch run web/programs/xv6/kernel --disk web/programs/xv6/fs.img
+```
+
+The disk belongs to the machine, so the file never changes, and every fork and
+every position in the past has a disk of its own.
 
 `rvbranch nemu` takes the options of NEMU, so that AM's Makefiles can call it
 in NEMU's place.
@@ -164,21 +175,24 @@ does not pay for it.
 
 `cargo test --workspace` runs the programs of
 [riscv-tests](https://github.com/riscv-software-src/riscv-tests) for both
-register widths, including those for supervisor mode and virtual memory. Two
-slower checks run on request:
+register widths, including those for supervisor mode and virtual memory. Slower
+checks run on request:
 
 ```sh
 # random programs against QEMU after every step; needs qemu-system-riscv32 and 64
 cargo test --release --test lockstep -- --ignored
+# the devices of `virt` against QEMU's
+cargo test --release --test devices -- --ignored
 # a pointer broken a billion steps before the panic, found and repaired
 cargo test --release --test long_run -- --ignored --nocapture
 ```
 
 ## What is not there yet
 
-- Floating point, and with it the usual Linux distributions. xv6 boots, and so
-  does a Linux that is
-  [built without it](crates/rvbranch/tests/linux/README.md).
+- Floating point instructions, and with them the usual Linux distributions. A
+  small Linux that is
+  [built without them](crates/rvbranch/tests/linux/README.md) boots to a shell.
+- More than one hart.
 - A second architecture. AArch64 is next.
 
 ## Studio
