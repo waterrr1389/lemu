@@ -402,6 +402,36 @@ fn addresses_are_those_of_the_program() {
 }
 
 #[test]
+fn a_stop_never_asks_about_the_memory_of_another_process() {
+    let demo = concat!(env!("CARGO_MANIFEST_DIR"), "/../../studio/demo");
+    let monitor = format!("{demo}/monitor.elf");
+    // Both at 0x10000. Memory gets the first page of one of them.
+    let programs = ["monitor", "race"].map(|name| format!("{demo}/{name}.elf@-0x7fff0000"));
+    let [first, second] = &programs;
+    let options = ["--user-symbols", first, "--user-symbols", second];
+    let (text, _) = debug_with(
+        &[&["--machine", "virt"], &options[..]].concat(),
+        Path::new(&monitor),
+        "set u32[0x80301000] = 0x200c0801\nset u32[0x80302040] = 0x200000df\n\
+         set pmpaddr0 = -1\nset pmpcfg0 = 31\nset satp = 1 << 31 | 0x80301\n\
+         set mstatus = 0\nset mepc = 0x10000\nset u32[0x80300000] = 0x30200073\n\
+         set pc = 0x80300000\nstep\n\
+         break monitor.elf:main if *monitor.elf:limit == 0 && *race.elf:_start == 1\n\
+         watch *(monitor.elf:stack + 0x1000)\n\
+         watch *monitor.elf:limit\n",
+    );
+    assert_order(
+        &text,
+        &[
+            "0x00010000 <_start>",
+            "_start is in the program race.elf, which this process does not run",
+            "needs a variable of monitor.elf that is in memory now",
+            "1: watch *monitor.elf:limit",
+        ],
+    );
+}
+
+#[test]
 fn a_user_program_has_names_in_its_own_process_only() {
     let monitor = concat!(env!("CARGO_MANIFEST_DIR"), "/../../studio/demo/monitor.elf");
     // The program runs a second time, in user mode at 0x10000. An mret goes

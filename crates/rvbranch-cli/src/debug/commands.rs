@@ -318,8 +318,9 @@ elsewhere than linked; then give the OFFSET, such as 0x2aaaaaa000. The names of
 frames, `last`, `trace` and `origin` are those of the time.
 
 `init:main` is `main` of the program init. `break init:main` can be set before
-init runs, and stops only in its processes. Other expressions need the program
-in the present process.
+init runs, and stops only in its processes; in its condition, a name that several
+programs have is that of init. Other expressions need the program in the present
+process.
 
 Names of a kernel stay with its addresses. Linux uses the memory of its own init
 functions and variables for something else once it has started; there they are

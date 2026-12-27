@@ -116,6 +116,8 @@ pub struct Names<'a> {
     pub word: u8,
     /// Programs that the present address space holds.
     here: Vec<Owner>,
+    /// The program that a name alone means first.
+    preferred: Option<Owner>,
     /// Whether symbols of other programs have a meaning, too.
     anywhere: bool,
 }
@@ -133,6 +135,7 @@ impl<'a> Names<'a> {
                 .programs()
                 .map(|program| Owner(Arc::clone(program)))
                 .collect(),
+            preferred: None,
             anywhere: false,
         }
     }
@@ -141,6 +144,14 @@ impl<'a> Names<'a> {
     pub fn anywhere(self) -> Self {
         Self {
             anywhere: true,
+            ..self
+        }
+    }
+
+    /// The same for something that is asked in a program.
+    pub fn inside(self, owner: Option<&Owner>) -> Self {
+        Self {
+            preferred: owner.cloned(),
             ..self
         }
     }
@@ -166,11 +177,11 @@ impl<'a> Names<'a> {
         Ok(Expr::Local(symbol.addr, owner))
     }
 
-    /// The user program meant by a name alone: the one here, or else the only
-    /// one that has it.
+    /// The user program meant by a name alone: the preferred one, the one here,
+    /// or else the only one that has it.
     fn owner(&self, name: &str) -> Result<Option<Owner>, String> {
         let has = |owner: &&Owner| owner.0.symbols().find(name).is_some();
-        if let Some(owner) = self.here.iter().find(has) {
+        if let Some(owner) = self.preferred.iter().chain(&self.here).find(has) {
             return Ok(Some(owner.clone()));
         }
         let all = self.symbols.programs().iter().cloned().map(Owner);
@@ -510,14 +521,22 @@ impl Expr {
 
     /// The user program whose symbols this uses, one of them if several.
     pub fn owner(&self) -> Option<&Owner> {
+        self.other_owner(None)
+    }
+
+    /// A user program whose symbols this uses and that is not `known`.
+    pub fn other_owner(&self, known: Option<&Owner>) -> Option<&Owner> {
         match self {
-            Self::Local(_, owner) => Some(owner),
+            Self::Local(_, owner) => Some(owner).filter(|&owner| Some(owner) != known),
             Self::Load(value, _)
             | Self::LoadPhysical(value, _)
             | Self::Not(value)
             | Self::Invert(value)
-            | Self::Negate(value) => value.owner(),
-            Self::Binary(_, left, right) => left.owner().or_else(|| right.owner()),
+            | Self::Negate(value) => value.other_owner(known),
+            Self::Binary(_, left, right) => {
+                let left = left.other_owner(known);
+                left.or_else(|| right.other_owner(known))
+            }
             _ => None,
         }
     }
@@ -651,6 +670,27 @@ mod tests {
                 sum.is_ok_and(|sum| sum.eval(&machine).is_ok()),
                 terms == 1000
             );
+        }
+    }
+
+    #[test]
+    fn a_name_in_a_program_is_that_of_the_program() {
+        let machine = Machine::new(Config::default()).unwrap();
+        let mut symbols = Symbols::default();
+        for name in ["monitor", "race"] {
+            let path = format!(
+                "{}/../../studio/demo/{name}.elf",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let file = std::fs::read(path).unwrap();
+            symbols.add_program(name, &file, 0).unwrap();
+        }
+        let names = || Names::new(&machine, &symbols).anywhere();
+        assert!(parse("*main", &names()).is_err(), "both have it");
+        for name in ["monitor", "race"] {
+            let owner = parse(&format!("{name}:main"), &names()).unwrap();
+            let inside = parse("*main", &names().inside(owner.owner())).unwrap();
+            assert_eq!(inside.owner().unwrap().0.name(), name);
         }
     }
 }

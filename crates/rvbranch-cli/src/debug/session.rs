@@ -154,14 +154,22 @@ impl Subject {
     }
 
     /// Something to ask whenever the machine is at a place that belongs to
-    /// `owner`, or at any if there is none. The variables of another program
-    /// are found where they are now, whatever process runs then.
+    /// `owner`, or at any if there is none. A name that several programs have is
+    /// that of `owner`. The variables of another program are found where they are
+    /// now, whatever process runs then.
     fn condition(&self, text: &str, owner: Option<&Owner>) -> Result<Expr, String> {
-        let expression = expr::parse(text, &self.names().anywhere())?;
-        if expression.owner().is_none() || expression.owner() == owner {
+        let names = || self.names().inside(owner);
+        let expression = expr::parse(text, &names().anywhere())?;
+        if expression.other_owner(owner).is_none() {
             return Ok(expression);
         }
-        let expression = self.parse(text)?.placed(self.machine());
+        self.placed(text, expr::parse(text, &names())?)
+    }
+
+    /// `expression`, which is `text`, about the memory that it uses now,
+    /// whatever process runs later.
+    fn placed(&self, text: &str, expression: Expr) -> Result<Expr, String> {
+        let expression = expression.placed(self.machine());
         match expression.owner() {
             None => Ok(expression),
             Some(owner) => Err(format!(
@@ -188,7 +196,7 @@ impl Subject {
     pub fn change_point(&self, text: &str) -> Result<Kind, String> {
         let expression = self.parse(text)?;
         if expression.reads() != Reads::default() {
-            return Ok(Kind::Change(expression.placed(self.machine())));
+            return self.placed(text, expression).map(Kind::Change);
         }
         // The address of an object never changes. Its value is meant.
         let addr = expression.eval(self.machine())?;
