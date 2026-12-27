@@ -282,6 +282,21 @@ fn a_disk_can_replace_instructions_that_were_executed() {
 }
 
 #[test]
+fn firmware_can_read_the_finisher_before_it_ends_the_run() {
+    for (value, code) in [(0x5555, 0), (7 << 16 | 0x3333, 7)] {
+        let mut machine = machine(&[
+            0x0005_2583, // lw a1, 0(a0)
+            0x00c5_e5b3, // or a1, a1, a2
+            0x00b5_2023, // sw a1, 0(a0)
+        ]);
+        machine.set_register(A0, 0x10_0000);
+        machine.set_register(A1, 1);
+        machine.set_register(A2, value);
+        assert_eq!(machine.run(10), Stop::Halted(code));
+    }
+}
+
+#[test]
 fn a_program_finds_the_devicetree() {
     for xlen in [Xlen::Rv32, Xlen::Rv64] {
         let config = Config {

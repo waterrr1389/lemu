@@ -33,7 +33,8 @@ pub enum Device {
     Keyboard(VecDeque<u16>),
     /// Size of the screen, and where programs report a complete picture.
     Display(Display),
-    /// Ends the run: 0x5555 is success, `code << 16 | 0x3333` a failure.
+    /// Ends the run: 0x5555 is success, `code << 16 | 0x3333` a failure. It reads
+    /// as zero.
     Finisher,
 }
 
@@ -146,6 +147,8 @@ impl Device {
                 Loaded::Value(plic.load(offset).into())
             }
             Self::Disk(disk) => disk.load(offset, size),
+            // Firmware changes some of its bits, and so reads it first.
+            Self::Finisher if offset == 0 => Loaded::Value(0),
             Self::Microseconds => part(time / TICKS_PER_MICROSECOND, offset, size),
             Self::Keyboard(events) if offset == 0 && size <= 4 => {
                 part(events.pop_front().unwrap_or(0).into(), 0, size)
