@@ -1,12 +1,15 @@
 //! Arithmetic of IEEE 754 on the bits of numbers, in software.
 //!
-//! The host's own arithmetic is not used: its rounding mode, flags and NaNs
-//! differ from host to host, and a run has to be the same everywhere.
+//! A run has to be the same everywhere, but the rounding modes, flags and NaNs
+//! of hosts differ. So the arithmetic of the host is used only where [`host`]
+//! can prove result and flags, which is most of what programs do. [`exact`] does
+//! the rest with integers.
 //!
-//! Every operation first finds its result exactly, or exactly enough to round
-//! it, and then [`round`] is the only place that rounds and raises flags. What
-//! IEEE 754 leaves open is decided as RISC-V does: a NaN result is always the
-//! canonical one, and a number is tiny if it is so after rounding.
+//! What IEEE 754 leaves open is decided as RISC-V does: a NaN result is always
+//! the canonical one, and a number is tiny if it is so after rounding.
+
+mod exact;
+mod host;
 
 use std::cmp::Ordering;
 
@@ -147,123 +150,9 @@ impl Format {
     }
 }
 
-/// `significand * 2^exponent`, with a sign. Zero has a sign, too.
-#[derive(Clone, Copy)]
-struct Exact {
-    negative: bool,
-    significand: u128,
-    exponent: i32,
-}
-
-#[derive(Clone, Copy)]
-enum Number {
-    Finite(Exact),
-    Infinite { negative: bool },
-    Nan,
-}
-
-fn unpack(format: Format, bits: u64) -> Number {
-    let negative = format.is_negative(bits);
-    let magnitude = bits & (format.sign_bit() - 1);
-    let field = (magnitude >> (format.precision() - 1)) as u32;
-    let fraction = magnitude & (format.quiet_bit() * 2 - 1);
-    if field == format.special() {
-        return match fraction {
-            0 => Number::Infinite { negative },
-            _ => Number::Nan,
-        };
-    }
-    // Numbers with field 0 have the exponent of field 1, but no hidden bit.
-    let hidden = u64::from(field != 0) << (format.precision() - 1);
-    Number::Finite(Exact {
-        negative,
-        significand: (fraction | hidden).into(),
-        exponent: format.lowest() + field.max(1) as i32 - 1,
-    })
-}
-
-/// Shifts right. If a bit is lost, the lowest one is set, so that the result
-/// still lies on the same side of everything it may be compared with.
-fn shift_right_sticky(value: u128, by: u32) -> u128 {
-    let shifted = value.checked_shr(by).unwrap_or(0);
-    let back = shifted.checked_shl(by).unwrap_or(0);
-    shifted | u128::from(back != value)
-}
-
-/// Whether to go to the next larger magnitude from `kept`, when `lost` of
-/// `one` was cut off.
-fn rounds_up(rounding: Rounding, negative: bool, kept: u128, lost: u128, one: u128) -> bool {
-    let half = one / 2;
-    match rounding {
-        Rounding::NearestEven => lost > half || lost == half && lost != 0 && kept & 1 == 1,
-        Rounding::NearestAway => lost >= half && lost != 0,
-        Rounding::TowardZero => false,
-        Rounding::Down => negative && lost != 0,
-        Rounding::Up => !negative && lost != 0,
-    }
-}
-
-/// `value` as a multiple of `2^lowest`, rounded, and whether that is inexact.
-/// There must be room for it.
-fn to_multiple(rounding: Rounding, value: Exact, lowest: i32) -> (u128, bool) {
-    let Ok(by) = u32::try_from(lowest - value.exponent) else {
-        return (value.significand << (value.exponent - lowest), false);
-    };
-    // Far below the lowest bit only the fact that there is something matters.
-    let (significand, by) = match by {
-        0..=126 => (value.significand, by),
-        _ => (shift_right_sticky(value.significand, by - 126), 126),
-    };
-    let one = 1 << by;
-    let (kept, lost) = (significand >> by, significand & (one - 1));
-    let up = rounds_up(rounding, value.negative, kept, lost, one);
-    (kept + u128::from(up), lost != 0)
-}
-
-/// The number of the format for `value`. If the lowest bit of the significand
-/// stands for something inexact, there must be at least two more bits than the
-/// format has.
-fn round(format: Format, rounding: Rounding, value: Exact) -> Rounded {
-    let Exact {
-        negative,
-        significand,
-        exponent,
-    } = value;
-    if significand == 0 {
-        return (format.signed(negative, 0), Flags::NONE);
-    }
-    let precision = format.precision();
-    // Exponent of the lowest bit that a result of any size would have.
-    let unbounded = exponent + 127 - significand.leading_zeros() as i32 - (precision as i32 - 1);
-    let mut lowest = unbounded.max(format.lowest());
-    let (mut kept, inexact) = to_multiple(rounding, value, lowest);
-    let tiny = unbounded < format.lowest() && {
-        // One that rounds up to the smallest normal number is not tiny if it
-        // would do that without the limit on exponents.
-        let (free, _) = to_multiple(rounding, value, unbounded);
-        unbounded + 1 < format.lowest() || free >> precision == 0
-    };
-    if kept >> precision != 0 {
-        kept >>= 1;
-        lowest += 1;
-    }
-    let hidden = 1 << (precision - 1);
-    let field = match kept < hidden {
-        true => 0,
-        false => (lowest - format.lowest()) as u32 + 1,
-    };
-    if field >= format.special() {
-        // To infinity, or to the largest number if that is where it rounds.
-        let up = rounds_up(rounding, negative, 1, 3, 4);
-        let magnitude = format.infinity() - u64::from(!up);
-        let flags = Flags::OVERFLOW.and(Flags::INEXACT);
-        return (format.signed(negative, magnitude), flags);
-    }
-    let magnitude = u64::from(field) << (precision - 1) | (kept & (hidden - 1)) as u64;
-    let flags = Flags::INEXACT
-        .when(inexact)
-        .and(Flags::UNDERFLOW.when(tiny && inexact));
-    (format.signed(negative, magnitude), flags)
+/// The same number with the other sign, also for NaNs.
+pub fn negate(format: Format, a: u64) -> u64 {
+    a ^ format.sign_bit()
 }
 
 /// A NaN because one of the operands is one.
@@ -272,186 +161,51 @@ fn nan_from(format: Format, operands: &[u64]) -> Rounded {
     (format.nan(), Flags::INVALID.when(signaling))
 }
 
-fn invalid(format: Format) -> Rounded {
-    (format.nan(), Flags::INVALID)
-}
-
-fn infinity(format: Format, negative: bool) -> Rounded {
-    (format.signed(negative, format.infinity()), Flags::NONE)
-}
-
-/// Exact, except that the lowest bit may stand for something smaller.
-fn sum(rounding: Rounding, a: Exact, b: Exact) -> Exact {
-    // Two bits remain for the carry and the sign.
-    let align = |x: Exact| {
-        let by = x.significand.leading_zeros() as i32 - 2;
-        match x.significand {
-            0 => x,
-            _ => Exact {
-                significand: x.significand << by,
-                exponent: x.exponent - by,
-                ..x
-            },
-        }
-    };
-    let (a, b) = (align(a), align(b));
-    if a.significand == 0 && b.significand == 0 {
-        let negative = match a.negative == b.negative {
-            true => a.negative,
-            false => rounding == Rounding::Down,
-        };
-        return Exact { negative, ..a };
-    }
-    if a.significand == 0 {
-        return b;
-    }
-    if b.significand == 0 {
-        return a;
-    }
-    let (large, small) = if a.exponent >= b.exponent {
-        (a, b)
-    } else {
-        (b, a)
-    };
-    // Operands have at most 106 bits, so nothing is lost by a short shift. After
-    // a longer one, so much of the larger operand remains that the lowest bit
-    // is far below what is kept.
-    let shifted = shift_right_sticky(small.significand, (large.exponent - small.exponent) as u32);
-    let signed = |negative: bool, value: u128| match negative {
-        true => -(value as i128),
-        false => value as i128,
-    };
-    let total = signed(large.negative, large.significand) + signed(small.negative, shifted);
-    Exact {
-        negative: match total {
-            0 => rounding == Rounding::Down,
-            _ => total < 0,
-        },
-        significand: total.unsigned_abs(),
-        exponent: large.exponent,
-    }
-}
-
-/// The same number with the other sign, also for NaNs.
-pub fn negate(format: Format, a: u64) -> u64 {
-    a ^ format.sign_bit()
-}
-
 pub fn add(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
-    match (unpack(format, a), unpack(format, b)) {
-        (Number::Nan, _) | (_, Number::Nan) => nan_from(format, &[a, b]),
-        (Number::Infinite { negative: x }, Number::Infinite { negative: y }) if x != y => {
-            invalid(format)
-        }
-        (Number::Infinite { negative }, _) | (_, Number::Infinite { negative }) => {
-            infinity(format, negative)
-        }
-        (Number::Finite(x), Number::Finite(y)) => round(format, rounding, sum(rounding, x, y)),
-    }
+    host::add(format, rounding, a, b).unwrap_or_else(|| exact::add(format, rounding, a, b))
 }
 
 pub fn subtract(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
     add(format, rounding, a, negate(format, b))
 }
 
-fn product(a: Exact, b: Exact) -> Exact {
-    Exact {
-        negative: a.negative != b.negative,
-        significand: a.significand * b.significand,
-        exponent: a.exponent + b.exponent,
-    }
-}
-
 pub fn multiply(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
-    let negative = format.is_negative(a) != format.is_negative(b);
-    match (unpack(format, a), unpack(format, b)) {
-        (Number::Nan, _) | (_, Number::Nan) => nan_from(format, &[a, b]),
-        (Number::Finite(x), Number::Finite(y)) => round(format, rounding, product(x, y)),
-        (Number::Finite(x), _) | (_, Number::Finite(x)) if x.significand == 0 => invalid(format),
-        _ => infinity(format, negative),
-    }
+    host::multiply(format, rounding, a, b)
+        .unwrap_or_else(|| exact::multiply(format, rounding, a, b))
 }
 
 /// `a * b + c`, rounded once.
 pub fn multiply_add(format: Format, rounding: Rounding, a: u64, b: u64, c: u64) -> Rounded {
-    let negative = format.is_negative(a) != format.is_negative(b);
-    let factors = (unpack(format, a), unpack(format, b));
-    // Infinity times zero is invalid even if `c` is a quiet NaN.
-    let undefined = match factors {
-        (Number::Infinite { .. }, Number::Finite(x))
-        | (Number::Finite(x), Number::Infinite { .. }) => x.significand == 0,
-        _ => false,
-    };
-    if undefined {
-        return invalid(format);
-    }
-    match (factors, unpack(format, c)) {
-        ((Number::Nan, _) | (_, Number::Nan), _) | (_, Number::Nan) => nan_from(format, &[a, b, c]),
-        ((Number::Finite(x), Number::Finite(y)), Number::Finite(z)) => {
-            round(format, rounding, sum(rounding, product(x, y), z))
-        }
-        ((Number::Finite(_), Number::Finite(_)), Number::Infinite { negative }) => {
-            infinity(format, negative)
-        }
-        (_, Number::Infinite { negative: other }) if other != negative => invalid(format),
-        _ => infinity(format, negative),
-    }
+    host::multiply_add(format, rounding, a, b, c)
+        .unwrap_or_else(|| exact::multiply_add(format, rounding, a, b, c))
 }
 
 pub fn divide(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
-    let negative = format.is_negative(a) != format.is_negative(b);
-    match (unpack(format, a), unpack(format, b)) {
-        (Number::Nan, _) | (_, Number::Nan) => nan_from(format, &[a, b]),
-        (Number::Infinite { .. }, Number::Infinite { .. }) => invalid(format),
-        (Number::Infinite { .. }, _) => infinity(format, negative),
-        (_, Number::Infinite { .. }) => (format.signed(negative, 0), Flags::NONE),
-        (Number::Finite(x), Number::Finite(y)) => {
-            if y.significand == 0 {
-                return match x.significand {
-                    0 => invalid(format),
-                    _ => (infinity(format, negative).0, Flags::DIVIDE_BY_ZERO),
-                };
-            }
-            if x.significand == 0 {
-                return (format.signed(negative, 0), Flags::NONE);
-            }
-            // The divisor has at most 53 bits, which leaves 74 for the result.
-            let by = x.significand.leading_zeros();
-            let dividend = x.significand << by;
-            let quotient = dividend / y.significand;
-            let rest = dividend - quotient * y.significand;
-            let value = Exact {
-                negative,
-                significand: quotient | u128::from(rest != 0),
-                exponent: x.exponent - by as i32 - y.exponent,
-            };
-            round(format, rounding, value)
-        }
-    }
+    host::divide(format, rounding, a, b).unwrap_or_else(|| exact::divide(format, rounding, a, b))
 }
 
 pub fn square_root(format: Format, rounding: Rounding, a: u64) -> Rounded {
-    match unpack(format, a) {
-        Number::Nan => nan_from(format, &[a]),
-        Number::Finite(x) if x.significand == 0 => (a, Flags::NONE),
-        Number::Finite(Exact { negative: true, .. }) | Number::Infinite { negative: true } => {
-            invalid(format)
-        }
-        Number::Infinite { .. } => (a, Flags::NONE),
-        Number::Finite(x) => {
-            // With an even exponent and at least 126 bits, the root has 63.
-            let by = x.significand.leading_zeros() as i32 - 1;
-            let by = by - (x.exponent - by).rem_euclid(2);
-            let square = x.significand << by;
-            let root = square.isqrt();
-            let value = Exact {
-                negative: false,
-                significand: root | u128::from(root * root != square),
-                exponent: (x.exponent - by) / 2,
-            };
-            round(format, rounding, value)
-        }
-    }
+    host::square_root(format, rounding, a)
+        .unwrap_or_else(|| exact::square_root(format, rounding, a))
+}
+
+/// The number in another format.
+pub fn convert(from: Format, to: Format, rounding: Rounding, a: u64) -> Rounded {
+    host::convert(from, to, rounding, a).unwrap_or_else(|| exact::convert(from, to, rounding, a))
+}
+
+/// The number for an integer in the low bits of a register.
+pub fn from_integer(format: Format, rounding: Rounding, from: Integer, bits: u64) -> Rounded {
+    host::from_integer(format, rounding, from, bits)
+        .unwrap_or_else(|| exact::from_integer(format, rounding, from, bits))
+}
+
+/// An integer as a register holds it. What does not fit becomes the closest one
+/// that does, and a NaN the largest one. That is invalid, and then nothing else
+/// is raised.
+pub fn to_integer(format: Format, rounding: Rounding, to: Integer, a: u64) -> Rounded {
+    host::to_integer(format, rounding, to, a)
+        .unwrap_or_else(|| exact::to_integer(format, rounding, to, a))
 }
 
 /// How `a` compares with `b`, which nothing does with a NaN.
@@ -547,15 +301,6 @@ pub fn classify(format: Format, a: u64) -> u64 {
     1 << kind
 }
 
-/// The number in another format.
-pub fn convert(from: Format, to: Format, rounding: Rounding, a: u64) -> Rounded {
-    match unpack(from, a) {
-        Number::Nan => (to.nan(), nan_from(from, &[a]).1),
-        Number::Infinite { negative } => infinity(to, negative),
-        Number::Finite(x) => round(to, rounding, x),
-    }
-}
-
 impl Integer {
     /// The value of an integer in the low bits of a register.
     fn value(self, bits: u64) -> i128 {
@@ -564,6 +309,15 @@ impl Integer {
             Self::U32 => (bits as u32).into(),
             Self::I64 => (bits as i64).into(),
             Self::U64 => bits.into(),
+        }
+    }
+
+    /// The register that holds a value of this type. All 32-bit integers are
+    /// sign-extended, also unsigned ones.
+    fn register(self, value: i128) -> u64 {
+        match self {
+            Self::I32 | Self::U32 => value as i32 as u64,
+            Self::I64 | Self::U64 => value as u64,
         }
     }
 
@@ -577,42 +331,105 @@ impl Integer {
     }
 }
 
-/// Integers in registers are sign-extended from their own size, also unsigned
-/// ones.
-pub fn from_integer(format: Format, rounding: Rounding, from: Integer, bits: u64) -> Rounded {
-    let value = from.value(bits);
-    let exact = Exact {
-        negative: value < 0,
-        significand: value.unsigned_abs(),
-        exponent: 0,
-    };
-    round(format, rounding, exact)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// What does not fit becomes the closest integer that does, and a NaN the
-/// largest one. That is invalid, and then nothing else is raised.
-pub fn to_integer(format: Format, rounding: Rounding, to: Integer, a: u64) -> Rounded {
-    let (least, most) = to.range();
-    let (value, inexact) = match unpack(format, a) {
-        Number::Nan => (i128::MAX, false),
-        Number::Infinite { negative } => (if negative { i128::MIN } else { i128::MAX }, false),
-        // At least 2^64, too large for each of them.
-        Number::Finite(x) if x.significand != 0 && x.exponent > 64 => {
-            (if x.negative { i128::MIN } else { i128::MAX }, false)
+    /// A small generator, so that every failure can be repeated.
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (self.0 ^ self.0 >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let z = (z ^ z >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ z >> 31
         }
-        Number::Finite(x) => {
-            let (magnitude, inexact) = to_multiple(rounding, x, 0);
-            let magnitude = magnitude as i128;
-            (if x.negative { -magnitude } else { magnitude }, inexact)
+
+        /// A number whose exponent is anywhere, at an end of the ranges that
+        /// shortcuts have, or close to that of `other`, and whose digits are
+        /// often few, so that results are exact now and then.
+        fn number(&mut self, format: Format, other: u64) -> u64 {
+            let digits = format.precision() - 1;
+            let near = |center: u64, by: u64| (center + by % 9).saturating_sub(4);
+            let field = match self.next() % 6 {
+                0 => self.next(),
+                1 => near(1023 - 400, self.next()),
+                2 => near(1023 + 400, self.next()),
+                3 => near(0, self.next()),
+                _ => near(other >> digits, self.next()),
+            };
+            let field = field & u64::from(format.special());
+            let fraction = self.next() & (format.quiet_bit() * 2 - 1);
+            let few = match self.next() % 3 {
+                0 => fraction,
+                1 => fraction >> (digits / 2) << (digits / 2),
+                _ => fraction >> (digits - 3) << (digits - 3),
+            };
+            format.signed(self.next() & 1 == 0, field << digits | few)
         }
-    };
-    let fitting = value.clamp(least, most);
-    let result = match to {
-        Integer::I32 | Integer::U32 => fitting as i32 as u64,
-        Integer::I64 | Integer::U64 => fitting as u64,
-    };
-    match fitting == value {
-        true => (result, Flags::INEXACT.when(inexact)),
-        false => (result, Flags::INVALID),
+    }
+
+    #[test]
+    fn shortcuts_agree_with_the_exact_way() {
+        use Format::{Double, Single};
+        let mut random = Random(3);
+        // How often each function took its shortcut, of how many tries.
+        let mut taken = [(0u32, 0u32); 8];
+        let mut check = |i: usize, host: Option<Rounded>, exact: Rounded, of: [u64; 3]| {
+            taken[i].1 += 1;
+            if let Some(host) = host {
+                taken[i].0 += 1;
+                assert_eq!(host, exact, "function {i} of {of:#x?}");
+            }
+        };
+        for _ in 0..100_000 {
+            for (x, other) in [(Single, Double), (Double, Single)] {
+                let r = Rounding::NearestEven;
+                let a = random.number(x, 0);
+                let b = random.number(x, a);
+                // Often close to the product, so that most digits cancel.
+                let product = exact::multiply(x, r, a, b);
+                let c = match random.next() % 3 {
+                    0 => random.number(x, a),
+                    1 => random.number(x, product.0),
+                    _ => negate(x, product.0) ^ (random.next() % 4),
+                };
+                let of = [a, b, c];
+                check(0, host::add(x, r, a, b), exact::add(x, r, a, b), of);
+                check(1, host::multiply(x, r, a, b), product, of);
+                let fused = exact::multiply_add(x, r, a, b, c);
+                check(2, host::multiply_add(x, r, a, b, c), fused, of);
+                check(3, host::divide(x, r, a, b), exact::divide(x, r, a, b), of);
+                check(
+                    4,
+                    host::square_root(x, r, a),
+                    exact::square_root(x, r, a),
+                    of,
+                );
+                check(
+                    5,
+                    host::convert(x, other, r, a),
+                    exact::convert(x, other, r, a),
+                    of,
+                );
+                let bits = random.next() >> (random.next() % 64);
+                for i in [Integer::I32, Integer::U32, Integer::I64, Integer::U64] {
+                    let number = exact::from_integer(x, r, i, bits);
+                    check(6, host::from_integer(x, r, i, bits), number, [bits; 3]);
+                    let r = Rounding::TowardZero;
+                    // An eighth of an integer often has a fraction.
+                    let eight = exact::from_integer(x, r, i, 8).0;
+                    let eighth = exact::divide(x, r, number.0, eight).0;
+                    for a in [eighth, a] {
+                        let exact = exact::to_integer(x, r, i, a);
+                        check(7, host::to_integer(x, r, i, a), exact, [a; 3]);
+                    }
+                }
+            }
+        }
+        for (i, (taken, tries)) in taken.into_iter().enumerate() {
+            assert!(taken > tries / 10, "function {i} took {taken} of {tries}");
+        }
     }
 }
