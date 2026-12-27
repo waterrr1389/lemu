@@ -939,16 +939,14 @@ impl<C: Computer> Trace<C> {
         frames[..begun].iter().map(|frame| self.closed(frame))
     }
 
-    /// The frame of the step from `position`, with its depth; at the end, of
-    /// the last step. Positions outside the window count as its closest one.
+    /// The frame of the step from `position`, with its depth; at the end, of the
+    /// step that comes next. Positions outside the window count as its closest
+    /// one.
     pub fn frame_at(&self, position: u64) -> (usize, Frame) {
-        let last = self.index.steps.len().saturating_sub(1);
-        let at = position.saturating_sub(self.index.base).min(last as u64);
-        let depth = self.index.steps.get(at as usize).map_or(0, |s| s.depth);
-        (
-            depth as usize,
-            self.containing(depth as usize, self.index.base + at),
-        )
+        let position = position.clamp(self.index.base, self.end());
+        let step = self.index.steps.get((position - self.index.base) as usize);
+        let depth = step.map_or(self.index.calls.depth(), |s| s.depth as usize);
+        (depth, self.containing(depth, position))
     }
 
     fn containing(&self, depth: usize, position: u64) -> Frame {
@@ -959,11 +957,10 @@ impl<C: Computer> Trace<C> {
     /// one is [partial](Frame::partial), it has callers that are not known.
     pub fn call_stack(&self, position: u64) -> Vec<Frame> {
         let (depth, innermost) = self.frame_at(position);
-        let mut frames: Vec<_> = (0..depth)
-            .map(|depth| self.containing(depth, innermost.start))
-            .collect();
-        frames.push(innermost);
+        let frames = 0..=depth;
         frames
+            .map(|depth| self.containing(depth, innermost.start))
+            .collect()
     }
 
     /// The function containing `addr`. Without a symbol, it is named after the

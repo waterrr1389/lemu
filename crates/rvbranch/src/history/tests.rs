@@ -621,3 +621,45 @@ fn a_copy_has_the_low_bytes_of_its_original() {
         }
     });
 }
+
+#[test]
+fn compare_finds_what_a_look_at_every_step_finds() {
+    for_random_samples(120, |random, sample| {
+        let recording = sample.run.recording();
+        let start = random.below(recording.end() + 1);
+        let mut fork = sample.run.fork_at(start).unwrap();
+        if random.chance(2) {
+            let _ = fork.edit(random_edit(random));
+        } else {
+            let answer = Input::Answer(random.below(100));
+            assert!(fork.replace_answer(answer));
+        }
+        fork.run(random.below(2000));
+        let found = compare(recording, fork.recording()).unwrap();
+
+        let end = recording.end().min(fork.position());
+        let trace = |of| Trace::new(of, 0..end, no_symbols()).unwrap();
+        let (a, b) = (trace(recording), trace(fork.recording()));
+        let shared = found.shared.unwrap();
+        assert!(shared >= start.min(end));
+        // Steps before it are the same, and it is the last such position that
+        // the events tell of.
+        let effect = |trace: &Trace<Machine>, position| {
+            let mut step = trace.step(position).unwrap();
+            step.next = 0;
+            step
+        };
+        let differs = |&position: &u64| effect(&a, position) != effect(&b, position);
+        let pc = |trace: &Trace<Machine>, position| trace.state(position).unwrap().pc();
+        let split = (0..=end).find(|&p| pc(&a, p) != pc(&b, p));
+        let diverged = (0..end).find(differs);
+        assert_eq!(found.diverged, diverged);
+        assert!(diverged.is_none_or(|at| at >= shared));
+        assert_eq!(found.split, split.and_then(|p| p.checked_sub(1)));
+        assert_eq!(found.end.equal, sample.run.machine() == fork.machine());
+        assert_eq!(
+            found.output,
+            recording.output() != fork.recording().output()
+        );
+    });
+}

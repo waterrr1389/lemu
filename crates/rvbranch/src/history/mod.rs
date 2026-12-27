@@ -8,6 +8,7 @@
 mod address_map;
 mod breakpoints;
 mod calls;
+mod compare;
 mod execution;
 mod memory_index;
 mod recording;
@@ -18,6 +19,7 @@ mod trace;
 
 pub use breakpoints::{Accesses, Breakpoints, Hit, Lookout, Watch};
 pub use calls::{Frame, Stepper};
+pub use compare::{Comparison, Difference, compare, compare_machines};
 pub use execution::Execution;
 pub use recording::{Edit, Event, Progress, Recording};
 pub use search::Write;

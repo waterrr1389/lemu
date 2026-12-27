@@ -16,8 +16,9 @@ pub use computer::{
     Computer, Derivation, Explanation, Flow, Isa, Location, Screen, Snapshot, Stop, Wait,
 };
 pub use history::{
-    Accesses, Breakpoints, Edit, Event, Execution, Frame, Hit, Hop, Lookout, Progress, Recording,
-    State, Stepper, Trace, Via, Watch, Write,
+    Accesses, Breakpoints, Comparison, Difference, Edit, Event, Execution, Frame, Hit, Hop,
+    Lookout, Progress, Recording, State, Stepper, Trace, Via, Watch, Write, compare,
+    compare_machines,
 };
 pub use observe::{Access, AccessKind, Observer, Step, Trap};
 pub use program::{Program, Segment};

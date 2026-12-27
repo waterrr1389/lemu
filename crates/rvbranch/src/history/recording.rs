@@ -237,7 +237,7 @@ impl<C: Computer> Recording<C> {
         if position == self.end {
             return Some(self.output());
         }
-        let mut replay = self.replay_to(position)?;
+        let mut replay = self.replay_at(position)?;
         Some(self.output.until(replay.printed()))
     }
 
@@ -264,7 +264,7 @@ impl<C: Computer> Recording<C> {
     /// The machine as it was at `position`, ready to run on by itself. `None`
     /// if that is not in the recording.
     pub fn at(&self, position: u64) -> Option<C> {
-        Some(self.replay_to(position)?.finish())
+        Some(self.replay_at(position)?.finish())
     }
 
     /// Executes the steps from position `from` to `to` again for `observer`,
@@ -274,7 +274,7 @@ impl<C: Computer> Recording<C> {
         if from > to || to > self.end {
             return None;
         }
-        let mut replay = self.replay_to(from)?;
+        let mut replay = self.replay_at(from)?;
         if from < to {
             replay.run(to, observer);
         }
@@ -305,7 +305,8 @@ impl<C: Computer> Recording<C> {
         }
     }
 
-    fn replay_to(&self, position: u64) -> Option<Replay<'_, C>> {
+    /// A replay that has come to `position`, unless it was cancelled.
+    pub(super) fn replay_at(&self, position: u64) -> Option<Replay<'_, C>> {
         let mut replay = self.replay_from(self.mark_before(position)?);
         replay.go(position);
         (!self.is_cancelled()).then_some(replay)
@@ -414,7 +415,7 @@ impl<C: Computer> Recording<C> {
 /// A machine on its way through a recording.
 pub(super) struct Replay<'a, C: Computer> {
     pub computer: C,
-    events: &'a [(u64, Event<C::Input>)],
+    pub events: &'a [(u64, Event<C::Input>)],
     /// Index of the event that comes next.
     pub next: usize,
     /// Bytes printed before the mark it started from.

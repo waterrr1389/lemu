@@ -451,6 +451,23 @@ fn tail_calls_follow_at_the_same_depth() {
 }
 
 #[test]
+fn the_end_of_a_window_belongs_to_the_step_that_comes_next() {
+    let mut run = load(&TAIL_CALLS);
+    let mut names = vec![];
+    let mut trace = Trace::new(run.recording(), 0..0, tail_call_symbols()).unwrap();
+    for _ in 0..8 {
+        run.step().unwrap();
+        trace.extend(run.recording());
+        let stack = trace.call_stack(trace.end());
+        names.push(trace.function_name(stack.last().unwrap().func));
+    }
+    assert_eq!(names, ["f", "f", "g", "g", "h", "g", "g", "start"]);
+    // The last step returned, and the one before all of it was the call.
+    assert_eq!(trace.step_over(8, false), 0);
+    assert_eq!(trace.call_stack(8).len(), 1);
+}
+
+#[test]
 fn a_window_that_begins_in_a_call_finds_its_callers_as_it_returns() {
     let mut run = load(&TAIL_CALLS);
     finish(&mut run, &[], 100);
