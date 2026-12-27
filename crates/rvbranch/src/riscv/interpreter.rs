@@ -3,9 +3,9 @@
 use super::{
     Exception, Machine,
     csr::{MACHINE, MCAUSE, MEPC, MIE, MPIE, MPP, MSTATUS, MTVAL, USER},
-    device::{Loaded, Stored},
+    device::{Device, Loaded, Stored},
     inst::{Alu, CsrOp, Inst, System, Test, Width},
-    machine::Ebreak,
+    machine::{Ebreak, Misaligned},
     semantics::{Hart, execute},
 };
 use crate::{Access, AccessKind, Observer, Stop, Trap, Wait};
@@ -16,12 +16,23 @@ const DECODED: usize = 4096;
 /// Why an instruction did not complete normally.
 pub(super) enum Break {
     Exception(Trap),
+    /// The outside answered with an error, which has been taken from the
+    /// answers.
+    BusError(Trap),
     Wait(Wait),
     Halt(u64),
 }
 
 fn exception(cause: u64, value: u64) -> Break {
     Break::Exception(Trap {
+        interrupt: false,
+        cause,
+        value,
+    })
+}
+
+fn bus_error(cause: u64, value: u64) -> Break {
+    Break::BusError(Trap {
         interrupt: false,
         cause,
         value,
@@ -125,9 +136,12 @@ impl Machine {
                 hart.report();
                 self.pc = hart.next;
             }
-            Err(Break::Exception(trap)) => {
+            Err(stop @ (Break::Exception(trap) | Break::BusError(trap))) => {
                 let reported = hart.reported;
                 if !self.enter_trap(trap) {
+                    if matches!(stop, Break::BusError(_)) {
+                        self.answers.push_front(None);
+                    }
                     return Err(Stop::Fault(Exception(trap)));
                 }
                 if !reported {
@@ -307,7 +321,8 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         let (value, kind) = match device.load(addr - range.start, size, time) {
             Loaded::Value(value) => (value, AccessKind::DeviceLoad),
             Loaded::Ask => match self.machine.answers.pop_front() {
-                Some(value) => (low(value, size), AccessKind::Input),
+                Some(Some(value)) => (low(value, size), AccessKind::Input),
+                Some(None) => return Err(bus_error(5, addr)),
                 None => return Err(Break::Wait(Wait::Answer { addr, size })),
             },
             Loaded::Fault => return Err(exception(5, addr)),
@@ -323,10 +338,10 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
     }
 
     #[inline(always)]
-    fn write(&mut self, addr: u64, size: u8, value: u64) -> Result<(), Break> {
+    fn write(&mut self, addr: u64, size: u8, value: u64, agreed: bool) -> Result<(), Break> {
         let ram = &mut self.machine.ram[0];
         let Some(offset) = ram.offset(addr, size.into()) else {
-            return self.write_elsewhere(addr, size, value);
+            return self.write_elsewhere(addr, size, value, agreed);
         };
         match size {
             1 => ram.set(offset, [value as u8]),
@@ -344,7 +359,13 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
     }
 
     #[inline(never)]
-    fn write_elsewhere(&mut self, addr: u64, size: u8, value: u64) -> Result<(), Break> {
+    fn write_elsewhere(
+        &mut self,
+        addr: u64,
+        size: u8,
+        value: u64,
+        agreed: bool,
+    ) -> Result<(), Break> {
         let value = low(value, size);
         let bytes = value.to_le_bytes();
         if crate::Computer::write(self.machine, addr, &bytes[..size.into()]) {
@@ -365,6 +386,11 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         let Some((range, device)) = found else {
             return Err(exception(7, self.machine.first_absent(addr, size)));
         };
+        let answers = &mut self.machine.answers;
+        if matches!(device, Device::External) && !agreed && answers.front() == Some(&None) {
+            answers.pop_front();
+            return Err(bus_error(7, addr));
+        }
         let stored = device.store(addr - range.start, size, value, time);
         let mut kind = AccessKind::DeviceStore;
         match stored {
@@ -391,6 +417,11 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
             Stored::Halt(code) => Err(Break::Halt(code)),
             _ => Ok(()),
         }
+    }
+
+    #[inline(always)]
+    fn traps_misaligned(&self, addr: u64, size: u8) -> bool {
+        addr & (u64::from(size) - 1) != 0 && self.machine.misaligned == Misaligned::Trap
     }
 
     /// Atomics must be aligned; `cause` is the exception if not.
@@ -462,6 +493,9 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
 
     #[inline(always)]
     fn load(&mut self, addr: u64, size: u8, signed: bool) -> Result<u64, Break> {
+        if self.traps_misaligned(addr, size) {
+            return Err(exception(4, addr));
+        }
         let value = self.read(addr, size)?;
         Ok(if signed {
             Self::canonical(extend(value, size))
@@ -471,7 +505,10 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
     }
     #[inline(always)]
     fn store(&mut self, addr: u64, size: u8, value: u64) -> Result<(), Break> {
-        self.write(addr, size, value)
+        if self.traps_misaligned(addr, size) {
+            return Err(exception(6, addr));
+        }
+        self.write(addr, size, value, false)
     }
     fn load_reserved(&mut self, addr: u64, size: u8) -> Result<u64, Break> {
         Self::aligned(addr, size, 4)?;
@@ -483,7 +520,7 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
         Self::aligned(addr, size, 6)?;
         let held = self.machine.reservation == Some((addr, size));
         if held {
-            self.write(addr, size, value)?;
+            self.write(addr, size, value, false)?;
         }
         self.machine.reservation = None;
         Ok(u64::from(!held))
@@ -497,13 +534,15 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
         // An atomic access that fails is a failed store, also in its read.
         let old = self.read(addr, size).map_err(|stop| match stop {
             Break::Exception(trap) => exception(7, trap.value),
+            Break::BusError(trap) => bus_error(7, trap.value),
             stop => stop,
         })?;
         let new = match size {
             4 => f.on_u32(old as u32, value as u32).into(),
             _ => f.on_u64(old, value),
         };
-        self.write(addr, size, new)?;
+        // The outside has agreed to the whole access with its answer.
+        self.write(addr, size, new, true)?;
         Ok(Self::canonical(extend(old, size)))
     }
 

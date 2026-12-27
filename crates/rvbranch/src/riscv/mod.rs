@@ -17,4 +17,4 @@ pub use board::Board;
 pub use csr::{csr_name, csr_number};
 pub use device::Device;
 pub use inst::Xlen;
-pub use machine::{Config, Ebreak, Exception, Input, Machine, RAM_BASE};
+pub use machine::{Config, Ebreak, Exception, Input, Machine, Misaligned, RAM_BASE};

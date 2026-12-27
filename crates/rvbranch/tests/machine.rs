@@ -3,7 +3,7 @@
 use rvbranch::{
     Access, AccessKind, Computer, Config, Input, Machine, Observer, Step, Stop, Trap, Wait,
     riscv::{
-        Device, Ebreak, RAM_BASE, Xlen,
+        Device, Ebreak, Misaligned, RAM_BASE, Xlen,
         device::{Clint, STEPS_PER_TICK},
     },
 };
@@ -267,4 +267,69 @@ fn a_step_can_be_taken_with_everything_it_did() {
     m.set_pc(RAM_BASE + 12);
     assert_eq!(Step::take(&mut m).unwrap().inst, Some((EBREAK, 4)));
     assert_eq!(Step::take(&mut m), Err(Stop::Halted(40)));
+}
+
+#[test]
+fn the_outside_can_answer_with_a_bus_error() {
+    // lw a0, 0(t0); sw a0, 0(t0); amoadd.w a0, a0, (t0); amoadd.w a0, a0, (t0)
+    let program = [0x0002_a503, 0x00a2_a023, 0x00a2_a52f, 0x00a2_a52f];
+    let config = Config {
+        devices: vec![(0x1000_0000, 8, Device::External)],
+        ..Config::default()
+    };
+    let mut m = machine(config, &program);
+    m.set_register(5, 0x1000_0000);
+    // Without a handler nothing completes, and the error is still to come.
+    assert!(m.send(Input::BusError));
+    let before = m.clone();
+    assert!(matches!(m.run(1), Stop::Fault(e) if (e.0.cause, e.0.value) == (5, 0x1000_0000)));
+    assert!(m == before);
+
+    // The handler skips the instruction: csrr t1, mepc; addi t1, t1, 4;
+    // csrw mepc, t1; mret
+    let handler = [0x3410_2373, 0x0043_0313, 0x3413_1073, 0x3020_0073u32];
+    let handler: Vec<u8> = handler.iter().flat_map(|i| i.to_le_bytes()).collect();
+    assert!(m.write(RAM_BASE + 0x100, &handler));
+    assert!(m.set_csr(0x305, RAM_BASE + 0x100) && m.set_csr(0x300, 3 << 11));
+    let answers = [
+        Input::BusError,
+        Input::Answer(1),
+        Input::BusError,
+        Input::BusError,
+    ];
+    assert!(answers.into_iter().all(|input| m.send(input)));
+    let mut log = Log::default();
+    m.run_with(20, &mut log);
+    let causes: Vec<_> = log.traps.iter().map(|trap| trap.cause).collect();
+    // The first atomic is answered, and its store is part of the same access.
+    assert_eq!(causes[..3], [5, 7, 7]);
+    assert_eq!(m.register(10), 1);
+}
+
+#[test]
+fn misaligned_accesses_trap_where_configured() {
+    // lw a0, 1(t0); lbu a0, 1(t0); sh a0, 1(t0)
+    for (program, cause) in [(0x0012_a503, 4), (0x0012_c503, 0), (0x00a2_90a3, 6)] {
+        let config = Config {
+            misaligned: Misaligned::Trap,
+            ..Config::default()
+        };
+        let mut m = machine(config, &[program]);
+        m.set_register(5, RAM_BASE);
+        match m.run(1) {
+            Stop::Fault(e) => assert_eq!((e.0.cause, e.0.value), (cause, RAM_BASE + 1)),
+            stop => assert_eq!((stop, cause), (Stop::Limit, 0)),
+        }
+    }
+}
+
+#[test]
+fn ram_that_the_host_cannot_address_is_refused() {
+    let with = |size| {
+        Machine::new(Config {
+            ram: vec![(0, size)],
+            ..rv64()
+        })
+    };
+    assert!(with(1 << 40).is_err());
 }

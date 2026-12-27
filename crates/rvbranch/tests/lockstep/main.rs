@@ -232,7 +232,7 @@ impl Hart {
             image[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
         };
         let load = if self.bits() == 32 { 0x2003 } else { 0x3003 };
-        let load = |rd: u32, slot: u32| slot * 8 << 20 | 5 << 15 | rd << 7 | load;
+        let load = |rd: u32, slot: u32| (slot * 8) << 20 | 5 << 15 | rd << 7 | load;
         let mut start = vec![
             0x3000_1073,                      // csrw mstatus, zero
             0xfff0_0313,                      // li t1, -1

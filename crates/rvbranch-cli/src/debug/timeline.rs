@@ -286,7 +286,7 @@ impl Timeline {
 /// Explains why a machine did not take an input.
 fn refused(input: &Input) -> String {
     match input {
-        Input::Answer(_) => "nothing in this machine asks for numbers".into(),
+        Input::Answer(_) | Input::BusError => "nothing in this machine asks for numbers".into(),
         Input::Serial(_) => "this machine has no serial line".into(),
         Input::Key { .. } => "this machine has no keyboard".into(),
         Input::Interrupt(cause) => {

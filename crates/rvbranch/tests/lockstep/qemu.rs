@@ -81,7 +81,8 @@ impl Qemu {
                 byte => answer.push(byte),
             }
         }
-        (next(), next());
+        next();
+        next();
         String::from_utf8(answer).unwrap()
     }
 

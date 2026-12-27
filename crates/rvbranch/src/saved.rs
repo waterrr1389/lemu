@@ -16,6 +16,7 @@
 //!     3 key up: code        4 interrupt: cause
 //!     5 register: number, value     6 control register: number, value
 //!     7 pc: value                   8 memory: address, bytes
+//!     9 bus error: 0
 //! end  position  digest (8 bytes, little-endian)
 //! ```
 
@@ -188,6 +189,7 @@ impl Writer {
     fn event(&mut self, event: &Event<Input>) {
         let (kind, first, second) = match *event {
             Event::Input(Input::Answer(value)) => (0, value, None),
+            Event::Input(Input::BusError) => (9, 0, None),
             Event::Input(Input::Serial(byte)) => (1, byte.into(), None),
             Event::Input(Input::Key { code, down: true }) => (2, code.into(), None),
             Event::Input(Input::Key { code, down: false }) => (3, code.into(), None),
@@ -256,6 +258,10 @@ impl<'a> Reader<'a> {
                 down: kind == 2,
             },
             4 => Input::Interrupt(self.small()?),
+            9 => match self.number()? {
+                0 => Input::BusError,
+                _ => return None,
+            },
             kind => {
                 return Some(Event::Edit(match kind {
                     5 => Edit::Register(self.small()?, self.number()?),
@@ -357,6 +363,7 @@ mod tests {
         let mut saved = example().1;
         saved.events = [
             Event::Input(Input::Answer(u64::MAX)),
+            Event::Input(Input::BusError),
             Event::Input(Input::Serial(255)),
             Event::Input(Input::Key {
                 code: 1,

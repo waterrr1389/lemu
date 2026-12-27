@@ -50,6 +50,7 @@ impl Config {
                 (0xa000_0100, 8, Device::Display(display)),
                 (0xa000_03f8, 8, Device::Uart(Default::default())),
             ],
+            ..Self::default()
         }
     }
 
@@ -67,6 +68,7 @@ impl Config {
                 (0x0200_0000, 8, Device::Microseconds),
                 (0x1000_0000, 8, Device::Uart(Default::default())),
             ],
+            ..Self::default()
         }
     }
 }

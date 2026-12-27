@@ -174,6 +174,7 @@ pub extern "C" fn difftest_init(_port: c_int) {
         ebreak: Ebreak::Halt,
         ram: vec![(RAM_BASE, 128 << 20)],
         devices: vec![],
+        ..Config::default()
     });
     let machine = machine.expect("the configuration is valid");
     *REFERENCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(machine);

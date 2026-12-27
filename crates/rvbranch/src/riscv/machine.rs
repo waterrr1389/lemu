@@ -30,6 +30,15 @@ pub enum Ebreak {
     Trap,
 }
 
+/// What a load or store does whose address is not a multiple of its size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Misaligned {
+    /// It succeeds in RAM. Devices refuse it.
+    Complete,
+    /// Raises an address-misaligned exception.
+    Trap,
+}
+
 /// What a machine is made of.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -38,6 +47,7 @@ pub struct Config {
     /// an address that is not a multiple of four is an exception.
     pub compressed: bool,
     pub ebreak: Ebreak,
+    pub misaligned: Misaligned,
     /// Address and size of each RAM. The program goes to the first one.
     pub ram: Vec<(u64, u64)>,
     /// Address and size of each device.
@@ -51,6 +61,7 @@ impl Default for Config {
             xlen: Xlen::Rv32,
             compressed: true,
             ebreak: Ebreak::Trap,
+            misaligned: Misaligned::Complete,
             ram: vec![(RAM_BASE, 128 << 20)],
             devices: vec![
                 (0x0200_0000, 0x1_0000, Device::Clint(Clint::default())),
@@ -65,6 +76,10 @@ impl Default for Config {
 pub enum Input {
     /// The value for a load that waits, or for the next one that would.
     Answer(u64),
+    /// In place of an answer: the device reports an error, and the load ends
+    /// with an access fault. If this is the next answer when the program stores
+    /// to an [external device](Device::External), it is for the store.
+    BusError,
     /// A character for the serial line.
     Serial(u8),
     /// A key was pressed or released. The code is AM's, see
@@ -132,6 +147,7 @@ pub struct Machine {
     pub(super) xlen: Xlen,
     pub(super) compressed: bool,
     pub(super) ebreak: Ebreak,
+    pub(super) misaligned: Misaligned,
     pub(super) pc: u64,
     /// On RV32 the upper halves are zero.
     pub(super) regs: [u64; 32],
@@ -142,8 +158,9 @@ pub struct Machine {
     pub(super) reservation: Option<(u64, u8)>,
     pub(super) ram: Vec<Ram>,
     pub(super) devices: Vec<(Range<u64>, Device)>,
-    /// Values for loads from outside that have not happened yet.
-    pub(super) answers: VecDeque<u64>,
+    /// Values for loads from outside that have not happened yet, `None` for a
+    /// bus error.
+    pub(super) answers: VecDeque<Option<u64>>,
     /// Interrupts sent from outside and not taken yet, as bits of `mip`.
     pub(super) injected: u64,
     pub(super) steps: u64,
@@ -165,8 +182,9 @@ impl Machine {
     pub fn new(config: Config) -> Result<Self, String> {
         let first = config.ram.first().ok_or("the machine has no RAM")?;
         let mut ranges = vec![];
-        if config.ram.iter().any(|&(_, size)| size > RAM_LIMIT) {
-            return Err(format!("a RAM is larger than {} GiB", RAM_LIMIT >> 30));
+        let limit = RAM_LIMIT.min(usize::MAX as u64);
+        if config.ram.iter().any(|&(_, size)| size > limit) {
+            return Err(format!("a RAM is larger than {limit:#x} bytes"));
         }
         let mapped = config.ram.iter().map(|r| (r.0, r.1));
         for (base, size) in mapped.chain(config.devices.iter().map(|d| (d.0, d.1))) {
@@ -195,6 +213,7 @@ impl Machine {
             xlen: config.xlen,
             compressed: config.compressed,
             ebreak: config.ebreak,
+            misaligned: config.misaligned,
             pc: first.0,
             regs: [0; 32],
             privilege: MACHINE,
@@ -488,10 +507,13 @@ impl Computer for Machine {
     fn send(&mut self, input: Input) -> bool {
         let mut devices = self.devices.iter_mut().map(|(_, device)| device);
         let taken = match input {
-            Input::Answer(value) => {
+            Input::Answer(_) | Input::BusError => {
                 let asks = devices.any(|d| matches!(d, Device::External | Device::Port));
                 if asks {
-                    self.answers.push_back(value);
+                    self.answers.push_back(match input {
+                        Input::Answer(value) => Some(value),
+                        _ => None,
+                    });
                 }
                 asks
             }
@@ -519,7 +541,7 @@ impl Computer for Machine {
         taken
     }
     fn is_answer(input: &Input) -> bool {
-        matches!(input, Input::Answer(_))
+        matches!(input, Input::Answer(_) | Input::BusError)
     }
     fn flow(&self, raw: u32) -> Flow {
         super::explain::flow(raw, self.xlen)

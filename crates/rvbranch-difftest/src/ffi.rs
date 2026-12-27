@@ -225,6 +225,7 @@ unsafe fn new(config: &RvbConfig) -> Result<Reference, String> {
         ebreak: Ebreak::Trap,
         ram: ram.iter().map(|r| (r.base, r.size)).collect(),
         devices: devices.collect(),
+        ..Config::default()
     })
 }
 
