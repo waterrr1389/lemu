@@ -38,6 +38,9 @@ pub struct Symbol<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Elf<'a> {
+    /// Linked for the addresses in the file. Otherwise whoever loads it chooses
+    /// where it goes.
+    pub is_fixed: bool,
     /// The architecture it is for, such as [`RISCV`].
     pub machine: u16,
     pub is_64_bit: bool,
@@ -146,11 +149,11 @@ impl<'a> Elf<'a> {
             bytes: slice(file, 0, if wide { 64 } else { 52 }, "the header")?,
             wide,
         };
-        if header.half(16) != 2 {
-            return Err("not a linked executable; object files and shared or \
-                 position-independent files cannot be run"
-                .into());
-        }
+        let is_fixed = match header.half(16) {
+            2 => true,
+            3 => false,
+            _ => return Err("not a linked program or library".into()),
+        };
         // The fields after the flags are 16 bits wide in both classes.
         let flags_at = if wide { 48 } else { 36 };
         let count_at = |index: usize| header.half(flags_at + 4 + 2 * index);
@@ -223,7 +226,9 @@ impl<'a> Elf<'a> {
         code.sort_by_key(|r| (r.start, r.end));
 
         let mut symbols = vec![];
-        if let Some(symtab) = sections.iter().find(|s| s.word(4) == 2) {
+        // A stripped library still has the names that others link to.
+        let table = |kind| sections.iter().find(|s| s.word(4) == kind);
+        if let Some(symtab) = table(2).or_else(|| table(11)) {
             let bytes = contents(symtab, "the symbol table")?;
             let strtab = sections
                 .get(symtab.placed(24, 40) as usize)
@@ -235,6 +240,7 @@ impl<'a> Elf<'a> {
                 .collect();
         }
         Ok(Self {
+            is_fixed,
             machine: header.half(18),
             is_64_bit: wide,
             flags: header.word(flags_at),

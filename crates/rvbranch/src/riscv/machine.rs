@@ -10,11 +10,13 @@ use super::{
     device::{Clint, Device, STEPS_PER_TICK},
     device_tree::device_tree,
     inst::Xlen,
+    paging::Mode,
     plic::SOURCES,
     pmp::Use,
 };
 use crate::{
-    Computer, Explanation, Flow, Isa, Observer, Screen, Snapshot, Step, Stop, Trap, memory::Ram,
+    Computer, Explanation, Flow, Isa, Observer, Page, Screen, Snapshot, Step, Stop, Trap,
+    memory::Ram,
 };
 use std::{
     collections::VecDeque,
@@ -682,6 +684,25 @@ impl Computer for Machine {
         // Code may be executable but not readable.
         let walk = load.or_else(|_| self.walk(addr, Use::Fetch, self.fetch_mode()));
         walk.ok().map(|walk| walk.phys)
+    }
+    fn page(&self, addr: u64) -> Option<Page> {
+        let addr = self.narrow(addr);
+        let satp = self.fetch_mode().satp;
+        // As a load that may also read code, by each level that a page can be
+        // for.
+        [USER, SUPERVISOR].into_iter().find_map(|level| {
+            let mode = Mode {
+                satp,
+                level,
+                sum: false,
+                mxr: true,
+            };
+            let walk = self.walk(addr, Use::Load, mode).ok()?;
+            Some(Page {
+                addr: walk.phys,
+                user: satp != 0 && level == USER,
+            })
+        })
     }
     fn write(&mut self, addr: u64, bytes: &[u8]) -> bool {
         let Some(place) = self.ram.offset(addr, bytes.len()) else {

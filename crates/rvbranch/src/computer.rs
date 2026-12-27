@@ -132,6 +132,17 @@ pub struct Explanation {
     pub results: Vec<(Location, Derivation)>,
 }
 
+/// What an address space has at an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Page {
+    /// The address for [`Computer::read`]. What follows in the same 4096 bytes
+    /// of the address space follows there, too.
+    pub addr: u64,
+    /// Whether it belongs to a process: user mode may use it. False for
+    /// everything where addresses are not translated.
+    pub user: bool,
+}
+
 /// A deterministic computer whose whole state is a value.
 ///
 /// Two equal computers that are sent the same inputs at the same positions stay
@@ -179,6 +190,11 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     /// `addr` now. `None` if it could not. Without side effects.
     fn translate(&self, addr: u64) -> Option<u64> {
         Some(addr)
+    }
+    /// What the present address space has at `addr`, whether or not the program
+    /// may use it now. `None` if it has nothing there. Without side effects.
+    fn page(&self, addr: u64) -> Option<Page> {
+        Some(Page { addr, user: false })
     }
     /// Changes memory. False, without any change, if any byte is not RAM.
     fn write(&mut self, addr: u64, bytes: &[u8]) -> bool;

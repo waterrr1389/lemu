@@ -70,7 +70,7 @@ mod saved;
 mod symbols;
 
 pub use computer::{
-    Computer, Derivation, Explanation, Flow, Isa, Location, Screen, Snapshot, Stop, Wait,
+    Computer, Derivation, Explanation, Flow, Isa, Location, Page, Screen, Snapshot, Stop, Wait,
 };
 pub use history::{
     Accesses, Breakpoints, Comparison, Difference, Edit, Event, Execution, Frame, Hit, Hop,
@@ -81,7 +81,7 @@ pub use observe::{Access, AccessKind, DiskTransfer, Observer, Step, Trap};
 pub use program::{Program, Segment};
 pub use riscv::{Config, Input, Machine};
 pub use saved::{Opening, Saved, Source};
-pub use symbols::{Symbol, SymbolKind, Symbols};
+pub use symbols::{Scope, Symbol, SymbolKind, Symbols, UserProgram};
 
 /// Compiles the example in the README.
 #[cfg(doctest)]

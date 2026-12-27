@@ -1,7 +1,7 @@
 //! RISC-V programs as loaded from a file, with their symbols.
 
 use crate::{
-    Computer, Config, Machine, Symbol, SymbolKind, Symbols,
+    Computer, Config, Machine, Symbols,
     elf::{self, Elf},
     riscv::{RAM_BASE, Xlen},
 };
@@ -80,6 +80,11 @@ impl Program {
             let machine = elf.machine;
             return Err(format!("not a RISC-V program (ELF machine {machine})"));
         }
+        if !elf.is_fixed {
+            return Err("not a linked executable; shared or position-independent \
+                 files cannot be run"
+                .into());
+        }
         // Execution starts without address translation, so an entry given as a
         // virtual address stands for the place its segment is loaded to.
         let entry = elf
@@ -90,27 +95,6 @@ impl Program {
                 (offset < s.size).then(|| s.addr + offset)
             })
             .unwrap_or(elf.entry);
-        // The file may claim code where it loads nothing.
-        let mut code = vec![];
-        for segment in &elf.segments {
-            let end = segment.virtual_addr + segment.size;
-            code.extend(
-                elf.code
-                    .iter()
-                    .map(|r| r.start.max(segment.virtual_addr)..r.end.min(end))
-                    .filter(|r| !r.is_empty()),
-            );
-        }
-        let symbols = elf.symbols.iter().map(|s| Symbol {
-            name: s.name.into(),
-            addr: s.addr,
-            size: s.size,
-            kind: match s.kind {
-                elf::SymbolKind::Function => SymbolKind::Function,
-                elf::SymbolKind::Object => SymbolKind::Object,
-                elf::SymbolKind::Label => SymbolKind::Label,
-            },
-        });
         let xlen = if elf.is_64_bit {
             Xlen::Rv64
         } else {
@@ -128,7 +112,7 @@ impl Program {
                     size: s.size,
                 })
                 .collect(),
-            symbols: Arc::new(Symbols::new(symbols, code)),
+            symbols: Arc::new(Symbols::from_elf(&elf, 0)?),
             built_for: Some((xlen, elf.has_compressed())),
         })
     }

@@ -1,6 +1,15 @@
 //! Names for addresses.
+//!
+//! An operating system runs programs that share addresses, so a name of such a
+//! program is right in some states of the machine and wrong in others. The
+//! contents of memory decide: a [`Scope`] uses the names of a program where its
+//! code is.
 
-use std::ops::Range;
+use crate::{
+    Computer,
+    elf::{self, Elf},
+};
+use std::{cell::OnceCell, ops::Range, sync::Arc};
 
 /// What a symbol names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,15 +36,51 @@ pub struct Symbol {
 }
 
 /// What the addresses of a program are called, and which of them hold code.
+///
+/// These names hold everywhere, as those of a kernel do. The names of
+/// [`programs`](Self::programs) that it runs are kept apart, because each counts
+/// only where its program is; a [`Scope`] knows both.
 #[derive(Clone, Debug, Default)]
 pub struct Symbols {
     code: Vec<Range<u64>>,
+    /// What the file has at addresses of code, as far as it is known.
+    contents: Vec<(u64, Arc<[u8]>)>,
     /// One name for each address where a function starts.
     functions: Table,
     objects: Table,
     /// Further names of the same places, and labels.
     others: Vec<Symbol>,
+    programs: Vec<Arc<UserProgram>>,
 }
+
+/// The names of a program that an operating system runs in processes.
+#[derive(Debug)]
+pub struct UserProgram {
+    name: String,
+    symbols: Symbols,
+}
+
+impl UserProgram {
+    /// What it was called when it was [added](Symbols::add_program).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Its names, for the addresses it has in its processes.
+    pub fn symbols(&self) -> &Symbols {
+        &self.symbols
+    }
+
+    /// Whether the present address space holds the program: some of its code is
+    /// there, and nothing else is where its code belongs. Parts that are not in
+    /// memory do not count.
+    pub fn is_in<C: Computer>(&self, computer: &C) -> bool {
+        self.symbols.code_is_in(computer, false)
+    }
+}
+
+/// Memory is compared in pieces of this size, which are translated as a whole.
+const PAGE: u64 = 4096;
 
 /// Symbols by address. They may nest, as hand-written functions that share
 /// code do.
@@ -139,7 +184,144 @@ impl Symbols {
             functions: Table::new(functions),
             objects: Table::new(objects),
             others,
+            ..Self::default()
         }
+    }
+
+    /// The names in a file whose addresses are all moved by `offset`.
+    pub(crate) fn from_elf(elf: &Elf, offset: u64) -> Result<Self, String> {
+        // An offset may be negative.
+        let limit = if elf.is_64_bit {
+            u64::MAX
+        } else {
+            u32::MAX.into()
+        };
+        let moved = |addr: u64| addr.wrapping_add(offset) & limit;
+        let (mut code, mut contents) = (vec![], vec![]);
+        for segment in &elf.segments {
+            let end = segment.virtual_addr + segment.size;
+            for range in &elf.code {
+                // The file may claim code where it loads nothing.
+                let range = range.start.max(segment.virtual_addr)..range.end.min(end);
+                if range.is_empty() {
+                    continue;
+                }
+                let size = range.end - range.start;
+                let start = moved(range.start);
+                let end = start.checked_add(size).filter(|end| end - 1 <= limit);
+                let end = end.ok_or("with this offset the code ends after the last address")?;
+                code.push(start..end);
+                let from = (range.start - segment.virtual_addr) as usize;
+                let bytes = segment.data.get(from..).unwrap_or_default();
+                let bytes = &bytes[..bytes.len().min(size as usize)];
+                contents.push((start, bytes.into()));
+            }
+        }
+        let symbols = elf.symbols.iter().map(|symbol| Symbol {
+            name: symbol.name.into(),
+            addr: moved(symbol.addr),
+            size: symbol.size,
+            kind: match symbol.kind {
+                elf::SymbolKind::Function => SymbolKind::Function,
+                elf::SymbolKind::Object => SymbolKind::Object,
+                elf::SymbolKind::Label => SymbolKind::Label,
+            },
+        });
+        Ok(Self {
+            contents,
+            ..Self::new(symbols, code)
+        })
+    }
+
+    fn from_file(file: &[u8], offset: u64) -> Result<Self, String> {
+        let elf = Elf::parse(file)?;
+        if elf.machine != elf::RISCV {
+            return Err(format!("not a RISC-V file (ELF machine {})", elf.machine));
+        }
+        if elf.symbols.is_empty() {
+            return Err("the file has no symbols; it was stripped of them".into());
+        }
+        Self::from_elf(&elf, offset)
+    }
+
+    /// Adds the names in an ELF file that hold everywhere: those of a kernel or
+    /// firmware that another file loads. `offset` is added to every address in
+    /// the file; it is 0 unless the code runs elsewhere than it was linked for.
+    pub fn add(&mut self, file: &[u8], offset: u64) -> Result<(), String> {
+        let added = Self::from_file(file, offset)?;
+        let old = std::mem::take(self);
+        let (mut symbols, mut code) = (vec![], vec![]);
+        for part in [old, added] {
+            symbols.extend(part.functions.symbols);
+            symbols.extend(part.objects.symbols);
+            symbols.extend(part.others);
+            code.extend(part.code);
+            self.contents.extend(part.contents);
+            self.programs.extend(part.programs);
+        }
+        *self = Self {
+            contents: std::mem::take(&mut self.contents),
+            programs: std::mem::take(&mut self.programs),
+            ..Self::new(symbols, code)
+        };
+        Ok(())
+    }
+
+    /// Adds an ELF file that runs in processes, or a library that they use.
+    /// `offset` is as for [`add`](Self::add): where a position-independent file
+    /// was loaded, else 0. It replaces a program of the same `name`.
+    pub fn add_program(&mut self, name: &str, file: &[u8], offset: u64) -> Result<(), String> {
+        let program = Arc::new(UserProgram {
+            name: name.into(),
+            symbols: Self::from_file(file, offset)?,
+        });
+        self.programs.retain(|old| old.name != name);
+        self.programs.push(program);
+        Ok(())
+    }
+
+    /// Programs whose names count only in their processes.
+    pub fn programs(&self) -> &[Arc<UserProgram>] {
+        &self.programs
+    }
+
+    /// The names that count in the present state of a computer. Making this
+    /// costs nothing; the code of a program is compared when one of its names
+    /// comes into question for the first time.
+    pub fn scope<'a, C: Computer>(&'a self, computer: &'a C) -> Scope<'a, C> {
+        Scope {
+            symbols: self,
+            computer,
+            is_in: vec![OnceCell::new(); self.programs.len()],
+            in_process: OnceCell::new(),
+        }
+    }
+
+    /// Whether the present address space has some of this code, and nothing
+    /// else in its place. `in_process` looks at the memory of a process only.
+    fn code_is_in<C: Computer>(&self, computer: &C, in_process: bool) -> bool {
+        let mut found = false;
+        let mut there = [0; PAGE as usize];
+        for (start, bytes) in &self.contents {
+            let mut rest = &bytes[..];
+            let mut addr = *start;
+            while !rest.is_empty() {
+                let size = rest.len().min((PAGE - addr % PAGE) as usize);
+                let (piece, after) = rest.split_at(size);
+                let page = computer.page(addr);
+                if let Some(page) = page.filter(|page| page.user || !in_process)
+                    && computer.read(page.addr, &mut there[..size])
+                {
+                    if there[..size] != *piece {
+                        return false;
+                    }
+                    found = true;
+                }
+                rest = after;
+                addr = addr.wrapping_add(size as u64);
+            }
+        }
+        found
     }
 
     /// Addresses that hold instructions, ascending and without overlap.
@@ -184,10 +366,92 @@ impl Symbols {
     /// unless zero.
     pub fn label(&self, addr: u64) -> Option<String> {
         let symbol = self.function_at(addr).or_else(|| self.object_at(addr))?;
-        Some(match addr - symbol.addr {
-            0 => symbol.name.clone(),
-            offset => format!("{}+{offset:#x}", symbol.name),
+        Some(symbol.label(addr))
+    }
+}
+
+impl Symbol {
+    /// Its name, with the offset of `addr` unless zero.
+    fn label(&self, addr: u64) -> String {
+        match addr - self.addr {
+            0 => self.name.clone(),
+            offset => format!("{}+{offset:#x}", self.name),
+        }
+    }
+}
+
+/// The names that count in one state of a computer.
+///
+/// Those of a [`UserProgram`] count if it [is in](UserProgram::is_in) the present
+/// address space. The others count everywhere but in the memory of processes,
+/// unless their code is there, too. So an address may have no name although some
+/// file has one for it, but it never has the name of something else.
+pub struct Scope<'a, C> {
+    symbols: &'a Symbols,
+    computer: &'a C,
+    /// For each program, whether the present address space holds it.
+    is_in: Vec<OnceCell<bool>>,
+    /// Whether the code of `symbols` is in memory of the present process.
+    in_process: OnceCell<bool>,
+}
+
+impl<'a, C: Computer> Scope<'a, C> {
+    /// The programs that the present address space holds.
+    pub fn programs(&self) -> impl Iterator<Item = &'a Arc<UserProgram>> {
+        self.having(|_| Some(())).map(|(program, ())| program)
+    }
+
+    /// The programs here for whose names `find` has an answer.
+    fn having<T>(
+        &self,
+        find: impl Fn(&'a Symbols) -> Option<T>,
+    ) -> impl Iterator<Item = (&'a Arc<UserProgram>, T)> {
+        let programs = self.symbols.programs.iter().zip(&self.is_in);
+        programs.filter_map(move |(program, is_in)| {
+            let found = find(&program.symbols)?;
+            let here = is_in.get_or_init(|| program.is_in(self.computer));
+            here.then_some((program, found))
         })
+    }
+
+    /// The innermost function that contains `addr`.
+    pub fn function_at(&self, addr: u64) -> Option<&'a Symbol> {
+        self.at(addr, Symbols::function_at)
+    }
+
+    /// The innermost object that contains `addr`.
+    pub fn object_at(&self, addr: u64) -> Option<&'a Symbol> {
+        self.at(addr, Symbols::object_at)
+    }
+
+    /// The function or object containing `addr`, with the offset into it
+    /// unless zero.
+    pub fn label(&self, addr: u64) -> Option<String> {
+        let symbol = self.function_at(addr).or_else(|| self.object_at(addr))?;
+        Some(symbol.label(addr))
+    }
+
+    /// The symbol with this name, one that holds everywhere if several have it.
+    pub fn find(&self, name: &str) -> Option<&'a Symbol> {
+        let here = || self.having(|symbols| symbols.find(name)).next();
+        self.symbols.find(name).or_else(|| Some(here()?.1))
+    }
+
+    fn at(
+        &self,
+        addr: u64,
+        find: impl Fn(&'a Symbols, u64) -> Option<&'a Symbol>,
+    ) -> Option<&'a Symbol> {
+        let here = self.having(|symbols| find(symbols, addr)).next();
+        let everywhere = || find(self.symbols, addr).filter(|_| self.holds_at(addr));
+        here.map(|(_, symbol)| symbol).or_else(everywhere)
+    }
+
+    /// Whether the names that hold everywhere do so at `addr`.
+    fn holds_at(&self, addr: u64) -> bool {
+        let of_process = self.computer.page(addr).is_some_and(|page| page.user);
+        let in_process = || self.symbols.code_is_in(self.computer, true);
+        !of_process || *self.in_process.get_or_init(in_process)
     }
 }
 
