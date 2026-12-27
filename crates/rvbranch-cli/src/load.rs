@@ -94,10 +94,15 @@ pub fn boards() -> String {
     format!("Machines:\n{}", lines.collect::<String>())
 }
 
-/// Names a board that has a device where an access failed.
-pub fn board_for(trap: &Exception) -> Option<&'static str> {
-    if ![5, 7].contains(&trap.0.cause) {
-        return None;
+/// Names a board that has what a program did not find, and says what that is.
+pub fn board_for(trap: &Exception) -> Option<(&'static str, &'static str)> {
+    match trap.0.cause {
+        2 if needs_supervisor(trap.0.value as u32) => {
+            let has = |board: &&Board| board.config().supervisor;
+            return Some((Board::ALL.iter().find(has)?.name, "supervisor mode"));
+        }
+        5 | 7 => {}
+        _ => return None,
     }
     let addr = trap.0.value;
     let has = |board: &&Board| {
@@ -106,7 +111,17 @@ pub fn board_for(trap: &Exception) -> Option<&'static str> {
             .iter()
             .any(|&(start, size, _)| (start..start + size).contains(&addr))
     };
-    Some(Board::ALL.iter().find(has)?.name)
+    Some((Board::ALL.iter().find(has)?.name, "a device there"))
+}
+
+/// Whether an instruction exists only on a hart with supervisor mode.
+fn needs_supervisor(raw: u32) -> bool {
+    const SRET: u32 = 0x1020_0073;
+    let fence = raw & 0xfe00_7fff == 0x1200_0073; // SFENCE.VMA
+    let accesses_csr = raw & 0x7f == 0x73 && raw >> 12 & 3 != 0;
+    // Those of supervisor mode, medeleg and mideleg.
+    let register = accesses_csr && matches!(raw >> 20, 0x100..=0x1ff | 0x302 | 0x303);
+    raw == SRET || fence || register
 }
 
 /// AM's build leaves this text in a program, in a field of 64 bytes, and

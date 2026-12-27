@@ -307,7 +307,7 @@ pub fn stop(stop: &Stop<Exception>) -> String {
         }
         Stop::Fault(trap) => {
             let board = load::board_for(trap);
-            let hint = board.map(|board| format!("; the machine `{board}` has a device there"));
+            let hint = board.map(|(board, what)| format!("; the machine `{board}` has {what}"));
             format!(
                 "{trap}, and there is no handler{}",
                 hint.unwrap_or_default()

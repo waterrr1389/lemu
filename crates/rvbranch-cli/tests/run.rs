@@ -246,3 +246,25 @@ fn an_elf_file_keeps_its_width() {
     assert_eq!(output.status.code(), Some(1));
     assert!(text(&output.stderr).contains("--rv64 is for flat images"));
 }
+
+#[test]
+fn a_machine_that_has_what_is_missing_is_named() {
+    let on_basic = |name: &str, instruction| {
+        let ended = run(&program(name, &[instruction], 0), &["-m", "basic"], "");
+        assert_eq!(ended.status.code(), Some(125));
+        text(&ended.stderr).to_owned()
+    };
+    // csrw satp, x15; sret; sfence.vma
+    for instruction in [0x1807_9073, 0x1020_0073, 0x1200_0073] {
+        let said = on_basic("needs-supervisor.bin", instruction);
+        assert!(
+            said.contains("--machine virt has supervisor mode"),
+            "{said}"
+        );
+    }
+    // An instruction that no machine has, and a register that none has.
+    for instruction in [0xffff_ffff, 0x7c07_9073] {
+        let said = on_basic("needs-nothing.bin", instruction);
+        assert!(!said.contains("--machine"), "{said}");
+    }
+}

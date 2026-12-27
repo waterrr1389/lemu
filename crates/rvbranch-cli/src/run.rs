@@ -197,7 +197,7 @@ fn describe(stop: Option<Stop<Exception>>) -> (u8, String) {
         ),
         Some(Stop::Fault(trap)) => {
             let hint = load::board_for(&trap)
-                .map(|other| format!(" (--machine {other} has a device there)"));
+                .map(|(other, what)| format!(" (--machine {other} has {what})"));
             (exit::FAULT, format!("{trap}{}", hint.unwrap_or_default()))
         }
         Some(Stop::Met) | None => (exit::INTERRUPTED, "interrupted".into()),
