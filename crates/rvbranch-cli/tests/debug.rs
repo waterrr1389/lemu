@@ -1,9 +1,10 @@
 //! `rvbranch debug` with commands from a script.
 
 use std::{
-    io::Write,
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    time::Duration,
 };
 
 /// Doubles the number it reads twice, prints a character, and ends with it.
@@ -366,4 +367,31 @@ fn addresses_are_those_of_the_program() {
             "> print p8[0x80001080]\n0x6",
         ],
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_request_to_end_is_not_only_a_pause() {
+    let path = file("endless.bin");
+    std::fs::write(&path, 0x0000_006f_u32.to_le_bytes()).unwrap(); // j .
+    // While it runs, and while it waits for a command.
+    for commands in ["print 1\ncontinue\n", "print 1\n"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rvbranch"))
+            .arg("debug")
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(commands.as_bytes()).unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(lines.any(|line| line.unwrap().contains("0x1 = 1")));
+        std::thread::sleep(Duration::from_millis(200));
+        let kill = Command::new("kill").arg(child.id().to_string()).status();
+        assert!(kill.unwrap().success());
+        let code = child.wait().unwrap().code();
+        assert_eq!(code, Some(143), "{commands:?}");
+        drop(stdin);
+    }
 }

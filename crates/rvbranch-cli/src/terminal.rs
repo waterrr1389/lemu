@@ -3,7 +3,10 @@
 use rvbranch::{Screen, riscv::nemu::key_code};
 use std::{
     io::{self, IsTerminal, Write},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 
 /// Becomes true when the user presses Ctrl+C or the process is asked to end.
@@ -14,6 +17,41 @@ pub fn interruption() -> Arc<AtomicBool> {
         let _ = signal_hook::flag::register(signal, flag.clone());
     }
     flag
+}
+
+/// The exit code of a process that was asked to end.
+pub const ENDED: u8 = 128 + 15;
+
+/// A request to end the process, for a program that is not to stop at once
+/// everywhere: it would leave the terminal as the guest needs it.
+#[derive(Default)]
+pub struct Ending {
+    asked: Arc<AtomicBool>,
+    /// Whether the process may end at any moment.
+    waiting: Arc<AtomicBool>,
+}
+
+impl Ending {
+    pub fn new() -> Self {
+        let ending = Self::default();
+        let waiting = Arc::clone(&ending.waiting);
+        // Without handlers the signal ends the process, as it always does.
+        let _ = signal_hook::flag::register_conditional_shutdown(15, ENDED.into(), waiting);
+        let _ = signal_hook::flag::register(15, Arc::clone(&ending.asked));
+        ending
+    }
+
+    pub fn is_asked(&self) -> bool {
+        self.asked.load(Relaxed)
+    }
+
+    /// Waits for something, during which the process may end.
+    pub fn wait<T>(&self, wait: impl FnOnce() -> T) -> T {
+        self.waiting.store(true, Relaxed);
+        let result = wait();
+        self.waiting.store(false, Relaxed);
+        result
+    }
 }
 
 /// While this exists, keys arrive as they are pressed and are not echoed:

@@ -12,7 +12,7 @@ pub mod timeline;
 use crate::{
     load::{self, Loaded},
     run::Run,
-    terminal::{self, Raw, Typed},
+    terminal::{self, Ending, Raw, Typed},
 };
 use clap::Args;
 use rustyline::{
@@ -57,6 +57,9 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
         if !debugger.execute(command)? {
             return Ok(ExitCode::SUCCESS);
         }
+        if debugger.ending.is_asked() {
+            return Ok(ExitCode::from(terminal::ENDED));
+        }
     }
     if options.batch {
         return Ok(ExitCode::from(u8::from(debugger.failed)));
@@ -80,6 +83,7 @@ pub struct Debugger {
     /// Named positions.
     marks: BTreeMap<String, u64>,
     interrupted: Arc<AtomicBool>,
+    ending: Ending,
     /// Whether a command failed, for scripts.
     failed: bool,
     /// The command that an empty line repeats.
@@ -147,6 +151,7 @@ impl Debugger {
             next_point: 1,
             marks: BTreeMap::new(),
             interrupted: terminal::interruption(),
+            ending: Ending::new(),
             failed: false,
             repeat: String::new(),
         })
@@ -221,7 +226,7 @@ impl Debugger {
             } else {
                 String::new()
             };
-            let line = match editor.readline(&prompt) {
+            let line = match self.ending.wait(|| editor.readline(&prompt)) {
                 Ok(line) => line,
                 Err(ReadlineError::Interrupted) => {
                     println!("`quit` ends the debugger.");
@@ -241,6 +246,9 @@ impl Debugger {
             }
             if !self.execute(&line)? {
                 break;
+            }
+            if self.ending.is_asked() {
+                return Ok(ExitCode::from(terminal::ENDED));
             }
         }
         // A script tells by the exit code whether everything worked.

@@ -9,7 +9,6 @@ mod arguments;
 mod present;
 mod tools;
 
-use crate::terminal;
 use arguments::Arguments;
 use clap::Args;
 use serde_json::{Map, Value, json};
@@ -83,7 +82,7 @@ struct Pending {
 }
 
 pub fn run(_: &Options) -> Result<ExitCode, String> {
-    let interrupted = terminal::interruption();
+    let interrupted = Arc::new(AtomicBool::new(false));
     let pending = Arc::new(Mutex::new(Pending::default()));
     let (sender, requests) = mpsc::channel();
     // A thread of its own, so that a request can be cancelled while it runs.
