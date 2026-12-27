@@ -59,6 +59,27 @@ rvbranch run litenes-riscv32-nemu.elf --limit 400M --screenshot litenes.png
 `rvbranch nemu` takes the options of NEMU, so that AM's Makefiles can call it
 in NEMU's place.
 
+## Find out what happened
+
+`rvbranch debug` runs a program under commands, with Ctrl+C to pause it. Every
+run is recorded, so it goes backwards as well as forwards:
+
+```text
+$ rvbranch debug program.elf
+(main at 0) watch *counter          stop after a step that changes the word
+(main at 0) continue
+(main at 81,204) reverse            back to the change before
+(main at 80,711) last a0            which step wrote a0 last?
+(main at 80,711) back 3             three instructions back
+(main at 80,708) set a0 = 5         begins another future; the old one is kept
+(main at 80,708) save bug.rvbranch  the whole run, for later or for others
+```
+
+`help` lists the commands. `rvbranch run --debug` opens the debugger when the
+program has ended, and `rvbranch run --save FILE` keeps the run for it. Without
+`--batch`, `rvbranch nemu` opens it too, and it knows the commands of NEMU's
+debugger.
+
 ## Use it as a library
 
 ```rust,no_run

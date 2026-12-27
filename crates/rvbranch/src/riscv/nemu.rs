@@ -39,7 +39,8 @@ impl Config {
         let display = Display::new(WIDTH, HEIGHT, FRAME_BUFFER);
         Self {
             xlen: Xlen::Rv32,
-            compressed: false,
+            // The cores lack them, but a flat image does not tell what it has.
+            compressed: true,
             ebreak: Ebreak::Halt,
             ram: vec![(RAM_BASE, 128 << 20), (FRAME_BUFFER, display.bytes())],
             devices: vec![
@@ -58,7 +59,8 @@ impl Config {
     pub fn npc() -> Self {
         Self {
             xlen: Xlen::Rv32,
-            compressed: false,
+            // The cores lack them, but a flat image does not tell what it has.
+            compressed: true,
             ebreak: Ebreak::Halt,
             ram: vec![(RAM_BASE, 32 << 20)],
             devices: vec![

@@ -2,10 +2,7 @@
 
 use crate::number;
 use clap::Args;
-use rvbranch::{
-    Machine, Program, elf,
-    riscv::{Board, Xlen},
-};
+use rvbranch::{Edit, Execution, Machine, Origin, Program, Saved, elf, riscv::Board};
 use std::path::PathBuf;
 
 #[derive(Args)]
@@ -28,7 +25,7 @@ pub struct Options {
     pub args: Option<String>,
 }
 
-fn board(name: &str) -> Result<&'static Board, String> {
+pub fn board(name: &str) -> Result<&'static Board, String> {
     Board::find(name).ok_or_else(|| {
         let names: Vec<_> = Board::ALL.iter().map(|board| board.name).collect();
         format!("there are {}", names.join(", "))
@@ -59,54 +56,87 @@ pub fn board_with(addr: u64) -> Option<&'static str> {
 const ARGS_FIELD: &[u8] = b"The insert-arg rule in Makefile will insert mainargs here.\0";
 const ARGS_SIZE: usize = 64;
 
-/// Fills the arguments in. Without any, the program gets an empty string.
-fn set_args(program: &mut Program, args: Option<&str>) -> Result<(), String> {
-    let field = program.segments.iter_mut().find_map(|segment| {
+/// The edit that fills the arguments in. Without any, the program gets an empty
+/// string.
+fn set_args(program: &Program, args: Option<&str>) -> Result<Option<Edit>, String> {
+    let field = program.segments.iter().find_map(|segment| {
         let mut windows = segment.data.windows(ARGS_FIELD.len());
         let at = windows.position(|window| window == ARGS_FIELD)?;
-        segment.data.get_mut(at..at + ARGS_SIZE)
+        (segment.data.len() >= at + ARGS_SIZE).then_some(segment.addr + at as u64)
     });
     match (field, args) {
-        (Some(field), args) => {
-            let args = args.unwrap_or("").as_bytes();
-            if args.len() >= ARGS_SIZE {
+        (Some(addr), args) => {
+            let mut bytes = args.unwrap_or("").as_bytes().to_vec();
+            if bytes.len() >= ARGS_SIZE {
                 let most = ARGS_SIZE - 1;
                 return Err(format!("--args: an AM program takes at most {most} bytes"));
             }
-            field.fill(0);
-            field[..args.len()].copy_from_slice(args);
-            Ok(())
+            bytes.resize(ARGS_SIZE, 0);
+            Ok(Some(Edit::Memory { addr, bytes }))
         }
         (None, Some(_)) => Err(format!(
             "--args: {} is not an AM program that still takes arguments",
             program.name
         )),
-        (None, None) => Ok(()),
+        (None, None) => Ok(None),
     }
 }
 
-pub fn load(options: &Options) -> Result<(Program, Machine), String> {
+/// A machine about to run a program, or in the middle of a saved execution.
+pub struct Loaded {
+    pub origin: Origin,
+    pub program: Program,
+    pub run: Execution<Machine>,
+    /// The position somebody wanted to look at.
+    pub position: u64,
+}
+
+/// The most steps of a saved execution that are repeated: minutes.
+const SAVED_LIMIT: u64 = 100_000_000_000;
+
+pub fn load(options: &Options) -> Result<Loaded, String> {
     let path = options.program.display();
     let file = std::fs::read(&options.program).map_err(|e| format!("{path}: {e}"))?;
     let name = options.program.file_name().unwrap_or_default();
-    let mut program =
-        Program::load(&name.to_string_lossy(), &file).map_err(|e| format!("{path}: {e}"))?;
-    set_args(&mut program, options.args.as_deref())?;
-    let mut config = match options.machine {
-        Some(board) => program.adapt(board.config()),
-        None => program.config(),
-    };
+    read(&name.to_string_lossy(), file, options).map_err(|e| format!("{path}: {e}"))
+}
+
+fn read(name: &str, file: Vec<u8>, options: &Options) -> Result<Loaded, String> {
+    if let Ok(saved) = Saved::from_bytes(&file) {
+        if options.machine.is_some() || options.memory.is_some() || options.args.is_some() {
+            return Err("a saved execution has its machine and arguments already".into());
+        }
+        let (program, run) = saved.open(SAVED_LIMIT)?;
+        return Ok(Loaded {
+            origin: saved.origin,
+            program,
+            run,
+            position: saved.position,
+        });
+    }
     if options.rv64 && elf::is_elf(&file) {
         return Err("--rv64 is for flat images; an ELF file says its width itself".into());
     }
-    if options.rv64 {
-        config.xlen = Xlen::Rv64;
+    let board = match options.machine {
+        Some(board) => board,
+        None => Program::load(name, &file)?.board(),
+    };
+    let origin = Origin {
+        name: name.into(),
+        file,
+        board: board.name.into(),
+        rv64: options.rv64,
+        memory: options.memory,
+    };
+    let (program, machine) = origin.machine()?;
+    let mut run = Execution::new(machine);
+    if let Some(edit) = set_args(&program, options.args.as_deref())? {
+        run.edit(edit)?;
     }
-    if let Some(size) = options.memory {
-        config.ram[0].1 = size;
-    }
-    let machine = program
-        .machine_with(config)
-        .map_err(|e| format!("{path}: {e}"))?;
-    Ok((program, machine))
+    Ok(Loaded {
+        origin,
+        program,
+        position: run.position(),
+        run,
+    })
 }

@@ -1,6 +1,7 @@
 //! The `rvbranch` command.
 #![forbid(unsafe_code)]
 
+mod debug;
 mod load;
 mod nemu;
 mod number;
@@ -31,12 +32,14 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Run(run::Options),
+    Debug(debug::Options),
     Nemu(nemu::Options),
 }
 
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Run(options) => run::run(&options),
+        Command::Debug(options) => debug::run(&options),
         Command::Nemu(options) => nemu::run(&options),
     };
     result.unwrap_or_else(|error| {

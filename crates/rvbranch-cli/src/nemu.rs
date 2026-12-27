@@ -1,12 +1,14 @@
 //! `rvbranch nemu`: the command line of NEMU, for scripts that call it.
 
 use crate::{
+    debug,
+    load::{self, Loaded},
     number::grouped,
-    run::{self, ConsoleOptions},
+    run::{self, ConsoleOptions, Run},
 };
 use clap::Args;
 use rvbranch::{
-    Computer, Machine, Observer, Program,
+    Computer, Execution, Machine, Observer, Origin, Program,
     riscv::{Board, Xlen, disassemble},
 };
 use std::{
@@ -14,7 +16,6 @@ use std::{
     io::{BufWriter, Write},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
     time::Instant,
 };
 
@@ -33,7 +34,7 @@ pub struct Options {
     /// The program as a flat image, or as an ELF file
     #[arg(value_name = "IMAGE")]
     image: PathBuf,
-    /// Run to the end without asking for commands
+    /// Run to the end; without this, the debugger opens
     #[arg(short, long)]
     batch: bool,
     /// Write the first instructions that are executed to this file
@@ -43,8 +44,8 @@ pub struct Options {
     #[arg(short, long, value_name = "FILE")]
     elf: Option<PathBuf>,
     /// The devices and memory: nemu or npc, instead of what the program is for
-    #[arg(short, long, value_name = "NAME")]
-    machine: Option<String>,
+    #[arg(short, long, value_name = "NAME", value_parser = load::board)]
+    machine: Option<&'static Board>,
     #[command(flatten)]
     console: ConsoleOptions,
 }
@@ -53,26 +54,27 @@ pub struct Options {
 const LOGGED: u64 = 10_000;
 
 pub fn run(options: &Options) -> Result<ExitCode, String> {
-    let (program, mut machine) = load(options)?;
+    let mut loaded = load(options)?;
     if !options.batch {
-        return Err("commands are not available here yet; run with --batch".into());
+        return debug::open(loaded);
     }
     let started = Instant::now();
-    let ended = run::follow(&mut machine, &options.console, |machine| {
+    let Loaded { program, run, .. } = &mut loaded;
+    let ended = run::follow(run, &options.console, |run| {
         let Some(path) = &options.log else {
             return Ok(());
         };
         let limit = options.console.limit.unwrap_or(u64::MAX).min(LOGGED);
-        log(path, &program, machine, limit).map_err(|e| format!("{}: {e}", path.display()))
+        log(path, program, run, limit).map_err(|e| format!("{}: {e}", path.display()))
     })?;
     let result = match ended.halted {
         Some(0) => "\x1b[1;32mHIT GOOD TRAP\x1b[0m",
         Some(_) => "\x1b[1;31mHIT BAD TRAP\x1b[0m",
         None => "\x1b[1;31mABORT\x1b[0m",
     };
-    let position = machine.position();
+    let position = run.position();
     let micros = started.elapsed().as_micros().max(1) as u64;
-    println!("nemu: {result} at pc = {:#010x}", machine.pc());
+    println!("nemu: {result} at pc = {:#010x}", run.machine().pc());
     if ended.halted != Some(0) {
         println!("nemu: {}", ended.reason);
     }
@@ -85,39 +87,46 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
     Ok(ExitCode::from(u8::from(ended.halted != Some(0))))
 }
 
-fn read(path: &Path) -> Result<Program, String> {
+fn read(path: &Path) -> Result<(String, Vec<u8>, Program), String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let file = std::fs::read(path).map_err(|e| e.to_string());
-    file.and_then(|file| Program::load(&name, &file))
-        .map_err(|e| format!("{}: {e}", path.display()))
+    file.and_then(|file| {
+        let program = Program::load(&name, &file)?;
+        Ok((name.into(), file, program))
+    })
+    .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn load(options: &Options) -> Result<(Program, Machine), String> {
-    let mut program = read(&options.image)?;
-    let mut config = program.config();
-    let mut board = program.board();
+fn load(options: &Options) -> Result<Loaded, String> {
     // The image runs, because AM puts the arguments only there; what a flat
     // image does not tell comes from the ELF file it was made from.
-    if let Some(path) = &options.elf {
-        let elf = read(path)?;
-        config = elf.config();
-        board = elf.board();
-        program.symbols = Arc::clone(&elf.symbols);
-    }
-    let named = options.machine.as_deref();
-    if named.is_some() || board.name == "basic" {
-        let name = named.unwrap_or("nemu");
-        let board = Board::find(name).ok_or_else(|| format!("--machine: there is no {name}"))?;
-        let (xlen, compressed) = (config.xlen, config.compressed);
-        config = board.config();
-        (config.xlen, config.compressed) = (xlen, compressed);
-    }
-    let machine = program.machine_with(config)?;
-    Ok((program, machine))
+    let (name, file, image) = read(&options.image)?;
+    let elf = options.elf.as_deref().map(read).transpose()?;
+    let told = elf.map_or(image, |elf| elf.2);
+    let board = match options.machine {
+        Some(board) => board.name,
+        None if told.board().name == "basic" => "nemu",
+        None => told.board().name,
+    };
+    let origin = Origin {
+        name,
+        file,
+        board: board.into(),
+        rv64: told.config().xlen == Xlen::Rv64,
+        memory: None,
+    };
+    let (mut program, machine) = origin.machine()?;
+    program.symbols = told.symbols;
+    Ok(Loaded {
+        origin,
+        program,
+        run: Execution::new(machine),
+        position: 0,
+    })
 }
 
 /// Runs the first steps and writes them down in NEMU's format.
-fn log(path: &Path, program: &Program, machine: &mut Machine, limit: u64) -> std::io::Result<()> {
+fn log(path: &Path, program: &Program, run: &mut Run, limit: u64) -> std::io::Result<()> {
     struct Log<'a> {
         file: BufWriter<File>,
         program: &'a Program,
@@ -139,11 +148,11 @@ fn log(path: &Path, program: &Program, machine: &mut Machine, limit: u64) -> std
     let mut log = Log {
         file: BufWriter::new(File::create(path)?),
         program,
-        xlen: machine.xlen(),
+        xlen: run.machine().xlen(),
         result: Ok(()),
     };
     // An end within these steps is found again by the run that follows.
-    let _ = machine.run_with(limit, &mut log);
+    let _ = run.run_with(limit, &mut log);
     log.result?;
     log.file.flush()
 }

@@ -1,0 +1,974 @@
+//! The commands of the debugger.
+
+use super::{
+    Attached, Debugger, describe,
+    expr::{self, Expr},
+    session::unattended,
+    stops::{Kind, Point},
+    timeline::Reason,
+};
+use crate::{number, picture};
+use rvbranch::{Accesses, Computer, Input, Watch, Write, riscv::nemu::key_code};
+use std::{fmt::Write as _, path::Path};
+
+/// The text to show, or `None` to end the debugger.
+type Outcome = Result<Option<String>, String>;
+
+struct Command {
+    /// The first one is shown in the help; the others are for people who know
+    /// GDB or NEMU's debugger.
+    names: &'static [&'static str],
+    arguments: &'static str,
+    about: &'static str,
+    run: fn(&mut Debugger, &str) -> Result<String, String>,
+}
+
+const fn command(
+    names: &'static [&'static str],
+    arguments: &'static str,
+    about: &'static str,
+    run: fn(&mut Debugger, &str) -> Result<String, String>,
+) -> Command {
+    Command {
+        names,
+        arguments,
+        about,
+        run,
+    }
+}
+
+const GROUPS: &[(&str, &[Command])] = &[
+    (
+        "Moving",
+        &[
+            command(
+                &["step", "s", "si", "stepi"],
+                "[N]",
+                "execute N instructions",
+                step,
+            ),
+            command(
+                &["continue", "c"],
+                "[N]",
+                "run on to the next stop, or N steps",
+                cont,
+            ),
+            command(
+                &["until", "u"],
+                "PLACE | CONDITION",
+                "run to an address, or until something holds",
+                until,
+            ),
+            command(
+                &["back", "bs", "rsi", "reverse-step", "reverse-stepi"],
+                "[N]",
+                "go back N instructions",
+                back,
+            ),
+            command(
+                &["reverse", "rc", "reverse-continue"],
+                "[N]",
+                "go back to the stop before, or N steps",
+                reverse,
+            ),
+            command(
+                &["goto", "g"],
+                "STEP | start | end | MARK",
+                "go to a position that has been executed",
+                goto,
+            ),
+            command(
+                &["mark"],
+                "NAME",
+                "name the present position, for `goto`",
+                mark,
+            ),
+        ],
+    ),
+    (
+        "Stops",
+        &[
+            command(
+                &["break", "b"],
+                "PLACE [if CONDITION]",
+                "stop before an instruction",
+                breakpoint,
+            ),
+            command(
+                &["when"],
+                "CONDITION",
+                "stop when something begins to hold",
+                when,
+            ),
+            command(
+                &["watch", "w"],
+                "EXPRESSION",
+                "stop after a step that changes a value",
+                watch,
+            ),
+            command(
+                &["access", "awatch"],
+                "ADDRESS [SIZE]",
+                "stop after a step that reads or writes memory",
+                access,
+            ),
+            command(
+                &["rwatch"],
+                "ADDRESS [SIZE]",
+                "the same for reads only",
+                read_access,
+            ),
+            command(&["stops"], "", "list the stops", stops),
+            command(&["delete", "d"], "[N]", "remove one stop, or all", delete),
+        ],
+    ),
+    (
+        "Looking",
+        &[
+            command(&["registers", "regs", "r"], "", "the registers", registers),
+            command(&["csrs"], "", "the control registers", controls),
+            command(
+                &["print", "p"],
+                "EXPRESSION",
+                "the value of an expression",
+                print,
+            ),
+            command(
+                &["x"],
+                "[/N][w|h|b|g|s|i] ADDRESS",
+                "memory as words, bytes, text or instructions",
+                examine,
+            ),
+            command(
+                &["list", "l", "disassemble"],
+                "[PLACE]",
+                "the instructions around a place",
+                list,
+            ),
+            command(
+                &["trace", "t"],
+                "[N]",
+                "the last N steps and what they did",
+                trace,
+            ),
+            command(
+                &["last"],
+                "LOCATION",
+                "the step that wrote a register or memory last",
+                last,
+            ),
+            command(
+                &["output"],
+                "",
+                "what the program has printed up to here",
+                output,
+            ),
+            command(
+                &["screen"],
+                "FILE",
+                "write the screen as a PNG file",
+                screen,
+            ),
+            command(
+                &["symbols"],
+                "[TEXT]",
+                "functions and objects whose name contains a text",
+                symbols,
+            ),
+            command(
+                &["info", "i"],
+                "r | b | w | csr | functions",
+                "as in GDB",
+                info,
+            ),
+        ],
+    ),
+    (
+        "Changing",
+        &[
+            command(
+                &["set"],
+                "LOCATION = EXPRESSION",
+                "change a register, the pc or memory",
+                set,
+            ),
+            command(
+                &["send"],
+                "TEXT",
+                "type on the serial line; \\n is Enter",
+                send,
+            ),
+            command(&["answer"], "NUMBER", "answer a read from outside", answer),
+            command(&["key"], "NAME", "press and release a key", key),
+            command(
+                &["interrupt"],
+                "CAUSE",
+                "raise interrupt 3, 7 or 11",
+                interrupt,
+            ),
+        ],
+    ),
+    (
+        "Futures",
+        &[
+            command(
+                &["fork"],
+                "[NAME]",
+                "copy the machine here and go on with the copy",
+                fork,
+            ),
+            command(&["machines", "forks"], "", "list the machines", machines),
+            command(&["switch"], "NAME", "look at another machine", switch),
+            command(&["save"], "FILE", "write the whole run to a file", save),
+        ],
+    ),
+    (
+        "",
+        &[
+            command(
+                &["help", "h"],
+                "[COMMAND]",
+                "this list, or how to use a command",
+                help,
+            ),
+            command(&["quit", "q", "exit"], "", "end the debugger", |_, _| {
+                Ok(String::new())
+            }),
+        ],
+    ),
+];
+
+const LANGUAGE: &str = "\
+Expressions have the operators of C. Values are unsigned. Names are registers
+(a0, x10, pc, mepc), symbols, which stand for their address, and `step`, the
+position. `*counter` is the word at that address, and u8[...], u16[...],
+u32[...], u64[...] are other sizes. `$a0` is the register even if a symbol has
+that name.
+
+Going back never loses anything. A change in the past begins another future,
+and the machine as it was is kept under a name of its own; see `machines`.";
+
+pub fn names() -> Vec<&'static str> {
+    let commands = GROUPS.iter().flat_map(|group| group.1);
+    commands.map(|command| command.names[0]).collect()
+}
+
+fn find(name: &str) -> Option<&'static Command> {
+    let mut commands = GROUPS.iter().flat_map(|group| group.1);
+    commands.find(|command| command.names.contains(&name))
+}
+
+pub fn execute(debugger: &mut Debugger, line: &str) -> Outcome {
+    let line = line.trim();
+    // `x/8i main` has its format attached.
+    let end = line
+        .find(|c: char| c.is_whitespace() || c == '/')
+        .unwrap_or(line.len());
+    let (name, arguments) = line.split_at(end);
+    if name.is_empty() || name.starts_with('#') {
+        return Ok(Some(String::new()));
+    }
+    let command = find(name).ok_or_else(|| {
+        let similar = names().into_iter().find(|known| known.starts_with(name));
+        match similar {
+            Some(similar) => format!("there is no command `{name}`; did you mean `{similar}`?"),
+            None => format!("there is no command `{name}`; `help` lists them"),
+        }
+    })?;
+    if command.names[0] == "quit" {
+        return Ok(None);
+    }
+    let moves = GROUPS[0]
+        .1
+        .iter()
+        .any(|moving| moving.names == command.names);
+    debugger.repeat = if moves && command.names[0] != "goto" {
+        line.into()
+    } else {
+        String::new()
+    };
+    (command.run)(debugger, arguments.trim()).map(Some)
+}
+
+fn help(_: &mut Debugger, name: &str) -> Result<String, String> {
+    let line = |command: &Command| {
+        let usage = format!("{} {}", command.names[0], command.arguments);
+        format!("  {usage:<38} {}\n", command.about)
+    };
+    if !name.is_empty() {
+        let command = find(name).ok_or_else(|| format!("there is no command `{name}`"))?;
+        let others = &command.names[1..];
+        let others = if others.is_empty() {
+            String::new()
+        } else {
+            format!("  also: {}\n", others.join(", "))
+        };
+        return Ok(line(command) + &others);
+    }
+    let mut text = String::new();
+    for (title, commands) in GROUPS {
+        let _ = writeln!(text, "{title}");
+        text.extend(commands.iter().map(line));
+    }
+    Ok(text + "\n" + LANGUAGE)
+}
+
+/// A count, or a default if there is none.
+fn count(text: &str, default: u64) -> Result<u64, String> {
+    if text.is_empty() {
+        Ok(default)
+    } else {
+        number::count(text)
+    }
+}
+
+fn needed<'a>(text: &'a str, what: &str) -> Result<&'a str, String> {
+    if text.is_empty() {
+        Err(format!("{what} is missing"))
+    } else {
+        Ok(text)
+    }
+}
+
+impl Debugger {
+    /// Moves on with the terminal attached, and shows where that led.
+    fn forward(&mut self, limit: u64, points: &[Point]) -> String {
+        let subject = &mut self.session.subjects[self.current];
+        let mut attached = Attached::new(subject.timeline.execution());
+        let reason = subject
+            .timeline
+            .forward(limit, points, &self.interrupted, |run| {
+                attached.exchange(run)
+            });
+        attached.close();
+        self.arrived(&reason, points)
+    }
+
+    fn backward(&mut self, limit: u64, points: &[Point]) -> String {
+        let subject = &mut self.session.subjects[self.current];
+        let reason = subject.timeline.back(limit, points, &self.interrupted);
+        self.arrived(&reason, points)
+    }
+
+    fn arrived(&self, reason: &Reason, points: &[Point]) -> String {
+        let explanation = self.subject().explain(reason, points);
+        let line = if explanation.is_empty() { "" } else { "\n" };
+        format!("{explanation}{line}{}", self.here())
+    }
+
+    fn add_point(&mut self, text: &str, kind: Kind) -> String {
+        let id = self.next_point;
+        self.next_point += 1;
+        self.points.push(Point {
+            id,
+            text: text.into(),
+            kind,
+        });
+        format!(
+            "{id}: {}",
+            self.describe_point(&self.points[self.points.len() - 1])
+        )
+    }
+
+    fn describe_point(&self, point: &Point) -> String {
+        match &point.kind {
+            Kind::Code { addr, .. } => {
+                format!(
+                    "break {}, {}",
+                    point.text,
+                    describe::place(*addr, self.subject().symbols())
+                )
+            }
+            Kind::When(_) => format!("when {}", point.text),
+            Kind::Change(_) => format!("watch {}", point.text),
+            Kind::Access(watch) => {
+                let reads = if watch.accesses == Accesses::Reads {
+                    "reads"
+                } else {
+                    "accesses"
+                };
+                format!(
+                    "{reads} of {}, {} bytes at {:#x}",
+                    point.text, watch.size, watch.addr
+                )
+            }
+        }
+    }
+
+    /// Tells about the machine that a change in the past has left behind.
+    fn changed(&self, kept: Option<String>, text: String) -> String {
+        match kept {
+            Some(kept) => format!(
+                "{text}\nThis is another future now. The one before the change is `{kept}`."
+            ),
+            None => text,
+        }
+    }
+
+    fn send(&mut self, inputs: Vec<Input>) -> Result<String, String> {
+        let kept = self
+            .session
+            .change(self.current, |timeline| timeline.send(inputs))?;
+        Ok(self.changed(kept, String::new()))
+    }
+}
+
+fn step(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let steps = count(text, 1)?;
+    let before = debugger.subject().timeline.position();
+    // The effects of a few steps are more useful than where they led.
+    let line = debugger.forward(steps, &[]);
+    let done = debugger.subject().timeline.position() - before;
+    if (1..=10).contains(&steps) && done > 0 {
+        return Ok(trace(debugger, &done.to_string())? + &line);
+    }
+    Ok(line)
+}
+
+fn cont(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let limit = count(text, u64::MAX)?;
+    let points = debugger.points.clone();
+    Ok(debugger.forward(limit, &points))
+}
+
+fn until(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let text = needed(text, "a place or a condition")?;
+    // An address is a place; anything else is asked before every step.
+    let kind = match debugger.subject().parse(text)? {
+        Expr::Number(addr) => Kind::Code {
+            addr,
+            condition: None,
+        },
+        condition => Kind::When(condition),
+    };
+    let mut points = debugger.points.clone();
+    points.push(Point {
+        id: 0,
+        text: text.into(),
+        kind,
+    });
+    let result = debugger.forward(u64::MAX, &points);
+    Ok(result.replacen("Stopped at 0: ", "Reached ", 1))
+}
+
+fn back(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let steps = count(text, 1)?;
+    Ok(debugger.backward(steps, &[]))
+}
+
+fn reverse(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let limit = count(text, u64::MAX)?;
+    let points = debugger.points.clone();
+    Ok(debugger.backward(limit, &points))
+}
+
+fn goto(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let text = needed(text, "a position")?;
+    let timeline = &debugger.subject().timeline;
+    let position = match (text, debugger.marks.get(text)) {
+        ("start", _) => timeline.recording().start(),
+        ("end", _) => timeline.end(),
+        (_, Some(&position)) => position,
+        _ => number::count(text).map_err(|_| {
+            format!("`{text}` is no position; give a step count, `start`, `end`, or a mark")
+        })?,
+    };
+    debugger.session.subjects[debugger.current]
+        .timeline
+        .go_to(position)?;
+    Ok(debugger.here())
+}
+
+fn mark(debugger: &mut Debugger, name: &str) -> Result<String, String> {
+    let position = debugger.subject().timeline.position();
+    if name.is_empty() {
+        let marks = debugger.marks.iter();
+        let lines = marks.map(|(name, at)| format!("{name}: {}\n", describe::steps(*at)));
+        return Ok(lines.collect());
+    }
+    if name.starts_with(|c: char| c.is_ascii_digit()) || ["start", "end"].contains(&name) {
+        return Err("a mark needs a name that is not a number, `start` or `end`".into());
+    }
+    debugger.marks.insert(name.into(), position);
+    Ok(format!("`goto {name}` comes back here."))
+}
+
+fn breakpoint(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    if text.is_empty() {
+        return stops(debugger, "");
+    }
+    let kind = debugger.subject().code_point(text)?;
+    Ok(debugger.add_point(text, kind))
+}
+
+fn when(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let condition = debugger.subject().parse(needed(text, "a condition")?)?;
+    Ok(debugger.add_point(text, Kind::When(condition)))
+}
+
+fn watch(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let expression = debugger.subject().parse(needed(text, "an expression")?)?;
+    // The address of an object never changes. Its value is meant.
+    if let Expr::Number(addr) = expression {
+        let object = debugger.subject().symbols().object_at(addr);
+        return Err(match object {
+            Some(_) => format!(
+                "`{text}` is an address, which never changes; `watch *{text}` follows the word there"
+            ),
+            None => format!("`{text}` never changes"),
+        });
+    }
+    Ok(debugger.add_point(text, Kind::Change(expression)))
+}
+
+fn add_access(debugger: &mut Debugger, text: &str, accesses: Accesses) -> Result<String, String> {
+    let names = debugger.subject().names();
+    let (addr, rest) = expr::parse_prefix(needed(text, "an address")?, &names)?;
+    let addr = addr.eval(debugger.subject().machine())?;
+    let object = debugger.subject().symbols().object_at(addr);
+    let size = if rest.is_empty() {
+        let word = u64::from(names.word);
+        object
+            .filter(|object| object.addr == addr)
+            .map_or(word, |object| object.size)
+    } else {
+        number::size(rest)?
+    };
+    drop(names);
+    let watch = Watch {
+        addr,
+        size,
+        accesses,
+    };
+    Ok(debugger.add_point(text, Kind::Access(watch)))
+}
+
+fn access(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    add_access(debugger, text, Accesses::All)
+}
+
+fn read_access(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    add_access(debugger, text, Accesses::Reads)
+}
+
+fn stops(debugger: &mut Debugger, _: &str) -> Result<String, String> {
+    if debugger.points.is_empty() {
+        return Ok("There are no stops.".into());
+    }
+    let points = debugger.points.iter();
+    let lines = points.map(|point| format!("{}: {}\n", point.id, debugger.describe_point(point)));
+    Ok(lines.collect())
+}
+
+fn delete(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    if text.is_empty() {
+        debugger.points.clear();
+        return Ok("All stops are removed.".into());
+    }
+    let id: u32 = text
+        .parse()
+        .map_err(|_| "give the number of a stop, as `stops` lists them")?;
+    let at = debugger.points.iter().position(|point| point.id == id);
+    let at = at.ok_or_else(|| format!("there is no stop {id}"))?;
+    debugger.points.remove(at);
+    Ok(String::new())
+}
+
+fn columns(cells: &[(String, u64)], digits: usize) -> String {
+    let width = cells.iter().map(|cell| cell.0.len()).max().unwrap_or(0);
+    let mut text = String::new();
+    for row in cells.chunks(4) {
+        let row = row
+            .iter()
+            .map(|(name, value)| format!("{name:<width$} {value:0digits$x}"));
+        let _ = writeln!(text, "{}", row.collect::<Vec<_>>().join("   "));
+    }
+    text
+}
+
+fn registers(debugger: &mut Debugger, _: &str) -> Result<String, String> {
+    let machine = debugger.subject().machine();
+    let names = machine.isa().registers;
+    let cells = names
+        .iter()
+        .zip(0..)
+        .map(|(name, i)| ((*name).into(), machine.register(i)));
+    let text = columns(&cells.collect::<Vec<_>>(), machine.bits() as usize / 4);
+    Ok(text + "pc   " + &debugger.here())
+}
+
+fn controls(debugger: &mut Debugger, _: &str) -> Result<String, String> {
+    let machine = debugger.subject().machine();
+    let controls = machine.controls().into_iter();
+    let cells: Vec<_> = controls
+        .filter_map(|(number, name)| Some((name, machine.control(number)?)))
+        .filter(|(_, value)| *value != 0)
+        .collect();
+    Ok(columns(&cells, machine.bits() as usize / 4) + "All others are zero.")
+}
+
+fn print(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let subject = debugger.subject();
+    let value = subject.eval(needed(text, "an expression")?)?;
+    Ok(describe::value(value, subject.machine(), subject.symbols()))
+}
+
+fn examine(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let subject = debugger.subject();
+    // `/8i main` as in GDB, or `8 main` as in NEMU.
+    let (format, place) = match text.strip_prefix('/') {
+        Some(rest) => rest.split_once(char::is_whitespace).unwrap_or((rest, "")),
+        None => match text.split_once(char::is_whitespace) {
+            Some((first, rest)) if first.bytes().all(|b| b.is_ascii_digit()) => (first, rest),
+            _ => ("", text),
+        },
+    };
+    let place = needed(place.trim(), "an address")?;
+    let addr = subject.eval(place)?;
+    let digits = format
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(format.len());
+    let (number, unit) = format.split_at(digits);
+    // GDB's `x` for hexadecimal says nothing new here.
+    let unit = unit.trim_matches('x');
+    let count = number.parse::<u64>().ok();
+    let size = match unit {
+        "i" => return instructions(debugger, addr, count.unwrap_or(10)),
+        "s" => return string(debugger, addr),
+        "" => u64::from(subject.machine().isa().word),
+        "b" => 1,
+        "h" => 2,
+        "w" => 4,
+        "g" => 8,
+        _ => {
+            return Err(format!(
+                "there is no format `{unit}`; there are b, h, w, g, s and i"
+            ));
+        }
+    };
+    let count = count.unwrap_or(if size == 1 { 64 } else { 16 });
+    let mut out = String::new();
+    let per_line = 16 / size;
+    for line in 0..count.min(1 << 16).div_ceil(per_line) {
+        let start = addr.wrapping_add(16 * line);
+        let _ = write!(out, "{start:#010x} ");
+        let mut characters = String::new();
+        for item in 0..per_line.min(count - line * per_line) {
+            let at = start.wrapping_add(item * size);
+            let mut bytes = [0; 8];
+            if !subject.machine().read(at, &mut bytes[..size as usize]) {
+                let _ = write!(out, " no memory at {at:#x}");
+                return Ok(out);
+            }
+            let digits = 2 * size as usize;
+            let _ = write!(out, " {:0digits$x}", u64::from_le_bytes(bytes));
+            let shown = |b: &u8| {
+                if (b' '..=b'~').contains(b) {
+                    char::from(*b)
+                } else {
+                    '.'
+                }
+            };
+            characters.extend(bytes[..size as usize].iter().map(shown));
+        }
+        if size == 1 {
+            let missing = 3 * (per_line - per_line.min(count - line * per_line)) as usize;
+            let _ = write!(out, "{:missing$}  {characters}", "");
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn string(debugger: &Debugger, addr: u64) -> Result<String, String> {
+    let machine = debugger.subject().machine();
+    let mut text = vec![];
+    let mut byte = [0];
+    while text.len() < 4096 {
+        if !machine.read(addr.wrapping_add(text.len() as u64), &mut byte) {
+            if text.is_empty() {
+                return Err(format!("there is no memory at {addr:#x}"));
+            }
+            break;
+        }
+        if byte[0] == 0 {
+            break;
+        }
+        text.push(byte[0]);
+    }
+    Ok(format!("{:?}", String::from_utf8_lossy(&text)))
+}
+
+fn instructions(debugger: &Debugger, mut addr: u64, count: u64) -> Result<String, String> {
+    let subject = debugger.subject();
+    let mut text = String::new();
+    for _ in 0..count {
+        let Some((_, len, _)) = describe::instruction(subject.machine(), addr, subject.symbols())
+        else {
+            let _ = writeln!(text, "there is no memory at {addr:#x}");
+            break;
+        };
+        let marker = if addr == subject.machine().pc() {
+            "=>"
+        } else {
+            "  "
+        };
+        let line = describe::line(subject.machine(), addr, subject.symbols());
+        let _ = writeln!(text, "{marker} {line}");
+        addr += u64::from(len);
+    }
+    Ok(text)
+}
+
+fn list(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let subject = debugger.subject();
+    if !text.is_empty() {
+        let addr = subject.eval(text)?;
+        return instructions(debugger, addr, 16);
+    }
+    // Instructions may be two or four bytes long, so those before the pc are
+    // only known when there is a place to count from.
+    let pc = subject.machine().pc();
+    let start = subject
+        .symbols()
+        .function_at(pc)
+        .map_or(pc, |function| function.addr);
+    let mut before = vec![];
+    let mut at = start;
+    while at < pc {
+        before.push(at);
+        let found = describe::instruction(subject.machine(), at, subject.symbols());
+        at += found.map_or(4, |instruction| u64::from(instruction.1));
+    }
+    let from = before.iter().rev().nth(4).or(before.first()).copied();
+    instructions(debugger, from.unwrap_or(pc), 16)
+}
+
+fn trace(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let count = count(text, 10)?.min(10_000);
+    let subject = debugger.subject();
+    let mut out = String::new();
+    for (position, step) in subject.recent(count) {
+        let machine = subject.machine();
+        let raw = step.inst.map_or(0, |inst| inst.0);
+        let name = |addr| subject.symbols().label(addr);
+        let asm = match step.inst {
+            Some(_) => rvbranch::riscv::disassemble(raw, step.pc, machine.xlen(), name).to_string(),
+            None => String::new(),
+        };
+        let place = describe::place(step.pc, subject.symbols());
+        let effects = describe::effects(&step, machine);
+        let _ = writeln!(out, "{position:>8}  {place:<34} {asm:<28} {effects}");
+    }
+    Ok(out)
+}
+
+fn last(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let subject = debugger.subject();
+    let location = subject.location(needed(text, "a register or a place in memory")?)?;
+    let writer = subject.last_write(location, &debugger.interrupted);
+    let writer = writer.ok_or("interrupted")?;
+    let (position, line) = match writer.write {
+        Write::Initial | Write::Earlier => {
+            return Ok(format!(
+                "{text} has had its value since the start of the recording."
+            ));
+        }
+        Write::Edit(position) => (position, format!("{text} was changed by hand")),
+        Write::Step(position) => {
+            let step = writer.step.unwrap_or_default();
+            let machine = subject.timeline.recording().at(position);
+            let machine = machine.ok_or("the step is not in the recording")?;
+            let line = describe::line(&machine, step.pc, subject.symbols());
+            (
+                position,
+                format!("{line}\n{}", describe::effects(&step, &machine)),
+            )
+        }
+    };
+    debugger.marks.insert("last".into(), position);
+    let position = number::grouped(position);
+    Ok(format!("At {position}: {line}\n`goto last` goes there."))
+}
+
+fn output(debugger: &mut Debugger, _: &str) -> Result<String, String> {
+    let timeline = &debugger.subject().timeline;
+    let position = timeline.position();
+    let output = timeline.ask(&debugger.interrupted, |recording| {
+        recording.output_at(position).map(<[u8]>::to_vec)
+    });
+    let output = output.ok_or("interrupted")?;
+    Ok(String::from_utf8_lossy(&output).into())
+}
+
+fn screen(debugger: &mut Debugger, path: &str) -> Result<String, String> {
+    let screen = debugger.subject().machine().screen();
+    let screen = screen.ok_or("this machine has no screen")?;
+    let path = needed(path, "a file name")?;
+    std::fs::write(path, picture::png(&screen)).map_err(|e| format!("{path}: {e}"))?;
+    Ok(format!("Wrote {path}, frame {}.", screen.frames))
+}
+
+fn symbols(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    const MOST: usize = 200;
+    let symbols = debugger.subject().symbols();
+    let all = symbols.functions().chain(symbols.objects());
+    let found: Vec<_> = all.filter(|symbol| symbol.name.contains(text)).collect();
+    if found.is_empty() {
+        return Err(if text.is_empty() {
+            "the program has no symbols; an ELF file has them, a flat image does not".into()
+        } else {
+            format!("no symbol contains `{text}`")
+        });
+    }
+    let mut out = String::new();
+    for symbol in found.iter().take(MOST) {
+        let _ = writeln!(
+            out,
+            "{:#010x} {:>6}  {}",
+            symbol.addr, symbol.size, symbol.name
+        );
+    }
+    if found.len() > MOST {
+        let _ = writeln!(
+            out,
+            "and {} more; `symbols TEXT` narrows them down",
+            found.len() - MOST
+        );
+    }
+    Ok(out)
+}
+
+fn info(debugger: &mut Debugger, what: &str) -> Result<String, String> {
+    match what {
+        "r" | "registers" => registers(debugger, ""),
+        "b" | "w" | "break" | "breakpoints" | "watchpoints" => stops(debugger, ""),
+        "csr" | "csrs" => controls(debugger, ""),
+        "s" | "machines" => machines(debugger, ""),
+        "functions" | "symbols" => symbols(debugger, ""),
+        _ => Err("there are `info` r, b, csr, functions and machines".into()),
+    }
+}
+
+fn set(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let subject = debugger.subject();
+    let names = subject.names();
+    let usage = "write `set a0 = 5` or `set *0x80001000 = a0 + 1`";
+    let (_, rest) = expr::parse_prefix(needed(text, "a place and a value")?, &names)?;
+    let value = rest.strip_prefix('=').ok_or(usage)?;
+    let place = text[..text.len() - rest.len()].trim();
+    let value = expr::parse(value, &names)?.eval(subject.machine())?;
+    let edit = subject.assignment(place, value)?;
+    drop(names);
+    let kept = debugger
+        .session
+        .change(debugger.current, |timeline| timeline.edit(edit))?;
+    let shown = print(debugger, place)?;
+    Ok(debugger.changed(kept, format!("{place} = {shown}")))
+}
+
+/// Replaces `\n`, `\r`, `\t`, `\\` and `\xNN`.
+fn unescape(text: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = vec![];
+    let mut rest = text.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        rest = after;
+        if byte != b'\\' {
+            bytes.push(byte);
+            continue;
+        }
+        let (&code, after) = rest.split_first().ok_or("`\\` ends the text")?;
+        rest = after;
+        bytes.push(match code {
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'\\' => b'\\',
+            b'x' => {
+                let digits = rest.get(..2).and_then(|d| std::str::from_utf8(d).ok());
+                let value = digits.and_then(|digits| u8::from_str_radix(digits, 16).ok());
+                rest = rest.get(2..).unwrap_or_default();
+                value.ok_or("`\\x` needs two hexadecimal digits")?
+            }
+            _ => return Err("there are \\n, \\r, \\t, \\\\ and \\xNN".into()),
+        });
+    }
+    Ok(bytes)
+}
+
+fn send(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let bytes = unescape(needed(text, "the text")?)?;
+    debugger.send(bytes.into_iter().map(Input::Serial).collect())
+}
+
+fn answer(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let value = debugger.subject().eval(needed(text, "a number")?)?;
+    debugger.send(vec![Input::Answer(value)])
+}
+
+fn key(debugger: &mut Debugger, name: &str) -> Result<String, String> {
+    let code = key_code(name).ok_or_else(|| {
+        let keys = rvbranch::riscv::nemu::KEYS.join(" ");
+        format!("there is no key `{name}`; there are {keys}")
+    })?;
+    debugger.send(vec![Input::Key { code, down: true }])?;
+    // Long enough for a program that looks 30 times a second.
+    let subject = &mut debugger.session.subjects[debugger.current];
+    subject
+        .timeline
+        .forward(5_000_000, &[], &debugger.interrupted, unattended);
+    let kept = debugger.send(vec![Input::Key { code, down: false }])?;
+    Ok(kept + "The key was down for 5,000,000 steps.")
+}
+
+fn interrupt(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let cause = text
+        .parse()
+        .map_err(|_| "give a cause: 3 software, 7 timer, 11 external")?;
+    debugger.send(vec![Input::Interrupt(cause)])
+}
+
+fn fork(debugger: &mut Debugger, name: &str) -> Result<String, String> {
+    let name = (!name.is_empty()).then_some(name);
+    debugger.current = debugger.session.fork(debugger.current, name)?;
+    let subject = debugger.subject();
+    Ok(format!(
+        "This is `{}` now, independent of the others.",
+        subject.name
+    ))
+}
+
+fn machines(debugger: &mut Debugger, _: &str) -> Result<String, String> {
+    let mut text = String::new();
+    for (index, subject) in debugger.session.subjects.iter().enumerate() {
+        let marker = if index == debugger.current { "*" } else { " " };
+        let timeline = &subject.timeline;
+        let (at, end) = (
+            number::grouped(timeline.position()),
+            number::grouped(timeline.end()),
+        );
+        let _ = write!(text, "{marker} {:<12} at {at} of {end}", subject.name);
+        if let Some((parent, position)) = &subject.parent {
+            let _ = write!(
+                text,
+                ", shares the past of {parent} up to {}",
+                number::grouped(*position)
+            );
+        }
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+fn switch(debugger: &mut Debugger, name: &str) -> Result<String, String> {
+    debugger.current = debugger
+        .session
+        .find(needed(name, "the name of a machine")?)?;
+    Ok(debugger.here())
+}
+
+fn save(debugger: &mut Debugger, path: &str) -> Result<String, String> {
+    let path = needed(path, "a file name")?;
+    debugger.subject().save(Path::new(path))?;
+    Ok(format!("`rvbranch debug {path}` continues here."))
+}

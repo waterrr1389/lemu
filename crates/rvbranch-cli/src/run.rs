@@ -1,14 +1,14 @@
 //! `rvbranch run`: a program with the terminal as its console.
 
 use crate::{
-    exit, load,
+    debug, exit, load,
     number::{self, grouped},
     picture,
     terminal::{self, Raw, Typed},
 };
 use clap::Args;
 use rvbranch::{
-    Computer, Input, Machine, Stop, Wait,
+    Computer, Execution, Input, Machine, Saved, Stop, Wait,
     riscv::{Device, Exception},
 };
 use std::{
@@ -34,6 +34,12 @@ pub struct Options {
     load: load::Options,
     #[command(flatten)]
     console: ConsoleOptions,
+    /// Open the debugger at the end, with everything that happened
+    #[arg(short, long)]
+    debug: bool,
+    /// Save the whole run, for `rvbranch debug` or somebody else
+    #[arg(long, value_name = "FILE")]
+    save: Option<PathBuf>,
     /// Report how the run ended and how fast it was
     #[arg(short, long)]
     verbose: bool,
@@ -70,6 +76,9 @@ pub struct Ended {
     pub elapsed: Duration,
 }
 
+/// The past is always recorded; it costs a few percent of the speed.
+pub type Run = Execution<Machine>;
+
 /// Steps between looks at the terminal. The machine's clock advances by 2 ms.
 const BURST: u64 = 200_000;
 /// How far the clock may run ahead in real time, in its ticks of 100 ns.
@@ -81,11 +90,13 @@ const PAUSE: u32 = 100;
 const KEY_HELD: Duration = Duration::from_millis(80);
 
 pub fn run(options: &Options) -> Result<ExitCode, String> {
-    let (_, mut machine) = load::load(&options.load)?;
-    let ended = follow(&mut machine, &options.console, |_| Ok(()))?;
+    let mut loaded = load::load(&options.load)?;
+    let run = &mut loaded.run;
+    let start = run.position();
+    let ended = follow(run, &options.console, |_| Ok(()))?;
+    let steps = run.position() - start;
     if ended.halted.is_none() || options.verbose {
-        let steps = grouped(machine.position());
-        let pc = machine.pc();
+        let (steps, pc) = (grouped(steps), run.machine().pc());
         eprintln!(
             "rvbranch: {}, after {steps} steps, at pc {pc:#010x}",
             ended.reason
@@ -93,8 +104,16 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
     }
     if options.verbose {
         let seconds = ended.elapsed.as_secs_f64();
-        let speed = machine.position() as f64 / seconds.max(1e-9) / 1e6;
+        let speed = steps as f64 / seconds.max(1e-9) / 1e6;
         eprintln!("rvbranch: {seconds:.3} s, {speed:.0} million steps per second");
+    }
+    if let Some(path) = &options.save {
+        let saved = Saved::new(loaded.origin.clone(), run, run.position());
+        fs::write(path, saved.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    if options.debug {
+        loaded.position = run.position();
+        return debug::open(loaded);
     }
     Ok(ExitCode::from(ended.status))
 }
@@ -102,24 +121,24 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
 /// Runs a machine with the terminal as its console until it ends. `begin` may
 /// run it first, when input that was there from the start has been sent.
 pub fn follow(
-    machine: &mut Machine,
+    run: &mut Run,
     options: &ConsoleOptions,
-    begin: impl FnOnce(&mut Machine) -> Result<(), String>,
+    begin: impl FnOnce(&mut Run) -> Result<(), String>,
 ) -> Result<Ended, String> {
     for (wanted, option) in [
         (options.screen, "--screen"),
         (options.screenshot.is_some(), "--screenshot"),
     ] {
-        if wanted && machine.screen().is_none() {
+        if wanted && run.machine().screen().is_none() {
             return Err(format!(
                 "{option}: this machine has no screen; try --machine nemu"
             ));
         }
     }
-    let mut console = Console::new(options, machine)?;
+    let mut console = Console::new(options, run)?;
     let started = Instant::now();
-    begin(machine)?;
-    let stop = console.follow(machine);
+    begin(run)?;
+    let stop = console.follow(run);
     let elapsed = started.elapsed();
     let in_vain = console.sender.in_vain();
     // What the display covered is printed once the terminal is back.
@@ -130,7 +149,7 @@ pub fn follow(
     if in_vain {
         eprintln!("rvbranch: the machine has nothing that reads the input it was sent");
     }
-    if let (Some(path), Some(screen)) = (&options.screenshot, machine.screen()) {
+    if let (Some(path), Some(screen)) = (&options.screenshot, run.machine().screen()) {
         fs::write(path, picture::png(&screen)).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     let stop = stop?;
@@ -192,7 +211,7 @@ struct Console {
 }
 
 impl Console {
-    fn new(options: &ConsoleOptions, machine: &mut Machine) -> Result<Self, String> {
+    fn new(options: &ConsoleOptions, run: &mut Run) -> Result<Self, String> {
         let mut open = options.input.is_none();
         let file = match &options.input {
             Some(path) => Some(fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?),
@@ -205,12 +224,12 @@ impl Console {
         if let Some(bytes) = file {
             // The keyboard stays with the terminal when a file has the serial line.
             open = options.screen && options.input.is_some();
-            sender.send(machine, &bytes);
-            sender.finish(machine);
+            sender.send(run, &bytes);
+            sender.finish(run);
         }
         // Only characters for a serial line are passed on one by one. Numbers for a
         // port are typed as lines, which the terminal shows and lets people edit.
-        let mut devices = machine.devices();
+        let mut devices = run.machine().devices();
         let serial = devices.any(|(_, device)| matches!(device, Device::Uart(_)));
         let display = options.screen.then(terminal::Display::open).transpose()?;
         Ok(Self {
@@ -231,28 +250,28 @@ impl Console {
     }
 
     /// Runs the machine to its end; `None` if the user interrupted it.
-    fn follow(&mut self, machine: &mut Machine) -> Result<Option<Stop<Exception>>, String> {
+    fn follow(&mut self, run: &mut Run) -> Result<Option<Stop<Exception>>, String> {
         let started = Instant::now();
         let mut drawn = None;
         loop {
-            let left = self.limit - machine.position().min(self.limit);
+            let left = self.limit - run.position().min(self.limit);
             let mut stop = if self.realtime && left > 0 {
                 // A sleeping program moves the clock on within a burst.
                 let due = started.elapsed().as_nanos() as u64 / 100 + AHEAD;
-                machine.run_until(left.min(BURST), |machine| machine.time() > due)
+                run.run_until(left.min(BURST), |machine| machine.time() > due)
             } else {
-                machine.run(left.min(BURST))
+                run.run(left.min(BURST))
             };
-            if stop == Stop::Limit && machine.position() < self.limit {
+            if stop == Stop::Limit && run.position() < self.limit {
                 stop = Stop::Met;
             }
             let ended = !matches!(stop, Stop::Met | Stop::Waiting(_));
-            self.print(machine)?;
+            self.print(run)?;
             if self.display.is_some()
                 && (ended
                     || drawn.is_none_or(|at: Instant| at.elapsed() > Duration::from_millis(33)))
             {
-                self.draw(machine)?;
+                self.draw(run)?;
                 drawn = Some(Instant::now());
             }
             if ended {
@@ -265,23 +284,23 @@ impl Console {
             if waiting && !self.open {
                 return Ok(Some(stop));
             }
-            self.release(machine);
+            self.release(run);
             let mut patience = if waiting { PAUSE } else { 0 };
             if self.realtime && !waiting {
-                let ahead = Duration::from_micros(machine.time() / 10);
+                let ahead = Duration::from_micros(run.machine().time() / 10);
                 let ahead = ahead.saturating_sub(started.elapsed()).as_millis();
                 patience = ahead.min(PAUSE.into()) as u32;
             }
             if self.open {
-                self.listen(machine, patience);
+                self.listen(run, patience);
             } else {
                 std::thread::sleep(Duration::from_millis(patience.into()));
             }
         }
     }
 
-    fn print(&mut self, machine: &mut Machine) -> Result<(), String> {
-        let output = machine.take_output();
+    fn print(&mut self, run: &mut Run) -> Result<(), String> {
+        let output = run.take_output();
         if output.is_empty() {
             return Ok(());
         }
@@ -295,8 +314,8 @@ impl Console {
             .map_err(|e| format!("cannot print: {e}"))
     }
 
-    fn draw(&mut self, machine: &Machine) -> Result<(), String> {
-        let screen = machine.screen().expect("checked before the run");
+    fn draw(&mut self, run: &Run) -> Result<(), String> {
+        let screen = run.machine().screen().expect("checked before the run");
         let tail = &self.output[self.output.len().saturating_sub(1000)..];
         let display = self.display.as_mut().expect("checked by the caller");
         display
@@ -308,27 +327,27 @@ impl Console {
     ///
     /// Boards with a screen have a keyboard too. Elsewhere there is nothing a
     /// refused key could change.
-    fn listen(&mut self, machine: &mut Machine, patience: u32) {
+    fn listen(&mut self, run: &mut Run, patience: u32) {
         match terminal::typed(patience) {
             Typed::Nothing => {}
             Typed::Closed => {
                 self.open = false;
-                self.sender.finish(machine);
+                self.sender.finish(run);
             }
             Typed::Bytes(bytes) if self.display.is_none() => {
-                self.sender.send(machine, &bytes);
+                self.sender.send(run, &bytes);
             }
             Typed::Bytes(bytes) => {
                 for key in terminal::keys(&bytes) {
                     let code = key.code;
                     if key.down != Some(false) && self.held.iter().all(|held| held.1 != code) {
-                        let _ = machine.send(Input::Key { code, down: true });
+                        let _ = run.send(Input::Key { code, down: true });
                     }
                     self.held.retain(|held| held.1 != code);
                     match key.down {
                         Some(true) => {}
                         Some(false) => {
-                            let _ = machine.send(Input::Key { code, down: false });
+                            let _ = run.send(Input::Key { code, down: false });
                         }
                         None => self.held.push((Instant::now() + KEY_HELD, code)),
                     }
@@ -337,10 +356,10 @@ impl Console {
         }
     }
 
-    fn release(&mut self, machine: &mut Machine) {
+    fn release(&mut self, run: &mut Run) {
         let now = Instant::now();
         for &(_, code) in self.held.iter().filter(|held| held.0 <= now) {
-            let _ = machine.send(Input::Key { code, down: false });
+            let _ = run.send(Input::Key { code, down: false });
         }
         self.held.retain(|held| held.0 > now);
     }
@@ -364,11 +383,11 @@ struct Sender {
 }
 
 impl Sender {
-    fn send(&mut self, machine: &mut Machine, bytes: &[u8]) {
+    fn send(&mut self, run: &mut Run, bytes: &[u8]) {
         for &byte in bytes {
-            self.refused |= !machine.send(Input::Serial(byte));
+            self.refused |= !run.send(Input::Serial(byte));
             if byte.is_ascii_whitespace() {
-                self.finish(machine);
+                self.finish(run);
             } else {
                 self.number.push(byte.into());
             }
@@ -376,14 +395,14 @@ impl Sender {
     }
 
     /// To be called at the end of the input too, where no space follows.
-    fn finish(&mut self, machine: &mut Machine) {
+    fn finish(&mut self, run: &mut Run) {
         let text = std::mem::take(&mut self.number);
         let value = match text.strip_prefix("0x") {
             Some(hex) => i64::from_str_radix(hex, 16),
             None => text.parse(),
         };
         match value {
-            Ok(value) => self.answered |= machine.send(Input::Answer(value as u64)),
+            Ok(value) => self.answered |= run.send(Input::Answer(value as u64)),
             // On a serial line it is text like any other.
             Err(_) if self.refused && !text.is_empty() => {
                 eprintln!("rvbranch: `{text}` is not a number, which is all this machine reads");
