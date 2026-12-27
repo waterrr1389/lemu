@@ -1,0 +1,432 @@
+//! The interface for C and C++, described in `include/rvbranch.h`.
+
+use crate::{Cause, Claim, Field, Mismatch, Reference};
+use rvbranch::{
+    Access, AccessKind, Computer, Config, Step,
+    riscv::{Device, Ebreak, Xlen},
+};
+use std::ffi::{CString, c_char};
+
+const ABI_VERSION: u32 = 1;
+const ACCESSES: usize = 4;
+
+const PC: u32 = 1 << 0;
+const INST: u32 = 1 << 1;
+const REGISTER: u32 = 1 << 2;
+const ACCESS: u32 = 1 << 3;
+const TRAP: u32 = 1 << 4;
+const TVAL: u32 = 1 << 5;
+const NEXT: u32 = 1 << 6;
+const FAILED: u32 = 1 << 31;
+
+const STORE: u8 = 1;
+const EXCEPTION: u8 = 1;
+const INTERRUPT: u8 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RvbRange {
+    base: u64,
+    size: u64,
+}
+
+#[repr(C)]
+pub struct RvbConfig {
+    xlen: u32,
+    compressed: bool,
+    ram: *const RvbRange,
+    ram_count: usize,
+    devices: *const RvbRange,
+    device_count: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RvbAccess {
+    addr: u64,
+    value: u64,
+    size: u8,
+    kind: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RvbCommit {
+    has: u32,
+    inst: u32,
+    pc: u64,
+    next: u64,
+    rd_value: u64,
+    cause: u64,
+    tval: u64,
+    rd: u8,
+    trap: u8,
+    access_count: u8,
+    access: [RvbAccess; ACCESSES],
+}
+
+pub struct RvbRef {
+    reference: Reference,
+    message: CString,
+}
+
+impl RvbRef {
+    fn say(&mut self, message: &str) {
+        self.message = text(message);
+    }
+}
+
+fn text(message: &str) -> CString {
+    CString::new(message.replace('\0', "")).expect("zeros were removed")
+}
+
+/// # Safety
+///
+/// `items` must point to `count` valid items, unless `count` is 0.
+unsafe fn slice<'a, T>(items: *const T, count: usize) -> &'a [T] {
+    if count == 0 || items.is_null() {
+        &[]
+    } else {
+        // SAFETY: promised by the caller.
+        unsafe { std::slice::from_raw_parts(items, count) }
+    }
+}
+
+fn claim(commit: &RvbCommit) -> Result<Claim, String> {
+    let has = |bit| commit.has & bit != 0;
+    let count = usize::from(commit.access_count);
+    if has(ACCESS) && count > ACCESSES {
+        return Err(format!(
+            "a commit has at most {ACCESSES} accesses, not {count}"
+        ));
+    }
+    let accesses = commit.access.iter().take(count).map(|access| Access {
+        addr: access.addr,
+        value: access.value,
+        size: access.size,
+        kind: if access.kind == STORE {
+            AccessKind::Store
+        } else {
+            AccessKind::Load
+        },
+    });
+    let trap = match commit.trap {
+        0 => None,
+        kind @ (EXCEPTION | INTERRUPT) => Some(Cause {
+            interrupt: kind == INTERRUPT,
+            cause: commit.cause,
+            value: has(TVAL).then_some(commit.tval),
+        }),
+        kind => return Err(format!("there is no kind of trap {kind}")),
+    };
+    Ok(Claim {
+        pc: has(PC).then_some(commit.pc),
+        inst: has(INST).then_some(commit.inst),
+        register: has(REGISTER).then(|| (commit.rd != 0).then_some((commit.rd, commit.rd_value))),
+        accesses: has(ACCESS).then(|| accesses.collect()),
+        trap: has(TRAP).then_some(trap),
+        next: has(NEXT).then_some(commit.next),
+    })
+}
+
+fn commit(step: &Step) -> RvbCommit {
+    let mut commit = RvbCommit {
+        has: PC | REGISTER | ACCESS | TRAP | TVAL | NEXT,
+        pc: step.pc,
+        next: step.next,
+        ..RvbCommit::default()
+    };
+    if let Some((raw, _)) = step.inst {
+        commit.has |= INST;
+        commit.inst = raw;
+    }
+    if let Some(&(index, value)) = step.registers.last() {
+        (commit.rd, commit.rd_value) = (index, value);
+    }
+    if let Some(trap) = step.trap {
+        commit.trap = if trap.interrupt { INTERRUPT } else { EXCEPTION };
+        (commit.cause, commit.tval) = (trap.cause, trap.value);
+    }
+    for (to, access) in commit.access.iter_mut().zip(&step.accesses) {
+        use AccessKind::{DeviceStore, Output, Store};
+        let store = matches!(access.kind, Store | DeviceStore | Output);
+        *to = RvbAccess {
+            addr: access.addr,
+            value: access.value,
+            size: access.size,
+            kind: u8::from(store),
+        };
+        commit.access_count += 1;
+    }
+    commit
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rvb_abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// # Safety
+///
+/// `config` and the ranges in it must be valid; `error` may be null, and
+/// otherwise has room for `error_size` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvb_new(
+    config: *const RvbConfig,
+    error: *mut c_char,
+    error_size: usize,
+) -> *mut RvbRef {
+    // SAFETY: promised by the caller.
+    let made = match unsafe { config.as_ref() } {
+        None => Err("rvb_new got no configuration".into()),
+        // SAFETY: promised by the caller.
+        Some(config) => unsafe { new(config) },
+    };
+    match made {
+        Ok(reference) => Box::into_raw(Box::new(RvbRef {
+            reference,
+            message: CString::default(),
+        })),
+        Err(reason) => {
+            if !error.is_null() && error_size > 0 {
+                let reason = text(&reason);
+                let length = reason.as_bytes().len().min(error_size - 1);
+                // SAFETY: `length` bytes and the final zero fit into the buffer.
+                unsafe {
+                    error.copy_from_nonoverlapping(reason.as_ptr(), length);
+                    error.add(length).write(0);
+                }
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+///
+/// The ranges in `config` must be valid.
+unsafe fn new(config: &RvbConfig) -> Result<Reference, String> {
+    let xlen = match config.xlen {
+        32 => Xlen::Rv32,
+        64 => Xlen::Rv64,
+        other => return Err(format!("xlen must be 32 or 64, not {other}")),
+    };
+    // SAFETY: promised by the caller.
+    let (ram, devices) = unsafe {
+        (
+            slice(config.ram, config.ram_count),
+            slice(config.devices, config.device_count),
+        )
+    };
+    let devices = devices.iter().map(|d| (d.base, d.size, Device::External));
+    Reference::new(Config {
+        xlen,
+        compressed: config.compressed,
+        ebreak: Ebreak::Trap,
+        ram: ram.iter().map(|r| (r.base, r.size)).collect(),
+        devices: devices.collect(),
+    })
+}
+
+/// # Safety
+///
+/// `reference` must come from [`rvb_new`] or [`rvb_fork`], and not be used
+/// again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvb_free(reference: *mut RvbRef) {
+    if !reference.is_null() {
+        // SAFETY: promised by the caller.
+        drop(unsafe { Box::from_raw(reference) });
+    }
+}
+
+/// # Safety
+///
+/// `reference` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvb_fork(reference: &mut RvbRef) -> *mut RvbRef {
+    let machine = reference.reference.machine.snapshot().fork();
+    Box::into_raw(Box::new(RvbRef {
+        reference: Reference { machine },
+        message: CString::default(),
+    }))
+}
+
+/// # Safety
+///
+/// `reference` must be valid, and `data` point to `size` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvb_write(
+    reference: &mut RvbRef,
+    addr: u64,
+    data: *const u8,
+    size: usize,
+) -> bool {
+    // SAFETY: promised by the caller.
+    let bytes = unsafe { slice(data, size) };
+    let done = reference.reference.machine.write(addr, bytes);
+    if !done {
+        reference.say(&format!("{size} bytes at {addr:#x} are not all in RAM"));
+    }
+    done
+}
+
+/// # Safety
+///
+/// `reference` must be valid, and `data` point to `size` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvb_read(
+    reference: &mut RvbRef,
+    addr: u64,
+    data: *mut u8,
+    size: usize,
+) -> bool {
+    let mut bytes = vec![0; size];
+    let done = reference.reference.machine.read(addr, &mut bytes);
+    if done {
+        // SAFETY: promised by the caller.
+        unsafe { data.copy_from_nonoverlapping(bytes.as_ptr(), size) };
+    } else {
+        reference.say(&format!("{size} bytes at {addr:#x} are not all in RAM"));
+    }
+    done
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rvb_pc(reference: &RvbRef) -> u64 {
+    reference.reference.machine.pc()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rvb_set_pc(reference: &mut RvbRef, pc: u64) {
+    reference.reference.machine.set_pc(pc);
+}
+
+/// Zero for a register that does not exist.
+#[unsafe(no_mangle)]
+pub extern "C" fn rvb_register(reference: &RvbRef, index: u32) -> u64 {
+    match u8::try_from(index) {
+        Ok(index @ 0..32) => reference.reference.machine.register(index),
+        _ => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rvb_set_register(reference: &mut RvbRef, index: u32, value: u64) -> bool {
+    match u8::try_from(index) {
+        Ok(index @ 0..32) => {
+            reference.reference.machine.set_register(index, value);
+            true
+        }
+        _ => {
+            reference.say(&format!("there is no register {index}"));
+            false
+        }
+    }
+}
+
+/// # Safety
+///
+/// `value` must be valid for writing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvb_csr(reference: &mut RvbRef, number: u32, value: *mut u64) -> bool {
+    let number16 = u16::try_from(number).ok();
+    let found = number16.and_then(|number| reference.reference.machine.csr(number));
+    match found {
+        // SAFETY: promised by the caller.
+        Some(found) => unsafe { value.write(found) },
+        None => reference.say(&format!("there is no CSR {number:#x}")),
+    }
+    found.is_some()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rvb_set_csr(reference: &mut RvbRef, number: u32, value: u64) -> bool {
+    let machine = &mut reference.reference.machine;
+    let done = u16::try_from(number).is_ok_and(|number| machine.set_csr(number, value));
+    if !done {
+        reference.say(&format!("there is no CSR {number:#x}"));
+    }
+    done
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rvb_privilege(reference: &RvbRef) -> u32 {
+    reference.reference.machine.privilege().into()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rvb_set_privilege(reference: &mut RvbRef, level: u32) -> bool {
+    let machine = &mut reference.reference.machine;
+    let done = u8::try_from(level).is_ok_and(|level| machine.set_privilege(level));
+    if !done {
+        reference.say(&format!("there is no privilege level {level}"));
+    }
+    done
+}
+
+/// # Safety
+///
+/// `reference` and `design` must be valid; `expected` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvb_check(
+    reference: &mut RvbRef,
+    design: &RvbCommit,
+    expected: *mut RvbCommit,
+) -> u32 {
+    let result = match claim(design) {
+        Ok(claim) => reference.reference.check(&claim),
+        Err(report) => Err(Box::new(Mismatch {
+            step: None,
+            fields: vec![],
+            report,
+        })),
+    };
+    let (step, differing) = match result {
+        Ok(step) => (Some(step), 0),
+        Err(mismatch) => {
+            reference.say(&mismatch.report);
+            let bits = mismatch.fields.iter().map(|field| match field {
+                Field::Pc => PC,
+                Field::Inst => INST,
+                Field::Register => REGISTER,
+                Field::Access => ACCESS,
+                Field::Trap => TRAP,
+                Field::Next => NEXT,
+            });
+            let failed = if mismatch.step.is_none() { FAILED } else { 0 };
+            (mismatch.step, bits.fold(failed, |all, bit| all | bit))
+        }
+    };
+    // SAFETY: promised by the caller.
+    if let Some(expected) = unsafe { expected.as_mut() } {
+        *expected = step.as_ref().map(commit).unwrap_or_default();
+    }
+    differing
+}
+
+/// # Safety
+///
+/// `reference` must be valid, and `registers` point to `count` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvb_check_registers(
+    reference: &mut RvbRef,
+    registers: *const u64,
+    count: usize,
+) -> bool {
+    // SAFETY: promised by the caller.
+    let registers = unsafe { slice(registers, count) };
+    match reference.reference.check_registers(registers) {
+        Ok(()) => true,
+        Err(report) => {
+            reference.say(&report);
+            false
+        }
+    }
+}
+
+/// Valid until the next call with this reference.
+#[unsafe(no_mangle)]
+pub extern "C" fn rvb_message(reference: &RvbRef) -> *const c_char {
+    reference.message.as_ptr()
+}

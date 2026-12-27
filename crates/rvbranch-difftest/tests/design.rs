@@ -1,0 +1,290 @@
+//! A design with a device, checked by the reference; and the same mistakes
+//! seen through the older interface, where such instructions are skipped.
+
+use rvbranch::{
+    Access, AccessKind, Computer, Config, Input, Machine, Step,
+    riscv::{Device, Ebreak, RAM_BASE},
+};
+use rvbranch_difftest::{
+    Cause, Claim, Field, Reference,
+    nemu::{self, State},
+};
+use std::sync::{Mutex, MutexGuard};
+
+const DEVICE: u64 = 0x1000_0000;
+/// What the device answers.
+const ANSWER: u64 = 0xdead_beef;
+
+/// Reads a device, computes, writes the device and memory, and enables
+/// interrupts.
+const PROGRAM: [u32; 12] = [
+    0x1000_07b7, //  0: lui a5, 0x10000
+    0x0047_9503, //  4: lh a0, 4(a5)       device
+    0x0010_0593, //  8: li a1, 1
+    0x00b5_0533, //  c: add a0, a0, a1
+    0x00a7_8023, // 10: sb a0, 0(a5)       device
+    0x0000_0717, // 14: auipc a4, 0
+    0x10a7_2023, // 18: sw a0, 0x100(a4)   memory
+    0xb000_2673, // 1c: csrr a2, mcycle
+    0x3047_1073, // 20: csrw mie, a4
+    0x3057_1073, // 24: csrw mtvec, a4
+    0x3004_6073, // 28: csrsi mstatus, 8
+    0x0000_0013, // 2c: nop
+];
+const LOAD: usize = 1;
+const DEVICE_STORE: usize = 4;
+const COUNTER: usize = 7;
+
+fn config() -> Config {
+    Config {
+        compressed: false,
+        ebreak: Ebreak::Trap,
+        ram: vec![(RAM_BASE, 1 << 20)],
+        devices: vec![(DEVICE, 0x1000, Device::External)],
+        ..Config::default()
+    }
+}
+
+fn load(machine: &mut Machine) {
+    let image: Vec<u8> = PROGRAM.iter().flat_map(|i| i.to_le_bytes()).collect();
+    assert!(machine.write(RAM_BASE, &image));
+}
+
+/// What a design reports for each instruction, and its state after it. After a
+/// mistake it goes on with the wrong state.
+fn commits(mistake: Option<&Mistake>) -> Vec<(Claim, State)> {
+    let mut design = Machine::new(config()).unwrap();
+    load(&mut design);
+    assert!(design.send(Input::Answer(ANSWER)));
+    // Its cycles are its own.
+    assert!(design.set_csr(0xb00, 123_456));
+    let run = (0..PROGRAM.len()).map(|i| {
+        let mut claim = claim(&Step::take(&mut design).unwrap());
+        if let Some(mistake) = mistake
+            && i == mistake.at
+        {
+            (mistake.make)(&mut claim, &mut design);
+        }
+        (claim, state(&design))
+    });
+    run.collect()
+}
+
+fn claim(step: &Step) -> Claim {
+    Claim {
+        pc: Some(step.pc),
+        inst: step.inst.map(|inst| inst.0),
+        register: Some(step.registers.first().copied()),
+        accesses: Some(step.accesses.clone()),
+        trap: Some(step.trap.map(|trap| Cause {
+            interrupt: trap.interrupt,
+            cause: trap.cause,
+            value: None,
+        })),
+        next: Some(step.next),
+    }
+}
+
+fn state(machine: &Machine) -> State {
+    let csr = |number| machine.csr(number).unwrap() as u32;
+    State {
+        gpr: std::array::from_fn(|i| machine.register(i as u8) as u32),
+        pc: machine.pc() as u32,
+        privilege: 3,
+        mstatus: csr(0x300),
+        mtvec: csr(0x305),
+        mepc: csr(0x341),
+        mcause: csr(0x342),
+    }
+}
+
+fn reference() -> Reference {
+    let mut reference = Reference::new(config()).unwrap();
+    load(&mut reference.machine);
+    reference
+}
+
+/// The access of a commit, to be changed.
+fn access(claim: &mut Claim) -> &mut Access {
+    &mut claim.accesses.as_mut().unwrap()[0]
+}
+
+#[test]
+fn a_correct_design_passes_with_its_own_answers_and_counters() {
+    let mut reference = reference();
+    for (claim, state) in commits(None) {
+        reference.check(&claim).unwrap_or_else(|e| panic!("{e}"));
+        let registers = state.gpr.map(u64::from);
+        assert_eq!(reference.check_registers(&registers), Ok(()));
+    }
+    // lh: the low half of the answer, with its sign.
+    assert_eq!(reference.machine.register(10), 0xffff_bef0);
+    assert!(reference.machine.register(12) > 123_000);
+}
+
+/// Something a design does wrong at one instruction.
+struct Mistake {
+    at: usize,
+    make: fn(&mut Claim, &mut Machine),
+    field: Field,
+    /// What the reference did instead.
+    correct: &'static str,
+}
+
+const AT_THE_DEVICE: [Mistake; 4] = [
+    Mistake {
+        at: LOAD,
+        make: |claim, _| access(claim).addr += 4,
+        field: Field::Access,
+        correct: "load 0x10000004, 2 bytes",
+    },
+    Mistake {
+        at: LOAD,
+        // The value goes to s0 instead of a0.
+        make: |claim, design| {
+            let (_, value) = claim.register.unwrap().unwrap();
+            claim.register = Some(Some((8, value)));
+            design.set_register(8, value);
+            design.set_register(10, 0);
+        },
+        field: Field::Register,
+        correct: "a0 = 0xffffbeef",
+    },
+    Mistake {
+        at: DEVICE_STORE,
+        make: |claim, _| access(claim).value ^= 1,
+        field: Field::Access,
+        correct: "store 0x10000000, 1 bytes, 0xf0",
+    },
+    Mistake {
+        at: DEVICE_STORE,
+        make: |claim, _| access(claim).size = 4,
+        field: Field::Access,
+        correct: "store 0x10000000, 1 bytes, 0xf0",
+    },
+];
+
+#[test]
+fn mistakes_at_a_device_are_caught_where_they_happen() {
+    for mistake in &AT_THE_DEVICE {
+        let mut reference = reference();
+        let mut results = commits(Some(mistake))
+            .into_iter()
+            .map(|(claim, _)| reference.check(&claim));
+        assert!(
+            results
+                .by_ref()
+                .take(mistake.at)
+                .all(|result| result.is_ok())
+        );
+        let mismatch = results.next().unwrap().expect_err(mistake.correct);
+        assert_eq!(mismatch.fields, [mistake.field], "{mismatch}");
+        let line = mismatch.report.lines().last().unwrap();
+        assert!(
+            line.contains("reference") && line.contains(mistake.correct),
+            "{mismatch}"
+        );
+    }
+}
+
+/// The older interface has one reference in the process.
+fn nemu_reference() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    let guard = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    nemu::difftest_init(0);
+    let mut image: Vec<u8> = PROGRAM.iter().flat_map(|i| i.to_le_bytes()).collect();
+    // SAFETY: the buffer is as long as it says.
+    unsafe { nemu::difftest_memcpy(RAM_BASE as u32, image.as_mut_ptr(), image.len(), 1) };
+    guard
+}
+
+/// Compares states after every instruction, and copies the state of the design
+/// where it used a device or read a counter. True if everything agreed.
+fn passes_when_skipping(mistake: Option<&Mistake>) -> bool {
+    let _alone = nemu_reference();
+    let mut state = State {
+        pc: RAM_BASE as u32,
+        privilege: 3,
+        mstatus: 0x1800,
+        ..State::default()
+    };
+    // SAFETY: the pointers are to a valid state.
+    unsafe { nemu::difftest_regcpy(&mut state, 1) };
+    let mut commits = commits(mistake).into_iter().enumerate();
+    commits.all(|(i, (_, mut design))| {
+        if [LOAD, DEVICE_STORE, COUNTER].contains(&i) {
+            // SAFETY: as above.
+            unsafe { nemu::difftest_regcpy(&mut design, 1) };
+            return true;
+        }
+        nemu::difftest_exec(1);
+        let mut reference = State::default();
+        // SAFETY: as above.
+        unsafe { nemu::difftest_regcpy(&mut reference, 0) };
+        reference == design
+    })
+}
+
+#[test]
+fn skipping_misses_the_same_mistakes() {
+    assert!(passes_when_skipping(None));
+    for mistake in &AT_THE_DEVICE {
+        assert!(passes_when_skipping(Some(mistake)), "{}", mistake.correct);
+    }
+    // What is not skipped is compared.
+    let elsewhere = Mistake {
+        at: 3,
+        make: |_, design| design.set_register(10, 0),
+        field: Field::Register,
+        correct: "",
+    };
+    assert!(!passes_when_skipping(Some(&elsewhere)));
+}
+
+#[test]
+fn interrupts_are_inputs_that_must_be_possible() {
+    let interrupt = |cause| Claim {
+        trap: Some(Some(Cause {
+            interrupt: true,
+            cause,
+            value: None,
+        })),
+        ..Claim::default()
+    };
+    let mut reference = reference();
+    let commits = commits(None);
+    let (last, before) = commits.split_last().unwrap();
+    for (i, (claim, _)) in before.iter().enumerate() {
+        let state = reference.machine.clone();
+        let refused = reference.check(&interrupt(7)).unwrap_err();
+        assert_eq!(refused.fields, [Field::Trap], "before instruction {i}");
+        assert!(refused.report.contains("cannot be taken"), "{refused}");
+        assert!(reference.machine == state);
+        reference.check(claim).unwrap();
+    }
+    // mie is 0x80000014: only bits that exist are kept, so none is enabled.
+    assert!(reference.check(&interrupt(7)).is_err());
+    assert!(reference.machine.set_csr(0x304, 1 << 7));
+    let step = reference.check(&interrupt(7)).unwrap();
+    assert_eq!(step.next, RAM_BASE + 0x14);
+    assert_eq!(reference.machine.csr(0x341), Some(RAM_BASE + 0x2c));
+    // The design goes on as if there had been none.
+    let missed = reference.check(&last.0).unwrap_err();
+    assert!(missed.fields.contains(&Field::Pc), "{missed}");
+}
+
+#[test]
+fn an_access_that_the_design_did_not_make_is_reported() {
+    let mut reference = reference();
+    let commits = commits(None);
+    reference.check(&commits[0].0).unwrap();
+    let mut claim = commits[LOAD].0.clone();
+    claim.accesses = Some(vec![]);
+    let mismatch = reference.check(&claim).unwrap_err();
+    assert_eq!(mismatch.step, None);
+    assert!(mismatch.report.contains("the design read nothing"));
+    // Only the register is known: the value is taken from there.
+    claim.accesses = None;
+    let step = reference.check(&claim).unwrap();
+    assert_eq!(step.accesses[0].kind, AccessKind::Input);
+}

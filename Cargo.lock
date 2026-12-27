@@ -272,6 +272,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rvbranch-difftest"
+version = "0.2.0"
+dependencies = [
+ "rvbranch",
+]
+
+[[package]]
 name = "rvbranch-legacy"
 version = "0.1.0"
 

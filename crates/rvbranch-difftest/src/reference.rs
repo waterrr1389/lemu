@@ -1,0 +1,331 @@
+use rvbranch::{
+    Access, AccessKind, Computer, Config, Input, Machine, Step, Stop, Trap, Wait,
+    riscv::{
+        Exception, REGISTERS,
+        inst::{Inst, Op},
+    },
+};
+use std::fmt;
+
+/// What a design says one completed step did. A field that is `None` is not
+/// known, and not compared.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Claim {
+    pub pc: Option<u64>,
+    /// The instruction; of a compressed one the low 16 bits count.
+    pub inst: Option<u32>,
+    /// The register written and its value, or that none was. Writing `x0` is
+    /// writing none.
+    pub register: Option<Option<(u8, u64)>>,
+    /// Loads and stores in order. The value of a load from a device is what the
+    /// device answered, and the reference takes it from here.
+    pub accesses: Option<Vec<Access>>,
+    /// The exception raised or interrupt taken, or that there was none. An
+    /// interrupt is an input: the reference takes it now or explains why it
+    /// could not.
+    pub trap: Option<Option<Cause>>,
+    /// Address of the next instruction.
+    pub next: Option<u64>,
+}
+
+/// A trap as a design reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cause {
+    pub interrupt: bool,
+    /// Without the bit that marks interrupts in `mcause`.
+    pub cause: u64,
+    /// What `mtval` got, if the design has it.
+    pub value: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Field {
+    Pc,
+    Inst,
+    Register,
+    Access,
+    Trap,
+    Next,
+}
+
+/// Where a design and the reference disagree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mismatch {
+    /// The step as it should have been. `None` if the reference could not make
+    /// one; it is then still before the instruction.
+    pub step: Option<Step>,
+    pub fields: Vec<Field>,
+    /// The instruction and every difference, for people.
+    pub report: String,
+}
+
+impl fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.report)
+    }
+}
+
+impl std::error::Error for Mismatch {}
+
+/// A machine that follows a design.
+#[derive(Clone)]
+pub struct Reference {
+    pub machine: Machine,
+}
+
+/// Registers that count time or show interrupt lines. Their values come from
+/// outside the instruction stream, so a read of one is an input.
+fn is_external(csr: u16) -> bool {
+    matches!(csr, 0x344 | 0xb00 | 0xb02 | 0xb80 | 0xb82 | 0xc00..=0xc02 | 0xc80..=0xc82)
+}
+
+fn is_store(access: &Access) -> bool {
+    use AccessKind::{DeviceStore, Output, Store};
+    matches!(access.kind, Store | DeviceStore | Output)
+}
+
+impl Reference {
+    /// `config.devices` should all be [`Device::External`]: their registers are
+    /// in the design.
+    ///
+    /// [`Device::External`]: rvbranch::riscv::Device::External
+    pub fn new(config: Config) -> Result<Self, String> {
+        Ok(Self {
+            machine: Machine::new(config)?,
+        })
+    }
+
+    /// Makes the step that the design has completed and compares. After a
+    /// mismatch the reference has made the step as it should have been.
+    pub fn check(&mut self, claim: &Claim) -> Result<Step, Box<Mismatch>> {
+        let before = self.machine.pc();
+        let step = match claim.trap {
+            Some(Some(cause)) if cause.interrupt => self.interrupt(cause.cause),
+            _ => self.execute(claim),
+        };
+        let step = step.map_err(|(fields, reason)| {
+            Box::new(Mismatch {
+                step: None,
+                fields,
+                report: format!("{}\n  {reason}", self.describe(before, None)),
+            })
+        })?;
+        let step = self.adopt_external(claim, step);
+        let differences = self.compare(claim, &step);
+        if differences.is_empty() {
+            return Ok(step);
+        }
+        let mut report = self.describe(before, step.inst.map(|inst| inst.0));
+        for (_, what, design, reference) in &differences {
+            report +=
+                &format!("\n  {what:<9} design    {design}\n            reference {reference}");
+        }
+        Err(Box::new(Mismatch {
+            fields: differences.iter().map(|difference| difference.0).collect(),
+            step: Some(step),
+            report,
+        }))
+    }
+
+    /// Compares all registers, for designs that show them. `registers` may be
+    /// the first 16 only.
+    pub fn check_registers(&self, registers: &[u64]) -> Result<(), String> {
+        let differences: Vec<_> = (0..32)
+            .zip(registers)
+            .map(|(index, &design)| (index, self.narrow(design), self.machine.register(index)))
+            .filter(|(_, design, reference)| design != reference)
+            .map(|(index, design, reference)| {
+                let name = REGISTERS[usize::from(index)];
+                format!("  {name:<9} design {design:#010x}  reference {reference:#010x}")
+            })
+            .collect();
+        if differences.is_empty() {
+            Ok(())
+        } else {
+            Err(differences.join("\n"))
+        }
+    }
+
+    fn execute(&mut self, claim: &Claim) -> Result<Step, (Vec<Field>, String)> {
+        loop {
+            match Step::take(&mut self.machine) {
+                Ok(step) => return Ok(step),
+                Err(Stop::Waiting(Wait::Answer { addr, size })) => {
+                    let answer = self.answer(claim, addr, size)?;
+                    if !self.machine.send(Input::Answer(answer)) {
+                        return Err((vec![], format!("nothing answers a read from {addr:#x}")));
+                    }
+                }
+                // WFI may end for any reason, so a design may go on.
+                Err(Stop::Waiting(Wait::Interrupt)) => self.machine.set_pc(self.machine.pc()),
+                Err(Stop::Fault(trap)) => return Err((vec![Field::Trap], self.no_handler(trap))),
+                Err(stop) => return Err((vec![], format!("the reference cannot go on: {stop:?}"))),
+            }
+        }
+    }
+
+    /// What the device gave the design.
+    fn answer(&self, claim: &Claim, addr: u64, size: u8) -> Result<u64, (Vec<Field>, String)> {
+        let loads = claim.accesses.as_deref();
+        match loads.map(|all| all.iter().find(|access| !is_store(access))) {
+            Some(Some(load)) => Ok(load.value),
+            Some(None) => Err((
+                vec![Field::Access],
+                format!("reads {size} bytes from the device at {addr:#x}; the design read nothing"),
+            )),
+            // The loaded value is all that is known. The machine keeps the bits
+            // that the access has.
+            None => match claim.register {
+                Some(Some((_, value))) => Ok(value),
+                _ => Err((
+                    vec![],
+                    format!(
+                        "reads {size} bytes from the device at {addr:#x}; \
+                         the design must report the access or the register, to tell what it got"
+                    ),
+                )),
+            },
+        }
+    }
+
+    fn no_handler(&self, trap: Exception) -> String {
+        format!("{trap}, and there is no handler to continue with")
+    }
+
+    fn interrupt(&mut self, cause: u64) -> Result<Step, (Vec<Field>, String)> {
+        // Tried on a copy, because a refused interrupt must leave no trace.
+        let mut machine = self.machine.snapshot().fork();
+        let known = u8::try_from(cause).is_ok_and(|cause| machine.send(Input::Interrupt(cause)));
+        if known
+            && let Ok(step) = Step::take(&mut machine)
+            && step
+                .trap
+                .is_some_and(|trap| trap.interrupt && trap.cause == cause)
+        {
+            self.machine = machine;
+            return Ok(step);
+        }
+        let csr = |number| self.machine.csr(number).unwrap_or(0);
+        Err((
+            vec![Field::Trap],
+            format!(
+                "the design took interrupt {cause}, which cannot be taken here: \
+                 mstatus {:#x}, mie {:#x}, privilege {}",
+                csr(0x300),
+                csr(0x304),
+                self.machine.privilege()
+            ),
+        ))
+    }
+
+    /// Takes the value of a counter from the design, once it is clear that the
+    /// instruction reads one into the register the design wrote.
+    fn adopt_external(&mut self, claim: &Claim, mut step: Step) -> Step {
+        let inst = step
+            .inst
+            .and_then(|(raw, _)| Inst::decode(raw, self.machine.xlen()));
+        if let Some(inst) = inst
+            && matches!(inst.op, Op::Csr(_) | Op::CsrImm(_))
+            && is_external(inst.imm as u16)
+            && let [(index, value)] = &mut step.registers[..]
+            && let Some(Some((claimed, theirs))) = claim.register
+            && claimed == *index
+        {
+            self.machine.set_register(claimed, theirs);
+            *value = self.machine.register(claimed);
+        }
+        step
+    }
+
+    fn compare(&self, claim: &Claim, step: &Step) -> Vec<(Field, &'static str, String, String)> {
+        let mut found = vec![];
+        let mut differ = |field, what, design: String, reference: String| {
+            if design != reference {
+                found.push((field, what, design, reference));
+            }
+        };
+        let hex = |value: u64| format!("{:#010x}", self.narrow(value));
+        if let Some(pc) = claim.pc {
+            differ(Field::Pc, "pc", hex(pc), hex(step.pc));
+        }
+        if let (Some(design), Some((raw, len))) = (claim.inst, step.inst) {
+            let design = if len == 2 { design & 0xffff } else { design };
+            differ(Field::Inst, "encoding", hex(design.into()), hex(raw.into()));
+        }
+        let trap = |cause: Cause| {
+            let kind = if cause.interrupt {
+                "interrupt"
+            } else {
+                "exception"
+            };
+            let value = cause.value.map(|value| format!(", mtval {}", hex(value)));
+            format!("{kind} {}{}", cause.cause, value.unwrap_or_default())
+        };
+        if let Some(claimed) = claim.trap {
+            let known = claimed.is_none_or(|cause| cause.value.is_some());
+            let taken = step.trap.map(
+                |Trap {
+                     interrupt,
+                     cause,
+                     value,
+                 }| Cause {
+                    interrupt,
+                    cause,
+                    value: known.then_some(value),
+                },
+            );
+            let text = |cause: Option<Cause>| cause.map_or("none".into(), trap);
+            differ(Field::Trap, "trap", text(claimed), text(taken));
+        }
+        if let Some(claimed) = claim.register {
+            let text = |write: Option<(u8, u64)>| match write {
+                Some((index, value)) if index != 0 => {
+                    let name = REGISTERS.get(usize::from(index)).unwrap_or(&"?");
+                    format!("{name} = {}", hex(value))
+                }
+                _ => "none".into(),
+            };
+            let written = step.registers.last().copied();
+            differ(Field::Register, "register", text(claimed), text(written));
+        }
+        if let Some(claimed) = &claim.accesses {
+            let text = |accesses: &[Access]| {
+                let each = accesses.iter().map(|access| {
+                    let kind = if is_store(access) { "store" } else { "load" };
+                    let mask = u64::MAX >> (64 - 8 * u32::from(access.size.clamp(1, 8)));
+                    let (addr, value) = (hex(access.addr), access.value & mask);
+                    format!("{kind} {addr}, {} bytes, {value:#x}", access.size)
+                });
+                let all: Vec<_> = each.collect();
+                if all.is_empty() {
+                    "none".into()
+                } else {
+                    all.join("; ")
+                }
+            };
+            differ(Field::Access, "access", text(claimed), text(&step.accesses));
+        }
+        if let Some(next) = claim.next {
+            differ(Field::Next, "next pc", hex(next), hex(step.next));
+        }
+        found
+    }
+
+    fn describe(&self, pc: u64, raw: Option<u32>) -> String {
+        let raw = raw.or_else(|| {
+            let mut bytes = [0; 4];
+            let read = self.machine.read(pc, &mut bytes) || self.machine.read(pc, &mut bytes[..2]);
+            read.then(|| u32::from_le_bytes(bytes))
+        });
+        let asm = raw.map(|raw| {
+            rvbranch::riscv::disassemble(raw, pc, self.machine.xlen(), |_| None).to_string()
+        });
+        let asm = asm.as_deref().unwrap_or("no instruction");
+        let position = self.machine.position();
+        format!("step {position}, pc {pc:#010x}: {asm}")
+    }
+
+    fn narrow(&self, value: u64) -> u64 {
+        value & u64::MAX >> (64 - self.machine.bits())
+    }
+}

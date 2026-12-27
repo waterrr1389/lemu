@@ -1,0 +1,15 @@
+[package]
+name = "rvbranch-difftest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A reference that checks a RISC-V design instruction by instruction, also where it talks to devices"
+
+[lib]
+# The shared library is what simulators load; the Rust library is for tests and
+# for harnesses written in Rust.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rvbranch = { path = "../rvbranch" }
