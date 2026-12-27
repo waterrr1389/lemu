@@ -237,6 +237,31 @@ fn an_observer_is_asked_once_at_each_position() {
 }
 
 #[test]
+fn an_input_that_is_scheduled_late_is_repeated_by_a_fork() {
+    let mut run = execution(&[0x0015_0513, 0xffdf_f06f]); // addi a0, a0, 1; j .-4
+    run.run(100);
+    // Both arrive now; the second must not come before the first in a fork.
+    assert!(run.schedule(80, Input::Interrupt(3)));
+    assert!(run.schedule(60, Input::Interrupt(7)));
+    let fork = run.fork_at(50).unwrap();
+    let arrivals = |run: &Execution<Machine>| -> Vec<_> {
+        let events = run.recording().events().iter();
+        events.map(|(at, event)| (*at, event.clone())).collect()
+    };
+    let mut both = [run, fork];
+    for run in &mut both {
+        run.run(200 - run.position());
+    }
+    let [run, fork] = both;
+    assert_eq!(
+        arrivals(&run).iter().map(|e| e.0).collect::<Vec<_>>(),
+        [100, 100]
+    );
+    assert_eq!(arrivals(&fork), arrivals(&run));
+    assert!(fork.machine() == run.machine());
+}
+
+#[test]
 fn the_culprit_is_found_and_the_run_repaired() {
     let code = [
         0x8000_1437, // lui s0, 0x80001

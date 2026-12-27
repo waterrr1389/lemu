@@ -205,6 +205,8 @@ impl<C: Computer> Execution<C> {
         self.machine.freeze();
         let taken = self.machine.clone().send(input.clone());
         if taken {
+            // What arrives late arrives now, and a fork has to repeat that.
+            let position = position.max(self.position());
             let after = self.schedule.partition_point(|next| next.0 <= position);
             self.schedule.insert(after, (position, input));
         }
