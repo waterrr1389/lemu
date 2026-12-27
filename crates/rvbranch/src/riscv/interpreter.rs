@@ -136,7 +136,7 @@ impl Machine {
                 hart.report();
                 self.pc = hart.next;
             }
-            Err(stop @ (Break::Exception(trap) | Break::BusError(trap))) => {
+            Err(ref stop @ (Break::Exception(trap) | Break::BusError(trap))) => {
                 let reported = hart.reported;
                 if !self.enter_trap(trap) {
                     if matches!(stop, Break::BusError(_)) {
