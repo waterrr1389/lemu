@@ -258,6 +258,43 @@ fn a_word_from_the_disk_is_traced_to_the_request() {
 }
 
 #[test]
+fn requests_that_ask_for_more_requests_do_not_hold_up_a_step() {
+    // Every sector is laid over the available ring and the header, and thereby
+    // makes the next request, for the next sector.
+    const MANY: u16 = 1000;
+    let mut image = vec![];
+    for sector in 0..MANY {
+        let mut bytes = vec![0; 512];
+        bytes[2..4].copy_from_slice(&(sector + 2).to_le_bytes());
+        bytes[0x108..0x110].copy_from_slice(&(u64::from(sector) + 1).to_le_bytes());
+        image.extend(bytes);
+    }
+    let mut config = Config::virt();
+    assert!(config.insert_disk(&image));
+    let mut run = Execution::new(Machine::new(config).unwrap());
+    start_disk(&mut run);
+    for (i, (addr, len, flags)) in [
+        (AVAILABLE + 0x100, 16u32, 1u16),
+        (AVAILABLE, 512, 3),
+        (STATUS, 1, 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut entry = addr.to_le_bytes().to_vec();
+        entry.extend(len.to_le_bytes());
+        entry.extend(flags.to_le_bytes());
+        entry.extend((i as u16 + 1).to_le_bytes());
+        write(&mut run, TABLE + 16 * i as u64, &entry);
+    }
+    write(&mut run, AVAILABLE + 2, &[1, 0]);
+    store(&mut run, DISK + 0x50, 0);
+    let mut served = [0; 2];
+    assert!(run.machine().read(USED + 2, &mut served));
+    assert_eq!(u16::from_le_bytes(served), 256);
+}
+
+#[test]
 fn a_disk_can_replace_instructions_that_were_executed() {
     // Its first sectors hold programs that end with different codes.
     let mut config = Config {

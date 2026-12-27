@@ -12,6 +12,7 @@ use super::{
     machine::{Ebreak, Misaligned, Reservation},
     pmp::Use,
     semantics::{Hart, execute},
+    virtio::QUEUE,
 };
 use crate::{Access, AccessKind, Observer, Stop, Trap, Wait, memory::PAGE};
 
@@ -638,7 +639,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
 
     /// Lets the disk at `phys` do everything it has been asked for.
     fn serve(&mut self, phys: u64) {
-        loop {
+        for _ in 0..QUEUE {
             let Machine {
                 ram,
                 caches,

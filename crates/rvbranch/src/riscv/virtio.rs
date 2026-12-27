@@ -7,7 +7,7 @@ use std::fmt;
 
 const SECTOR: u64 = 512;
 /// Most requests that wait at a time, and most parts that one can have.
-const QUEUE: u16 = 256;
+pub(super) const QUEUE: u16 = 256;
 
 /// Features: how many parts the data of a request can have, that there is a
 /// request to flush, and version 1 of the specification.
@@ -319,7 +319,8 @@ impl Disk {
     }
 
     /// Serves the next request, if one waits, and gives what has to be written
-    /// to `ram` before it is called again.
+    /// to `ram` before it is called again. A driver makes at most [`QUEUE`] wait,
+    /// but a request can overwrite the queue and so make another one, forever.
     pub(super) fn serve(&mut self, ram: &Ram) -> Option<Writes> {
         let running = self.status & (DRIVER_OK | NEEDS_RESET) == DRIVER_OK;
         if !running || !self.queue.ready {
