@@ -3,8 +3,8 @@
 
 use crate::json::{Json, array, hex};
 use rvbranch::{
-    AccessKind, Computer, Edit, Event, Execution, Input, Location, Machine, Origin, Program,
-    Recording, Saved, Step, Stop, Wait, Write,
+    AccessKind, Computer, Edit, Event, Execution, Input, Location, Machine, Program, Recording,
+    Saved, Source, Step, Stop, Wait, Write,
     riscv::{
         Device, disassemble,
         inst::{Inst, Op},
@@ -23,7 +23,7 @@ const STVEC: u16 = 0x105;
 const ENVIRONMENT_CALLS: std::ops::RangeInclusive<u64> = 8..=11;
 
 pub struct Session {
-    origin: Origin,
+    source: Source,
     program: Program,
     /// The whole execution. Its machine is at the last position.
     run: Execution<Machine>,
@@ -43,30 +43,30 @@ impl Session {
             "" => Program::load(name, file)?.board().name,
             board => board,
         };
-        let origin = Origin {
+        let source = Source {
             name: name.into(),
             file: file.into(),
             board: board.into(),
             rv64: false,
             memory: None,
         };
-        let (program, machine) = origin.machine()?;
-        Ok(Self::new(origin, program, Execution::new(machine)))
+        let (program, machine) = source.machine()?;
+        Ok(Self::new(source, program, Execution::new(machine)))
     }
 
     /// Opens what [`save`](Self::save) returned, at the same position.
     pub fn open_saved(bytes: &[u8]) -> Result<Self, String> {
         let saved = Saved::from_bytes(bytes)?;
         let (program, run) = saved.open(LONGEST)?;
-        let mut session = Self::new(saved.origin, program, run);
+        let mut session = Self::new(saved.source, program, run);
         session.go(saved.position);
         Ok(session)
     }
 
-    fn new(origin: Origin, program: Program, mut run: Execution<Machine>) -> Self {
+    fn new(source: Source, program: Program, mut run: Execution<Machine>) -> Self {
         run.set_memory(SNAPSHOTS);
         Self {
-            origin,
+            source,
             program,
             run,
             past: None,
@@ -77,7 +77,7 @@ impl Session {
 
     /// The whole execution and the position shown.
     pub fn save(&self) -> Vec<u8> {
-        Saved::new(self.origin.clone(), &self.run, self.position()).to_bytes()
+        Saved::new(self.source.clone(), &self.run, self.position()).to_bytes()
     }
 
     fn shown(&self) -> &Execution<Machine> {
@@ -213,8 +213,8 @@ impl Session {
             _ => None,
         });
         Json::object()
-            .text("name", &self.origin.name)
-            .text("board", &self.origin.board)
+            .text("name", &self.source.name)
+            .text("board", &self.source.board)
             .raw("position", self.position())
             .raw("start", self.recording().start())
             .raw("end", self.recording().end())
@@ -444,7 +444,7 @@ fn instruction_in(machine: &Machine, addr: u64) -> Option<(u32, usize)> {
     whole.then_some((u32::from_le_bytes(bytes), 4))
 }
 
-/// A register as the origin of a value. `zero` is none.
+/// A register as the source of a value. `zero` is none.
 fn register(index: u8) -> Option<String> {
     (index != 0).then(|| Json::object().raw("register", index).end())
 }

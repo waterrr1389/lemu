@@ -10,7 +10,7 @@ use pyo3::{
     types::{PyBytes, PyString},
 };
 use rvbranch::{
-    Computer, Edit, Execution, Input, Location, Observer, Origin, Program, Saved,
+    Computer, Edit, Execution, Input, Location, Observer, Program, Saved, Source,
     riscv::{csr_number, disassemble, nemu::key_code},
 };
 use std::sync::Arc;
@@ -21,7 +21,7 @@ const SLICE: u64 = 1 << 25;
 #[pyclass(module = "rvbranch", eq)]
 #[derive(Clone)]
 pub struct Machine {
-    origin: Arc<Origin>,
+    source: Arc<Source>,
     program: Arc<Program>,
     run: Execution<rvbranch::Machine>,
 }
@@ -88,7 +88,7 @@ impl Machine {
         if taken {
             Ok(())
         } else {
-            let board = &self.origin.board;
+            let board = &self.source.board;
             Err(refuse(format!("nothing on the {board} board takes this")))
         }
     }
@@ -144,16 +144,16 @@ impl Machine {
                 program.board().name.into()
             }
         };
-        let origin = Origin {
+        let source = Source {
             name,
             file,
             board,
             rv64,
             memory,
         };
-        let (program, machine) = origin.machine().map_err(refuse)?;
+        let (program, machine) = source.machine().map_err(refuse)?;
         Ok(Self {
-            origin: Arc::new(origin),
+            source: Arc::new(source),
             program: Arc::new(program),
             run: Execution::new(machine),
         })
@@ -161,11 +161,11 @@ impl Machine {
 
     #[getter]
     fn name(&self) -> &str {
-        &self.origin.name
+        &self.source.name
     }
     #[getter]
     fn board(&self) -> &str {
-        &self.origin.board
+        &self.source.board
     }
     #[getter]
     fn bits(&self) -> u32 {
@@ -360,7 +360,7 @@ impl Machine {
             })?,
         };
         Ok(Self {
-            origin: self.origin.clone(),
+            source: self.source.clone(),
             program: self.program.clone(),
             run,
         })
@@ -480,7 +480,7 @@ impl Machine {
     #[pyo3(signature = (position=None))]
     fn save<'py>(&self, py: Python<'py>, position: Option<u64>) -> PyResult<Bound<'py, PyBytes>> {
         let position = self.past(position)?;
-        let saved = Saved::new((*self.origin).clone(), &self.run, position);
+        let saved = Saved::new((*self.source).clone(), &self.run, position);
         Ok(PyBytes::new(py, &saved.to_bytes()))
     }
 
@@ -491,7 +491,7 @@ impl Machine {
         let (program, run) = py.detach(|| saved.open(limit)).map_err(refuse)?;
         let position = saved.position;
         let machine = Self {
-            origin: Arc::new(saved.origin),
+            source: Arc::new(saved.source),
             program: Arc::new(program),
             run,
         };
@@ -505,7 +505,7 @@ impl Machine {
         self.clone()
     }
     fn __repr__(&self) -> String {
-        let (name, pc) = (&self.origin.name, self.machine().pc());
+        let (name, pc) = (&self.source.name, self.machine().pc());
         let place = self.label(pc).unwrap_or_else(|| format!("{pc:#x}"));
         format!("<Machine {name} at {}, {place}>", self.run.position())
     }

@@ -2,8 +2,7 @@
 #![allow(clippy::single_range_in_vec_init)]
 
 use rvbranch::{
-    Computer, Config, Program, Stop, Symbol,
-    elf::{Elf, SymbolKind},
+    Computer, Config, Program, Stop, Symbol, SymbolKind,
     riscv::{Ebreak, RAM_BASE, Xlen},
 };
 
@@ -196,9 +195,9 @@ fn a_file_without_sections_falls_back_to_executable_segments() {
     for wide in [false, true] {
         let mut file = executable(wide);
         file.bytes[if wide { 60 } else { 48 }] = 0;
-        let elf = Elf::parse(&file.bytes).unwrap();
-        assert_eq!(elf.code, [LINKED..LINKED + 16]);
-        assert!(elf.symbols.is_empty());
+        let symbols = Program::load("x", &file.bytes).unwrap().symbols;
+        assert_eq!(symbols.code(), [LINKED..LINKED + 16]);
+        assert_eq!(symbols.label(LINKED + 4), None);
     }
 }
 
@@ -279,11 +278,13 @@ fn unusable_symbols_are_skipped() {
             let symbol = file.symbol;
             put(&mut file.bytes, symbol, name);
             put(&mut file.bytes, symbol + if wide { 4 } else { 12 }, info);
-            assert_eq!(Elf::parse(&file.bytes).unwrap().symbols, []);
+            let symbols = Program::load("x", &file.bytes).unwrap().symbols;
+            assert_eq!(symbols.label(LINKED + 4), None);
+            assert_eq!(symbols.find("main"), None);
         }
-        let elf = executable(wide);
-        let elf = Elf::parse(&elf.bytes).unwrap();
-        assert_eq!(elf.symbols[0].kind, SymbolKind::Function);
+        let program = Program::load("x", &executable(wide).bytes).unwrap();
+        let main = program.symbols.function_at(LINKED + 4).unwrap();
+        assert_eq!((&*main.name, main.kind), ("main", SymbolKind::Function));
     }
 }
 

@@ -8,7 +8,7 @@ use crate::{
 };
 use clap::Args;
 use rvbranch::{
-    Computer, Execution, Machine, Observer, Origin, Program,
+    Computer, Execution, Machine, Observer, Program, Source,
     riscv::{Board, Xlen, disassemble},
 };
 use std::{
@@ -115,17 +115,17 @@ fn load(options: &Options) -> Result<Loaded, String> {
         None if told.board().name == "basic" => "nemu",
         None => told.board().name,
     };
-    let origin = Origin {
+    let source = Source {
         name,
         file,
         board: board.into(),
         rv64: told.config().xlen == Xlen::Rv64,
         memory: None,
     };
-    let (mut program, machine) = origin.machine()?;
+    let (mut program, machine) = source.machine()?;
     program.symbols = told.symbols;
     Ok(Loaded {
-        origin,
+        source,
         program,
         run: Execution::new(machine),
         position: 0,

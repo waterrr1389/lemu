@@ -413,7 +413,7 @@ fn load_program(server: &mut Server, arguments: &Arguments) -> Outcome {
     })?;
     let subject = Subject::new(&name, loaded)?;
     let mut result = present::here(&subject);
-    result.insert("board".into(), subject.origin.board.clone().into());
+    result.insert("board".into(), subject.source.board.clone().into());
     let functions = subject.symbols().functions().count();
     result.insert("functions".into(), functions.into());
     server.session.subjects.push(subject);

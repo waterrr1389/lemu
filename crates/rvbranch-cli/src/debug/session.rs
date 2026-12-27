@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{load::Loaded, number};
 use rvbranch::{
-    Accesses, Computer, Edit, Execution, Flow, Location, Machine, Origin, Program, Step, Stop,
+    Accesses, Computer, Edit, Execution, Flow, Location, Machine, Program, Source, Step, Stop,
     Symbols, Watch, Write,
     history::{Frame, Hop, Trace, Via},
 };
@@ -21,7 +21,7 @@ use std::{
 /// A machine under a name, with the program it runs.
 pub struct Subject {
     pub name: String,
-    pub origin: Arc<Origin>,
+    pub source: Arc<Source>,
     pub program: Arc<Program>,
     pub timeline: Timeline,
     /// Where it was forked: the name of the other one, and the position.
@@ -62,7 +62,7 @@ impl Subject {
         timeline.go_to(loaded.position)?;
         Ok(Self {
             name: name.into(),
-            origin: Arc::new(loaded.origin),
+            source: Arc::new(loaded.source),
             program: Arc::new(loaded.program),
             timeline,
             parent: None,
@@ -411,8 +411,8 @@ impl Subject {
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let position = self.timeline.position();
-        let origin = Origin::clone(&self.origin);
-        let saved = rvbranch::Saved::new(origin, self.timeline.execution(), position);
+        let source = Source::clone(&self.source);
+        let saved = rvbranch::Saved::new(source, self.timeline.execution(), position);
         std::fs::write(path, saved.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))
     }
 
@@ -529,7 +529,7 @@ impl Session {
         let from = &self.subjects[index];
         let fork = Subject {
             name,
-            origin: from.origin.clone(),
+            source: from.source.clone(),
             program: from.program.clone(),
             timeline: from.timeline.fork(),
             parent: Some((from.name.clone(), from.timeline.position())),
@@ -553,7 +553,7 @@ impl Session {
         let subject = &mut self.subjects[index];
         let old = Subject {
             name: kept.clone(),
-            origin: subject.origin.clone(),
+            source: subject.source.clone(),
             program: subject.program.clone(),
             timeline: old,
             parent: subject.parent.take(),

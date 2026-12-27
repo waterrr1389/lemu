@@ -37,7 +37,7 @@ const MEMORY_LIMIT: u64 = 64 << 30;
 
 /// What a machine is made from: a program file and the board it runs on.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Origin {
+pub struct Source {
     /// Name of the program file.
     pub name: String,
     pub file: Vec<u8>,
@@ -49,7 +49,7 @@ pub struct Origin {
     pub memory: Option<u64>,
 }
 
-impl Origin {
+impl Source {
     /// The program, and a new machine about to execute it.
     pub fn machine(&self) -> Result<(Program, Machine), String> {
         let program = Program::load(&self.name, &self.file)?;
@@ -73,7 +73,7 @@ impl Origin {
 /// An execution and a position in it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Saved {
-    pub origin: Origin,
+    pub source: Source,
     /// What happened to the machine, by position.
     pub events: Vec<(u64, Event<Input>)>,
     /// How far it ran.
@@ -89,10 +89,10 @@ pub struct Saved {
 }
 
 impl Saved {
-    /// `execution` must have started with a new machine of `origin`.
-    pub fn new(origin: Origin, execution: &Execution<Machine>, position: u64) -> Self {
+    /// `execution` must have started with a new machine of `source`.
+    pub fn new(source: Source, execution: &Execution<Machine>, position: u64) -> Self {
         Self {
-            origin,
+            source,
             events: execution.recording().events().to_vec(),
             end: execution.position(),
             position,
@@ -110,7 +110,7 @@ impl Saved {
                 self.end
             ));
         }
-        let (program, machine) = self.origin.machine()?;
+        let (program, machine) = self.source.machine()?;
         let mut execution = Execution::repeat(machine, self.events.iter().cloned(), self.end)?;
         if digest(&execution) != self.digest {
             return Err(
@@ -128,11 +128,11 @@ impl Saved {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Writer(MAGIC.to_vec());
         out.number(VERSION);
-        out.bytes(self.origin.name.as_bytes());
-        out.bytes(&self.origin.file);
-        out.bytes(self.origin.board.as_bytes());
-        out.number(self.origin.rv64.into());
-        out.number(self.origin.memory.unwrap_or(0));
+        out.bytes(self.source.name.as_bytes());
+        out.bytes(&self.source.file);
+        out.bytes(self.source.board.as_bytes());
+        out.number(self.source.rv64.into());
+        out.number(self.source.memory.unwrap_or(0));
         out.events(&self.events);
         out.number(self.end);
         out.number(self.position);
@@ -309,7 +309,7 @@ impl<'a> Reader<'a> {
     }
 
     fn saved(&mut self, version: u64) -> Option<Saved> {
-        let origin = Origin {
+        let source = Source {
             name: self.text()?,
             file: self.bytes()?.into(),
             board: self.text()?,
@@ -331,7 +331,7 @@ impl<'a> Reader<'a> {
         });
         let last = events.last().map_or(0, |event| event.0);
         let saved = Saved {
-            origin,
+            source,
             events,
             end,
             position,
@@ -358,14 +358,14 @@ mod tests {
     ];
 
     fn example() -> (Execution<Machine>, Saved) {
-        let origin = Origin {
+        let source = Source {
             name: "sum".into(),
             file: PROGRAM.iter().flat_map(|i| i.to_le_bytes()).collect(),
             board: "basic".into(),
             rv64: true,
             memory: Some(1 << 20),
         };
-        let (_, machine) = origin.machine().unwrap();
+        let (_, machine) = source.machine().unwrap();
         let mut run = Execution::new(machine);
         assert!(run.provide(Input::Answer(40)));
         assert!(run.provide(Input::Answer(u64::MAX)));
@@ -377,7 +377,7 @@ mod tests {
         })
         .unwrap();
         run.run(100);
-        let saved = Saved::new(origin, &run, 3);
+        let saved = Saved::new(source, &run, 3);
         (run, saved)
     }
 
@@ -395,13 +395,13 @@ mod tests {
 
     #[test]
     fn what_has_not_arrived_yet_still_arrives() {
-        let origin = example().1.origin;
-        let mut run = Execution::new(origin.machine().unwrap().1);
+        let source = example().1.source;
+        let mut run = Execution::new(source.machine().unwrap().1);
         assert!(run.schedule(2, Input::Answer(40)));
         assert!(run.schedule(4, Input::Interrupt(7)));
         assert!(run.provide(Input::Answer(30)));
         run.run(1);
-        let saved = Saved::new(origin, &run, 1);
+        let saved = Saved::new(source, &run, 1);
         assert_eq!(saved.scheduled.len(), 3);
 
         let read = Saved::from_bytes(&saved.to_bytes()).unwrap();
@@ -477,7 +477,7 @@ mod tests {
         let mut other = Saved::from_bytes(&bytes).unwrap();
         other.digest ^= 1;
         assert!(other.open(1000).is_err());
-        other.origin.memory = Some(u64::MAX);
+        other.source.memory = Some(u64::MAX);
         assert!(other.open(1000).is_err());
     }
 }

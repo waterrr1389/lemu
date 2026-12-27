@@ -118,7 +118,7 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
         eprintln!("rvbranch: {seconds:.3} s, {speed:.0} million steps per second");
     }
     if let Some(path) = &options.save {
-        let saved = Saved::new(loaded.origin.clone(), run, run.position());
+        let saved = Saved::new(loaded.source.clone(), run, run.position());
         fs::write(path, saved.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     if options.debug {

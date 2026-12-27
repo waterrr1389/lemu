@@ -32,11 +32,16 @@ impl Program {
     /// Loads an ELF executable, recognized by its magic number, or else a flat
     /// image for the start of RAM.
     pub fn load(name: &str, file: &[u8]) -> Result<Self, String> {
-        if elf::is_elf(file) {
+        if Self::is_elf(file) {
             Self::from_elf(name, file)
         } else {
             Self::flat(name, file, RAM_BASE)
         }
+    }
+
+    /// Whether this is an ELF file, which says itself what it is built for.
+    pub fn is_elf(file: &[u8]) -> bool {
+        elf::is_elf(file)
     }
 
     /// An image without headers, placed at `addr` and entered there.

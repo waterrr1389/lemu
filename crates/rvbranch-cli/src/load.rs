@@ -3,7 +3,7 @@
 use crate::number;
 use clap::Args;
 use rvbranch::{
-    Edit, Execution, Machine, Origin, Program, Saved, elf,
+    Edit, Execution, Machine, Program, Saved, Source,
     riscv::{Board, Exception},
 };
 use std::path::PathBuf;
@@ -91,7 +91,7 @@ fn set_args(program: &Program, args: Option<&str>) -> Result<Option<Edit>, Strin
 
 /// A machine about to run a program, or in the middle of a saved execution.
 pub struct Loaded {
-    pub origin: Origin,
+    pub source: Source,
     pub program: Program,
     pub run: Execution<Machine>,
     /// The position somebody wanted to look at.
@@ -115,33 +115,33 @@ fn read(name: &str, file: Vec<u8>, options: &Options) -> Result<Loaded, String> 
         }
         let (program, run) = saved.open(SAVED_LIMIT)?;
         return Ok(Loaded {
-            origin: saved.origin,
+            source: saved.source,
             program,
             run,
             position: saved.position,
         });
     }
-    if options.rv64 && elf::is_elf(&file) {
+    if options.rv64 && Program::is_elf(&file) {
         return Err("--rv64 is for flat images; an ELF file says its width itself".into());
     }
     let board = match options.machine {
         Some(board) => board,
         None => Program::load(name, &file)?.board(),
     };
-    let origin = Origin {
+    let source = Source {
         name: name.into(),
         file,
         board: board.name.into(),
         rv64: options.rv64,
         memory: options.memory,
     };
-    let (program, machine) = origin.machine()?;
+    let (program, machine) = source.machine()?;
     let mut run = Execution::new(machine);
     if let Some(edit) = set_args(&program, options.args.as_deref())? {
         run.edit(edit)?;
     }
     Ok(Loaded {
-        origin,
+        source,
         program,
         position: run.position(),
         run,

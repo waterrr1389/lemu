@@ -161,7 +161,7 @@ impl Debugger {
         format!(
             "{} on {}, {} functions known. `help` lists the commands.\n{}",
             subject.program.name,
-            subject.origin.board,
+            subject.source.board,
             symbols,
             self.here()
         )

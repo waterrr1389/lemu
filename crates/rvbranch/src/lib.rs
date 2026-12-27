@@ -59,7 +59,7 @@
 #![forbid(unsafe_code)]
 
 mod computer;
-pub mod elf;
+mod elf;
 pub mod history;
 mod memory;
 mod observe;
@@ -79,7 +79,7 @@ pub use history::{
 pub use observe::{Access, AccessKind, Observer, Step, Trap};
 pub use program::{Program, Segment};
 pub use riscv::{Config, Input, Machine};
-pub use saved::{Origin, Saved};
+pub use saved::{Saved, Source};
 pub use symbols::{Symbol, SymbolKind, Symbols};
 
 /// Compiles the example in the README.
