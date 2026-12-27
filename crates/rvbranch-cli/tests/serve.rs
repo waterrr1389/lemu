@@ -193,6 +193,20 @@ fn a_request_can_be_taken_back_while_it_runs() {
 }
 
 #[test]
+fn taking_back_what_has_been_answered_concerns_no_later_request() {
+    let mut client = Client::new();
+    let help = r#"{"id": "one", "method": "help"}"#;
+    client.send(help);
+    assert_eq!(client.receive()["id"], "one");
+    client.send(
+        r#"{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "one"}}"#,
+    );
+    client.send(help);
+    client.send(r#"{"id": "two", "method": "help"}"#);
+    assert_eq!(client.receive()["id"], "one");
+}
+
+#[test]
 fn it_is_a_server_of_the_model_context_protocol() {
     let mut client = Client::new();
     // With the handshake.
