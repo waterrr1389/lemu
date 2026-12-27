@@ -12,9 +12,10 @@ use super::{
 };
 use rvbranch::{
     Access, Computer, Input, Machine, Observer, Snapshot, Stop, Symbols, Trap, Wait,
-    history::{Breakpoints, Edit, Execution, Lookout, Recording, Stepper},
+    history::{Breakpoints, Edit, Event, Execution, Lookout, Recording, Stepper},
 };
 use std::{
+    collections::BTreeSet,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex, PoisonError,
@@ -50,7 +51,9 @@ pub enum Command {
     Send(Input),
     Edit(Edit),
     Breakpoints(Breakpoints),
-    /// Makes a new run out of the past of one, and makes it the present.
+    /// Makes a new run out of the past of one, and makes it the present. Without
+    /// a change it is there for other input: what somebody typed later in the old
+    /// run does not arrive in it.
     Branch {
         run: RunId,
         position: u64,
@@ -63,9 +66,10 @@ pub enum Command {
     Rename(RunId, String),
     /// Forgets a run, which must not be the present or have branches.
     Discard(RunId),
-    /// Lets nothing arrive any more that arrived in the run this one is a
-    /// branch of.
-    ForgetInputs,
+    /// Lets nothing arrive any more that is still to come.
+    DropInputs,
+    /// Lets arrive after all what was dropped and is still ahead.
+    KeepInputs,
 }
 
 /// How a branch differs from the past it was made from.
@@ -119,6 +123,12 @@ pub struct Run {
     pub parent: Option<(RunId, u64)>,
     pub change: Option<Change>,
     pub status: Status,
+    /// Inputs that will arrive because they did in the run before the branch, or
+    /// came with the program.
+    pub coming: usize,
+    /// How many of those that were dropped are still ahead. `None` if none ever
+    /// was.
+    pub dropped: Option<usize>,
     /// For the present run while it goes on, a little behind.
     pub recording: Recording<Machine>,
     /// As far behind as the recording.
@@ -142,8 +152,6 @@ pub struct Frame {
     /// Steps per second, as measured lately. Zero unless running.
     pub rate: f64,
     pub breakpoints: Breakpoints,
-    /// Inputs that will arrive because they did in the run before the branch.
-    pub scheduled: usize,
     /// Why the last command had no effect.
     pub refusal: Option<String>,
 }
@@ -201,11 +209,14 @@ impl Session {
                 parent: None,
                 change: None,
                 status: Status::Paused(Cause::Start),
+                coming: execution.scheduled().count(),
+                dropped: None,
                 recording: execution.recording().clone(),
                 samples: Arc::default(),
             },
             samples: Samples::default(),
             console: Console::default(),
+            dropped: vec![],
             execution: execution.clone(),
         };
         let frame = Frame {
@@ -218,7 +229,6 @@ impl Session {
             speed,
             rate: 0.,
             breakpoints: Breakpoints::default(),
-            scheduled: 0,
             refusal: None,
         };
         let shared = Arc::new(Shared {
@@ -284,7 +294,86 @@ struct Life {
     run: Run,
     samples: Samples,
     console: Console,
+    /// Inputs that will not arrive, by position.
+    dropped: Vec<(u64, Input)>,
     execution: Execution<Machine>,
+}
+
+impl Life {
+    /// Takes the inputs still to come for which `drops` holds away.
+    fn drop_inputs(&mut self, mut drops: impl FnMut(&Input) -> bool) {
+        let all: Vec<_> = self.execution.scheduled().cloned().collect();
+        let (dropped, kept): (Vec<_>, _) = all.into_iter().partition(|(_, input)| drops(input));
+        if dropped.is_empty() {
+            return;
+        }
+        self.execution.forget_schedule();
+        self.expect(kept);
+        self.dropped.extend(dropped);
+        self.dropped.sort_by_key(|&(position, _)| position);
+    }
+
+    /// Drops what somebody typed in the old future, on the console or for the
+    /// screen. `provided` answers came with the program and belong to it.
+    fn drop_typed(&mut self, provided: usize) {
+        // The k-th read gets the k-th answer.
+        let events = self.execution.recording().events().iter();
+        let given = events.filter(|(_, e)| matches!(e, Event::Input(Input::Answer(_))));
+        let mut provided = provided.saturating_sub(given.count());
+        let mut pressed = BTreeSet::new();
+        self.drop_inputs(|input| match input {
+            Input::Serial(_) => true,
+            Input::Answer(_) => {
+                let typed = provided == 0;
+                provided = provided.saturating_sub(1);
+                typed
+            }
+            Input::Key { code, down: true } => {
+                pressed.insert(*code);
+                true
+            }
+            // A key that is down already has to go up some time.
+            Input::Key { code, down: false } => pressed.contains(code),
+            _ => false,
+        });
+    }
+
+    /// Lets go of the keys that were held in the old future.
+    fn release_keys(&mut self) {
+        let all: Vec<_> = self.execution.scheduled().cloned().collect();
+        let (keys, kept): (Vec<_>, _) = all
+            .into_iter()
+            .partition(|(_, input)| matches!(input, Input::Key { .. }));
+        if keys.is_empty() {
+            return;
+        }
+        self.execution.forget_schedule();
+        self.expect(kept);
+        for (_, key) in keys {
+            let taken = self.execution.send(key);
+            debug_assert!(taken, "it was scheduled for this machine");
+        }
+    }
+
+    fn expect(&mut self, inputs: Vec<(u64, Input)>) {
+        for (position, input) in inputs {
+            let taken = self.execution.schedule(position, input);
+            debug_assert!(taken, "it was scheduled for this machine before");
+        }
+    }
+
+    fn dropped_ahead(&self) -> usize {
+        let position = self.execution.position();
+        let ahead = self.dropped.iter().filter(|(at, _)| *at >= position);
+        ahead.count()
+    }
+
+    fn keep_inputs(&mut self) {
+        let position = self.execution.position();
+        let mut dropped = std::mem::take(&mut self.dropped);
+        dropped.retain(|&(at, _)| at >= position);
+        self.expect(dropped);
+    }
 }
 
 struct Worker {
@@ -407,6 +496,7 @@ impl Worker {
                 life.run.life = born;
                 life.execution = execution;
                 life.console = Console::default();
+                life.dropped = vec![];
                 life.samples = Samples::default();
                 life.run.parent = None;
                 life.run.change = None;
@@ -419,6 +509,18 @@ impl Worker {
                 self.look_out();
             }
             Command::Send(input) => {
+                // Whoever types does not want to be interrupted by what was
+                // typed another time.
+                let provided = self.provided();
+                let life = self.life();
+                match input {
+                    Input::Serial(_) | Input::Answer(_) => life.drop_typed(provided),
+                    Input::Key { .. } => {
+                        life.drop_typed(provided);
+                        life.release_keys();
+                    }
+                    _ => {}
+                }
                 if self.life().execution.send(input) {
                     self.generation += 1;
                     self.wake();
@@ -447,8 +549,20 @@ impl Worker {
                 }
             }
             Command::Discard(run) => self.discard(run),
-            Command::ForgetInputs => self.life().execution.forget_schedule(),
+            Command::DropInputs => self.life().drop_inputs(|_| true),
+            Command::KeepInputs => {
+                self.life().keep_inputs();
+                self.wake();
+            }
         }
+    }
+
+    /// Answers that came with the program.
+    fn provided(&self) -> usize {
+        let inputs = self.origin.scheduled();
+        inputs
+            .filter(|(_, input)| matches!(input, Input::Answer(_)))
+            .count()
     }
 
     fn refuse(&mut self, reason: impl Into<String>) {
@@ -535,8 +649,9 @@ impl Worker {
         }
         self.pause();
         self.born += 1;
+        let explores = change.is_none();
         let recording = execution.recording();
-        let life = Life {
+        let mut life = Life {
             console: Console::resume(recording.output(), recording.printed()),
             run: Run {
                 id: self.made,
@@ -547,12 +662,18 @@ impl Worker {
                 // A state in which nothing can be done is found out by going
                 // on, as for any other.
                 status: Status::Paused(Cause::Asked),
+                coming: 0,
+                dropped: None,
                 recording: recording.clone(),
                 samples: Arc::new(samples.clone()),
             },
             samples,
+            dropped: vec![],
             execution,
         };
+        if explores {
+            life.drop_typed(self.provided());
+        }
         self.made += 1;
         self.present = self.lives.len();
         self.lives.push(life);
@@ -681,7 +802,10 @@ impl Worker {
         if !running || self.handed_out.elapsed() >= RECORDING {
             self.hand_out();
         }
-        let state = Arc::new(self.life().execution.snapshot());
+        let life = self.life();
+        life.run.coming = life.execution.scheduled().count();
+        life.run.dropped = (!life.dropped.is_empty()).then(|| life.dropped_ahead());
+        let state = Arc::new(life.execution.snapshot());
         let life = &self.lives[self.present];
         let frame = Frame {
             run: life.run.id,
@@ -693,7 +817,6 @@ impl Worker {
             speed: self.pace.speed(),
             rate: self.rate,
             breakpoints: self.breakpoints.clone(),
-            scheduled: life.execution.scheduled().count(),
             refusal: self.refusal.clone(),
         };
         self.shown = Instant::now();

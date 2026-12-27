@@ -271,7 +271,8 @@ impl Studio {
             Branch => past || w.frame.generation > 0,
             NextRun | PreviousRun | Compare => w.frame.runs.len() > 1,
             DiscardRun => w.other_run().is_some() && !w.has_branches(),
-            ForgetInputs => w.frame.scheduled > 0 && !past,
+            DropInputs => w.run().coming > 0,
+            KeepInputs => w.run().dropped.is_some_and(|ahead| ahead > 0),
             Reset => w.frame.generation > 0,
             Watch => matches!(w.selection, Some(Location::Memory { .. })),
             ClearStops => !w.frame.breakpoints.is_empty(),
@@ -405,7 +406,8 @@ impl Studio {
                 self.layout.show(Panel::Details);
                 self.details.show_comparison();
             }
-            ForgetInputs => w.send(Command::ForgetInputs),
+            DropInputs => w.send(Command::DropInputs),
+            KeepInputs => w.send(Command::KeepInputs),
             ZoomIn => w.zoom(0.5),
             ZoomOut => w.zoom(2.),
             ZoomAll => w.show_all(),
@@ -510,6 +512,8 @@ impl Studio {
             LastWrite | NextWrite => "Select a register or a word in memory first.",
             DiscardRun => "This is the only run, or others are branches of it.",
             Compare => "There is only one run. Branch off first.",
+            DropInputs => "No input is still to come.",
+            KeepInputs => "No dropped input is still ahead.",
             RunBack => "Set a breakpoint or a watch to run back to.",
             _ => return None,
         })

@@ -365,14 +365,135 @@ fn a_branch_with_another_answer_runs_at_once() {
     }]);
     let frame = rig.status(Status::Halted(2));
     assert_eq!(frame.runs[0].status, Status::Halted(1));
-    // Without a change the run is repeated.
+    // Without a change it asks again, unless the old answer is wanted.
     rig.send([Command::Branch {
         run: 0,
         position: 0,
         change: None,
         start: true,
     }]);
-    rig.until(|f| f.run == 2 && f.status == Status::Halted(1));
+    let waits = |f: &Frame| f.run == 2 && matches!(f.status, Status::Waiting { .. });
+    assert_eq!(rig.until(waits).runs[2].dropped, Some(1));
+    rig.send([
+        Command::Branch {
+            run: 0,
+            position: 0,
+            change: None,
+            start: false,
+        },
+        Command::KeepInputs,
+        Command::Run,
+    ]);
+    rig.until(|f| f.run == 3 && f.status == Status::Halted(1));
+}
+
+/// Inputs that arrived in a run, by position.
+fn inputs(frame: &Frame, run: usize) -> Vec<(u64, Input)> {
+    let events = frame.runs[run].recording.events().iter();
+    let inputs = events.filter_map(|(at, event)| match event {
+        Event::Input(input) => Some((*at, *input)),
+        _ => None,
+    });
+    inputs.collect()
+}
+
+fn branch(position: u64, change: Option<Change>) -> Command {
+    Command::Branch {
+        run: 0,
+        position,
+        change,
+        start: false,
+    }
+}
+
+#[test]
+fn typing_in_a_branch_is_not_mixed_with_what_was_typed_later() {
+    let rig = rig(Config::nemu(), &COUNT);
+    let (a, b, z) = (
+        Input::Serial(b'a'),
+        Input::Serial(b'b'),
+        Input::Serial(b'z'),
+    );
+    rig.send([Command::Step(100)]);
+    rig.until(|f| f.state.position() == 100);
+    rig.send([Command::Send(a), Command::Send(Input::Interrupt(11))]);
+    rig.until(|f| inputs(f, 0).len() == 2);
+    let interrupt = inputs(&rig.session.frame(), 0)[1];
+    rig.send([Command::Step(100)]);
+    rig.until(|f| f.state.position() == 200);
+    rig.send([Command::Send(b), Command::Step(100)]);
+    rig.until(|f| f.state.position() == 300);
+
+    // Made to do something else in.
+    rig.send([branch(50, None), Command::Step(250)]);
+    let explored = rig.until(|f| f.run == 1 && f.state.position() == 300);
+    assert_eq!(inputs(&explored, 1), [interrupt]);
+    assert_eq!(explored.runs[1].dropped, Some(0));
+
+    // Made to see what one change does, until somebody types.
+    let edit = Change::Edit(Edit::Register(6, 0));
+    rig.send([branch(150, Some(edit))]);
+    let changed = rig.until(|f| f.run == 2);
+    assert_eq!((changed.runs[2].coming, changed.runs[2].dropped), (1, None));
+    rig.send([Command::Send(z)]);
+    let typed = rig.until(|f| f.runs[2].coming == 0);
+    assert_eq!(typed.runs[2].dropped, Some(1));
+    rig.send([Command::KeepInputs]);
+    let kept = rig.until(|f| f.runs[2].coming == 1);
+    assert_eq!(kept.runs[2].dropped, None);
+    rig.send([Command::Step(100)]);
+    let end = rig.until(|f| f.run == 2 && f.state.position() == 250);
+    let expected = [(100, a), interrupt, (150, z), (200, b)];
+    assert_eq!(inputs(&end, 2), expected);
+}
+
+#[test]
+fn a_key_that_is_down_goes_up_in_a_branch() {
+    let rig = rig(Config::nemu(), &COUNT);
+    let key = |code, down| Input::Key { code, down };
+    let mut at = 0;
+    for (code, down) in [(1, true), (1, false), (1, true), (1, false)] {
+        at += 100;
+        rig.send([Command::Step(100)]);
+        rig.until(|f| f.state.position() == at);
+        rig.send([Command::Send(key(code, down))]);
+    }
+    rig.until(|f| inputs(f, 0).len() == 4);
+    // The key was held here. Letting go of it is all that is left.
+    rig.send([branch(150, None)]);
+    let frame = rig.until(|f| f.run == 1);
+    assert_eq!((frame.runs[1].coming, frame.runs[1].dropped), (1, Some(2)));
+    // Whoever presses a key has the keyboard, and does not hold the other.
+    rig.send([Command::Send(key(2, true))]);
+    let frame = rig.until(|f| inputs(f, 1).len() == 3);
+    let expected = [
+        (100, key(1, true)),
+        (150, key(1, false)),
+        (150, key(2, true)),
+    ];
+    assert_eq!(inputs(&frame, 1), expected);
+    assert_eq!(frame.runs[1].coming, 0);
+}
+
+#[test]
+fn answers_that_came_with_a_program_stay_in_its_branches() {
+    let image: Vec<u8> = ASK.iter().flat_map(|i| i.to_le_bytes()).collect();
+    let program = Program::flat("test", &image, RAM_BASE).unwrap();
+    let mut execution = Execution::new(program.machine_with(basic()).unwrap());
+    assert!(execution.provide(Input::Answer(7)));
+    let (notify, changed) = channel();
+    let session = Session::start(execution, program.symbols, move || {
+        notify.send(()).ok();
+    });
+    let rig = Rig {
+        session: session.unwrap(),
+        changed,
+    };
+    rig.send([Command::Run]);
+    rig.status(Status::Halted(7));
+    rig.send([branch(0, None), Command::Run]);
+    let frame = rig.until(|f| f.run == 1 && f.status == Status::Halted(7));
+    assert_eq!(frame.runs[1].dropped, None);
 }
 
 #[test]

@@ -28,7 +28,8 @@ pub enum Action {
     RenameRun,
     DiscardRun,
     Compare,
-    ForgetInputs,
+    DropInputs,
+    KeepInputs,
     Reset,
     Breakpoint,
     Watch,
@@ -105,7 +106,8 @@ table! {
         RenameRun "Rename this run" ["f2"];
         DiscardRun "Discard this run" [];
         Compare "Compare with another run" ["d"];
-        ForgetInputs "Forget the inputs still to come" [];
+        DropInputs "Drop the inputs still to come" [];
+        KeepInputs "Let the dropped inputs arrive" [];
     }
     "Stop at": {
         Breakpoint "Toggle a breakpoint at the selected line" ["b", "f9"];

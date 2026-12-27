@@ -48,6 +48,16 @@ fn press(rig: &mut Rig, keys: &str) {
     window.simulate_keystrokes(keys);
 }
 
+/// Characters that arrived on the console of a run.
+fn typed(w: &Workspace, run: usize) -> String {
+    let events = w.frame.runs[run].recording.events().iter();
+    let bytes = events.filter_map(|(_, event)| match event {
+        Event::Input(Input::Serial(byte)) => Some(char::from(*byte)),
+        _ => None,
+    });
+    bytes.collect()
+}
+
 impl Studio {
     fn workspace(&mut self) -> &mut Workspace {
         self.workspace.as_mut().unwrap()
@@ -346,6 +356,40 @@ fn a_sleeping_machine_is_found_where_it_is_paused(cx: &mut TestAppContext) {
             (top..top + rows).contains(&row),
             "{row} not in {top}+{rows}"
         );
+    });
+}
+
+#[gpui::test]
+fn a_branch_to_type_in_gets_nothing_from_the_old_future(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 1000);
+    rig.act(Action::TypeToConsole);
+    press(&mut rig, "l s enter");
+    rig.until(|w| typed(w, 0) == "ls\n");
+    rig.with(|studio, _| studio.workspace().send(Command::Step(10)));
+    rig.until(|w| w.frame.state.position() == 1010);
+
+    rig.with(|studio, _| studio.workspace().look_at(500));
+    rig.until(|w| w.is_past() && !w.is_asking());
+    rig.act(Action::Branch);
+    rig.until(|w| w.frame.run == 1);
+    rig.with(|studio, _| {
+        assert_eq!(studio.workspace().run().dropped, Some(3));
+        assert!(!studio.can(Action::DropInputs));
+    });
+    // Both ways, as often as somebody likes.
+    rig.act(Action::KeepInputs);
+    rig.until(|w| w.run().coming == 3);
+    rig.act(Action::DropInputs);
+    rig.until(|w| w.run().coming == 0 && w.run().dropped == Some(3));
+
+    rig.act(Action::TypeToConsole);
+    press(&mut rig, "p s");
+    rig.with(|studio, _| studio.workspace().send(Command::Step(1000)));
+    rig.until(|w| w.frame.state.position() == 1500);
+    rig.with(|studio, _| {
+        assert_eq!(typed(studio.workspace(), 1), "ps");
+        assert_eq!(studio.workspace().run().dropped, Some(0));
+        assert!(!studio.can(Action::KeepInputs));
     });
 }
 

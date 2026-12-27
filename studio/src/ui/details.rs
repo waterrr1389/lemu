@@ -188,6 +188,12 @@ impl Studio {
                     )
                     .child(text(detail, FAINT).flex_1().min_w_0().truncate()),
             );
+            if run.parent.is_some()
+                && let Some(later) = self.later_input(run, present, cx)
+            {
+                let indent = 4. + 14. * depth as f32 + 15.;
+                list = list.child(later.pl(px(indent)).pb_1());
+            }
         }
         let renaming = self.field.as_ref().filter(|f| f.purpose == Purpose::Rename);
         section("Runs")
@@ -204,6 +210,38 @@ impl Studio {
                         s.child(self.button(Action::DiscardRun, "Discard", cx))
                     }),
             )
+    }
+
+    /// What becomes of the input that came later in the run before the branch.
+    fn later_input(&self, run: &Run, present: bool, cx: &mut Context<Self>) -> Option<Div> {
+        let line = |label: String, choice: Option<(Action, &'static str)>| {
+            let choice = choice.filter(|_| present);
+            row()
+                .flex_wrap()
+                .gap_1()
+                .text_size(px(11.5))
+                .child(text(label, FAINT))
+                .children(choice.map(|(action, label)| {
+                    link(("later-input", action as usize), label)
+                        .px_1()
+                        .on_click(cx.listener(move |this, _, _, cx| this.act(action, cx)))
+                }))
+        };
+        let coming = match run.coming {
+            0 => None,
+            1 => Some(("1 later input will still arrive".into(), "Drop it")),
+            n => Some((
+                format!("{} later inputs will still arrive", count(n as u64)),
+                "Drop them",
+            )),
+        };
+        let coming = coming.map(|(label, drop)| line(label, Some((Action::DropInputs, drop))));
+        let dropped = run.dropped.map(|ahead| {
+            let keep = (ahead > 0).then_some((Action::KeepInputs, "Keep it"));
+            line("later input dropped".into(), keep)
+        });
+        let any = coming.is_some() || dropped.is_some();
+        any.then(|| column().children(dropped).children(coming))
     }
 
     fn stops(&self, w: &Workspace, cx: &mut Context<Self>) -> Div {
