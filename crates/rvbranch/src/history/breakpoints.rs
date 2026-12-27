@@ -179,9 +179,16 @@ impl<C: Computer> Recording<C> {
     /// if this was [cancelled](Self::with_progress).
     pub fn next_hit(&self, position: u64, places: &Breakpoints) -> Option<Hit> {
         let end = self.end();
-        let mut lookout = Lookout::new(places, true, position.checked_add(1)?, u64::MAX);
-        self.replay(position, end, &mut lookout)?;
-        lookout.hit
+        let mut lookout = Lookout::new(places, true, position.checked_add(1)?, end);
+        let machine = self.replay(position, end, &mut lookout)?;
+        // At the end, the lookout is asked before what arrived there, which may
+        // have moved the program counter.
+        let here = position < end && places.code.contains(&machine.pc());
+        let here = here.then_some(Hit {
+            step: end,
+            access: None,
+        });
+        lookout.hit.or(here)
     }
 
     /// The last hit before `position`: an instruction with a breakpoint, or a

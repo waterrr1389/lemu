@@ -117,6 +117,9 @@ struct Index {
     accesses: Vec<Access>,
     controls: Vec<(u32, u16, u64)>,
     traps: Vec<(u32, Trap)>,
+    /// Steps after which an edit moved the program counter, with the address
+    /// where they continued.
+    moved: Vec<(u32, u64)>,
     /// Values by register, over time.
     register_values: Vec<Vec<(Time, u64)>>,
     control_values: AddressMap<Vec<(Time, u64)>>,
@@ -186,6 +189,7 @@ impl Index {
             accesses: vec![],
             controls: vec![],
             traps: vec![],
+            moved: vec![],
             register_values: vec![vec![]; isa.registers.len()],
             control_values: AddressMap::default(),
             memory: MemoryIndex::default(),
@@ -335,7 +339,10 @@ impl Index {
                 .map(|&(_, control, value)| (control, value))
                 .collect(),
             trap: trap.map(|t| self.traps[t].1),
-            next: self.steps.get(i + 1).map_or(self.pc, |s| s.pc),
+            next: match self.moved.binary_search_by_key(&at, |m| m.0) {
+                Ok(moved) => self.moved[moved].1,
+                Err(_) => self.steps.get(i + 1).map_or(self.pc, |s| s.pc),
+            },
         }
     }
 
@@ -367,6 +374,13 @@ impl Index {
 
     /// Notes the edits among events that `computer` has just seen, at the end.
     fn edits<C: Computer>(&mut self, computer: &C, events: &[(u64, Event<C::Input>)]) {
+        if let Some(last) = self.steps.len().checked_sub(1) {
+            let last = last as u32;
+            let moves = |e: &(u64, Event<_>)| matches!(e.1, Event::Edit(Edit::Pc(_)));
+            if events.iter().any(moves) && self.moved.last().is_none_or(|m| m.0 != last) {
+                self.moved.push((last, self.pc));
+            }
+        }
         for (_, event) in events {
             if let Event::Edit(edit) = event {
                 self.edit(computer, edit);

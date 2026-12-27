@@ -2,7 +2,7 @@
 
 use rvbranch::{
     Accesses, Breakpoints, Computer, Config, Edit, Execution, Input, Location, Machine, Observer,
-    Program, Progress, Recording, Stop, Wait, Watch, WrittenBy,
+    Program, Progress, Recording, Stop, Trace, Wait, Watch, WrittenBy,
     riscv::{Device, Ebreak, RAM_BASE},
 };
 use std::sync::Arc;
@@ -417,4 +417,38 @@ fn a_bus_error_for_a_store_is_repeated_by_a_fork() {
     let cause = Location::Control(0x342);
     let last = run.recording().last_write(cause, run.position());
     assert_eq!(last, Some(WrittenBy::Step(failed)));
+}
+
+/// Four instructions that do nothing, and a jump to itself.
+const IDLE: [u32; 5] = [0x13, 0x13, 0x13, 0x13, 0x6f];
+
+#[test]
+fn a_breakpoint_at_the_end_is_met_where_an_edit_led() {
+    let mut run = execution(&IDLE);
+    run.run(2);
+    run.edit(Edit::Pc(RAM_BASE + 16)).unwrap();
+    // The answer does not depend on whether the recording goes on.
+    for _ in 0..2 {
+        let hit = |pc| {
+            let places = Breakpoints {
+                code: [pc].into(),
+                ..Breakpoints::default()
+            };
+            run.recording().next_hit(0, &places).map(|hit| hit.step)
+        };
+        assert_eq!((hit(RAM_BASE + 8), hit(RAM_BASE + 16)), (None, Some(2)));
+        run.run(1);
+    }
+}
+
+#[test]
+fn a_traced_step_continues_where_it_did_before_an_edit() {
+    let mut run = execution(&IDLE);
+    run.run(2);
+    run.edit(Edit::Register(5, 1)).unwrap();
+    run.edit(Edit::Pc(RAM_BASE + 16)).unwrap();
+    run.run(1);
+    let trace = Trace::new(run.recording(), 0..3, Arc::default()).unwrap();
+    assert_eq!(trace.step(1).unwrap().next, RAM_BASE + 8);
+    assert_eq!(trace.step(2).unwrap().pc, RAM_BASE + 16);
 }
