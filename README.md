@@ -21,7 +21,7 @@ what became of them.
 RISC-V is the first architecture: RV32 and RV64, IMAC with Zicsr and Zifencei,
 machine and user mode, traps and interrupts.
 
-> **Status.** The library, the command line and the web page work today, and
+> **Status.** The library, the command line, the web page and Studio work today, and
 > the interfaces still change. See [what is not there yet](#what-is-not-there-yet).
 
 ## Try it in a browser
@@ -40,7 +40,7 @@ what drew it. [More about the page](web/README.md).
 ## Run a program
 
 ```sh
-cargo install --path crates/rvbranch-cli
+cargo install --path crates/rvbranch-cli      # Rust 1.95 or newer
 rvbranch run program.elf
 ```
 
@@ -62,24 +62,51 @@ in NEMU's place.
 ## Find out what happened
 
 `rvbranch debug` runs a program under commands, with Ctrl+C to pause it. Every
-run is recorded, so it goes backwards as well as forwards:
+run is recorded, so it goes backwards as well as forwards. The bug of the small
+system on the web page, found and repaired without starting again:
 
 ```text
-$ rvbranch debug program.elf
-(main at 0) watch *counter          stop after a step that changes the word
-(main at 0) continue
-(main at 81,204) reverse            back to the change before
-(main at 80,711) stack              the calls that led here
-(main at 80,711) origin a0          where its value came from, copy by copy
-(main at 80,711) back 3             three instructions back
-(main at 80,708) set a0 = 5         begins another future; the old one is kept
-(main at 80,708) save bug.rvbranch  the whole run, for later or for others
+$ rvbranch debug web/programs/system-nemu.elf
+(main at 0) continue 1M
+(main at 1,000,000) print *(tasks+0x101c)          the pointer to the next task
+0x80003028 = 2147495976 = -2147471320 <tasks+0x2028>
+(main at 1,000,000) send rename 1 primefinder\n
+(main at 1,000,000) continue
+kernel panic: exception 5 at 0x800002f4, address 0x00726570
+(main at 1,001,342) last *(tasks+0x101c)           who wrote it last?
+At 1,000,726: 0x80000d38 <rename+0x8>            sb a2, 0(a0)
+wrote 0x0 to 0x8000201f (1 byte)
+(main at 1,001,342) goto 1000727
+(main at 1,000,727 of 1,001,342) set *(tasks+0x101c) = 0x80003028
+This is another future now. The one before the change is `main.2`.
+(main at 1,000,727) continue 1M                    and the system lives on
 ```
 
+`stack` shows the calls that led somewhere, `origin` where a value came from,
+copy by copy, and `save FILE` keeps the whole run for later or for others.
 `help` lists the commands. `rvbranch run --debug` opens the debugger when the
 program has ended, and `rvbranch run --save FILE` keeps the run for it. Without
 `--batch`, `rvbranch nemu` opens it too, and it knows the commands of NEMU's
 debugger.
+
+## Use it from Python
+
+```sh
+pip install ./bindings/python
+python bindings/python/examples/fuzz.py
+```
+
+The example forks 400 machines from one instant, sends each another input, and
+names the instruction behind those that panic, in about a second.
+[More about the bindings](bindings/python/README.md).
+
+## Check a RISC-V design
+
+`crates/rvbranch-difftest` is a reference to run beside a design in simulation.
+It can replace the shared library of NEMU or Spike. Through its own interface it
+takes the design's device reads and interrupts as inputs and still executes and
+checks every instruction, where others skip.
+[More about differential testing](crates/rvbranch-difftest/README.md).
 
 ## Use it as a library
 
@@ -116,21 +143,29 @@ does not pay for it.
 
 `cargo test --workspace` runs the programs of
 [riscv-tests](https://github.com/riscv-software-src/riscv-tests) for both
-register widths, except those that need supervisor mode. Random programs are
-compared with QEMU by hand so far, not in the test suite.
+register widths, except those that need supervisor mode. Two slower checks run
+on request:
+
+```sh
+# random programs against QEMU after every step; needs qemu-system-riscv32 and 64
+cargo test --release --test lockstep -- --ignored
+# a pointer broken a billion steps before the panic, found and repaired
+cargo test --release --test long_run -- --ignored --nocapture
+```
 
 ## What is not there yet
 
 - Supervisor mode, address translation and block devices, and with them
   operating systems such as xv6 and Linux.
 - Floating point.
-- Reverse execution on the command line; the library and the web page have it.
+- An interface for agents and scripts other than Python.
 - A second architecture. AArch64 is next.
 
 ## Studio
 
 `studio/` holds a desktop window that operates a live machine: run, pause and
-step it, type to it, change it, and go back to any position in its past.
+step it, type to it, change it, look back while it goes on, branch off from any
+point of its past, and compare what became of the branches.
 
 ```sh
 cd studio

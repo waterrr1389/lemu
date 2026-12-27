@@ -12,7 +12,10 @@ may change the interface.
   user mode, traps, interrupts, and a clock that follows the step count.
 - Cheap snapshots and forks, and observers of everything an instruction does.
 - Ready machines for programs built for AM on NEMU and on NPC.
-- `rvbranch run` and `rvbranch nemu`.
+- `rvbranch run`, `rvbranch nemu`, and `rvbranch debug`, which goes backwards too.
+- A reference for differential testing that takes a design's device reads and
+  interrupts as inputs (`crates/rvbranch-difftest`).
+- Studio operates live machines and branches off from any point of their past.
 - Disassembly, and loading of ELF files and flat images with their symbols.
 - `Execution` and `Recording`: a machine that keeps its past in sparse
   snapshots, can be restored at any position, forked there, and searched
