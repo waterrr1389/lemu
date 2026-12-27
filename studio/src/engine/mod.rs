@@ -1,14 +1,13 @@
-//! What Studio looks at: live machines, recorded runs, and the built-in
-//! example.
+//! What Studio looks at: live machines, their past, and the programs that come
+//! with it.
 
 pub mod console;
 mod demo;
-pub mod guest;
+pub mod examples;
+pub mod keys;
+pub mod listing;
+pub mod machine;
 pub mod pace;
+pub mod past;
+pub mod samples;
 pub mod session;
-
-pub use demo::{demo, demo_fork};
-pub use legacy::{
-    Access, AccessKind, Asm, Comparison, Edit, Frame, Hop, Location, MAX_STEPS, MemDiff, Outcome,
-    Program, State, Step, Symbol, SymbolKind, Symbols, Target, Trace, Via, Write, compare,
-};

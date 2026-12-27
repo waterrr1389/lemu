@@ -1,0 +1,193 @@
+//! What the machine printed, and what is typed to it.
+
+use super::{widgets::*, *};
+use rvbranch_studio::engine::{
+    console::{Console, lines},
+    session::Command,
+};
+
+const ROW: f32 = 18.;
+/// Width of a character of the console's font.
+const CHARACTER: f32 = 7.2;
+/// Text that can be scrolled back to.
+const SHOWN: usize = 128 << 10;
+
+#[derive(Default)]
+pub struct ConsoleView {
+    lines: Rc<Vec<SharedString>>,
+    printed: u64,
+    /// Characters that fit in a line, measured while painting.
+    columns: Rc<Cell<usize>>,
+    /// The width the lines were broken for.
+    broken: usize,
+    /// Why what was typed is not a number.
+    problem: Option<String>,
+    scroll: UniformListScrollHandle,
+}
+
+impl ConsoleView {
+    /// Takes over new text, and stays at the end if the end was shown.
+    pub fn follow(&mut self, console: &Console) {
+        let columns = self.columns.get();
+        if console.printed() == self.printed && columns == self.broken {
+            return;
+        }
+        self.broken = columns;
+        let at_end = {
+            let list = self.scroll.0.borrow();
+            let hidden = list.base_handle.max_offset().y + list.base_handle.offset().y;
+            hidden <= px(ROW)
+        };
+        self.printed = console.printed();
+        let text = console.tail(SHOWN);
+        self.lines = Rc::new(lines(&text, columns).into_iter().map(Into::into).collect());
+        if at_end {
+            self.scroll
+                .scroll_to_item(self.lines.len() - 1, ScrollStrategy::Bottom);
+        }
+    }
+}
+
+impl Studio {
+    pub(super) fn console_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let panel = column().id("console").size_full();
+        let Some(w) = &self.workspace else {
+            return panel;
+        };
+        let typing = self.typing == Typing::Console;
+        let asks = w.waits_for_number() && !w.is_past();
+        let hint = match (typing, w.takes_text() && !w.is_past()) {
+            (true, _) => row()
+                .gap_2()
+                .child(text(
+                    if asks {
+                        "Type a number"
+                    } else {
+                        "Typing goes to the machine"
+                    },
+                    ACCENT,
+                ))
+                .child(key_hint("Shift Esc"))
+                .child(text("to stop", FAINT)),
+            (false, true) => row()
+                .gap_2()
+                .child(key_hint(actions::shortcut(Action::TypeToConsole)))
+                .child(text("to type", FAINT)),
+            (false, false) => row(),
+        };
+        let all = w.console.lines.clone();
+        let last = all.len().saturating_sub(1);
+        let caret = typing && !asks;
+        let list = uniform_list(
+            "console-lines",
+            all.len(),
+            move |range: std::ops::Range<usize>, _, _| {
+                range
+                    .map(|i| {
+                        row()
+                            .h(px(ROW))
+                            .px_3()
+                            .child(mono(all[i].clone(), TEXT).whitespace_nowrap())
+                            .when(caret && i == last, |s| s.child(self::caret()))
+                    })
+                    .collect::<Vec<_>>()
+            },
+        )
+        .track_scroll(&w.console.scroll)
+        .flex_1();
+        let empty = w.console.lines.is_empty();
+        let columns = w.console.columns.clone();
+        let studio = cx.weak_entity();
+        let measure = canvas(
+            move |area, _, cx| {
+                let now = ((f32::from(area.size.width) - 24.) / CHARACTER).max(1.) as usize;
+                if columns.replace(now) != now {
+                    cx.defer(move |cx| {
+                        studio.update(cx, |this, cx| this.break_lines(cx)).ok();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        );
+        panel
+            .relative()
+            .child(measure.absolute().size_full())
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.can(Action::TypeToConsole) {
+                    this.typing = Typing::Console;
+                    cx.notify();
+                }
+            }))
+            .child(header("Console").child(div().flex_1()).child(hint))
+            .when(!empty, |s| s.child(list))
+            .when(empty, |s| {
+                s.child(
+                    row()
+                        .px_3()
+                        .flex_1()
+                        .items_start()
+                        .when(!asks, |s| s.child(text("Nothing printed yet", FAINT)))
+                        .when(caret, |s| s.child(self::caret())),
+                )
+            })
+            .when(asks, |s| {
+                s.child(
+                    row()
+                        .flex_shrink_0()
+                        .px_3()
+                        .pb_2()
+                        .gap_2()
+                        .child(text("The program waits for a number", CHANGED))
+                        .child(field(&w.answer, "42, -1 or 0x2a", typing).w(px(220.)))
+                        .children(w.console.problem.clone().map(|m| text(m, CHANGED))),
+                )
+            })
+    }
+
+    fn break_lines(&mut self, cx: &mut Context<Self>) {
+        if let Some(w) = &mut self.workspace {
+            w.follow_console();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn console_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(w) = &mut self.workspace else { return };
+        let keystroke = &event.keystroke;
+        cx.notify();
+        if w.waits_for_number() {
+            if keystroke.key != "enter" {
+                w.console.problem = None;
+                return w.answer.key(event, cx);
+            }
+            // Every machine word is an answer; the read decides how much of it
+            // it takes.
+            match parse_value(w.answer.text(), 8 * u32::from(w.isa.word)) {
+                Ok(value) => {
+                    w.answer = TextInput::default();
+                    w.send(Command::Send(rvbranch::Input::Answer(value)));
+                }
+                Err(problem) => w.console.problem = Some(problem),
+            }
+            return;
+        }
+        let control = keystroke.modifiers.control;
+        let paste = keystroke.key == "v"
+            && (control && keystroke.modifiers.shift || keystroke.modifiers.platform);
+        let bytes = if paste {
+            let item = cx.read_from_clipboard();
+            item.and_then(|item| item.text())
+                .unwrap_or_default()
+                .into_bytes()
+        } else {
+            terminal_bytes(&keystroke.key, keystroke.key_char.as_deref(), control)
+        };
+        for byte in bytes {
+            w.send(Command::Send(rvbranch::Input::Serial(byte)));
+        }
+    }
+}
+
+fn caret() -> Div {
+    div().w(px(7.)).h(px(14.)).bg(rgb(ACCENT))
+}

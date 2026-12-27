@@ -1,0 +1,195 @@
+//! The program, with the next instruction in it.
+
+use super::{widgets::*, *};
+use rvbranch_studio::engine::listing::Row;
+
+pub const ROW: f32 = 20.;
+/// From this width on, rows also show the encoded instructions.
+const SPACIOUS: f32 = 560.;
+
+/// Scrolls so that a row is in sight with some context. Stepping scrolls line
+/// by line; a jump puts the target in the upper third.
+pub fn reveal(scroll: &UniformListScrollHandle, row: usize) {
+    let (top, height) = {
+        let list = scroll.0.borrow();
+        let height = list.last_item_size.map_or(px(0.), |s| s.item.height);
+        (-list.base_handle.offset().y, height)
+    };
+    let top = f32::from(top) / ROW;
+    let rows = f32::from(height) / ROW;
+    let (margin, at) = (3., row as f32);
+    let place = |at: f32| scroll.scroll_to_item_strict(at.max(0.) as usize, ScrollStrategy::Top);
+    if at < top - 4. || at > top + rows + 4. {
+        place((at - rows / 3.).floor());
+    } else if at < top + margin {
+        place(at - margin);
+    } else if at + 1. > top + rows - margin {
+        place((at + 1. + margin - rows).ceil());
+    }
+}
+
+impl Studio {
+    pub(super) fn code_panel(&self, width: f32, cx: &mut Context<Self>) -> Div {
+        let Some(w) = &self.workspace else {
+            return column();
+        };
+        let encoded = width >= SPACIOUS;
+        let count = w.listing.rows().len();
+        let list = uniform_list(
+            "code",
+            count,
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                let Some(w) = &this.workspace else {
+                    return vec![];
+                };
+                let rows = w.listing.rows().get(range).unwrap_or_default();
+                rows.iter()
+                    .map(|&row| this.code_row(w, row, encoded, cx))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&w.code_scroll)
+        .flex_1();
+        let function = w.program.symbols.function_at(w.state().pc());
+        column()
+            .flex_1()
+            .child(
+                header("Code").children(function.map(|f| mono(f.name.clone(), FAINT).truncate())),
+            )
+            .child(list)
+    }
+
+    fn code_row(
+        &self,
+        w: &Workspace,
+        row: Row,
+        encoded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let addr = row.addr;
+        if !row.is_instruction {
+            let function = w.program.symbols.function_at(addr);
+            return widgets::row()
+                .h(px(ROW))
+                .pl(px(30.))
+                .child(
+                    mono(function.map_or(String::new(), |f| f.name.clone()), TEXT)
+                        .font_weight(FontWeight::MEDIUM),
+                )
+                .into_any_element();
+        }
+        let Some(line) = w.line_at(addr) else {
+            return div().h(px(ROW)).into_any_element();
+        };
+        let next = w.is_readable() && w.state().pc() == addr;
+        let past = w.is_past();
+        let faulted = next && !past && matches!(w.frame.status, Status::Fault(_));
+        let selected = w.cursor == Some(addr);
+        let stops = w.frame.breakpoints.code.contains(&addr);
+        // The colour of the past is the same everywhere.
+        let (tone, ground) = match (faulted, past) {
+            (true, _) => (ERROR, 0x321c1c),
+            (_, true) => (CHANGED, CHANGED_BG),
+            _ => (ACCENT, ACCENT_BG),
+        };
+
+        // The margin sets breakpoints, as in every debugger.
+        let margin = widgets::row()
+            .id(("margin", addr))
+            .group("margin")
+            .w(px(28.))
+            .h_full()
+            .flex_shrink_0()
+            .justify_center()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if let Some(w) = &mut this.workspace {
+                    w.toggle_breakpoint(addr);
+                }
+                cx.notify();
+            }))
+            .child(div().size(px(9.)).rounded_full().map(|dot| {
+                match (stops, next) {
+                    (true, _) => dot.bg(rgb(ERROR)),
+                    (false, true) => dot
+                        .size_auto()
+                        .text_color(rgb(tone))
+                        .text_size(px(9.))
+                        .child("▶"),
+                    (false, false) => dot.group_hover("margin", |s| s.bg(shade(ERROR, 0x60))),
+                }
+            }));
+        widgets::row()
+            .id(("code", addr))
+            .h(px(ROW))
+            .w_full()
+            .pr_3()
+            .font_family(MONO)
+            .text_size(px(12.))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(HOVER)))
+            .when(selected, |s| s.bg(rgb(RAISED)))
+            .when(next, |s| s.bg(rgb(ground)))
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                this.typing = Typing::Commands;
+                if let Some(w) = &mut this.workspace {
+                    w.cursor = Some(addr);
+                    if event.click_count() == 2 {
+                        this.act(Action::RunToCursor, cx);
+                    }
+                }
+                cx.notify();
+            }))
+            .child(margin)
+            .child(
+                text(w.hex(addr), if next { TEXT } else { FAINT })
+                    .flex_shrink_0()
+                    .mr_4(),
+            )
+            .when(encoded, |s| {
+                let raw = format!("{:0w$x}", line.raw, w = usize::from(line.len) * 2);
+                s.child(text(raw, GHOST).w(px(76.)).flex_shrink_0())
+            })
+            .child(text(line.asm.mnemonic, 0xa9b4f7).w(px(66.)).flex_shrink_0())
+            .child(text(line.asm.operands, TEXT).flex_1().min_w_0().truncate())
+            .children(next.then(|| self.effect(w)).flatten())
+            .into_any_element()
+    }
+    /// What the next instruction did when it was executed, known in the past.
+    fn effect(&self, w: &Workspace) -> Option<Div> {
+        let step = w.moment()?.next.as_ref()?;
+        let label = describe(w, step)?;
+        Some(
+            text(label, CHANGED)
+                .max_w(px(260.))
+                .flex_shrink_0()
+                .pl_3()
+                .truncate(),
+        )
+    }
+}
+
+/// The most telling thing that a step did.
+pub fn describe(w: &Workspace, step: &Step) -> Option<String> {
+    if let Some(trap) = step.trap {
+        let kind = if trap.interrupt {
+            "interrupt"
+        } else {
+            "exception"
+        };
+        return Some(format!("{kind} {}", trap.cause));
+    }
+    if let Some(access) = step.accesses.last() {
+        let (place, value) = (w.label(access.addr), w.readable(access.value));
+        return Some(match access.kind {
+            AccessKind::Store | AccessKind::DeviceStore => format!("{place} = {value}"),
+            AccessKind::Load | AccessKind::DeviceLoad => format!("reads {value} from {place}"),
+            AccessKind::Input => format!("reads {value} from outside"),
+            AccessKind::Output => format!("prints {:?}", char::from(access.value as u8)),
+        });
+    }
+    let (register, value) = step.registers.first()?;
+    let name = w.isa.registers[usize::from(*register)];
+    Some(format!("{name} = {}", w.readable(*value)))
+}

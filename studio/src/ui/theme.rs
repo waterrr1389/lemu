@@ -42,12 +42,10 @@ pub fn shade(color: u32, a: u8) -> Rgba {
     rgba(color << 8 | u32::from(a))
 }
 
-/// How a call is drawn: its fill, the fill while the playhead is in it, and
-/// its name.
+/// How time in a function is drawn: its fill and its name.
 #[derive(Clone, Copy)]
 pub struct Tint {
     pub fill: Hsla,
-    pub current: Hsla,
     pub text: Hsla,
 }
 
@@ -58,17 +56,14 @@ pub fn function_tint(n: usize) -> Tint {
     let hue = 205. + (n as f32 * 0.618_034).fract() * 150.;
     Tint {
         fill: oklch(0.42, 0.078, hue),
-        current: oklch(0.56, 0.14, hue),
         text: oklch(0.93, 0.03, hue),
     }
 }
 
-/// For calls that enclose almost the whole run, and for groups of calls too
-/// small to tell apart: they are there, but say little.
+/// For time in code without a name.
 pub fn neutral_tint() -> Tint {
     Tint {
         fill: oklch(0.29, 0.012, 265.),
-        current: oklch(0.34, 0.03, 265.),
         text: oklch(0.78, 0.012, 265.),
     }
 }

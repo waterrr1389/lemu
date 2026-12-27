@@ -1,722 +1,157 @@
-//! The window: one playhead over recorded runs, and views that follow it.
+//! The window: a workbench for one machine, and views that follow it.
 
+mod actions;
 pub mod assets;
+mod code;
+mod console;
+mod details;
 mod frame;
-mod inspector;
+mod layout;
+mod memory;
 mod palette;
-mod panels;
+mod screen;
+mod state;
 mod text_input;
 pub mod theme;
 mod timeline;
 mod toolbar;
 mod viewport;
+mod welcome;
 mod widgets;
+mod workspace;
 
+use actions::Action;
 use gpui::{prelude::*, *};
+use layout::{Layout, Panel, Split};
+use rvbranch::{
+    AccessKind, Computer, Location, Machine, Program, Step, Wait,
+    history::{Accesses, Breakpoints, Edit, Execution, Progress, Watch},
+    riscv::Board,
+};
 use rvbranch_studio::engine::{
-    AccessKind, Comparison, Edit, Hop, Location, Outcome, Program, State, Trace, compare, demo,
-    demo_fork,
+    keys::{machine_key, terminal_bytes},
+    machine::has_keyboard,
+    pace::Speed,
+    past::Question,
+    session::{Command, Status},
 };
-use std::{
-    cell::Cell,
-    collections::{BTreeSet, HashMap},
-    path::PathBuf,
-    rc::Rc,
-    sync::Arc,
-    time::{Duration, Instant},
-};
-use text_input::TextInput;
+use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
+use text_input::{TextInput, parse_value};
 use theme::*;
-use viewport::Viewport;
+use workspace::{Otherwise, Prepared, Source, Workspace};
 
-/// Below this width the inspector shares a column with registers and memory.
-const WIDE: f32 = 1200.;
-/// From here on the listing also shows the encoded instructions.
-const SPACIOUS: f32 = 1360.;
-const VIEW_ANIMATION: Duration = Duration::from_millis(150);
-
-pub struct Run {
-    pub name: SharedString,
-    pub trace: Arc<Trace>,
-    /// The run this one was forked from.
-    pub parent: Option<usize>,
-    /// Steps after which the selected location has a new value, from the step
-    /// or from an edit, for the timeline.
-    pub writes: Rc<Vec<usize>>,
-    /// Positions at which it got a value, from a step or an edit.
-    pub times: Rc<Vec<usize>>,
+/// Where the keyboard goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Typing {
+    Commands,
+    Console,
+    Screen,
 }
 
-impl Run {
-    fn follow(&mut self, selection: Option<Location>) {
-        let writes = selection.map_or(vec![], |s| self.trace.writes(s));
-        let touches = |edit: &Edit| match (*edit, selection) {
-            (Edit::Reg(r, _), Some(Location::Reg(selected))) => r == selected,
-            (Edit::Mem { addr, size, .. }, Some(Location::Mem { addr: at, size: n })) => {
-                addr < at + u64::from(n) && at < addr + u64::from(size)
-            }
-            _ => false,
-        };
-        let mut times: Vec<_> = writes.iter().map(|&step| step + 1).collect();
-        for (pos, edit) in self.trace.edits() {
-            if touches(edit)
-                && let Err(at) = times.binary_search(pos)
-            {
-                times.insert(at, *pos);
-            }
-        }
-        let mut steps: Vec<_> = times.iter().map(|pos| pos.saturating_sub(1)).collect();
-        steps.dedup();
-        self.writes = Rc::new(steps);
-        self.times = Rc::new(times);
-    }
-}
-
-/// A row of the listing.
-pub enum Row {
-    Function(SharedString),
-    Instruction(u64),
-}
-
-/// A place the user can come back to after following a cause.
-#[derive(Clone, PartialEq)]
-struct Place {
-    run: usize,
-    pos: usize,
-    selection: Option<Location>,
+/// A value being typed, and what it is for.
+struct Field {
+    purpose: Purpose,
+    input: TextInput,
+    problem: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Tab {
-    State,
-    Inspect,
-    Compare,
+enum Purpose {
+    Change(Location),
+    Interrupt,
+    Rename,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Drag {
-    Playhead { run: usize },
-    Overview { grab: f32 },
-    Pan { x: f32 },
+enum Menu {
+    Machine,
+    Speed,
+}
+
+struct Drag {
+    split: Split,
+    from: Point<Pixels>,
+    size: f32,
 }
 
 pub struct Studio {
-    program: Arc<Program>,
-    runs: Vec<Run>,
-    active: usize,
-    pos: usize,
-    selection: Option<Location>,
-    /// The built-in example introduces itself.
-    example: bool,
-    /// Name last given to the window.
-    title: String,
-
-    view: Viewport,
-    animation: Option<(Viewport, Viewport, Instant)>,
-    /// Window bounds of the timeline, written while painting.
-    timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
-    lanes_scroll: f32,
-    /// Run last scrolled into view.
-    shown_run: usize,
-    hover: Option<Point<Pixels>>,
-    drag: Option<Drag>,
-
-    listing: Rc<Vec<Row>>,
-    /// Index in the listing by instruction address.
-    rows: HashMap<u64, usize>,
-    /// Colours of each function by its entry address.
-    tints: Rc<HashMap<u64, Tint>>,
-    code_scroll: UniformListScrollHandle,
-    memory_top: u64,
-    memory_bounds: Rc<Cell<Bounds<Pixels>>>,
-    show_output: bool,
-    tab: Tab,
-
-    back: Vec<Place>,
-    ahead: Vec<Place>,
-    compared: Option<(usize, usize, Rc<Comparison>)>,
-    /// Causes of the selected value, for the place they were computed at.
-    origin: Option<(Place, Rc<Vec<Hop>>)>,
-    /// New value being typed for the selected location.
-    editing: Option<TextInput>,
-    palette: Option<palette::Palette>,
-    help: bool,
-    /// The file being recorded.
-    busy: Option<SharedString>,
-    /// Forks still running.
-    forking: usize,
+    workspace: Option<Workspace>,
+    /// The file being opened.
+    opening: Option<SharedString>,
     /// Number of files opened; only the latest one is installed.
     opened: usize,
+    layout: Layout,
+    drag: Option<Drag>,
+    time_drag: Option<timeline::Drag>,
+    /// Pointer over the timeline.
+    hover: Option<Point<Pixels>>,
+    typing: Typing,
+    field: Option<Field>,
+    palette: Option<palette::Palette>,
+    menu: Option<Menu>,
+    help: bool,
+    /// The screen fills the window.
+    large_screen: bool,
     message: Option<SharedString>,
+    title: String,
     focus: FocusHandle,
 }
 
+/// Said when a past position cannot be shown.
+const LOST: &str = "That position has not been recorded.";
+const CALLED_LONG_AGO: &str = "That call began more than two million steps before.";
+
 impl Studio {
-    pub fn new(
-        program: Arc<Program>,
-        runs: Vec<Trace>,
-        example: bool,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self {
+    pub fn new(path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        // A key released in another window is never reported here.
+        cx.observe_window_activation(window, |studio, window, cx| {
+            if !window.is_window_active() {
+                studio.release_keys();
+                cx.notify();
+            }
+        })
+        .detach();
         let mut studio = Self {
-            program,
-            runs: vec![],
-            active: 0,
-            pos: 0,
-            selection: None,
-            example,
-            title: String::new(),
-            view: Viewport::all(1),
-            animation: None,
-            timeline_bounds: Rc::default(),
-            lanes_scroll: 0.,
-            shown_run: 0,
-            hover: None,
-            drag: None,
-            listing: Rc::default(),
-            rows: HashMap::new(),
-            tints: Rc::default(),
-            code_scroll: UniformListScrollHandle::new(),
-            memory_top: 0,
-            memory_bounds: Rc::default(),
-            show_output: false,
-            tab: Tab::State,
-            back: vec![],
-            ahead: vec![],
-            compared: None,
-            origin: None,
-            editing: None,
-            palette: None,
-            help: false,
-            busy: None,
-            forking: 0,
+            workspace: None,
+            opening: None,
             opened: 0,
+            layout: Layout::default(),
+            drag: None,
+            time_drag: None,
+            hover: None,
+            typing: Typing::Commands,
+            field: None,
+            palette: None,
+            menu: None,
+            help: false,
+            large_screen: false,
             message: None,
+            title: String::new(),
             focus,
         };
-        studio.install(studio.program.clone(), runs);
+        if let Some(path) = path {
+            studio.open(path, cx);
+        }
         studio
     }
 
-    /// Replaces everything with a freshly recorded program. The first trace
-    /// is the original; the others were forked from it.
-    fn install(&mut self, program: Arc<Program>, traces: Vec<Trace>) {
-        self.runs.clear();
-        for (i, trace) in traces.into_iter().enumerate() {
-            self.runs.push(Run {
-                name: format!("Run {}", i + 1).into(),
-                trace: Arc::new(trace),
-                parent: (i > 0).then_some(0),
-                writes: Rc::default(),
-                times: Rc::default(),
-            });
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(w) = &mut self.workspace else { return };
+        let (changed, message) = w.refresh(self.time_drag.is_some());
+        if let Some(message) = message {
+            self.message = Some(message.into());
         }
-        self.list_code(&program);
-        self.memory_top = program
-            .symbols
-            .objects()
-            .next()
-            .map(|s| s.addr)
-            .or_else(|| {
-                let trace = &self.runs[0].trace;
-                let &first = trace.stores().first()?;
-                Some(trace.step(first as usize).mem?.addr)
-            })
-            .unwrap_or(program.memory.start)
-            & !15;
-        self.program = program;
-        self.scroll_memory_to(self.memory_top);
-        self.active = 0;
-        self.selection = None;
-        self.back.clear();
-        self.ahead.clear();
-        self.compared = None;
-        self.origin = None;
-        self.editing = None;
-        self.drag = None;
-        self.hover = None;
-        self.lanes_scroll = 0.;
-        self.view = Viewport::all(self.longest());
-        self.animation = None;
-        self.pos = 0;
-        self.show_position();
-    }
-
-    /// Lists the program's code and whatever else any run executed.
-    fn list_code(&mut self, program: &Program) {
-        self.listing = Rc::new(listing(program, &self.runs));
-        self.rows = self
-            .listing
-            .iter()
-            .enumerate()
-            .filter_map(|(i, row)| match row {
-                Row::Instruction(addr) => Some((*addr, i)),
-                Row::Function(_) => None,
-            })
-            .collect();
-        let entries = self.listing.windows(2).filter_map(|pair| match pair {
-            [Row::Function(_), Row::Instruction(addr)] => Some(*addr),
-            _ => None,
-        });
-        self.tints = Rc::new(entries.zip((0..).map(function_tint)).collect());
-    }
-
-    fn trace(&self) -> &Arc<Trace> {
-        &self.runs[self.active].trace
-    }
-
-    fn state(&self) -> State<'_> {
-        self.trace().state(self.pos)
-    }
-
-    fn longest(&self) -> usize {
-        self.runs.iter().map(|r| r.trace.len()).max().unwrap_or(0)
-    }
-
-    fn plot_width(&self) -> f32 {
-        timeline::plot_width(f32::from(self.timeline_bounds.get().size.width))
-    }
-
-    // Time
-
-    /// Refreshes everything that depends on the playhead.
-    fn show_position(&mut self) {
-        self.show_code(match self.pos.checked_sub(1) {
-            Some(step) => self.trace().step(step).pc,
-            None => self.state().pc(),
-        });
-    }
-
-    fn show_code(&self, pc: u64) {
-        let Some(&row) = self.rows.get(&pc) else {
-            return;
-        };
-        let (top, height) = {
-            let list = self.code_scroll.0.borrow();
-            let height = list.last_item_size.map_or(px(0.), |s| s.item.height);
-            (-list.base_handle.offset().y, height)
-        };
-        let top = f32::from(top) / panels::CODE_ROW;
-        let rows = f32::from(height) / panels::CODE_ROW;
-        // Keep a little context around the instruction. Stepping scrolls line
-        // by line, a jump puts the target in the upper third.
-        let (margin, at) = (3., row as f32);
-        let place = |at: f32| {
-            self.code_scroll
-                .scroll_to_item_strict(at.max(0.) as usize, ScrollStrategy::Top)
-        };
-        if at < top - 4. || at > top + rows + 4. {
-            place((at - rows / 3.).floor());
-        } else if at < top + margin {
-            place(at - margin);
-        } else if at + 1. > top + rows - margin {
-            place((at + 1. + margin - rows).ceil());
+        if w.has_ended() && self.typing != Typing::Commands {
+            self.stop_typing(cx);
+        }
+        if changed {
+            cx.notify();
         }
     }
 
-    /// Moves the playhead within the active run.
-    fn seek(&mut self, pos: usize, cx: &mut Context<Self>) {
-        self.pos = pos.min(self.trace().len());
-        self.editing = None;
-        self.message = None;
-        self.show_position();
-        cx.notify();
-    }
-
-    /// Like `seek`, scrolling the timeline when the playhead leaves it.
-    fn step_to(&mut self, pos: usize, cx: &mut Context<Self>) {
-        self.seek(pos, cx);
-        self.view = self.target_view();
-        self.animation = None;
-        self.view = self.view.revealing(self.pos, self.longest());
-    }
-
-    /// Moves far away and remembers where the user came from.
-    fn jump(
-        &mut self,
-        run: usize,
-        pos: usize,
-        selection: Option<Location>,
-        cx: &mut Context<Self>,
-    ) {
-        let here = self.place();
-        self.activate(run);
-        if let Some(selection) = selection {
-            self.select(selection);
-        }
-        self.seek(pos, cx);
-        self.look_at(self.target_view().revealing(self.pos, self.longest()));
-        if self.place() != here {
-            self.back.push(here);
-            self.ahead.clear();
-        }
-    }
-
-    fn place(&self) -> Place {
-        Place {
-            run: self.active,
-            pos: self.pos,
-            selection: self.selection,
-        }
-    }
-
-    fn return_to(&mut self, back: bool, cx: &mut Context<Self>) {
-        let from = if back {
-            &mut self.back
-        } else {
-            &mut self.ahead
-        };
-        let Some(place) = from.pop() else { return };
-        let here = self.place();
-        if back {
-            &mut self.ahead
-        } else {
-            &mut self.back
-        }
-        .push(here);
-        self.activate(place.run);
-        self.set_selection(place.selection);
-        self.seek(place.pos, cx);
-        self.look_at(self.target_view().revealing(self.pos, self.longest()));
-    }
-
-    fn activate(&mut self, run: usize) {
-        if run != self.active {
-            self.active = run;
-            self.pos = self.pos.min(self.trace().len());
-            self.editing = None;
-        }
-    }
-
-    fn switch_run(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let n = self.runs.len();
-        self.activate((self.active + if forward { 1 } else { n - 1 }) % n);
-        self.step_to(self.pos, cx);
-    }
-
-    // Timeline view
-
-    fn target_view(&self) -> Viewport {
-        self.animation.map_or(self.view, |(_, to, _)| to)
-    }
-
-    fn look_at(&mut self, target: Viewport) {
-        self.animation = (target != self.view).then(|| (self.view, target, Instant::now()));
-    }
-
-    fn animate(&mut self, window: &Window) {
-        if let Some((from, to, since)) = self.animation {
-            let t = since.elapsed().as_secs_f64() / VIEW_ANIMATION.as_secs_f64();
-            if t >= 1. {
-                self.view = to;
-                self.animation = None;
-            } else {
-                self.view = from.between(to, 1. - (1. - t).powi(3));
-                window.request_animation_frame();
-            }
-        }
-    }
-
-    fn zoom_at_playhead(&mut self, factor: f64, cx: &mut Context<Self>) {
-        let view = self.target_view();
-        let width = self.plot_width();
-        let x = view.x(self.pos as f64, width);
-        let x = if (0. ..=width).contains(&x) {
-            x
-        } else {
-            width / 2.
-        };
-        self.look_at(view.zoomed(factor, x, width, self.longest()));
-        cx.notify();
-    }
-
-    fn zoom_to_function(&mut self, cx: &mut Context<Self>) {
-        let (_, frame) = self.trace().frame_at(self.pos.saturating_sub(1));
-        self.look_at(Viewport::around(frame.start, frame.end, self.longest()));
-        cx.notify();
-    }
-
-    fn zoom_out_fully(&mut self, cx: &mut Context<Self>) {
-        self.look_at(Viewport::all(self.longest()));
-        cx.notify();
-    }
-
-    // Selection and causes
-
-    /// A search through the history, so it is repeated only after a move.
-    fn update_origin(&mut self) {
-        let place = self.place();
-        let Some(location) = self.selection else {
-            self.origin = None;
-            return;
-        };
-        if self.origin.as_ref().is_none_or(|(at, _)| *at != place) {
-            let hops = self.trace().origin(location, self.pos);
-            self.origin = Some((place, Rc::new(hops)));
-        }
-    }
-
-    fn select(&mut self, location: Location) {
-        self.set_selection(Some(location));
-        self.tab = Tab::Inspect;
-    }
-
-    fn set_selection(&mut self, selection: Option<Location>) {
-        if selection == self.selection {
-            return;
-        }
-        self.selection = selection;
-        self.editing = None;
-        for run in &mut self.runs {
-            run.follow(selection);
-        }
-        if let Some(Location::Mem { addr, .. }) = selection {
-            self.reveal_memory(addr);
-        }
-    }
-
-    fn reveal_memory(&mut self, addr: u64) {
-        self.show_output = false;
-        let visible = self.memory_rows() as u64 * 16;
-        if addr < self.memory_top || addr >= self.memory_top + visible {
-            self.scroll_memory_to((addr & !15).saturating_sub(32));
-        }
-    }
-
-    fn scroll_memory_to(&mut self, top: u64) {
-        let range = &self.program.memory;
-        let last = range.end - (self.memory_rows() as u64 * 16).min(range.end - range.start);
-        self.memory_top = (top & !15).clamp(range.start, last);
-    }
-
-    fn memory_rows(&self) -> usize {
-        let height = f32::from(self.memory_bounds.get().size.height);
-        ((height / panels::MEMORY_ROW) as usize).max(1)
-    }
-
-    /// Nearest write to the selection before or after the playhead.
-    fn go_to_write(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let times = &self.runs[self.active].times;
-        let pos = if forward {
-            times.get(times.partition_point(|&p| p <= self.pos))
-        } else {
-            let before = times.partition_point(|&p| p < self.pos);
-            before.checked_sub(1).map(|i| &times[i])
-        };
-        match pos {
-            Some(&pos) => self.jump(self.active, pos, None, cx),
-            None => {
-                self.message = Some(match self.selection {
-                    None => "Select a register or a memory word first.".into(),
-                    Some(s) => format!(
-                        "{} is not written {} this point in {}.",
-                        self.location_name(s),
-                        if forward { "after" } else { "before" },
-                        self.runs[self.active].name
-                    )
-                    .into(),
-                });
-                cx.notify();
-            }
-        }
-    }
-
-    fn location_name(&self, location: Location) -> String {
-        match location {
-            Location::Reg(r) => self.program.target.registers[r as usize].into(),
-            Location::Mem { addr, .. } => self
-                .program
-                .symbols
-                .label(addr)
-                .unwrap_or_else(|| format!("0x{}", self.hex(addr))),
-        }
-    }
-
-    /// Fixed-width hexadecimal for a machine word.
-    fn hex(&self, value: u64) -> String {
-        format!(
-            "{value:0w$x}",
-            w = usize::from(self.program.target.word) * 2
-        )
-    }
-
-    // Runs
-
-    fn begin_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(location) = self.selection else {
-            self.message = Some("Select a register or a memory word to change.".into());
-            return cx.notify();
-        };
-        if !self.can_change() {
-            self.message = Some("This run has ended here. Step back to change something.".into());
-            return cx.notify();
-        }
-        if location == Location::Reg(0) {
-            self.message = Some("The zero register cannot be changed.".into());
-            return cx.notify();
-        }
-        let value = self.trace().value(location, self.pos).unwrap_or(0);
-        self.editing = Some(TextInput::selected(format!("{value:#x}")));
-        self.tab = Tab::Inspect;
-        cx.notify();
-    }
-
-    /// A faulting instruction may still run in a changed state.
-    fn can_change(&self) -> bool {
-        self.pos < self.trace().len() || matches!(self.trace().outcome(), Outcome::Fault { .. })
-    }
-
-    /// The edit that gives `location` a new value here. Changing the result
-    /// of an input read changes the input itself, so the log stays honest.
-    fn edit_for(&self, location: Location, value: u64) -> (usize, Edit) {
-        if let (Location::Reg(r), Some(at)) = (location, self.pos.checked_sub(1)) {
-            let step = self.trace().step(at);
-            let reads_input = step.mem.is_some_and(|m| m.kind == AccessKind::Input);
-            // Going back to the read would undo what was changed after it.
-            let changed = self.trace().edits().iter().any(|e| e.0 == self.pos);
-            if reads_input && !changed && step.reg.is_some_and(|(rd, _)| rd == r) {
-                return (at, Edit::Input(value));
-            }
-        }
-        let edit = match location {
-            Location::Reg(r) => Edit::Reg(r, value),
-            Location::Mem { addr, size } => Edit::Mem { addr, size, value },
-        };
-        (self.pos, edit)
-    }
-
-    fn commit_edit(&mut self, cx: &mut Context<Self>) {
-        let (Some(location), Some(input)) = (self.selection, &self.editing) else {
-            return;
-        };
-        let bits = match location {
-            Location::Reg(_) => u32::from(self.program.target.word) * 8,
-            Location::Mem { size, .. } => u32::from(size) * 8,
-        };
-        let value = match parse_value(input.text(), bits) {
-            Ok(value) => value,
-            Err(message) => {
-                self.message = Some(message.into());
-                return cx.notify();
-            }
-        };
-        if self.trace().value(location, self.pos) == Some(value) {
-            self.message = Some("That is already the value here.".into());
-            return cx.notify();
-        }
-        let (at, edit) = self.edit_for(location, value);
-        let pos = self.pos;
-        let trace = self.trace().clone();
-        let parent = trace.clone();
-        self.editing = None;
-        self.message = None;
-        self.forking += 1;
-        cx.notify();
-        let program = self.program.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { trace.fork(at, edit) });
-        cx.spawn(async move |this, cx| {
-            let result = work.await;
-            this.update(cx, |this, cx| {
-                this.forking -= 1;
-                // Another program may have been opened meanwhile.
-                if !Arc::ptr_eq(&program, &this.program) {
-                    return cx.notify();
-                }
-                // Runs may have been discarded meanwhile, this one included.
-                let parent = this
-                    .runs
-                    .iter()
-                    .position(|r| Arc::ptr_eq(&r.trace, &parent));
-                let Some(parent) = parent else {
-                    return cx.notify();
-                };
-                match result {
-                    Ok(trace) => this.add_run(trace, parent, pos, cx),
-                    Err(message) => this.message = Some(message.into()),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn add_run(&mut self, trace: Trace, parent: usize, pos: usize, cx: &mut Context<Self>) {
-        let number = self
-            .runs
-            .iter()
-            .filter_map(|r| r.name.strip_prefix("Run ")?.parse::<usize>().ok())
-            .max()
-            .unwrap_or(0)
-            + 1;
-        let mut run = Run {
-            name: format!("Run {number}").into(),
-            trace: Arc::new(trace),
-            parent: Some(parent),
-            writes: Rc::default(),
-            times: Rc::default(),
-        };
-        run.follow(self.selection);
-        self.runs.push(run);
-        self.list_code(&self.program.clone());
-        self.jump(self.runs.len() - 1, pos, None, cx);
-    }
-
-    fn can_discard(&self, run: usize) -> bool {
-        self.runs[run].parent.is_some() && !self.runs.iter().any(|r| r.parent == Some(run))
-    }
-
-    fn discard(&mut self, run: usize, cx: &mut Context<Self>) {
-        if !self.can_discard(run) {
-            return;
-        }
-        let parent = self.runs[run].parent.unwrap_or(0);
-        if self.active == run {
-            self.activate(parent);
-        }
-        self.runs.remove(run);
-        let shift = |i: usize| if i > run { i - 1 } else { i };
-        self.active = shift(self.active);
-        for run in &mut self.runs {
-            run.parent = run.parent.map(shift);
-        }
-        self.back.retain(|p| p.run != run);
-        self.ahead.retain(|p| p.run != run);
-        for place in self.back.iter_mut().chain(&mut self.ahead) {
-            place.run = shift(place.run);
-        }
-        self.compared = None;
-        self.origin = None;
-        self.step_to(self.pos, cx);
-    }
-
-    /// The run the active one is measured against: its parent, or for an
-    /// original the latest fork.
-    fn counterpart(&self) -> Option<usize> {
-        self.runs[self.active].parent.or_else(|| {
-            self.runs
-                .iter()
-                .rposition(|r| r.parent == Some(self.active))
-        })
-    }
-
-    fn comparison(&mut self) -> Option<(usize, usize, Rc<Comparison>)> {
-        let other = self.counterpart()?;
-        // Parent first, whichever is active.
-        let (a, b) = (self.active.min(other), self.active.max(other));
-        if self.compared.as_ref().map(|c| (c.0, c.1)) != Some((a, b)) {
-            let result = compare(&self.runs[a].trace, &self.runs[b].trace);
-            self.compared = Some((a, b, Rc::new(result)));
-        }
-        self.compared.clone()
-    }
-
-    // Files
+    // Opening
 
     fn choose_file(&mut self, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
@@ -735,11 +170,10 @@ impl Studio {
                 }
                 Ok(Err(e)) => {
                     eprintln!("Cannot show a file dialog: {e:#}");
-                    this.message = Some(
-                        "No file dialog is available here. Drop a file on the window instead."
-                            .into(),
+                    this.say(
+                        "No file dialog is available here. Drop a file on the window instead.",
+                        cx,
                     );
-                    cx.notify();
                 }
                 _ => {}
             })
@@ -750,273 +184,661 @@ impl Studio {
 
     fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        self.busy = Some(format!("Recording {name}").into());
+        let name = name.into_owned();
+        self.prepare(
+            name.clone(),
+            move || {
+                let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let source = Source {
+                    name,
+                    bytes: bytes.into(),
+                    answers: vec![],
+                    about: None,
+                };
+                Prepared::new(source, None)
+            },
+            cx,
+        );
+    }
+
+    fn open_source(
+        &mut self,
+        source: Source,
+        board: Option<&'static Board>,
+        cx: &mut Context<Self>,
+    ) {
+        let name = source.name.clone();
+        self.prepare(name, move || Prepared::new(source, board), cx);
+    }
+
+    /// Loads in the background and then replaces what is open. A program that
+    /// cannot be loaded replaces nothing.
+    fn prepare(
+        &mut self,
+        name: String,
+        load: impl FnOnce() -> Result<Prepared, String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.opening = Some(format!("Opening {name}").into());
         self.message = None;
+        self.menu = None;
         self.opened += 1;
         let ticket = self.opened;
-        cx.notify();
-        let work = cx.background_executor().spawn(async move { load(&path) });
+        let work = cx.background_executor().spawn(async move { load() });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             this.update(cx, |this, cx| {
                 if ticket != this.opened {
                     return;
                 }
-                this.busy = None;
-                match result {
-                    Ok((program, traces)) => {
-                        this.example = false;
-                        this.install(program, traces);
+                this.opening = None;
+                match result.and_then(|prepared| Workspace::new(prepared, cx)) {
+                    Ok(workspace) => {
+                        this.workspace = Some(workspace);
+                        this.typing = Typing::Commands;
+                        this.field = None;
+                        this.palette = None;
+                        this.large_screen = false;
                     }
-                    Err(message) => this.message = Some(message.into()),
+                    Err(problem) => this.message = Some(problem.into()),
                 }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+        cx.notify();
+    }
+
+    fn say(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.message = Some(message.into());
+        cx.notify();
+    }
+
+    // Actions
+
+    fn can(&self, action: Action) -> bool {
+        use Action::*;
+        let Some(w) = &self.workspace else {
+            return matches!(action, Open | Palette | Help | Quit);
+        };
+        let past = w.is_past();
+        let ended = !past && matches!(w.frame.status, Status::Halted(_));
+        match action {
+            Run | Step | StepOver | StepOut | RunToCursor => !ended,
+            StepBack | ToStart => w.wanted() > w.run().recording.start(),
+            OverBack | OutBack => w.wanted() > w.run().recording.start(),
+            RunBack => w.wanted() > 0 && !w.frame.breakpoints.is_empty(),
+            LastWrite | NextWrite => w.selection.is_some(),
+            BackToNow => past || w.is_asking(),
+            Branch => past || w.frame.generation > 0,
+            NextRun | PreviousRun => w.frame.runs.len() > 1,
+            DiscardRun => w.run().parent.is_some(),
+            ForgetInputs => w.frame.scheduled > 0 && !past,
+            Reset => w.frame.generation > 0,
+            Watch => matches!(w.selection, Some(Location::Memory { .. })),
+            ClearStops => !w.frame.breakpoints.is_empty(),
+            Change => w.selection.is_some_and(|s| s != Location::Register(0)),
+            SetPc => w.cursor.is_some() && !past,
+            SendInterrupt => !past,
+            ClearSelection => w.selection.is_some() || w.cursor.is_some() || self.message.is_some(),
+            TypeToConsole => w.takes_text() && !past,
+            TypeToScreen => w.screen.is_present() && has_keyboard(&w.frame.state) && !past,
+            LargeScreen | ToggleScreen => w.screen.is_present(),
+            _ => true,
+        }
+    }
+
+    fn act(&mut self, action: Action, cx: &mut Context<Self>) {
+        use Action::*;
+        self.palette = None;
+        self.menu = None;
+        if action != ClearSelection {
+            self.message = None;
+        }
+        cx.notify();
+        match action {
+            Open => return self.choose_file(cx),
+            Palette => return self.open_palette(true, cx),
+            GoTo if self.workspace.is_some() => return self.open_palette(false, cx),
+            Help => {
+                self.help = true;
+                return;
+            }
+            Quit => return cx.quit(),
+            _ => {}
+        }
+        if !self.can(action) {
+            if let Some(reason) = self.why_not(action) {
+                self.message = Some(reason.into());
+            }
+            return;
+        }
+        let Some(w) = &mut self.workspace else { return };
+        let past = w.is_past();
+        match action {
+            // In the past, running and stepping follow the record. At its end
+            // they go on in the present.
+            Run if past => {
+                let places = w.frame.breakpoints.clone();
+                if places.is_empty() {
+                    w.back_to_now();
+                    w.send(Command::Run);
+                } else {
+                    w.ask(
+                        Question::NextHit(places, w.wanted()),
+                        Otherwise::Go(Command::Run),
+                    );
+                }
+            }
+            Run => w.send(if w.wants_to_run() {
+                Command::Pause
+            } else {
+                Command::Run
+            }),
+            Step if past || w.wanted() < w.state().position() => w.look_at(w.wanted() + 1),
+            Step => w.send(Command::Step(1)),
+            StepOver | StepOut if past => {
+                let question = match action {
+                    StepOver => Question::Over(w.wanted()),
+                    _ => Question::Out(w.wanted()),
+                };
+                w.ask(question, Otherwise::Say(LOST.into()));
+            }
+            StepOver => w.send(Command::StepOver),
+            StepOut => w.send(Command::StepOut),
+            RunToCursor if past => {
+                let line = w.line();
+                let places = Breakpoints {
+                    code: [line].into(),
+                    ..Breakpoints::default()
+                };
+                w.ask(
+                    Question::NextHit(places, w.wanted()),
+                    Otherwise::Go(Command::RunTo(line)),
+                );
+            }
+            RunToCursor => w.send(Command::RunTo(w.line())),
+            StepBack => w.look_at(w.wanted().saturating_sub(1)),
+            ToStart => w.look_at(w.run().recording.start()),
+            BackToNow => w.back_to_now(),
+            RunBack => {
+                let places = w.frame.breakpoints.clone();
+                w.ask(
+                    Question::LastHit(places, w.wanted()),
+                    Otherwise::Say("Nothing stopped here before this point.".into()),
+                );
+            }
+            LastWrite => {
+                if let Some(location) = w.selection {
+                    w.go_to_write(location, false);
+                }
+            }
+            NextWrite => {
+                if let Some(location) = w.selection {
+                    w.go_to_write(location, true);
+                }
+            }
+            OverBack => {
+                let question = Question::OverBack(w.wanted());
+                w.ask(question, Otherwise::Say(CALLED_LONG_AGO.into()));
+            }
+            OutBack => {
+                let question = Question::OutBack(w.wanted());
+                w.ask(question, Otherwise::Say(CALLED_LONG_AGO.into()));
+            }
+            Branch => w.branch(w.wanted(), None, false),
+            NextRun | PreviousRun => w.switch_run(action == NextRun),
+            RenameRun => {
+                self.field = Some(Field {
+                    purpose: Purpose::Rename,
+                    input: TextInput::selected(w.run().name.clone()),
+                    problem: None,
+                });
+                self.layout.show(Panel::Details);
+            }
+            DiscardRun => {
+                let run = w.run();
+                if let Some((parent, _)) = run.parent {
+                    let id = run.id;
+                    w.send(Command::Switch(parent));
+                    w.send(Command::Discard(id));
+                }
+            }
+            ForgetInputs => w.send(Command::ForgetInputs),
+            ZoomIn => w.zoom(0.5),
+            ZoomOut => w.zoom(2.),
+            ZoomAll => w.show_all(),
+            Reset => {
+                w.back_to_now();
+                w.send(Command::Reset);
+                w.cursor = None;
+            }
+            Breakpoint => {
+                let line = w.line();
+                w.toggle_breakpoint(line);
+            }
+            Watch => {
+                if let Some(Location::Memory { addr, size }) = w.selection {
+                    w.toggle_watch(addr, u64::from(size));
+                }
+            }
+            ClearStops => w.change_stops(|stops| *stops = Default::default()),
+            Change => {
+                if let Some(location) = w.selection {
+                    let value = w.value(location).unwrap_or(0);
+                    self.field = Some(Field {
+                        purpose: Purpose::Change(location),
+                        input: TextInput::selected(format!("{value:#x}")),
+                        problem: None,
+                    });
+                    self.layout.show(Panel::Details);
+                }
+            }
+            SetPc => {
+                w.send(Command::Edit(Edit::Pc(w.line())));
+                w.cursor = None;
+            }
+            SendInterrupt => {
+                self.field = Some(Field {
+                    purpose: Purpose::Interrupt,
+                    input: TextInput::selected("11".into()),
+                    problem: None,
+                });
+                self.layout.show(Panel::Details);
+            }
+            ShowPc => {
+                w.cursor = None;
+                w.follow_pc();
+            }
+            ClearSelection => {
+                // One thing at a time, the most recent first.
+                if self.message.take().is_none()
+                    && w.cursor.take().is_none()
+                    && w.selection.take().is_none()
+                {
+                    w.back_to_now();
+                }
+            }
+            CursorUp | CursorDown => w.move_cursor(action == CursorDown),
+            TypeToConsole => {
+                self.layout.show(Panel::Console);
+                self.typing = Typing::Console;
+            }
+            TypeToScreen => {
+                w.screen.ask_for();
+                self.layout.show(Panel::Screen);
+                self.typing = Typing::Screen;
+            }
+            LargeScreen => {
+                w.screen.ask_for();
+                self.large_screen ^= true;
+                if self.large_screen && has_keyboard(&w.frame.state) {
+                    self.typing = Typing::Screen;
+                }
+            }
+            ChooseMachine => self.menu = Some(Menu::Machine),
+            ChooseSpeed => self.menu = Some(Menu::Speed),
+            Welcome => self.close(),
+            ToggleRegisters => self.layout.toggle(Panel::Registers),
+            ToggleMemory => self.layout.toggle(Panel::Memory),
+            ToggleConsole => self.layout.toggle(Panel::Console),
+            ToggleDetails => self.layout.toggle(Panel::Details),
+            ToggleScreen if !w.screen.is_used() => {
+                w.screen.ask_for();
+                self.layout.show(Panel::Screen);
+            }
+            ToggleScreen => self.layout.toggle(Panel::Screen),
+            ToggleTimeline => self.layout.toggle(Panel::Timeline),
+            ResetLayout => self.layout = Layout::default(),
+            Open | Palette | GoTo | Help | Quit => {}
+        }
+    }
+
+    fn why_not(&self, action: Action) -> Option<&'static str> {
+        use Action::*;
+        self.workspace.as_ref()?;
+        Some(match action {
+            Run | Step | StepOver | StepOut | RunToCursor => {
+                "The program has ended. Reset the machine to run it again."
+            }
+            Watch => "Select a word in memory to watch.",
+            Change => "Select a register or a word in memory to change.",
+            SetPc => "Select a line of code first.",
+            TypeToConsole => "This machine has no console to type to.",
+            TypeToScreen | LargeScreen | ToggleScreen => "This machine has no screen.",
+            LastWrite | NextWrite => "Select a register or a word in memory first.",
+            RunBack => "Set a breakpoint or a watch to run back to.",
+            _ => return None,
+        })
+    }
+
+    /// Leaves the program and offers others.
+    fn close(&mut self) {
+        self.workspace = None;
+        self.typing = Typing::Commands;
+        self.field = None;
+        self.large_screen = false;
+    }
+
+    fn select(&mut self, location: Location, cx: &mut Context<Self>) {
+        self.field = None;
+        self.typing = Typing::Commands;
+        if let Some(w) = &mut self.workspace {
+            w.selection = Some(location);
+            if let Location::Memory { addr, .. } = location {
+                w.reveal_memory(addr);
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_speed(&mut self, speed: Speed, cx: &mut Context<Self>) {
+        self.menu = None;
+        if let Some(w) = &self.workspace {
+            w.send(Command::Speed(speed));
+        }
+        cx.notify();
     }
 
     // Keyboard
 
     fn key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
-        let modifiers = event.keystroke.modifiers;
-        let command = modifiers.secondary(cx);
+        let keystroke = &event.keystroke;
+        let key = keystroke.key.as_str();
         if self.palette.is_some() {
             return self.palette_key(event, cx);
         }
-        if let Some(input) = &mut self.editing {
-            match key {
-                "enter" => return self.commit_edit(cx),
-                "escape" => {
-                    self.editing = None;
-                    self.message = None;
-                }
-                _ => {
-                    input.key(event, cx);
-                    self.message = None;
-                }
-            }
-            return cx.notify();
+        if self.field.is_some() {
+            return self.field_key(event, cx);
         }
-        if self.help {
+        if self.help || self.menu.is_some() {
             self.help = false;
+            self.menu = None;
             return cx.notify();
         }
-        let len = self.trace().len();
-        match key {
-            "q" if command => cx.quit(),
-            "o" if command => self.choose_file(cx),
-            "g" | "p" | "k" if command => self.open_palette(cx),
-            _ if command => {}
-            "left" | "right" if modifiers.alt => self.go_to_write(key == "right", cx),
-            "left" | "right" if modifiers.shift => {
-                let pos = self.trace().step_over(self.pos, key == "right");
-                self.step_to(pos, cx);
-            }
-            "up" | "down" if modifiers.shift => {
-                let pos = self.trace().step_out(self.pos, key == "down");
-                self.jump(self.active, pos, None, cx);
-            }
-            "left" | "h" => self.step_to(self.pos.saturating_sub(1), cx),
-            "right" | "l" => self.step_to(self.pos + 1, cx),
-            "up" | "down" => self.switch_run(key == "down", cx),
-            "b" => self.switch_run(true, cx),
-            "home" => self.jump(self.active, 0, None, cx),
-            "end" => self.jump(self.active, len, None, cx),
-            "[" => self.go_to_write(false, cx),
-            "]" => self.go_to_write(true, cx),
-            "enter" | "w" => self.go_to_cause(cx),
-            "backspace" => self.return_to(!modifiers.shift, cx),
-            "e" => self.begin_edit(cx),
-            "d" => self.go_to_split(cx),
-            "g" | "/" => self.open_palette(cx),
-            "f" => self.zoom_out_fully(cx),
-            "z" => self.zoom_to_function(cx),
-            "=" | "+" => self.zoom_at_playhead(0.5, cx),
-            "-" => self.zoom_at_playhead(2., cx),
-            "?" => {
-                self.help = true;
-                cx.notify();
-            }
-            "escape" => {
-                self.message = None;
-                self.set_selection(None);
-                cx.notify();
-            }
-            _ => {}
+        if self.typing != Typing::Commands && key == "escape" && keystroke.modifiers.shift {
+            self.stop_typing(cx);
+            return;
         }
-    }
-
-    /// Where the selected value was written, or the write before that when
-    /// the playhead is already there.
-    fn go_to_cause(&mut self, cx: &mut Context<Self>) {
-        self.go_to_write(false, cx);
-    }
-
-    fn go_to_split(&mut self, cx: &mut Context<Self>) {
-        match self.comparison() {
-            Some((_, _, c)) => match c.split {
-                Some(step) => self.jump(self.active, step + 1, None, cx),
-                None => {
-                    self.message = Some("Both runs take the same path.".into());
-                    cx.notify();
+        match self.typing {
+            Typing::Console => return self.console_key(event, cx),
+            Typing::Screen => {
+                if !event.is_held {
+                    self.press_key(key, true);
                 }
-            },
-            None => {
-                self.message = Some("There is only one run. Press E to fork it.".into());
-                cx.notify();
+                return;
+            }
+            Typing::Commands => {}
+        }
+        // A program that asks for a number gets what looks like one.
+        let numeric = matches!(key.as_bytes(), [b'0'..=b'9' | b'-']);
+        if numeric && !keystroke.modifiers.modified() {
+            let asks = |w: &Workspace| w.waits_for_number() && !w.is_past();
+            if self.workspace.as_ref().is_some_and(asks) {
+                self.act(Action::TypeToConsole, cx);
+                return self.console_key(event, cx);
+            }
+        }
+        if let Some(action) = actions::action_for(keystroke) {
+            self.act(action, cx);
+        }
+    }
+
+    fn key_up(&mut self, event: &KeyUpEvent) {
+        self.press_key(&event.keystroke.key, false);
+    }
+
+    /// Modifiers are ordinary keys of the machine.
+    fn modifiers(&mut self, event: &ModifiersChangedEvent) {
+        let now = event.modifiers;
+        for (key, down) in [
+            ("shift", now.shift),
+            ("control", now.control),
+            ("alt", now.alt),
+        ] {
+            let held = |w: &Workspace| machine_key(key).is_some_and(|code| w.held.contains(&code));
+            if self.workspace.as_ref().is_some_and(held) != down {
+                self.press_key(key, down);
             }
         }
     }
-}
 
-/// Reads and records a program; without a path, the built-in example.
-pub fn load(path: &std::path::Path) -> Result<(Arc<Program>, Vec<Trace>), String> {
-    let name = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let program = Program::load(&name, &bytes).map_err(|e| format!("{name}: {e}"))?;
-    let program = Arc::new(program);
-    let trace = Trace::record(program.clone());
-    Ok((program, vec![trace]))
-}
-
-pub fn load_demo() -> (Arc<Program>, Vec<Trace>) {
-    let program = Arc::new(demo());
-    let original = Trace::record(program.clone());
-    let (pos, edit) = demo_fork(&original);
-    let fork = original.fork(pos, edit).expect("the example forks");
-    (program, vec![original, fork])
-}
-
-/// Accepts what people type: hexadecimal, signed or unsigned decimal.
-fn parse_value(text: &str, bits: u32) -> Result<u64, String> {
-    let text = text.trim().replace('_', "").to_lowercase();
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.as_str()),
-    };
-    let magnitude = match digits.strip_prefix("0x") {
-        Some(hex) => u64::from_str_radix(hex, 16),
-        None => digits.parse(),
-    }
-    .map_err(|_| "Type a number such as 42, -1 or 0x2a.".to_string())?;
-    let mask = u64::MAX >> (64 - bits);
-    let fits = if negative {
-        magnitude <= 1 << (bits - 1)
-    } else {
-        magnitude <= mask
-    };
-    if !fits {
-        return Err(format!("The value does not fit in {bits} bits."));
-    }
-    Ok(if negative {
-        magnitude.wrapping_neg() & mask
-    } else {
-        magnitude
-    })
-}
-
-/// Every address that is code by declaration or was executed anyway.
-fn listing(program: &Program, runs: &[Run]) -> Vec<Row> {
-    let trace = &runs[0].trace;
-    let start = trace.state(0);
-    let mut addrs = BTreeSet::new();
-    for range in &program.code {
-        let mut addr = range.start;
-        while addr < range.end {
-            addrs.insert(addr);
-            let mut bytes = [0; 4];
-            start.read(addr, &mut bytes[..2]);
-            addr += u64::from(program.target.instruction_len(&bytes)).max(1);
+    /// Presses a key of the machine while the screen has the keyboard, or
+    /// releases one that is held.
+    fn press_key(&mut self, key: &str, down: bool) {
+        let has_keyboard = self.typing == Typing::Screen;
+        let (Some(w), Some(code)) = (&mut self.workspace, machine_key(key)) else {
+            return;
+        };
+        let changes = if down {
+            has_keyboard && w.held.insert(code)
+        } else {
+            w.held.remove(&code)
+        };
+        if changes {
+            w.press(code, down);
         }
     }
-    let outside = |pc: u64| !program.code.iter().any(|r| r.contains(&pc));
-    addrs.extend(
-        runs.iter()
-            .flat_map(|r| (0..r.trace.len()).map(|i| r.trace.step(i).pc))
-            .filter(|&pc| outside(pc)),
-    );
-    let entries = |trace: &Arc<Trace>| -> Vec<u64> {
-        (0..=trace.max_depth())
-            .flat_map(|depth| trace.frames(depth).iter().map(|f| f.func))
-            .collect()
-    };
-    let functions: BTreeSet<u64> = runs
-        .iter()
-        .flat_map(|r| entries(&r.trace))
-        .chain(program.symbols.functions().map(|s| s.addr))
-        .collect();
-    let mut rows = Vec::with_capacity(addrs.len() + functions.len());
-    for addr in addrs {
-        if functions.contains(&addr) {
-            // Only a run that entered an unnamed function has a name for it.
-            let known = |r: &&Run| !r.trace.visits(addr).is_empty();
-            let named = runs.iter().find(known).map_or(trace, |r| &r.trace);
-            rows.push(Row::Function(named.function_name(addr).into()));
+
+    fn release_keys(&mut self) {
+        if let Some(w) = &mut self.workspace {
+            for code in std::mem::take(&mut w.held) {
+                w.press(code, false);
+            }
         }
-        rows.push(Row::Instruction(addr));
     }
-    rows
+
+    fn stop_typing(&mut self, cx: &mut Context<Self>) {
+        self.release_keys();
+        self.typing = Typing::Commands;
+        self.large_screen = false;
+        cx.notify();
+    }
+
+    fn field_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(field) = &mut self.field else { return };
+        match event.keystroke.key.as_str() {
+            "escape" => self.field = None,
+            "enter" => {
+                // Shift keeps a branch paused at its beginning.
+                let problem = self.commit_field(!event.keystroke.modifiers.shift);
+                match (problem, &mut self.field) {
+                    (Err(problem), Some(field)) => field.problem = Some(problem),
+                    _ => self.field = None,
+                }
+            }
+            _ => {
+                field.input.key(event, cx);
+                field.problem = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn commit_field(&mut self, start: bool) -> Result<(), String> {
+        let (Some(field), Some(w)) = (&self.field, &mut self.workspace) else {
+            return Ok(());
+        };
+        let text = field.input.text();
+        match field.purpose {
+            Purpose::Change(location) => {
+                let value = parse_value(text, w.bits(location))?;
+                if w.value(location) == Some(value) {
+                    return Err("That is the value it has.".into());
+                }
+                w.change(location, value, start);
+            }
+            Purpose::Interrupt => {
+                let cause = u8::try_from(parse_value(text, 8)?).map_err(|e| e.to_string())?;
+                w.send(Command::Send(rvbranch::Input::Interrupt(cause)));
+            }
+            Purpose::Rename => {
+                let name = text.trim();
+                if name.is_empty() {
+                    return Err("A run needs a name.".into());
+                }
+                w.send(Command::Rename(w.frame.run, name.into()));
+            }
+        }
+        Ok(())
+    }
+
+    // Panels
+
+    fn split_handle(&self, split: Split, cx: &mut Context<Self>) -> Stateful<Div> {
+        let vertical = matches!(split, Split::State | Split::Details);
+        let handle = div()
+            .id(("split", split as usize))
+            .absolute()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    if e.click_count == 2 {
+                        this.layout.resize(split, Layout::default().wanted(split));
+                        cx.notify();
+                    }
+                    this.drag = Some(Drag {
+                        split,
+                        from: e.position,
+                        size: this.layout.wanted(split),
+                    });
+                }),
+            );
+        let active = self.drag.as_ref().is_some_and(|d| d.split == split);
+        let line = div().bg(rgb(if active { ACCENT } else { LINE }));
+        // The line is thin, the part that can be grabbed is not.
+        if vertical {
+            handle
+                .left(px(-3.))
+                .top_0()
+                .h_full()
+                .w(px(7.))
+                .cursor(CursorStyle::ResizeLeftRight)
+                .child(line.ml(px(3.)).w(px(1.)).h_full())
+        } else {
+            handle
+                .left_0()
+                .top(px(-3.))
+                .w_full()
+                .h(px(7.))
+                .cursor(CursorStyle::ResizeUpDown)
+                .child(line.mt(px(3.)).h(px(1.)).w_full())
+        }
+    }
+
+    fn dragged(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = &self.drag else { return };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.drag = None;
+            return cx.notify();
+        }
+        let by = event.position - drag.from;
+        let change = match drag.split {
+            Split::State | Split::Details => -f32::from(by.x),
+            Split::Console => -f32::from(by.y),
+            Split::Registers | Split::Screen => f32::from(by.y),
+        };
+        self.layout.resize(drag.split, drag.size + change);
+        cx.notify();
+    }
+
+    fn bench(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let shows_time = self.workspace.is_some() && self.layout.shows(Panel::Timeline);
+        let timeline = if shows_time {
+            self.timeline_height()
+        } else {
+            0.
+        };
+        let bars = toolbar::HEIGHT + toolbar::STATUS_HEIGHT + timeline;
+        let area = window.viewport_size();
+        let (width, height) = (f32::from(area.width), f32::from(area.height) - bars);
+        let Some(w) = &mut self.workspace else {
+            return self.welcome(cx);
+        };
+        let screen = w.update_screen(window);
+        if self.large_screen && screen {
+            return div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(self.screen_panel(true, cx));
+        }
+        let sizes = self.layout.sizes(width, height, screen);
+        let mut main = widgets::column().flex_1().min_w_0();
+        if sizes.screen > 0. {
+            main = main.child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .h(px(sizes.screen))
+                    .child(self.screen_panel(false, cx)),
+            );
+        }
+        main = main.child(
+            widgets::column()
+                .relative()
+                .flex_1()
+                .child(self.code_panel(width - sizes.state - sizes.details, cx))
+                .when(sizes.screen > 0., |s| {
+                    s.child(self.split_handle(Split::Screen, cx))
+                }),
+        );
+        let mut upper = div().flex().flex_1().min_h_0().child(main);
+        if sizes.state > 0. {
+            upper = upper.child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_shrink_0()
+                    .w(px(sizes.state))
+                    .child(self.state_column(sizes.registers, cx))
+                    .child(self.split_handle(Split::State, cx)),
+            );
+        }
+        if sizes.details > 0. {
+            upper = upper.child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_shrink_0()
+                    .w(px(sizes.details))
+                    .child(self.details(cx))
+                    .child(self.split_handle(Split::Details, cx)),
+            );
+        }
+        let bench = widgets::column().flex_1().child(upper);
+        if sizes.console > 0. {
+            bench.child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_shrink_0()
+                    .h(px(sizes.console))
+                    .child(self.console_panel(cx))
+                    .child(self.split_handle(Split::Console, cx)),
+            )
+        } else {
+            bench
+        }
+    }
 }
 
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.animate(window);
-        if self.title != self.program.name {
-            self.title = self.program.name.clone();
-            window.set_window_title(&format!("{} - RVBranch Studio", self.title));
-        }
-        self.view = self.view.clamped(self.longest());
-        let width = f32::from(window.viewport_size().width);
-        let wide = width >= WIDE;
-        let comparison = self.comparison();
-        self.update_origin();
-        let mut columns = div()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .child(self.code_panel(width >= SPACIOUS, cx));
-        if wide {
-            columns = columns
-                .child(
-                    self.state_column(cx)
-                        .flex_none()
-                        .w(px(if width >= SPACIOUS { 512. } else { 472. })),
-                )
-                .child(
-                    widgets::column()
-                        .w(px(320.))
-                        .flex_shrink_0()
-                        .border_l_1()
-                        .border_color(rgb(LINE))
-                        .child(self.inspector(cx))
-                        .child(self.compare_panel(comparison.as_ref(), cx)),
-                );
-        } else {
-            let content = match self.tab {
-                Tab::State => self.state_column(cx).flex_1().into_any_element(),
-                Tab::Inspect => self.inspector(cx).into_any_element(),
-                Tab::Compare => self
-                    .compare_panel(comparison.as_ref(), cx)
-                    .into_any_element(),
-            };
-            columns = columns.child(
-                widgets::column()
-                    .w(px(440.))
-                    .flex_shrink_0()
-                    .border_l_1()
-                    .border_color(rgb(LINE))
-                    .child(self.tabs(cx))
-                    .child(content),
-            );
+        let title = match &self.workspace {
+            Some(w) => format!("{} - RVBranch Studio", w.source.name),
+            None => "RVBranch Studio".into(),
+        };
+        if self.title != title {
+            window.set_window_title(&title);
+            self.title = title;
         }
         let (_, bottom) = frame::rounded_corners(window);
+        let bench = self.bench(window, cx);
+        let time = self.layout.shows(Panel::Timeline) && !self.large_screen;
+        let time = time.then(|| self.timeline(cx)).flatten();
         let content = widgets::column()
             .relative()
             .size_full()
@@ -1027,37 +849,32 @@ impl Render for Studio {
             .font_family(SANS)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event, _, cx| this.key(event, cx)))
+            .on_key_up(cx.listener(|this, event, _, _| this.key_up(event)))
+            .on_modifiers_changed(cx.listener(|this, event, _, _| this.modifiers(event)))
+            .on_mouse_move(cx.listener(|this, event, _, cx| this.dragged(event, cx)))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 if let Some(path) = paths.paths().first() {
                     this.open(path.clone(), cx);
                 }
             }))
             .child(self.toolbar(window, cx))
-            .child(self.timeline(window, comparison.as_ref(), cx))
-            .child(columns)
+            .children(time)
+            .child(bench)
             .child(
                 self.status_bar()
                     .when(bottom, |s| s.rounded_b(frame::RADIUS)),
             )
+            .children(self.menu_overlay(cx))
             .children(self.palette_overlay(cx))
             .children(self.help.then(|| self.help_overlay(cx)));
         frame::frame(content, window)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_value;
-
-    #[test]
-    fn values_are_checked_against_the_location_width() {
-        assert_eq!(parse_value("0x2A", 32), Ok(42));
-        assert_eq!(parse_value(" -1 ", 32), Ok(0xffff_ffff));
-        assert_eq!(parse_value("-1", 64), Ok(u64::MAX));
-        assert_eq!(parse_value("-128", 8), Ok(0x80));
-        assert_eq!(parse_value("0xffff_ffff", 32), Ok(0xffff_ffff));
-        for (text, bits) in [("", 32), ("0x", 32), ("ten", 32), ("256", 8), ("-129", 8)] {
-            assert!(parse_value(text, bits).is_err(), "{text}");
-        }
     }
 }

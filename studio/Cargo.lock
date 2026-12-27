@@ -4235,18 +4235,15 @@ name = "rvbranch"
 version = "0.2.0"
 
 [[package]]
-name = "rvbranch-legacy"
-version = "0.1.0"
-
-[[package]]
 name = "rvbranch-studio"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "gpui",
  "gpui_platform",
+ "image",
  "rvbranch",
- "rvbranch-legacy",
 ]
 
 [[package]]

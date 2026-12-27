@@ -1,29 +1,39 @@
-//! A machine that runs in the background while somebody watches and drives it.
+//! Machines that run in the background while somebody watches and drives them.
 //!
-//! One thread owns the machine. It takes [`Command`]s and publishes
-//! [`Frame`]s; nothing else is shared, so the window never waits for it.
+//! One thread owns every run of a program, of which one at a time is the
+//! present. It takes [`Command`]s and publishes [`Frame`]s; nothing else is
+//! shared, so the window never waits for it.
 
 use super::{
     console::Console,
-    guest::{Guest, Instant as State, Stimulus},
+    machine::{elapsed, ticks},
     pace::{Pace, Speed},
+    samples::Samples,
 };
-use rvbranch::{Access, AccessKind, Observer, Snapshot, Stop, Wait};
+use rvbranch::{
+    Access, Computer, Input, Machine, Observer, Snapshot, Stop, Symbols, Trap, Wait,
+    history::{Breakpoints, Edit, Execution, Lookout, Recording, Stepper},
+};
 use std::{
-    collections::BTreeSet,
-    ops::Range,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel},
     },
     time::{Duration, Instant},
 };
 
-/// Commands are looked at this often while the machine runs.
+/// Commands are looked at this often while a machine runs.
 const SLICE: Duration = Duration::from_millis(2);
 /// A running machine is shown this often.
 const FRAME: Duration = Duration::from_millis(16);
+/// The past of a running machine is handed out this often. The machine has to
+/// copy what it goes on writing to, such as its output.
+const RECORDING: Duration = Duration::from_millis(500);
 const LONGEST_SLICE: u64 = 20_000_000;
+
+/// Identifies a run as long as the session lasts.
+pub type RunId = usize;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -32,28 +42,38 @@ pub enum Command {
     RunTo(u64),
     Pause,
     Step(u64),
-    /// Back to the state at the start, stopped.
+    StepOver,
+    StepOut,
+    /// Starts the program again, as it was opened.
     Reset,
     Speed(Speed),
-    Send(Stimulus),
+    Send(Input),
     Edit(Edit),
-    Stops(Stops),
+    Breakpoints(Breakpoints),
+    /// Makes a new run out of the past of one, and makes it the present.
+    Branch {
+        run: RunId,
+        position: u64,
+        change: Option<Change>,
+        /// Whether it runs at once.
+        start: bool,
+    },
+    /// Makes another run the present. The one before is paused.
+    Switch(RunId),
+    Rename(RunId, String),
+    /// Forgets a run, which must not be the present or have branches.
+    Discard(RunId),
+    /// Lets nothing arrive any more that arrived in the run this one is a
+    /// branch of.
+    ForgetInputs,
 }
 
-/// A change to the present state.
+/// How a branch differs from the past it was made from.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Edit {
-    Pc(u64),
-    Register(u8, u64),
-    Memory(u64, Vec<u8>),
-}
-
-/// Where a run stops by itself.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Stops {
-    pub breakpoints: BTreeSet<u64>,
-    /// Stops after a store to any of these addresses.
-    pub watched: Vec<Range<u64>>,
+pub enum Change {
+    Edit(Edit),
+    /// Another value for the next read that asks for one.
+    Answer(u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -78,20 +98,45 @@ pub enum Cause {
     Start,
     /// Somebody asked for it.
     Asked,
-    Breakpoint(u64),
-    /// This store was made to a watched address.
+    Breakpoint,
+    /// This access was made to a watched address.
     Watched(Access),
+}
+
+/// A run as others see it.
+#[derive(Clone)]
+pub struct Run {
+    pub id: RunId,
+    pub name: String,
+    /// The run it was made from, and at which position.
+    pub parent: Option<(RunId, u64)>,
+    pub change: Option<Change>,
+    pub status: Status,
+    /// For the present run while it goes on, a little behind.
+    pub recording: Recording<Machine>,
+    /// As far behind as the recording.
+    pub samples: Arc<Samples>,
 }
 
 /// The present, as the window shows it.
 #[derive(Clone)]
 pub struct Frame {
+    /// The run that is the present.
+    pub run: RunId,
+    /// Every run, parents before their branches.
+    pub runs: Arc<Vec<Run>>,
     pub status: Status,
-    pub state: Arc<dyn State>,
+    pub state: Arc<Snapshot<Machine>>,
+    /// Counts what changed the machine: runs, inputs, edits and others that
+    /// took its place. Frames with the same number show the same state.
+    pub generation: u64,
     pub console: Console,
     pub speed: Speed,
     /// Steps per second, as measured lately. Zero unless running.
     pub rate: f64,
+    pub breakpoints: Breakpoints,
+    /// Inputs that will arrive because they did in the run before the branch.
+    pub scheduled: usize,
     /// Why the last command had no effect.
     pub refusal: Option<String>,
 }
@@ -102,56 +147,102 @@ struct Shared {
     changed: Box<dyn Fn() + Send + Sync>,
 }
 
-/// A machine and the thread it lives on. Dropping this ends both.
+impl Shared {
+    /// Tells that the thread is gone. The last picture would otherwise claim
+    /// forever that the machine runs.
+    fn fail(&self) {
+        let mut shown = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut frame = Frame::clone(&shown);
+        frame.status = Status::Fault("Studio failed while running this machine.".into());
+        *shown = Arc::new(frame);
+        drop(shown);
+        (self.changed)();
+    }
+}
+
+/// The runs of a program and the thread they live on. Dropping this ends them.
 pub struct Session {
     commands: Sender<Command>,
     shared: Arc<Shared>,
 }
 
 impl Session {
-    /// Takes over a machine as it is and leaves it stopped.
-    pub fn start<C: Guest>(
-        mut machine: C,
+    /// Takes over an execution as it is and leaves it stopped.
+    pub fn start(
+        execution: Execution<Machine>,
+        symbols: Arc<Symbols>,
         changed: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
-        let origin = Snapshot::of(&mut machine);
+        let machine = execution.machine();
         // A screen shows real time; everything else is better done sooner.
         let speed = if machine.screen().is_some() {
             Speed::Real(1.)
         } else {
             Speed::Unlimited
         };
+        let now = Instant::now();
+        let mut state = machine.clone();
+        let life = Life {
+            run: Run {
+                id: 0,
+                name: "Run 1".into(),
+                parent: None,
+                change: None,
+                status: Status::Paused(Cause::Start),
+                recording: execution.recording().clone(),
+                samples: Arc::default(),
+            },
+            samples: Samples::default(),
+            console: Console::default(),
+            execution: execution.clone(),
+        };
         let frame = Frame {
-            status: Status::Paused(Cause::Start),
-            state: Arc::new(origin.clone()),
+            run: 0,
+            runs: Arc::new(vec![life.run.clone()]),
+            status: life.run.status.clone(),
+            state: Arc::new(Snapshot::of(&mut state)),
+            generation: 0,
             console: Console::default(),
             speed,
             rate: 0.,
+            breakpoints: Breakpoints::default(),
+            scheduled: 0,
             refusal: None,
         };
         let shared = Arc::new(Shared {
-            frame: Mutex::new(Arc::new(frame.clone())),
+            frame: Mutex::new(Arc::new(frame)),
             changed: Box::new(changed),
         });
         let (commands, inbox) = channel();
-        let now = Instant::now();
         let worker = Worker {
-            pace: Pace::new(speed, now, machine.elapsed(), machine.position()),
-            origin,
-            machine,
+            pace: Pace::new(speed, now, elapsed(machine), machine.position()),
+            origin: execution,
+            symbols,
+            lives: vec![life],
+            present: 0,
+            made: 1,
             inbox,
             shared: shared.clone(),
-            next: frame,
-            stops: Stops::default(),
+            breakpoints: Breakpoints::default(),
             goal: None,
-            leaving: false,
+            lookout: None,
+            stepper: None,
             slice: 100_000,
+            generation: 0,
+            refusal: None,
             shown: now,
+            handed_out: now,
             measured: (now, 0),
+            rate: 0.,
         };
         std::thread::Builder::new()
             .name("machine".into())
-            .spawn(move || worker.live())?;
+            .spawn(move || {
+                let shared = worker.shared.clone();
+                if catch_unwind(AssertUnwindSafe(|| worker.live())).is_err() {
+                    shared.fail();
+                }
+            })?;
         Ok(Self { commands, shared })
     }
 
@@ -172,44 +263,74 @@ enum Goal {
     Forever,
     Address(u64),
     Position(u64),
+    /// The end of the step or function that the stepper follows.
+    Call,
 }
 
-struct Worker<C: Guest> {
-    origin: Snapshot<C>,
-    machine: C,
+struct Life {
+    run: Run,
+    samples: Samples,
+    console: Console,
+    execution: Execution<Machine>,
+}
+
+struct Worker {
+    /// The program as it was opened.
+    origin: Execution<Machine>,
+    symbols: Arc<Symbols>,
+    lives: Vec<Life>,
+    /// Index of the present one.
+    present: usize,
+    /// Runs made so far, for their names and numbers.
+    made: usize,
     inbox: Receiver<Command>,
     shared: Arc<Shared>,
-    /// The next frame, up to date except for the state.
-    next: Frame,
     pace: Pace,
-    stops: Stops,
+    breakpoints: Breakpoints,
     /// Present as long as somebody wants the machine to run, also while it
     /// waits for something.
     goal: Option<Goal>,
-    /// The run has not left its starting point: a breakpoint there is where
-    /// it stopped before.
-    leaving: bool,
+    /// Looks for a reason to stop during one run, however many slices it has.
+    lookout: Option<Lookout>,
+    /// Looks for the end of a call, if that is the goal.
+    stepper: Option<Stepper>,
     /// Steps that take about [`SLICE`].
     slice: u64,
+    generation: u64,
+    refusal: Option<String>,
     shown: Instant,
+    /// When the recording was handed out last.
+    handed_out: Instant,
     /// When and where the rate was measured last.
     measured: (Instant, u64),
+    rate: f64,
 }
 
-impl<C: Guest> Worker<C> {
+impl Worker {
+    fn life(&mut self) -> &mut Life {
+        &mut self.lives[self.present]
+    }
+
+    fn status(&self) -> &Status {
+        &self.lives[self.present].run.status
+    }
+
+    fn machine(&self) -> &Machine {
+        self.lives[self.present].execution.machine()
+    }
+
     /// Runs until the session is dropped.
     fn live(mut self) {
         loop {
-            let running = self.goal.is_some() && self.next.status == Status::Running;
             let mut wait = None;
-            if running {
-                let (elapsed, position) = (self.machine.elapsed(), self.machine.position());
-                match self.pace.allowance(Instant::now(), elapsed, position) {
+            if self.goal.is_some() && *self.status() == Status::Running {
+                let (time, position) = (elapsed(self.machine()), self.machine().position());
+                match self.pace.allowance(Instant::now(), time, position) {
                     Ok(steps) => self.advance(steps),
                     Err(ahead) => wait = Some(ahead),
                 }
             }
-            let still = self.goal.is_some() && self.next.status == Status::Running;
+            let still = self.goal.is_some() && *self.status() == Status::Running;
             let command = if !still {
                 self.inbox.recv().map_err(|_| ())
             } else if let Some(wait) = wait {
@@ -228,95 +349,202 @@ impl<C: Guest> Worker<C> {
                 }
             };
             let Ok(command) = command else { return };
+            self.refusal = None;
             self.obey(command);
             // Whatever else has arrived belongs to the same picture.
             while let Ok(command) = self.inbox.try_recv() {
                 self.obey(command);
             }
-            self.show(true);
+            // A step that is over in no time should not look like a run.
+            self.show(*self.status() != Status::Running);
         }
     }
 
     fn obey(&mut self, command: Command) {
-        self.next.refusal = None;
         match command {
             Command::Run => self.go(Goal::Forever),
             Command::RunTo(addr) => self.go(Goal::Address(addr)),
             Command::Step(steps) => {
-                let end = self.machine.position().saturating_add(steps);
+                let end = self.machine().position().saturating_add(steps);
                 self.go(Goal::Position(end));
             }
-            Command::Pause => {
-                self.goal = None;
-                match &mut self.next.status {
-                    Status::Waiting { resumes, .. } => *resumes = false,
-                    status @ Status::Running => *status = Status::Paused(Cause::Asked),
-                    _ => {}
-                }
+            Command::StepOver => {
+                self.go(Goal::Call);
+                self.stepper = Some(Stepper::over(self.machine(), &self.symbols));
             }
+            Command::StepOut => {
+                self.go(Goal::Call);
+                self.stepper = Some(Stepper::out(self.machine(), &self.symbols));
+            }
+            Command::Pause => self.pause(),
             Command::Reset => {
-                self.machine = self.origin.fork();
                 self.goal = None;
-                self.next.console = Console::default();
-                self.next.status = Status::Paused(Cause::Start);
+                let execution = self.origin.clone();
+                let life = self.life();
+                life.execution = execution;
+                life.console = Console::default();
+                life.samples = Samples::default();
+                life.run.parent = None;
+                life.run.change = None;
+                life.run.status = Status::Paused(Cause::Start);
+                self.generation += 1;
             }
-            Command::Speed(speed) => {
-                self.next.speed = speed;
-                self.keep_pace();
+            Command::Speed(speed) => self.keep_pace(speed),
+            Command::Breakpoints(breakpoints) => {
+                self.breakpoints = breakpoints;
+                self.look_out();
             }
-            Command::Stops(stops) => self.stops = stops,
-            Command::Send(stimulus) => match self.machine.input(stimulus) {
-                Some(input) if self.machine.send(input.clone()) => self.wake(),
-                _ => self.refuse("This machine has nothing that could receive that."),
-            },
-            Command::Edit(edit) => {
-                let done = match edit {
-                    Edit::Pc(pc) => {
-                        self.machine.set_pc(pc);
-                        true
-                    }
-                    Edit::Register(index, value) => {
-                        self.machine.set_register(index, value);
-                        true
-                    }
-                    Edit::Memory(addr, bytes) => self.machine.write(addr, &bytes),
-                };
-                if !done {
-                    return self.refuse("There is no RAM at that address.");
-                }
-                // What stopped the machine may no longer hold.
-                match self.next.status {
-                    Status::Waiting { .. } => self.wake(),
-                    Status::Halted(_) | Status::Fault(_) => {
-                        self.next.status = Status::Paused(Cause::Asked);
-                    }
-                    _ => {}
+            Command::Send(input) => {
+                if self.life().execution.send(input) {
+                    self.generation += 1;
+                    self.wake();
+                } else {
+                    self.refuse("This machine has nothing that could receive that.");
                 }
             }
+            Command::Edit(edit) => self.edit(edit),
+            Command::Branch {
+                run,
+                position,
+                change,
+                start,
+            } => self.branch(run, position, change, start),
+            Command::Switch(run) => {
+                if let Some(index) = self.lives.iter().position(|l| l.run.id == run) {
+                    self.pause();
+                    self.present = index;
+                    self.generation += 1;
+                }
+            }
+            Command::Rename(run, name) => {
+                if let Some(life) = self.lives.iter_mut().find(|l| l.run.id == run) {
+                    life.run.name = name;
+                }
+            }
+            Command::Discard(run) => self.discard(run),
+            Command::ForgetInputs => self.life().execution.forget_schedule(),
         }
     }
 
-    fn refuse(&mut self, reason: &str) {
-        self.next.refusal = Some(reason.into());
+    fn refuse(&mut self, reason: impl Into<String>) {
+        self.refusal = Some(reason.into());
+    }
+
+    fn pause(&mut self) {
+        self.goal = None;
+        match &mut self.life().run.status {
+            Status::Waiting { resumes, .. } => *resumes = false,
+            status @ Status::Running => *status = Status::Paused(Cause::Asked),
+            _ => {}
+        }
     }
 
     fn go(&mut self, goal: Goal) {
-        if let Status::Halted(_) = self.next.status {
+        if let Status::Halted(_) = self.status() {
             return self.refuse("The program has ended. Reset the machine to run it again.");
         }
         self.goal = Some(goal);
-        self.leaving = true;
-        self.next.status = Status::Running;
-        self.keep_pace();
-        self.measured = (Instant::now(), self.machine.position());
-        self.next.rate = 0.;
+        self.stepper = None;
+        self.life().run.status = Status::Running;
+        self.look_out();
+        self.keep_pace(self.pace.speed());
+        self.measured = (Instant::now(), self.machine().position());
+        self.rate = 0.;
+    }
+
+    /// Prepares for the reasons to stop, from the present position on.
+    fn look_out(&mut self) {
+        let mut places = self.breakpoints.clone();
+        if let Some(Goal::Address(addr)) = self.goal {
+            places.code.insert(addr);
+        }
+        self.lookout = (!places.is_empty()).then(|| places.lookout(self.machine()));
+    }
+
+    fn edit(&mut self, edit: Edit) {
+        let moved = matches!(edit, Edit::Pc(_));
+        if let Err(problem) = self.life().execution.edit(edit) {
+            return self.refuse(format!("Nothing was changed: {problem}."));
+        }
+        self.generation += 1;
+        // What stopped the machine may no longer hold.
+        match self.status() {
+            Status::Waiting { .. } => self.wake(),
+            // An ended program goes on only from another place.
+            Status::Halted(_) if !moved => {}
+            Status::Halted(_) | Status::Fault(_) => {
+                self.life().run.status = Status::Paused(Cause::Asked);
+            }
+            _ => {}
+        }
+    }
+
+    fn branch(&mut self, run: RunId, position: u64, change: Option<Change>, start: bool) {
+        let Some(from) = self.lives.iter().find(|l| l.run.id == run) else {
+            return self.refuse("That run is gone.");
+        };
+        let Some(mut execution) = from.execution.fork_at(position) else {
+            return self.refuse("That position has not been recorded.");
+        };
+        let samples = from.samples.until(position);
+        let done = match &change {
+            None => Ok(()),
+            Some(Change::Edit(edit)) => execution.edit(edit.clone()),
+            Some(Change::Answer(value)) => execution
+                .replace_answer(Input::Answer(*value))
+                .then_some(())
+                .ok_or_else(|| "this machine asks for nothing".into()),
+        };
+        if let Err(problem) = done {
+            return self.refuse(format!("No branch was made: {problem}."));
+        }
+        self.pause();
+        let recording = execution.recording();
+        let life = Life {
+            console: Console::resume(recording.output(), recording.printed()),
+            run: Run {
+                id: self.made,
+                name: format!("Run {}", self.made + 1),
+                parent: Some((run, position)),
+                change,
+                // A state in which nothing can be done is found out by going
+                // on, as for any other.
+                status: Status::Paused(Cause::Asked),
+                recording: recording.clone(),
+                samples: Arc::new(samples.clone()),
+            },
+            samples,
+            execution,
+        };
+        self.made += 1;
+        self.present = self.lives.len();
+        self.lives.push(life);
+        self.generation += 1;
+        if start {
+            self.go(Goal::Forever);
+        }
+    }
+
+    fn discard(&mut self, run: RunId) {
+        let Some(index) = self.lives.iter().position(|l| l.run.id == run) else {
+            return;
+        };
+        let is_parent = |l: &Life| l.run.parent.is_some_and(|(parent, _)| parent == run);
+        if index == self.present {
+            self.refuse("Switch to another run before you discard this one.");
+        } else if self.lives.iter().any(is_parent) {
+            self.refuse("Other runs are branches of this one.");
+        } else {
+            self.lives.remove(index);
+            self.present -= usize::from(index < self.present);
+        }
     }
 
     /// Something changed that a waiting machine may have waited for.
     fn wake(&mut self) {
-        if let Status::Waiting { resumes, .. } = self.next.status {
-            self.next.status = if resumes {
-                self.keep_pace();
+        if let Status::Waiting { resumes, .. } = *self.status() {
+            self.life().run.status = if resumes {
+                self.keep_pace(self.pace.speed());
                 Status::Running
             } else {
                 Status::Paused(Cause::Asked)
@@ -325,80 +553,74 @@ impl<C: Guest> Worker<C> {
     }
 
     /// Counts time from now on.
-    fn keep_pace(&mut self) {
-        let (elapsed, position) = (self.machine.elapsed(), self.machine.position());
-        self.pace = Pace::new(self.next.speed, Instant::now(), elapsed, position);
+    fn keep_pace(&mut self, speed: Speed) {
+        let (time, position) = (elapsed(self.machine()), self.machine().position());
+        self.pace = Pace::new(speed, Instant::now(), time, position);
     }
 
     fn advance(&mut self, allowed: u64) {
         let Some(goal) = self.goal else { return };
-        let from = self.machine.position();
+        let from = self.machine().position();
         let mut limit = self.slice.min(allowed);
         if let Goal::Position(end) = goal {
-            limit = limit.min(end - from);
+            limit = limit.min(end.saturating_sub(from));
         }
-        let target = match goal {
-            Goal::Address(addr) => Some(addr),
-            _ => None,
-        };
         let began = Instant::now();
-        let stop = if target.is_none()
-            && self.stops.breakpoints.is_empty()
-            && self.stops.watched.is_empty()
-        {
-            self.machine.run_with(limit, &mut ())
-        } else {
-            let mut guard = Guard {
-                stops: &self.stops,
-                target,
-                leaving: self.leaving,
-                watched: None,
-                met: None,
-            };
-            let stop = self.machine.run_with(limit, &mut guard);
-            if stop == Stop::Met {
-                self.goal = None;
-                self.next.status = Status::Paused(guard.met.unwrap_or(Cause::Asked));
-            }
-            stop
+        let deadline = self.pace.deadline(began).map(ticks);
+        let life = &mut self.lives[self.present];
+        let mut guard = Guard {
+            lookout: self.lookout.as_mut(),
+            stepper: self.stepper.as_mut(),
+            samples: &mut life.samples,
+            deadline,
+            late: false,
         };
+        let stop = life.execution.run_with(limit, &mut guard);
+        let late = guard.late;
         let took = began.elapsed();
-        let steps = self.machine.position() - from;
-        self.leaving &= steps == 0;
+        let steps = life.execution.position() - from;
+        let output = life.execution.take_output();
+        life.console.print(&output);
+        self.generation += u64::from(steps > 0);
         if steps == limit && limit == self.slice {
             let ideal = SLICE.as_secs_f64() / took.as_secs_f64().max(1e-7);
             let next = steps as f64 * ideal.clamp(0.25, 4.);
             self.slice = (next as u64).clamp(1000, LONGEST_SLICE);
         }
-        let output = self.machine.take_output();
-        self.next.console.print(&output);
 
-        match stop {
-            Stop::Met => {}
-            Stop::Limit => {
-                if goal == Goal::Position(self.machine.position()) {
-                    self.goal = None;
-                    self.next.status = Status::Paused(Cause::Asked);
-                }
-            }
-            Stop::Halted(code) => {
-                self.goal = None;
-                self.next.status = Status::Halted(code);
-            }
-            Stop::Fault(trap) => {
-                self.goal = None;
-                self.next.status = Status::Fault(trap.to_string());
-            }
-            Stop::Waiting(wait) => {
+        let status = match stop {
+            Stop::Limit if goal != Goal::Position(from + steps) => Status::Running,
+            Stop::Limit => Status::Paused(Cause::Asked),
+            // The machine waits for the host now, not for a person.
+            Stop::Met if late => Status::Running,
+            Stop::Met => Status::Paused(self.cause()),
+            Stop::Halted(code) => Status::Halted(code),
+            Stop::Fault(trap) => Status::Fault(trap.to_string()),
+            Stop::Waiting(wait) => Status::Waiting {
+                wait,
                 // A step ends where it cannot be completed.
-                if matches!(goal, Goal::Position(_)) {
-                    self.goal = None;
-                }
-                let resumes = self.goal.is_some();
-                self.next.status = Status::Waiting { wait, resumes };
-            }
+                resumes: !matches!(goal, Goal::Position(_)),
+            },
+        };
+        if !matches!(
+            status,
+            Status::Running | Status::Waiting { resumes: true, .. }
+        ) {
+            self.goal = None;
         }
-        self.show(self.next.status != Status::Running);
+        let running = status == Status::Running;
+        self.life().run.status = status;
+        self.show(!running);
+    }
+
+    /// What the lookout stopped for.
+    fn cause(&self) -> Cause {
+        let hit = self.lookout.as_ref().and_then(Lookout::hit);
+        match hit.and_then(|hit| hit.access) {
+            Some(access) => Cause::Watched(access),
+            None if self.breakpoints.code.contains(&self.machine().pc()) => Cause::Breakpoint,
+            None => Cause::Asked,
+        }
     }
 
     /// Publishes a frame, unless the last one is recent and `now` is false.
@@ -407,48 +629,86 @@ impl<C: Guest> Worker<C> {
             return;
         }
         let (since, from) = self.measured;
-        let position = self.machine.position();
-        if self.next.status != Status::Running {
-            self.next.rate = 0.;
+        let position = self.machine().position();
+        let running = *self.status() == Status::Running;
+        if !running {
+            self.rate = 0.;
         } else if since.elapsed() >= Duration::from_millis(250) {
-            self.next.rate = position.saturating_sub(from) as f64 / since.elapsed().as_secs_f64();
+            self.rate = position.saturating_sub(from) as f64 / since.elapsed().as_secs_f64();
             self.measured = (Instant::now(), position);
         }
-        self.next.state = Arc::new(Snapshot::of(&mut self.machine));
+        if !running || self.handed_out.elapsed() >= RECORDING {
+            let life = self.life();
+            life.run.recording = life.execution.recording().clone();
+            life.run.samples = Arc::new(life.samples.clone());
+            self.handed_out = Instant::now();
+        }
+        let state = Arc::new(self.life().execution.snapshot());
+        let life = &self.lives[self.present];
+        let frame = Frame {
+            run: life.run.id,
+            runs: Arc::new(self.lives.iter().map(|l| l.run.clone()).collect()),
+            status: life.run.status.clone(),
+            state,
+            generation: self.generation,
+            console: life.console.clone(),
+            speed: self.pace.speed(),
+            rate: self.rate,
+            breakpoints: self.breakpoints.clone(),
+            scheduled: life.execution.scheduled().count(),
+            refusal: self.refusal.clone(),
+        };
         self.shown = Instant::now();
-        let frame = Arc::new(self.next.clone());
-        *self.shared.frame.lock().expect("no panics inside") = frame;
+        *self.shared.frame.lock().expect("no panics inside") = Arc::new(frame);
         (self.shared.changed)();
     }
 }
 
-/// Looks for the reasons to stop that a [`Stops`] lists.
+/// Ends a slice at a reason to stop, or when the machine's clock is ahead, and
+/// notes where the machine is.
 struct Guard<'a> {
-    stops: &'a Stops,
-    target: Option<u64>,
-    leaving: bool,
-    watched: Option<Access>,
-    met: Option<Cause>,
+    lookout: Option<&'a mut Lookout>,
+    stepper: Option<&'a mut Stepper>,
+    samples: &'a mut Samples,
+    /// In ticks of the machine's clock, because it is compared at every step.
+    deadline: Option<u64>,
+    late: bool,
 }
 
-impl<C: Guest> Observer<C> for Guard<'_> {
-    fn stop(&mut self, machine: &C) -> bool {
-        let leaving = std::mem::take(&mut self.leaving);
-        if let Some(access) = self.watched.take() {
-            self.met = Some(Cause::Watched(access));
-        } else if !leaving && self.stops.breakpoints.contains(&machine.pc()) {
-            self.met = Some(Cause::Breakpoint(machine.pc()));
-        } else if !leaving && self.target == Some(machine.pc()) {
-            self.met = Some(Cause::Asked);
+impl Observer<Machine> for Guard<'_> {
+    #[inline]
+    fn stop(&mut self, machine: &Machine) -> bool {
+        // Both have to hear about every step.
+        let arrived = self.stepper.as_mut().is_some_and(|s| s.stop(machine));
+        let hit = self.lookout.as_mut().is_some_and(|l| l.stop(machine));
+        if arrived || hit {
+            return true;
         }
-        self.met.is_some()
+        self.late = self.deadline.is_some_and(|end| machine.time() > end);
+        if !self.late {
+            self.samples.see(machine.position(), machine.pc());
+        }
+        self.late
     }
 
+    #[inline]
+    fn fetch(&mut self, pc: u64, raw: u32, len: u8) {
+        if let Some(stepper) = &mut self.stepper {
+            Observer::<Machine>::fetch(*stepper, pc, raw, len);
+        }
+    }
+
+    #[inline]
+    fn trap(&mut self, trap: Trap, to: u64) {
+        if let Some(stepper) = &mut self.stepper {
+            Observer::<Machine>::trap(*stepper, trap, to);
+        }
+    }
+
+    #[inline]
     fn access(&mut self, access: Access) {
-        let end = access.addr.saturating_add(access.size.into());
-        let touched = |range: &Range<u64>| access.addr < range.end && range.start < end;
-        if access.kind == AccessKind::Store && self.stops.watched.iter().any(touched) {
-            self.watched = Some(access);
+        if let Some(lookout) = &mut self.lookout {
+            Observer::<Machine>::access(*lookout, access);
         }
     }
 }

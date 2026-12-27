@@ -1,0 +1,731 @@
+//! An open program: its machine, and how it is being looked at.
+
+use super::{screen::ScreenView, text_input::TextInput, viewport::Viewport, *};
+use rvbranch::{Computer, Input, Isa, Snapshot, riscv::Board};
+use rvbranch_studio::engine::{
+    listing::Listing,
+    machine::{has_console, line},
+    past::{Answer, Moment, Past, Question},
+    session::{Cause, Change, Command, Frame, Run, Session, Status},
+};
+use std::{
+    collections::{BTreeSet, HashMap},
+    time::{Duration, Instant},
+};
+
+/// Where a program and what goes with it come from.
+#[derive(Clone)]
+pub struct Source {
+    pub name: String,
+    pub bytes: Arc<[u8]>,
+    /// Answers the program will ask for, if they are known in advance.
+    pub answers: Vec<u64>,
+    pub about: Option<&'static str>,
+}
+
+/// Everything that takes time to prepare, done before it is shown.
+pub struct Prepared {
+    pub source: Source,
+    pub board: &'static Board,
+    pub program: Program,
+    pub execution: Execution<Machine>,
+    pub listing: Listing,
+}
+
+impl Prepared {
+    pub fn new(source: Source, board: Option<&'static Board>) -> Result<Self, String> {
+        let name = &source.name;
+        let program = Program::load(name, &source.bytes).map_err(|e| format!("{name}: {e}"))?;
+        let board = board.unwrap_or_else(|| program.board());
+        let machine = program.machine_with(program.adapt(board.config()));
+        let machine = machine.map_err(|e| format!("{name}: {e}"))?;
+        let listing = Listing::new(&machine, &program.symbols);
+        let mut execution = Execution::new(machine);
+        for &answer in &source.answers {
+            // On a machine that asks for no numbers there are none to give.
+            if !execution.provide(Input::Answer(answer)) {
+                break;
+            }
+        }
+        Ok(Self {
+            source,
+            board,
+            program,
+            execution,
+            listing,
+        })
+    }
+}
+
+/// What the upper half of the state column shows.
+#[derive(Clone, Copy, PartialEq)]
+pub enum StateTab {
+    Registers,
+    Control,
+}
+
+pub struct Workspace {
+    pub source: Source,
+    pub board: &'static Board,
+    pub program: Arc<Program>,
+    pub session: Session,
+    pub frame: Arc<Frame>,
+    /// The state when the machine last stood still, and the one before that:
+    /// what differs between them is what the last move did.
+    settled: (u64, Arc<Snapshot<Machine>>),
+    before: Option<Arc<Snapshot<Machine>>>,
+    pub isa: &'static Isa,
+
+    past: Past,
+    /// The past state being looked at. Without one, the present is shown.
+    moment: Option<Moment>,
+    /// The question that has not been answered yet.
+    asked: Option<Asked>,
+    pub view: Viewport,
+    /// Whether the timeline keeps showing everything while it grows.
+    pub shows_all: bool,
+    pub timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
+
+    pub listing: Rc<Listing>,
+    /// Colours of each function by its entry address.
+    pub tints: Rc<HashMap<u64, Tint>>,
+    pub code_scroll: UniformListScrollHandle,
+    /// The selected line of code.
+    pub cursor: Option<u64>,
+    pub selection: Option<Location>,
+    pub tab: StateTab,
+    pub memory_top: u64,
+    pub memory_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub console: console::ConsoleView,
+    /// A number being typed for a program that waits for one.
+    pub answer: TextInput,
+    pub screen: ScreenView,
+    /// Keys of the machine that are held down.
+    pub held: BTreeSet<u8>,
+    _wakeup: Task<()>,
+}
+
+struct Asked {
+    ticket: u64,
+    /// The position that will be shown, if that is known already.
+    position: Option<u64>,
+    progress: Arc<Progress>,
+    since: Instant,
+    /// What to do if there is nothing of the kind.
+    otherwise: Otherwise,
+}
+
+/// What to do when a search in the past finds nothing.
+#[derive(Clone)]
+pub enum Otherwise {
+    Say(String),
+    /// Goes on in the present.
+    Go(Command),
+}
+
+impl Workspace {
+    pub fn new(prepared: Prepared, cx: &mut Context<Studio>) -> Result<Self, String> {
+        let Prepared {
+            source,
+            board,
+            program,
+            execution,
+            listing,
+        } = prepared;
+        // One waiting notice is enough, however many frames it stands for.
+        let (notify, changed) = async_channel::bounded(1);
+        let notify_past = notify.clone();
+        let session = Session::start(execution, program.symbols.clone(), move || {
+            notify.try_send(()).ok();
+        })
+        .map_err(|e| format!("no thread for the machine: {e}"))?;
+        let past = Past::start(program.symbols.clone(), move || {
+            notify_past.try_send(()).ok();
+        })
+        .map_err(|e| format!("no thread for the past: {e}"))?;
+        let wakeup = cx.spawn(async move |studio, cx| {
+            while changed.recv().await.is_ok() {
+                if studio.update(cx, |studio, cx| studio.refresh(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        let frame = session.frame();
+        let memory_top = program
+            .symbols
+            .objects()
+            .next()
+            .map_or(program.entry, |object| object.addr);
+        let entries = program.symbols.functions().map(|f| f.addr);
+        let tints = entries.zip((0..).map(function_tint)).collect();
+        let mut workspace = Self {
+            source,
+            board,
+            program: Arc::new(program),
+            session,
+            settled: (frame.generation, frame.state.clone()),
+            before: None,
+            isa: frame.state.isa(),
+            past,
+            moment: None,
+            asked: None,
+            view: Viewport::all(0),
+            shows_all: true,
+            timeline_bounds: Rc::default(),
+            frame,
+            listing: Rc::new(listing),
+            tints: Rc::new(tints),
+            code_scroll: UniformListScrollHandle::new(),
+            cursor: None,
+            selection: None,
+            tab: StateTab::Registers,
+            memory_top: memory_top & !15,
+            memory_bounds: Rc::default(),
+            console: Default::default(),
+            answer: TextInput::default(),
+            screen: ScreenView::default(),
+            held: BTreeSet::new(),
+            _wakeup: wakeup,
+        };
+        workspace.follow_pc();
+        Ok(workspace)
+    }
+
+    pub fn send(&self, command: Command) {
+        self.session.send(command);
+    }
+
+    /// The state being looked at, past or present.
+    pub fn state(&self) -> &Machine {
+        match &self.moment {
+            Some(moment) => &moment.state,
+            None => &self.frame.state,
+        }
+    }
+
+    pub fn moment(&self) -> Option<&Moment> {
+        self.moment.as_ref()
+    }
+
+    pub fn is_past(&self) -> bool {
+        self.moment.is_some()
+    }
+
+    /// Whether the machine shown is on the move.
+    pub fn is_running(&self) -> bool {
+        !self.is_past() && self.frame.status == Status::Running
+    }
+
+    /// The run that is the present.
+    pub fn run(&self) -> &Run {
+        let run = self.frame.runs.iter().find(|r| r.id == self.frame.run);
+        run.expect("the present is one of the runs")
+    }
+
+    /// Where the past ends. While the machine runs this is a little behind it.
+    pub fn end(&self) -> u64 {
+        self.run().recording.end()
+    }
+
+    /// The last position of any run.
+    pub fn longest(&self) -> u64 {
+        let ends = self.frame.runs.iter().map(|r| r.recording.end());
+        ends.max().unwrap_or(0).max(self.frame.state.position())
+    }
+
+    // The past
+
+    /// The position shown, or about to be.
+    pub fn wanted(&self) -> u64 {
+        let asked = self.asked.as_ref().and_then(|asked| asked.position);
+        asked.unwrap_or(self.state().position())
+    }
+
+    /// Shows a past position, or the present if it is not in the past.
+    pub fn look_at(&mut self, position: u64) {
+        if position >= self.end() {
+            return self.back_to_now();
+        }
+        self.ask(Question::At(position), Otherwise::Say(LOST.into()));
+    }
+
+    pub fn ask(&mut self, question: Question, otherwise: Otherwise) {
+        let recording = &self.run().recording;
+        let (ticket, progress) = self.past.ask(recording, question.clone());
+        self.asked = Some(Asked {
+            ticket,
+            position: match question {
+                Question::At(position) => Some(position),
+                _ => None,
+            },
+            progress,
+            since: Instant::now(),
+            otherwise,
+        });
+    }
+
+    /// Goes to the step that writes a location, before or after this point.
+    pub fn go_to_write(&mut self, location: Location, forward: bool) {
+        let name = self.name(location);
+        let from = self.wanted();
+        if !forward {
+            let otherwise = Otherwise::Say(format!("{name} is not written before this point."));
+            return self.ask(Question::LastWrite(location, from), otherwise);
+        }
+        let otherwise = Otherwise::Say(format!("{name} is not written after this point."));
+        self.ask(Question::NextWrite(location, from), otherwise);
+    }
+
+    pub fn switch_run(&mut self, forward: bool) {
+        let runs = &self.frame.runs;
+        let at = runs
+            .iter()
+            .position(|r| r.id == self.frame.run)
+            .unwrap_or(0);
+        let step = if forward { 1 } else { runs.len() - 1 };
+        self.send(Command::Switch(runs[(at + step) % runs.len()].id));
+    }
+
+    /// Scales time around the position shown.
+    pub fn zoom(&mut self, factor: f64) {
+        let width = timeline::plot_width(f32::from(self.timeline_bounds.get().size.width));
+        let x = self.view.x(self.wanted() as f64, width);
+        let x = if (0. ..=width).contains(&x) {
+            x
+        } else {
+            width / 2.
+        };
+        self.set_view(self.view.zoomed(factor, x, width, self.longest()));
+    }
+
+    pub fn show_all(&mut self) {
+        self.set_view(Viewport::all(self.longest()));
+    }
+
+    pub fn set_view(&mut self, view: Viewport) {
+        self.view = view.clamped(self.longest());
+        self.shows_all = self.view == Viewport::all(self.longest());
+    }
+
+    /// Prepares the picture of the screen. True if the machine has one.
+    pub fn update_screen(&mut self, window: &mut Window) -> bool {
+        let state = match &self.moment {
+            Some(moment) => &*moment.state,
+            None => &self.frame.state,
+        };
+        // Past states have no number, but positions of one run differ.
+        let key = (
+            self.frame.generation * u64::from(self.moment.is_none()),
+            state.position(),
+        );
+        self.screen.update(key, state, window)
+    }
+
+    /// A search that takes long enough to say so, and where it has come to.
+    pub fn searching(&self) -> Option<u64> {
+        let asked = self.asked.as_ref()?;
+        let long = asked.since.elapsed() > Duration::from_millis(150);
+        (long && asked.position.is_none()).then(|| asked.progress.position())
+    }
+
+    pub fn is_asking(&self) -> bool {
+        self.asked.is_some()
+    }
+
+    pub fn back_to_now(&mut self) {
+        self.past.cancel();
+        self.asked = None;
+        if self.moment.take().is_some() {
+            self.follow_console();
+            self.follow_pc();
+        }
+    }
+
+    pub fn stop_searching(&mut self) {
+        self.past.cancel();
+        self.asked = None;
+    }
+
+    /// Takes over an answer about the past. Gives back what to say.
+    fn hear(&mut self) -> (bool, Option<String>) {
+        let Some((ticket, answer)) = self.past.answer() else {
+            return (false, None);
+        };
+        let Some(asked) = self.asked.take_if(|asked| asked.ticket == ticket) else {
+            return (false, None);
+        };
+        match (answer, asked.otherwise) {
+            // The end of the past is the present.
+            (Answer::Moment(moment), _)
+                if self.frame.status != Status::Running
+                    && moment.state.position() >= self.frame.state.position() =>
+            {
+                self.back_to_now();
+                (true, None)
+            }
+            (Answer::Moment(moment), _) => {
+                self.console.follow(&moment.console);
+                self.moment = Some(*moment);
+                self.follow_pc();
+                if !self.shows_all {
+                    let position = self.state().position();
+                    self.set_view(self.view.revealing(position, self.longest()));
+                }
+                (true, None)
+            }
+            (Answer::Nothing, Otherwise::Say(message)) => (true, Some(message)),
+            (Answer::Nothing, Otherwise::Go(command)) => {
+                self.back_to_now();
+                self.send(command);
+                (true, None)
+            }
+        }
+    }
+
+    // The present
+
+    /// Whether single instructions are worth showing: standing still, or slow
+    /// enough to follow.
+    pub fn is_readable(&self) -> bool {
+        !self.is_running() || matches!(self.frame.speed, Speed::Steps(rate) if rate <= 100.)
+    }
+
+    /// Takes over what the machine and the past have to show. Tells whether
+    /// anything changed, and what to say. With `holds_time`, the timeline keeps
+    /// its scale, because somebody is dragging on it.
+    pub fn refresh(&mut self, holds_time: bool) -> (bool, Option<String>) {
+        let (heard, message) = self.hear();
+        let frame = self.session.frame();
+        if Arc::ptr_eq(&frame, &self.frame) {
+            return (heard, message);
+        }
+        if frame.run != self.frame.run {
+            // The past of another run is not what somebody looked at.
+            self.moment = None;
+            self.stop_searching();
+        }
+        let moved = frame.generation != self.frame.generation;
+        self.frame = frame;
+        if self.frame.status != Status::Running && self.settled.0 != self.frame.generation {
+            let new = (self.frame.generation, self.frame.state.clone());
+            let (_, old) = std::mem::replace(&mut self.settled, new);
+            // Nothing has changed yet after a reset.
+            self.before = (self.frame.status != Status::Paused(Cause::Start)).then_some(old);
+        }
+        if self.shows_all && !holds_time {
+            self.view = Viewport::all(self.longest());
+        }
+        if !self.is_past() {
+            self.console.follow(&self.frame.console);
+            if moved && self.is_readable() {
+                self.follow_pc();
+            }
+        }
+        (true, message)
+    }
+
+    /// Whether the last move gave the location another value.
+    pub fn has_changed(&self, location: Location) -> bool {
+        if let Some(moment) = &self.moment {
+            return moment
+                .last
+                .as_ref()
+                .is_some_and(|step| writes(step, location));
+        }
+        match &self.before {
+            Some(before) if !self.is_running() => {
+                value_in(before, location) != self.value(location)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn value(&self, location: Location) -> Option<u64> {
+        value_in(self.state(), location)
+    }
+
+    pub fn bits(&self, location: Location) -> u32 {
+        8 * u32::from(match location {
+            Location::Memory { size, .. } => size,
+            _ => self.isa.word,
+        })
+    }
+
+    /// Shows what was printed by the time that is looked at.
+    pub fn follow_console(&mut self) {
+        let console = match &self.moment {
+            Some(moment) => &moment.console,
+            None => &self.frame.console,
+        };
+        self.console.follow(console);
+    }
+
+    pub fn has_ended(&self) -> bool {
+        matches!(self.frame.status, Status::Halted(_) | Status::Fault(_))
+    }
+
+    /// Shows the next instruction.
+    pub fn follow_pc(&mut self) {
+        let pc = self.state().pc();
+        self.show_code(pc);
+    }
+
+    pub fn show_code(&mut self, addr: u64) {
+        if self.listing.find(addr).is_none() {
+            let state = match &self.moment {
+                Some(moment) => &moment.state,
+                None => &self.frame.state,
+            };
+            Rc::make_mut(&mut self.listing).include(addr, state, &self.program.symbols);
+        }
+        if let Some(row) = self.listing.find(addr) {
+            code::reveal(&self.code_scroll, row);
+        }
+    }
+
+    pub fn move_cursor(&mut self, down: bool) {
+        let from = self.cursor.unwrap_or(self.state().pc());
+        let rows = self.listing.rows();
+        let Some(mut at) = self.listing.find(from) else {
+            return;
+        };
+        loop {
+            let next = if down {
+                Some(at + 1)
+            } else {
+                at.checked_sub(1)
+            };
+            let Some(row) = next.and_then(|next| rows.get(next)) else {
+                return;
+            };
+            at = if down { at + 1 } else { at - 1 };
+            if row.is_instruction {
+                self.cursor = Some(row.addr);
+                return code::reveal(&self.code_scroll, at);
+            }
+        }
+    }
+
+    /// The line that commands about code mean.
+    pub fn line(&self) -> u64 {
+        self.cursor.unwrap_or(self.state().pc())
+    }
+
+    pub fn change_stops(&mut self, change: impl FnOnce(&mut Breakpoints)) {
+        let mut stops = self.frame.breakpoints.clone();
+        change(&mut stops);
+        self.send(Command::Breakpoints(stops.clone()));
+        // Shown at once; the machine may be busy with a slice.
+        Arc::make_mut(&mut self.frame).breakpoints = stops;
+    }
+
+    pub fn toggle_watch(&mut self, addr: u64, size: u64) {
+        let watch = Watch {
+            addr,
+            size,
+            accesses: Accesses::Writes,
+        };
+        self.change_stops(
+            |stops| match stops.watches.iter().position(|w| *w == watch) {
+                Some(at) => drop(stops.watches.remove(at)),
+                None => stops.watches.push(watch),
+            },
+        );
+    }
+
+    pub fn toggle_breakpoint(&mut self, addr: u64) {
+        self.change_stops(|stops| {
+            if !stops.code.remove(&addr) {
+                stops.code.insert(addr);
+            }
+        });
+    }
+
+    /// Whether the machine runs, or would if it did not have to wait.
+    pub fn wants_to_run(&self) -> bool {
+        matches!(
+            self.frame.status,
+            Status::Running | Status::Waiting { resumes: true, .. }
+        )
+    }
+
+    pub fn waits_for_number(&self) -> bool {
+        let status = &self.frame.status;
+        matches!(
+            status,
+            Status::Waiting {
+                wait: Wait::Answer { .. },
+                ..
+            }
+        )
+    }
+
+    /// Whether anything typed on the console would arrive.
+    pub fn takes_text(&self) -> bool {
+        has_console(&self.frame.state) || self.waits_for_number()
+    }
+
+    pub fn press(&self, code: u8, down: bool) {
+        self.send(Command::Send(Input::Key { code, down }));
+    }
+
+    /// Gives a location another value: in the present by changing the machine,
+    /// in the past by making a branch.
+    pub fn change(&mut self, location: Location, value: u64, start: bool) {
+        let edit = match location {
+            Location::Register(index) => Edit::Register(index, value),
+            Location::Control(number) => Edit::Control(number, value),
+            Location::Memory { addr, size } => Edit::Memory {
+                addr,
+                bytes: value.to_le_bytes()[..usize::from(size)].into(),
+            },
+        };
+        let Some(moment) = &self.moment else {
+            return self.send(Command::Edit(edit));
+        };
+        let position = moment.state.position();
+        // Changing what was just read from outside changes the input itself, so
+        // that the log tells what the program was given.
+        let read = moment.last.as_ref().is_some_and(|step| {
+            let input = step.accesses.iter().any(|a| a.kind == AccessKind::Input);
+            input && writes(step, location)
+        });
+        let (position, change) = if read {
+            (position - 1, Change::Answer(value))
+        } else {
+            (position, Change::Edit(edit))
+        };
+        self.branch(position, Some(change), start);
+    }
+
+    pub fn branch(&self, position: u64, change: Option<Change>, start: bool) {
+        self.send(Command::Branch {
+            run: self.frame.run,
+            position,
+            change,
+            start,
+        });
+    }
+
+    /// What a branch was made to try.
+    pub fn describe(&self, change: &Change) -> String {
+        match change {
+            Change::Answer(value) => format!("input {}", self.readable(*value)),
+            Change::Edit(Edit::Register(index, value)) => {
+                let name = self.name(Location::Register(*index));
+                format!("{name} = {}", self.readable(*value))
+            }
+            Change::Edit(Edit::Control(number, value)) => {
+                let name = self.name(Location::Control(*number));
+                format!("{name} = {}", self.readable(*value))
+            }
+            Change::Edit(Edit::Pc(pc)) => format!("continued at {}", self.label(*pc)),
+            Change::Edit(Edit::Memory { addr, bytes }) => {
+                let mut value = [0; 8];
+                let len = bytes.len().min(8);
+                value[..len].copy_from_slice(&bytes[..len]);
+                let value = self.readable(u64::from_le_bytes(value));
+                format!("{} = {value}", self.label(*addr))
+            }
+        }
+    }
+
+    pub fn line_at(&self, addr: u64) -> Option<rvbranch_studio::engine::machine::Line> {
+        line(self.state(), addr, &self.program.symbols)
+    }
+
+    pub fn name(&self, location: Location) -> String {
+        match location {
+            Location::Register(index) => self.isa.registers[usize::from(index)].into(),
+            Location::Control(number) => {
+                let controls = self.state().controls();
+                let found = controls.into_iter().find(|(n, _)| *n == number);
+                found.map_or(format!("control {number:#x}"), |(_, name)| name)
+            }
+            Location::Memory { addr, .. } => self.label(addr),
+        }
+    }
+
+    /// The name of an address, or the address.
+    pub fn label(&self, addr: u64) -> String {
+        let name = self.program.symbols.label(addr);
+        name.unwrap_or_else(|| format!("0x{}", self.hex(addr)))
+    }
+
+    /// Fixed-width hexadecimal for a machine word.
+    pub fn hex(&self, value: u64) -> String {
+        format!("{value:0w$x}", w = usize::from(self.isa.word) * 2)
+    }
+
+    /// Small values in decimal, addresses by name, the rest in hexadecimal.
+    pub fn readable(&self, value: u64) -> String {
+        if value < 100_000 {
+            return value.to_string();
+        }
+        let name = self.program.symbols.label(value);
+        name.unwrap_or_else(|| format!("{value:#x}"))
+    }
+
+    /// What a word means, when that is not obvious from the digits.
+    pub fn annotation(&self, value: u64) -> String {
+        let shift = 64 - 8 * u32::from(self.isa.word);
+        let signed = (value << shift) as i64 >> shift;
+        if (10..100_000).contains(&value) || (-100_000..0).contains(&signed) {
+            signed.to_string()
+        } else {
+            self.program.symbols.label(value).unwrap_or_default()
+        }
+    }
+
+    pub fn memory_rows(&self) -> usize {
+        let height = f32::from(self.memory_bounds.get().size.height);
+        ((height / memory::ROW) as usize).max(1)
+    }
+
+    /// Scrolls to an address, or as near as there is memory.
+    pub fn scroll_memory(&mut self, top: u64) {
+        let ranges: Vec<_> = self.state().memory().collect();
+        let page = self.memory_rows() as u64 * 16;
+        let distance = |r: &std::ops::Range<u64>| {
+            r.start
+                .saturating_sub(top)
+                .max(top.saturating_sub(r.end - 1))
+        };
+        if let Some(range) = ranges.iter().min_by_key(|r| distance(r)) {
+            let last = range.end.saturating_sub(page).max(range.start);
+            self.memory_top = (top & !15).clamp(range.start, last);
+        }
+    }
+
+    pub fn reveal_memory(&mut self, addr: u64) {
+        let page = self.memory_rows() as u64 * 16;
+        if !(self.memory_top..self.memory_top + page).contains(&addr) {
+            self.scroll_memory((addr & !15).saturating_sub(32));
+        }
+    }
+}
+
+/// Whether a step wrote to a location, perhaps the value it had.
+fn writes(step: &Step, location: Location) -> bool {
+    match location {
+        Location::Register(index) => step.registers.iter().any(|(r, _)| *r == index),
+        Location::Control(number) => step.controls.iter().any(|(c, _)| *c == number),
+        Location::Memory { addr, size } => step.accesses.iter().any(|access| {
+            let (end, access_end) = (addr + u64::from(size), access.addr + u64::from(access.size));
+            access.kind == AccessKind::Store && access.addr < end && addr < access_end
+        }),
+    }
+}
+
+fn value_in(state: &Machine, location: Location) -> Option<u64> {
+    match location {
+        Location::Register(index) => Some(state.register(index)),
+        Location::Control(number) => state.control(number),
+        Location::Memory { addr, size } => {
+            let mut bytes = [0; 8];
+            state
+                .read(addr, &mut bytes[..usize::from(size)])
+                .then(|| u64::from_le_bytes(bytes))
+        }
+    }
+}

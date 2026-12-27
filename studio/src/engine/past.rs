@@ -1,0 +1,550 @@
+//! Looking back while the present goes on.
+//!
+//! Getting a past state back means executing again, which takes from
+//! milliseconds to minutes, so a thread of its own does it. It answers the
+//! latest question only: whoever drags through time is interested in where they
+//! are now.
+
+use super::console::Console;
+use rvbranch::{
+    Access, AccessKind, Computer, Location, Machine, Observer, Snapshot, Step, Symbols, Trap,
+    history::{Breakpoints, Event, Progress, Recording, Stepper, Trace, Write},
+};
+use std::sync::{Arc, Condvar, Mutex};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Question {
+    /// The state at a position.
+    At(u64),
+    /// The step that gave a location the value it has at a position.
+    LastWrite(Location, u64),
+    /// The first step from a position on that writes to a location.
+    NextWrite(Location, u64),
+    /// Where the function goes on after the step from a position, with
+    /// everything that the step calls passed over.
+    Over(u64),
+    /// Where the function has returned to.
+    Out(u64),
+    /// The step of the same function before a position.
+    OverBack(u64),
+    /// The step that called the function.
+    OutBack(u64),
+    /// The last reason to stop before a position.
+    LastHit(Breakpoints, u64),
+    /// The first reason to stop after a position.
+    NextHit(Breakpoints, u64),
+}
+
+/// A past state, and what is known about it.
+pub struct Moment {
+    pub state: Snapshot<Machine>,
+    /// What had been printed by then.
+    pub console: Console,
+    /// The step that led here, unless this is the start or an edit made it.
+    pub last: Option<Step>,
+    /// What the step from here did. The last position has none.
+    pub next: Option<Step>,
+}
+
+pub enum Answer {
+    Moment(Box<Moment>),
+    /// Nothing of the kind is in the recording.
+    Nothing,
+}
+
+struct Request {
+    ticket: u64,
+    question: Question,
+    recording: Recording<Machine>,
+    progress: Arc<Progress>,
+}
+
+#[derive(Default)]
+struct Desk {
+    next: Option<Request>,
+    /// What is being worked on.
+    current: Option<(Arc<Progress>, bool)>,
+    answer: Option<(u64, Answer)>,
+    tickets: u64,
+    closed: bool,
+}
+
+struct Shared {
+    symbols: Arc<Symbols>,
+    desk: Mutex<Desk>,
+    arrived: Condvar,
+    /// Called after every answer, from the thread that found it.
+    changed: Box<dyn Fn() + Send + Sync>,
+}
+
+/// The thread that looks back. Dropping this ends it.
+pub struct Past(Arc<Shared>);
+
+impl Past {
+    pub fn start(
+        symbols: Arc<Symbols>,
+        changed: impl Fn() + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        let shared = Arc::new(Shared {
+            symbols,
+            desk: Mutex::default(),
+            arrived: Condvar::new(),
+            changed: Box::new(changed),
+        });
+        let worker = shared.clone();
+        std::thread::Builder::new()
+            .name("past".into())
+            .spawn(move || worker.work())?;
+        Ok(Self(shared))
+    }
+
+    /// Asks a question instead of the one before. The number comes back with
+    /// the answer; the progress tells how far a search has come.
+    pub fn ask(&self, recording: &Recording<Machine>, question: Question) -> (u64, Arc<Progress>) {
+        let progress = Arc::new(Progress::default());
+        let mut desk = self.0.desk.lock().expect("no panics inside");
+        desk.tickets += 1;
+        // A state that is nearly there is worth showing during a drag, but
+        // nobody waits for the end of an old search.
+        let quick = matches!(question, Question::At(_));
+        if let Some((current, is_quick)) = &desk.current
+            && !(quick && *is_quick)
+        {
+            current.cancel();
+        }
+        desk.next = Some(Request {
+            ticket: desk.tickets,
+            question,
+            recording: recording.with_progress(progress.clone()),
+            progress: progress.clone(),
+        });
+        self.0.arrived.notify_one();
+        (desk.tickets, progress)
+    }
+
+    /// Gives up on whatever was asked.
+    pub fn cancel(&self) {
+        let mut desk = self.0.desk.lock().expect("no panics inside");
+        desk.next = None;
+        desk.answer = None;
+        if let Some((current, _)) = &desk.current {
+            current.cancel();
+        }
+    }
+
+    /// The answer that came last, if it has not been taken yet.
+    pub fn answer(&self) -> Option<(u64, Answer)> {
+        let mut desk = self.0.desk.lock().expect("no panics inside");
+        desk.answer.take()
+    }
+}
+
+impl Drop for Past {
+    fn drop(&mut self) {
+        self.cancel();
+        self.0.desk.lock().expect("no panics inside").closed = true;
+        self.0.arrived.notify_one();
+    }
+}
+
+impl Shared {
+    fn work(&self) {
+        loop {
+            let mut desk = self.desk.lock().expect("no panics inside");
+            let request = loop {
+                if desk.closed {
+                    return;
+                }
+                if let Some(request) = desk.next.take() {
+                    break request;
+                }
+                desk = self.arrived.wait(desk).expect("no panics inside");
+            };
+            let quick = matches!(request.question, Question::At(_));
+            desk.current = Some((request.progress.clone(), quick));
+            drop(desk);
+
+            let answer = answer(&request.recording, &request.question, &self.symbols);
+            let mut desk = self.desk.lock().expect("no panics inside");
+            desk.current = None;
+            if !request.progress.is_cancelled() {
+                desk.answer = Some((request.ticket, answer));
+                drop(desk);
+                (self.changed)();
+            }
+        }
+    }
+}
+
+fn answer(recording: &Recording<Machine>, question: &Question, symbols: &Arc<Symbols>) -> Answer {
+    let position = match question {
+        Question::At(position) => Some(*position),
+        Question::LastWrite(location, position) => {
+            match recording.last_write(*location, *position) {
+                Some(Write::Step(step)) => Some(step),
+                // The edit is part of the state at its position. Before it
+                // there is nothing to see.
+                Some(Write::Edit(position)) => Some(position),
+                Some(Write::Initial | Write::Earlier) | None => None,
+            }
+        }
+        Question::NextWrite(location, position) => next_write(recording, *location, *position),
+        Question::Over(position) => leave(recording, *position, |m| Stepper::over(m, symbols)),
+        Question::Out(position) => leave(recording, *position, |m| Stepper::out(m, symbols)),
+        Question::OverBack(position) => back(recording, *position, symbols, |t| {
+            t.step_over(*position, false)
+        }),
+        Question::OutBack(position) => back(recording, *position, symbols, |t| {
+            t.step_out(*position, false)
+        }),
+        Question::LastHit(places, position) => {
+            recording.last_hit(*position, places).map(|hit| hit.step)
+        }
+        Question::NextHit(places, position) => {
+            recording.next_hit(*position, places).map(|hit| hit.step)
+        }
+    };
+    let moment = position.and_then(|position| moment(recording, position));
+    moment.map_or(Answer::Nothing, |moment| Answer::Moment(Box::new(moment)))
+}
+
+/// Where a stepper that starts at `position` stops. The end of the recording if
+/// that is still to come.
+fn leave(
+    recording: &Recording<Machine>,
+    position: u64,
+    stepper: impl FnOnce(&Machine) -> Stepper,
+) -> Option<u64> {
+    let mut stepper = stepper(&recording.at(position)?);
+    let there = recording.replay(position, recording.end(), &mut stepper)?;
+    Some(there.position())
+}
+
+/// Longest stretches that are searched for the beginning of a call. A trace
+/// takes some 100 bytes for each step.
+const STRETCHES: [u64; 3] = [1 << 17, 1 << 19, 1 << 21];
+
+/// Asks a trace of what happened before `position` for an earlier one.
+fn back(
+    recording: &Recording<Machine>,
+    position: u64,
+    symbols: &Arc<Symbols>,
+    ask: impl Fn(&Trace<Machine>) -> u64,
+) -> Option<u64> {
+    let start = recording.start();
+    for stretch in STRETCHES {
+        let from = position.saturating_sub(stretch).max(start);
+        // The step from here tells which function this is in.
+        let to = recording.end().min(position + 1);
+        let trace = Trace::new(recording, from..to, symbols.clone())?;
+        let found = ask(&trace);
+        // A trace gives its own beginning if it does not reach far enough.
+        if found > from || from == start {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// The first step after the one from `position` that writes to a location.
+fn next_write(recording: &Recording<Machine>, location: Location, position: u64) -> Option<u64> {
+    struct Next {
+        location: Location,
+        now: u64,
+        first: u64,
+        writes: bool,
+    }
+    impl Observer<Machine> for Next {
+        fn stop(&mut self, machine: &Machine) -> bool {
+            let done = self.writes && machine.position() > self.now;
+            if !done {
+                (self.now, self.writes) = (machine.position(), false);
+            }
+            done && self.now >= self.first
+        }
+        fn register(&mut self, index: u8, _: u64) {
+            self.writes |= self.location == Location::Register(index);
+        }
+        fn control(&mut self, index: u16, _: u64) {
+            self.writes |= self.location == Location::Control(index);
+        }
+        fn access(&mut self, access: Access) {
+            if let Location::Memory { addr, size } = self.location {
+                let ends = (addr + u64::from(size), access.addr + u64::from(access.size));
+                let shared = access.addr < ends.0 && addr < ends.1;
+                self.writes |= shared && access.kind == AccessKind::Store;
+            }
+        }
+    }
+    let first = position.checked_add(1)?;
+    if first >= recording.end() {
+        return None;
+    }
+    let mut next = Next {
+        location,
+        now: first,
+        first,
+        writes: false,
+    };
+    let machine = recording.replay(first, recording.end(), &mut next)?;
+    // The last step of all is found by nobody asking after it.
+    let found = next.writes && machine.position() > next.now;
+    found.then_some(next.now)
+}
+
+/// Listens to the steps before and after a position, and takes the state
+/// between them.
+struct Around {
+    position: u64,
+    now: u64,
+    state: Option<Machine>,
+    last: Step,
+    next: Step,
+}
+
+impl Around {
+    fn step(&mut self) -> &mut Step {
+        if self.now < self.position {
+            &mut self.last
+        } else {
+            &mut self.next
+        }
+    }
+}
+
+impl Observer<Machine> for Around {
+    fn stop(&mut self, machine: &Machine) -> bool {
+        let pc = machine.pc();
+        if machine.position() > self.now {
+            self.step().next = pc;
+            self.now = machine.position();
+        }
+        // The last state has no step from it here.
+        if self.now <= self.position {
+            self.step().pc = pc;
+        }
+        if self.now == self.position {
+            self.state = Some(machine.clone());
+        }
+        false
+    }
+    fn fetch(&mut self, pc: u64, raw: u32, len: u8) {
+        Observer::<Machine>::fetch(self.step(), pc, raw, len);
+    }
+    fn register(&mut self, index: u8, value: u64) {
+        Observer::<Machine>::register(self.step(), index, value);
+    }
+    fn access(&mut self, access: Access) {
+        Observer::<Machine>::access(self.step(), access);
+    }
+    fn control(&mut self, index: u16, value: u64) {
+        Observer::<Machine>::control(self.step(), index, value);
+    }
+    fn trap(&mut self, trap: Trap, to: u64) {
+        Observer::<Machine>::trap(self.step(), trap, to);
+    }
+}
+
+/// Everything about one position.
+fn moment(recording: &Recording<Machine>, position: u64) -> Option<Moment> {
+    let (start, end) = (recording.start(), recording.end());
+    let from = position.saturating_sub(1).max(start);
+    let mut around = Around {
+        position,
+        now: from,
+        state: None,
+        last: Step::default(),
+        next: Step::default(),
+    };
+    let machine = recording.replay(from, position.checked_add(1)?.min(end), &mut around)?;
+    // What arrives at the last position arrives after the observer was asked.
+    let mut machine = if position == end {
+        machine
+    } else {
+        around.state?
+    };
+    let edited = recording
+        .events()
+        .iter()
+        .any(|e| e.0 == position && matches!(e.1, Event::Edit(_)));
+    let kept = recording.output_at(position)?;
+    let dropped = recording.printed() - recording.output().len() as u64;
+    Some(Moment {
+        state: machine.snapshot(),
+        console: Console::resume(kept, dropped + kept.len() as u64),
+        last: (position > start && !edited).then_some(around.last),
+        next: (position < end).then_some(around.next),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvbranch::{
+        Input, Program,
+        history::{Edit, Execution},
+    };
+    use std::{
+        sync::mpsc::{Receiver, channel},
+        time::Duration,
+    };
+
+    const BASE: u64 = 0x8000_0000;
+    const PROGRAM: [u32; 6] = [
+        0x1000_02b7, // lui t0, 0x10000
+        0x0002_a503, // lw a0, 0(t0)
+        0x00a2_8023, // sb a0, 0(t0)
+        0x0010_0313, // li t1, 1
+        0x0013_0313, // addi t1, t1, 1
+        0xffdf_f06f, // j .-4
+    ];
+
+    /// Reads and prints an a, then counts.
+    fn recorded(steps: u64) -> Execution<Machine> {
+        let image: Vec<u8> = PROGRAM.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let program = Program::flat("test", &image, BASE).unwrap();
+        let mut run = Execution::new(program.machine().unwrap());
+        assert!(run.provide(Input::Answer(97)));
+        run.run(steps);
+        run
+    }
+
+    fn past() -> (Past, Receiver<()>) {
+        let (notify, changed) = channel();
+        let past = Past::start(Arc::default(), move || {
+            notify.send(()).ok();
+        });
+        (past.unwrap(), changed)
+    }
+
+    fn answer_to(past: &(Past, Receiver<()>), ticket: u64) -> Answer {
+        loop {
+            if let Some((of, answer)) = past.0.answer()
+                && of == ticket
+            {
+                return answer;
+            }
+            past.1.recv_timeout(Duration::from_secs(20)).unwrap();
+        }
+    }
+
+    fn ask(past: &(Past, Receiver<()>), run: &Execution<Machine>, question: Question) -> Moment {
+        let (ticket, _) = past.0.ask(run.recording(), question);
+        match answer_to(past, ticket) {
+            Answer::Moment(moment) => *moment,
+            Answer::Nothing => panic!("nothing found"),
+        }
+    }
+
+    #[test]
+    fn a_moment_knows_what_led_there_and_what_follows() {
+        let run = recorded(100);
+        let past = past();
+        let start = ask(&past, &run, Question::At(0));
+        assert!(start.last.is_none());
+        assert_eq!(start.next.unwrap().registers, [(5, 0x1000_0000)]);
+
+        let read = ask(&past, &run, Question::At(2));
+        assert_eq!((read.state.position(), read.state.register(10)), (2, 97));
+        let (last, next) = (read.last.unwrap(), read.next.unwrap());
+        assert_eq!((last.pc, last.next), (BASE + 4, BASE + 8));
+        assert_eq!(last.registers, [(10, 97)]);
+        assert_eq!((next.pc, next.next), (BASE + 8, BASE + 12));
+        assert_eq!(next.accesses[0].value, 97);
+        assert_eq!(read.console.printed(), 0);
+        assert_eq!(ask(&past, &run, Question::At(3)).console.tail(9), "a");
+
+        let end = ask(&past, &run, Question::At(100));
+        assert!(end.next.is_none());
+        assert!(*end.state == *run.machine());
+    }
+
+    #[test]
+    fn an_edit_belongs_to_its_position() {
+        let mut run = recorded(50);
+        run.edit(Edit::Register(6, 1000)).unwrap();
+        run.run(10);
+        let past = past();
+        let edited = ask(&past, &run, Question::At(50));
+        assert_eq!(edited.state.register(6), 1000);
+        assert!(edited.last.is_none() && edited.next.is_some());
+        let write = Question::LastWrite(Location::Register(6), 50);
+        assert_eq!(ask(&past, &run, write).state.position(), 50);
+    }
+
+    #[test]
+    fn searches_stop_before_the_step_they_found() {
+        let run = recorded(100);
+        let past = past();
+        let places = Breakpoints {
+            code: [BASE + 16].into(),
+            ..Breakpoints::default()
+        };
+        let hit = ask(&past, &run, Question::LastHit(places.clone(), 100));
+        assert_eq!((hit.state.position(), hit.state.pc()), (98, BASE + 16));
+        let before = ask(&past, &run, Question::LastHit(places.clone(), 98));
+        assert_eq!(before.state.position(), 96);
+        let after = ask(&past, &run, Question::NextHit(places, 96));
+        assert_eq!(after.state.position(), 98);
+        let write = Question::LastWrite(Location::Register(10), 100);
+        assert_eq!(ask(&past, &run, write).state.position(), 1);
+        let next = |from| Question::NextWrite(Location::Register(6), from);
+        assert_eq!(ask(&past, &run, next(3)).state.position(), 4);
+        assert_eq!(ask(&past, &run, next(4)).state.position(), 6);
+        for never in [
+            Question::LastWrite(Location::Register(20), 100),
+            Question::NextWrite(Location::Register(5), 0),
+            Question::NextWrite(Location::Register(6), 100),
+        ] {
+            let (ticket, _) = past.0.ask(run.recording(), never);
+            assert!(matches!(answer_to(&past, ticket), Answer::Nothing));
+        }
+    }
+
+    #[test]
+    fn calls_are_passed_in_both_directions() {
+        // Calls a function that counts to 1000, twice in a row.
+        let program: [u32; 8] = [
+            0x0100_00ef, // jal ra, .+16
+            0x00c0_00ef, // jal ra, .+12
+            0x0010_0393, // li t2, 1
+            0x0000_006f, // j .
+            0x3e80_0313, // li t1, 1000
+            0xfff3_0313, // addi t1, t1, -1
+            0xfe03_1ee3, // bnez t1, .-4
+            0x0000_8067, // ret
+        ];
+        let image: Vec<u8> = program.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let program = Program::flat("test", &image, BASE).unwrap();
+        let mut run = Execution::new(program.machine().unwrap());
+        run.run(5000);
+        let past = past();
+        let call = 2 + 2 * 1000 + 1;
+        let at = |question| ask(&past, &run, question).state.position();
+        assert_eq!(at(Question::Over(0)), call);
+        assert_eq!(at(Question::Over(3)), 4);
+        assert_eq!(at(Question::Out(3)), call);
+        assert_eq!(at(Question::OverBack(2 * call)), call);
+        assert_eq!(at(Question::OverBack(call)), 0);
+        assert_eq!(at(Question::OutBack(call + 500)), call);
+        // It never leaves the outermost function.
+        assert_eq!(at(Question::Out(2 * call)), 5000);
+    }
+
+    #[test]
+    fn a_new_question_ends_a_long_search() {
+        let run = recorded(300_000_000);
+        let past = past();
+        let never = Question::LastWrite(Location::Register(20), run.position());
+        let (_, search) = past.0.ask(run.recording(), never);
+        // Wait until it is at work.
+        while search.position() == 0 {
+            std::thread::yield_now();
+        }
+        let asked = std::time::Instant::now();
+        let moment = ask(&past, &run, Question::At(5));
+        assert!(search.is_cancelled());
+        assert_eq!(moment.state.position(), 5);
+        assert!(asked.elapsed() < Duration::from_millis(500));
+    }
+}

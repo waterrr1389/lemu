@@ -1,0 +1,326 @@
+//! The selected value, and where the machine stops.
+
+use super::{widgets::*, *};
+use rvbranch_studio::engine::session::Run;
+
+impl Studio {
+    pub(super) fn details(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let panel = div().id("details").size_full().overflow_y_scroll().pb_3();
+        let Some(w) = &self.workspace else {
+            return panel;
+        };
+        panel
+            .child(self.value(w, cx))
+            .children(self.interrupt_field())
+            .when(w.frame.runs.len() > 1, |s| s.child(self.runs(w, cx)))
+            .child(self.stops(w, cx))
+            .child(self.about(w))
+    }
+
+    fn value(&self, w: &Workspace, cx: &mut Context<Self>) -> Div {
+        let section = column().child(header("Value"));
+        let Some(location) = w.selection else {
+            return section.child(
+                text("Select a register or a word in memory.", FAINT)
+                    .px_3()
+                    .pb_2(),
+            );
+        };
+        let detail = match location {
+            Location::Register(r) => format!("register {r}"),
+            Location::Control(number) => format!("control register {number:#x}"),
+            Location::Memory { addr, size } => format!("{size} bytes at 0x{}", w.hex(addr)),
+        };
+        let editing = self
+            .field
+            .as_ref()
+            .filter(|field| field.purpose == Purpose::Change(location));
+        section
+            .child(
+                column()
+                    .px_3()
+                    .pb_2()
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                mono(w.name(location), ACCENT)
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate(),
+                            )
+                            .child(text(detail, FAINT).flex_shrink_0().text_size(px(11.5))),
+                    )
+                    .children(w.value(location).map(|v| value_lines(w, v, location))),
+            )
+            .child(match editing {
+                Some(input) if w.is_past() => typed(
+                    input,
+                    "Enter runs a branch from here with this value, Shift Enter leaves it paused.",
+                ),
+                Some(input) => typed(input, "Enter changes the machine now."),
+                None => {
+                    let watched = matches!(location, Location::Memory { addr, size }
+                    if w.frame.breakpoints.watches.iter().any(|watch| {
+                        (watch.addr, watch.size) == (addr, u64::from(size))
+                    }));
+                    row()
+                        .px_3()
+                        .pb_2()
+                        .gap_1()
+                        .child(self.button(Action::LastWrite, "Last write", cx))
+                        .when(w.is_past(), |s| {
+                            s.child(self.button(Action::NextWrite, "Next", cx))
+                        })
+                        .when(self.can(Action::Change), |s| {
+                            s.child(self.button(Action::Change, "Change…", cx))
+                        })
+                        .when(self.can(Action::Watch), |s| {
+                            s.child(self.button(
+                                Action::Watch,
+                                if watched { "Do not watch" } else { "Watch" },
+                                cx,
+                            ))
+                        })
+                }
+            })
+    }
+
+    fn interrupt_field(&self) -> Option<Div> {
+        let field = self.field.as_ref()?;
+        (field.purpose == Purpose::Interrupt).then(|| {
+            column()
+                .child(header("Interrupt"))
+                .child(typed(field, "Its cause: 3 software, 7 timer, 11 external."))
+        })
+    }
+
+    /// Every run, with branches below the run they came from.
+    fn runs(&self, w: &Workspace, cx: &mut Context<Self>) -> Div {
+        let mut list = column().px_3();
+        let runs = &w.frame.runs;
+        let children = |parent: Option<usize>| {
+            let of = move |r: &&Run| r.parent.map(|(id, _)| id) == parent;
+            runs.iter().filter(of).collect::<Vec<_>>()
+        };
+        let mut open: Vec<(&Run, usize)> = children(None).into_iter().map(|r| (r, 0)).collect();
+        open.reverse();
+        while let Some((run, depth)) = open.pop() {
+            open.extend(
+                children(Some(run.id))
+                    .into_iter()
+                    .rev()
+                    .map(|r| (r, depth + 1)),
+            );
+            let id = run.id;
+            let present = id == w.frame.run;
+            let detail = match run.change.as_ref().zip(run.parent) {
+                Some((change, (_, at))) => format!("{} at {}", w.describe(change), count(at)),
+                None => run
+                    .parent
+                    .map_or(String::new(), |(_, at)| format!("from {}", count(at))),
+            };
+            list = list.child(
+                row()
+                    .id(("run", id))
+                    .h(px(22.))
+                    .px_1()
+                    .mx(px(-4.))
+                    .pl(px(4. + 14. * depth as f32))
+                    .gap_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .when(present, |s| s.bg(rgb(RAISED)))
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(w) = &this.workspace {
+                            w.send(Command::Switch(id));
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .size(px(7.))
+                            .flex_shrink_0()
+                            .rounded_sm()
+                            .bg(run_color(id)),
+                    )
+                    .child(
+                        text(run.name.clone(), if present { TEXT } else { MUTED }).flex_shrink_0(),
+                    )
+                    .child(text(detail, FAINT).flex_1().min_w_0().truncate()),
+            );
+        }
+        let renaming = self.field.as_ref().filter(|f| f.purpose == Purpose::Rename);
+        section("Runs")
+            .child(list)
+            .children(renaming.map(|field| typed(field, "Enter keeps the name.").pt_1()))
+            .child(
+                row()
+                    .px_3()
+                    .pt_1()
+                    .pb_2()
+                    .gap_1()
+                    .child(self.button(Action::RenameRun, "Rename", cx))
+                    .when(self.can(Action::DiscardRun), |s| {
+                        s.child(self.button(Action::DiscardRun, "Discard", cx))
+                    }),
+            )
+    }
+
+    fn stops(&self, w: &Workspace, cx: &mut Context<Self>) -> Div {
+        let stops = &w.frame.breakpoints;
+        let mut list = column().px_3();
+        for &addr in &stops.code {
+            list = list.child(
+                stop_row(("breakpoint", addr), w.label(addr))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(w) = &mut this.workspace {
+                            w.cursor = Some(addr);
+                            w.show_code(addr);
+                        }
+                        cx.notify();
+                    }))
+                    .child(remove(("remove-breakpoint", addr)).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(w) = &mut this.workspace {
+                                w.toggle_breakpoint(addr);
+                            }
+                            cx.notify();
+                        },
+                    ))),
+            );
+        }
+        for watch in &stops.watches {
+            let (addr, size) = (watch.addr, watch.size);
+            list = list.child(
+                stop_row(("watch", addr), format!("write to {}", w.label(addr)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let size = size.min(8) as u8;
+                        this.select(Location::Memory { addr, size }, cx);
+                    }))
+                    .child(remove(("remove-watch", addr)).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(w) = &mut this.workspace {
+                                w.toggle_watch(addr, size);
+                            }
+                            cx.notify();
+                        },
+                    ))),
+            );
+        }
+        section("Stops at").child(list).when(stops.is_empty(), |s| {
+            s.child(
+                row()
+                    .px_3()
+                    .gap_2()
+                    .child(key_hint(actions::shortcut(Action::Breakpoint)))
+                    .child(text("sets a breakpoint", FAINT)),
+            )
+        })
+    }
+
+    fn about(&self, w: &Workspace) -> Div {
+        let mut lines = column().px_3().gap(px(2.));
+        if let Some(about) = w.source.about {
+            lines = lines.child(text(about, MUTED).pb_2());
+        }
+        lines = lines.child(text(format!("{}, {}", w.isa.name, w.board.name), MUTED));
+        for range in w.state().memory() {
+            let size = range.end - range.start;
+            let size = match size {
+                s if s >= 1 << 20 => format!("{} MiB", s >> 20),
+                s => format!("{} KiB", s >> 10),
+            };
+            lines = lines.child(
+                row()
+                    .gap_2()
+                    .child(mono(format!("0x{}", w.hex(range.start)), FAINT))
+                    .child(text(size, FAINT)),
+            );
+        }
+        section("Machine").child(lines)
+    }
+}
+
+fn section(title: &'static str) -> Div {
+    column()
+        .mt_1()
+        .border_t_1()
+        .border_color(rgb(LINE))
+        .child(header(title))
+}
+
+fn stop_row(id: (&'static str, u64), label: String) -> Stateful<Div> {
+    row()
+        .id(id)
+        .h(px(22.))
+        .px_1()
+        .mx(px(-4.))
+        .gap_2()
+        .rounded_sm()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(HOVER)))
+        .child(
+            div()
+                .size(px(7.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(rgb(ERROR)),
+        )
+        .child(mono(label, TEXT).flex_1().min_w_0().truncate())
+}
+
+fn remove(id: (&'static str, u64)) -> Stateful<Div> {
+    row()
+        .id(id)
+        .size(px(18.))
+        .justify_center()
+        .rounded_sm()
+        .hover(|s| s.bg(rgb(RAISED)))
+        .child(icon("close", FAINT).size(px(12.)))
+}
+
+fn typed(input: &Field, help: &'static str) -> Div {
+    column()
+        .px_3()
+        .pb_2()
+        .gap_1()
+        .child(field(&input.input, "new value", true))
+        .child(match &input.problem {
+            Some(problem) => text(problem.clone(), CHANGED).text_size(px(11.5)),
+            None => text(help, FAINT).text_size(px(11.5)),
+        })
+}
+
+fn value_lines(w: &Workspace, value: u64, location: Location) -> impl IntoElement {
+    let bits = w.bits(location);
+    let signed = (value << (64 - bits)) as i64 >> (64 - bits);
+    let name = w.program.symbols.label(value);
+    let mut also = vec![];
+    if name.is_none() {
+        also.push(signed.to_string());
+        if signed < 0 {
+            also.push(format!("{value} unsigned"));
+        }
+    }
+    if let Some(c) = u8::try_from(value)
+        .ok()
+        .filter(|c| c.is_ascii_graphic() || *c == b' ')
+    {
+        also.push(format!("{:?}", char::from(c)));
+    }
+    also.extend(name);
+    row()
+        .items_baseline()
+        .gap_2()
+        .pt_1()
+        .child(
+            mono(format!("0x{value:0w$x}", w = bits as usize / 4), TEXT)
+                .text_size(px(17.))
+                .line_height(px(24.)),
+        )
+        .child(mono(also.join("  "), MUTED).truncate())
+}

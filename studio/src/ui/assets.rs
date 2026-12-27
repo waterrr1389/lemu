@@ -11,7 +11,7 @@ macro_rules! icons {
 }
 icons![
     "start", "back", "forward", "end", "open", "search", "branch", "help", "fit", "undo", "close",
-    "minimize", "maximize",
+    "run", "run-back", "pause", "step", "over", "out", "reset", "minimize", "maximize",
 ];
 
 pub struct Assets;

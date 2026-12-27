@@ -1,491 +1,262 @@
-//! Time runs left to right in instructions. Each run is a block of lanes:
-//! calls, written addresses, input and output, and the selected location.
-//! The active run is drawn in full, the others compactly on the same axis.
+//! Time runs left to right in steps. Each run is a bar from where it began to
+//! where it is now, coloured by the function it was in; what came from outside
+//! is marked on it.
 
 use super::{
-    toolbar::outcome_text,
-    viewport::tick,
-    widgets::{count, steps},
+    viewport::{Viewport, tick},
+    widgets::count,
     *,
 };
-use rvbranch_studio::engine::{Access, Frame};
+use rvbranch::history::Event;
+use rvbranch_studio::engine::{session::Run, session::RunId};
+use std::collections::HashMap;
 
 const GUTTER: f32 = 132.;
 const RIGHT: f32 = 14.;
-const OVERVIEW: f32 = 26.;
 const RULER: f32 = 22.;
-const MARKERS: f32 = 18.;
-const TOP: f32 = OVERVIEW + RULER + MARKERS;
-/// Call rows shown before deeper calls are only counted.
-const FULL_ROWS: usize = 7;
-const COMPACT_ROWS: usize = 5;
-/// Stores are binned into this many address rows.
-const WRITE_ROWS: u32 = 14;
-const WRITE_ROW: f32 = 2.5;
-/// Calls narrower than this are drawn in groups.
-const SMALL: f32 = 3.;
-/// Markers attract the playhead within this distance.
+const ROW: f32 = 26.;
+const BAR: f32 = 14.;
+/// Runs shown before the others have to be scrolled to.
+const ROWS: usize = 5;
+/// Marks attract the playhead within this distance.
 const SNAP: f32 = 5.;
 
 pub fn plot_width(width: f32) -> f32 {
     (width - GUTTER - RIGHT).max(1.)
 }
 
-/// Vertical layout of one run, relative to the first block.
-#[derive(Clone)]
-struct Block {
-    run: usize,
-    top: f32,
-    height: f32,
-    row: f32,
-    rows: usize,
-    calls: f32,
-    writes: Option<(f32, f32)>,
-    io: Option<(f32, f32)>,
-    selected: Option<(f32, f32)>,
-}
-
-struct Marker {
-    pos: usize,
-    label: SharedString,
-    color: Rgba,
-    dashed: bool,
+#[derive(Clone, Copy, PartialEq)]
+pub enum Drag {
+    Playhead,
+    Pan { x: f32 },
 }
 
 /// All the paint closure needs, detached from the view.
 struct Scene {
-    runs: Vec<Lane>,
-    blocks: Vec<Block>,
-    markers: Vec<Marker>,
+    runs: Vec<Run>,
+    present: RunId,
+    /// Present position, which the recording may lag behind.
+    now: u64,
+    past: Option<u64>,
     view: Viewport,
-    active: usize,
-    pos: usize,
-    longest: usize,
-    scroll: f32,
-    hover: Option<(Point<Pixels>, usize, usize)>,
-    selection: Option<(Location, SharedString)>,
     tints: Rc<HashMap<u64, Tint>>,
-}
-
-struct Lane {
-    name: SharedString,
-    trace: Arc<Trace>,
-    writes: Rc<Vec<usize>>,
-    /// Steps shared with the parent run.
-    shared: usize,
+    symbols: Arc<rvbranch::Symbols>,
+    hover: Option<(f32, u64, String)>,
 }
 
 impl Studio {
-    fn blocks(&self) -> Vec<Block> {
-        let mut top = 0.;
-        let selected = self.selection.is_some();
-        (0..self.runs.len())
-            .map(|run| {
-                let trace = &self.runs[run].trace;
-                let full = run == self.active;
-                let cap = if full { FULL_ROWS } else { COMPACT_ROWS };
-                // One row below the deepest call holds the instructions.
-                let rows = (trace.max_depth() + 1).min(cap) + usize::from(full);
-                let row = if full { 19. } else { 6. };
-                let mut y = top + if full { 6. } else { 8. };
-                let calls = y;
-                // Lanes start clear of the run's name and result in the gutter.
-                y = (y + rows as f32 * row + 5.).max(top + if full { 39. } else { 25. });
-                let mut lane = |present: bool, height: f32| {
-                    present.then(|| {
-                        let at = (y, height);
-                        y += height + 5.;
-                        at
-                    })
-                };
-                let selected = lane(selected, if full { 18. } else { 13. });
-                let writes = lane(
-                    full && !trace.stores().is_empty(),
-                    WRITE_ROWS as f32 * WRITE_ROW,
-                );
-                let has_io = !trace.inputs().is_empty() || !trace.outputs().is_empty();
-                let io = lane(full && has_io, 10.);
-                let height = (y + 1. - top).max(if full { 48. } else { 32. });
-                let block = Block {
-                    run,
-                    top,
-                    height,
-                    row,
-                    rows,
-                    calls,
-                    writes,
-                    io,
-                    selected,
-                };
-                top += height + 1.;
-                block
-            })
-            .collect()
+    pub(super) fn timeline_height(&self) -> f32 {
+        let runs = self.workspace.as_ref().map_or(0, |w| w.frame.runs.len());
+        RULER + ROW * runs.clamp(1, ROWS) as f32 + 6.
     }
 
-    fn markers(&self, comparison: Option<&(usize, usize, Rc<Comparison>)>) -> Vec<Marker> {
-        let mut markers = vec![];
-        for (i, run) in self.runs.iter().enumerate() {
-            if let Some((pos, edit)) = run.trace.edit() {
-                let value = match edit {
-                    Edit::Reg(_, v) | Edit::Input(v) | Edit::Mem { value: v, .. } => v,
-                };
-                let what = match edit {
-                    Edit::Input(_) => "input".to_string(),
-                    Edit::Reg(r, _) => self.location_name(Location::Reg(r)),
-                    Edit::Mem { addr, size, .. } => {
-                        self.location_name(Location::Mem { addr, size })
-                    }
-                };
-                markers.push(Marker {
-                    pos: match edit {
-                        Edit::Input(_) => pos + 1,
-                        _ => pos,
-                    },
-                    label: format!("{}: {what} = {}", run.name, short(value)).into(),
-                    color: run_color(i),
-                    dashed: false,
-                });
-            }
-        }
-        if let Some(step) = comparison.and_then(|(_, _, c)| c.split) {
-            markers.push(Marker {
-                pos: step + 1,
-                label: "Paths split".into(),
-                color: rgb(TEXT),
-                dashed: true,
-            });
-        }
-        markers.sort_by_key(|m| m.pos);
-        markers
-    }
-
-    pub(super) fn timeline(
-        &mut self,
-        window: &mut Window,
-        comparison: Option<&(usize, usize, Rc<Comparison>)>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let blocks = self.blocks();
-        let lanes = blocks.last().map_or(0., |b| b.top + b.height);
-        // The panels below always keep about half of the window.
-        let available = (f32::from(window.viewport_size().height) * 0.45 - TOP).max(80.);
-        let shown = lanes.min(available);
-        // A run that was just chosen or created must not stay out of sight.
-        if self.shown_run != self.active {
-            self.shown_run = self.active;
-            let block = &blocks[self.active];
-            self.lanes_scroll = self
-                .lanes_scroll
-                .max(block.top + block.height - shown)
-                .min(block.top);
-        }
-        self.lanes_scroll = self.lanes_scroll.clamp(0., lanes - shown);
-
+    pub(super) fn timeline(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let w = self.workspace.as_ref()?;
+        // The present run is always among those that fit.
+        let runs = &w.frame.runs;
+        let at = runs.iter().position(|r| r.id == w.frame.run).unwrap_or(0);
+        let first = (at + 1).saturating_sub(ROWS);
+        let shown: Vec<_> = runs.iter().skip(first).take(ROWS).cloned().collect();
         let hover = self
             .hover
-            .filter(|_| self.drag.is_none() && self.palette.is_none() && !self.help)
+            .filter(|_| self.time_drag.is_none())
             .and_then(|at| {
-                let (run, pos) = self.position_under(at)?;
-                Some((at, run, pos))
+                let x = self.plot_x(w, at);
+                let position = self.position_at(w, x)?;
+                let samples = &w.run().samples;
+                let points = samples.points();
+                let after = points.partition_point(|(p, _)| *p <= position);
+                let near = after.checked_sub(1).map(|i| w.label(points[i].1));
+                Some((x, position, near.unwrap_or_default()))
             });
         let scene = Scene {
-            runs: self
-                .runs
-                .iter()
-                .map(|r| Lane {
-                    name: r.name.clone(),
-                    trace: r.trace.clone(),
-                    writes: r.writes.clone(),
-                    shared: match r.trace.edit() {
-                        Some((pos, Edit::Input(_))) => pos + 1,
-                        Some((pos, _)) => pos,
-                        None => 0,
-                    },
-                })
-                .collect(),
-            markers: self.markers(comparison),
-            blocks,
-            view: self.view,
-            active: self.active,
-            pos: self.pos,
-            longest: self.longest(),
-            scroll: self.lanes_scroll,
+            runs: shown,
+            present: w.frame.run,
+            now: w.frame.state.position(),
+            past: w.is_past().then(|| w.state().position()),
+            view: w.view,
+            tints: w.tints.clone(),
+            symbols: w.program.symbols.clone(),
             hover,
-            tints: self.tints.clone(),
-            selection: self.selection.map(|s| (s, self.location_name(s).into())),
         };
-        let bounds = self.timeline_bounds.clone();
+        let bounds = w.timeline_bounds.clone();
         let studio = cx.weak_entity();
-        div()
-            .id("timeline")
-            .h(px(TOP + shown))
-            .flex_shrink_0()
-            .w_full()
-            .bg(rgb(PANEL))
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(|this, e: &MouseDownEvent, _, _| {
-                    this.view = this.target_view();
-                    this.animation = None;
-                    this.drag = Some(Drag::Pan {
-                        x: f32::from(e.position.x),
-                    });
-                }),
-            )
-            .on_scroll(cx.listener(Self::wheel))
-            .on_pinch(cx.listener(|this, e: &PinchEvent, _, cx| {
-                let x = this.plot_x(e.position);
-                let (width, longest) = (this.plot_width(), this.longest());
-                this.animation = None;
-                this.view =
-                    this.view
-                        .zoomed(1. / f64::from(1. + e.delta).max(0.2), x, width, longest);
-                cx.notify();
-            }))
-            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
-                if !inside {
-                    this.hover = None;
-                    cx.notify();
-                }
-            }))
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                this.hover = Some(e.position);
-                cx.notify();
-            }))
-            .child(
-                canvas(
-                    move |b, _, _| bounds.set(b),
-                    move |b, (), window, cx| {
-                        // Drags continue when the pointer leaves the timeline.
-                        window.on_mouse_event({
-                            let studio = studio.clone();
-                            move |e: &MouseMoveEvent, phase, _, cx| {
-                                if phase == DispatchPhase::Capture {
-                                    studio.update(cx, |this, cx| this.dragged(e, cx)).ok();
-                                }
-                            }
+        Some(
+            div()
+                .id("timeline")
+                .h(px(self.timeline_height()))
+                .flex_shrink_0()
+                .w_full()
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::press_time))
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|this, e: &MouseDownEvent, _, _| {
+                        this.time_drag = Some(Drag::Pan {
+                            x: f32::from(e.position.x),
                         });
-                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-                            if phase == DispatchPhase::Capture {
-                                studio
-                                    .update(cx, |this, cx| {
-                                        if this.drag.take().is_some() {
-                                            cx.notify();
-                                        }
-                                    })
-                                    .ok();
-                            }
-                        });
-                        scene.paint(b, window, cx);
-                    },
+                    }),
                 )
-                .size_full(),
-            )
+                .on_scroll(cx.listener(Self::wheel))
+                .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                    if !inside {
+                        this.hover = None;
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                    this.hover = Some(e.position);
+                    cx.notify();
+                }))
+                .child(
+                    canvas(
+                        move |b, _, _| bounds.set(b),
+                        move |b, (), window, cx| {
+                            // Drags continue when the pointer leaves the timeline.
+                            window.on_mouse_event({
+                                let studio = studio.clone();
+                                move |e: &MouseMoveEvent, phase, _, cx| {
+                                    if phase == DispatchPhase::Capture {
+                                        studio.update(cx, |this, cx| this.drag_time(e, cx)).ok();
+                                    }
+                                }
+                            });
+                            window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Capture {
+                                    studio
+                                        .update(cx, |this, cx| {
+                                            if this.time_drag.take().is_some() {
+                                                cx.notify();
+                                            }
+                                        })
+                                        .ok();
+                                }
+                            });
+                            scene.paint(b, window, cx);
+                        },
+                    )
+                    .size_full(),
+                ),
+        )
     }
 
-    // Pointer
-
-    fn plot_x(&self, at: Point<Pixels>) -> f32 {
-        f32::from(at.x - self.timeline_bounds.get().origin.x) - GUTTER
+    fn plot_x(&self, w: &Workspace, at: Point<Pixels>) -> f32 {
+        f32::from(at.x - w.timeline_bounds.get().origin.x) - GUTTER
     }
 
-    /// Block under a window position; between the ruler and the first block
-    /// there is none.
-    fn block_under(&self, at: Point<Pixels>) -> Option<Block> {
-        let y = f32::from(at.y - self.timeline_bounds.get().origin.y) - TOP;
-        if y < 0. {
-            return None;
-        }
-        let y = y + self.lanes_scroll;
-        self.blocks()
-            .into_iter()
-            .find(|b| y >= b.top && y < b.top + b.height)
+    fn position_at(&self, w: &Workspace, x: f32) -> Option<u64> {
+        let width = plot_width(f32::from(w.timeline_bounds.get().size.width));
+        let at = w.view.at(x, width);
+        (0. ..=width)
+            .contains(&x)
+            .then_some(at.max(0.).round() as u64)
+            .filter(|&at| at <= w.longest())
     }
 
-    fn position_under(&self, at: Point<Pixels>) -> Option<(usize, usize)> {
-        let x = self.plot_x(at);
-        if !(0. ..=self.plot_width()).contains(&x) {
-            return None;
-        }
-        let run = self.block_under(at)?.run;
-        let inside = self.view.at(x, self.plot_width()) <= self.runs[run].trace.len() as f64;
-        inside.then(|| (run, self.scrub_position(x, run)))
-    }
-
-    fn scrub_position(&self, x: f32, run: usize) -> usize {
-        let width = self.plot_width();
-        let len = self.runs[run].trace.len();
-        let at = self.view.at(x.clamp(0., width), width).max(0.);
-        let step = self.view.step_width(width);
-        if step < SNAP {
-            let comparison = self
-                .compared
-                .as_ref()
-                .filter(|c| self.runs.len() > 1 && (c.0 == run || c.1 == run));
-            let near = self
-                .markers(comparison)
-                .iter()
-                .map(|m| m.pos)
-                .chain([0, len])
-                .map(|pos| (pos, (self.view.x(pos as f64, width) - x).abs()))
+    /// The position to show for a pointer, drawn to marks close to it.
+    fn scrub(&self, w: &Workspace, x: f32) -> u64 {
+        let width = plot_width(f32::from(w.timeline_bounds.get().size.width));
+        let at = w.view.at(x.clamp(0., width), width).max(0.).round() as u64;
+        let run = w.run();
+        if w.view.step_width(width) < SNAP {
+            let events = run.recording.events().iter().map(|e| e.0);
+            let forks = w.frame.runs.iter().filter_map(|r| Some(r.parent?.1));
+            let marks = events.chain(forks).chain([w.end(), run.recording.start()]);
+            let near = marks
+                .map(|mark| (mark, (w.view.x(mark as f64, width) - x).abs()))
                 .filter(|(_, distance)| *distance <= SNAP)
                 .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((pos, _)) = near {
-                return pos.min(len);
+            if let Some((mark, _)) = near {
+                return mark;
             }
         }
-        // When steps are wide enough to point at, pick the one under the
-        // pointer and show the state after it.
-        let pos = if step >= 4. {
-            at.floor() + 1.
-        } else {
-            at.round()
-        };
-        (pos as usize).min(len)
+        at
     }
 
-    fn press(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn press_time(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
-        self.view = self.target_view();
-        self.animation = None;
-        let y = f32::from(e.position.y - self.timeline_bounds.get().origin.y);
-        let x = self.plot_x(e.position);
-        let width = self.plot_width();
-        if y < OVERVIEW {
-            if x < 0. {
+        self.stop_typing(cx);
+        let Some(w) = &mut self.workspace else { return };
+        let y = f32::from(e.position.y - w.timeline_bounds.get().origin.y) - RULER;
+        let x = f32::from(e.position.x - w.timeline_bounds.get().origin.x) - GUTTER;
+        if y >= 0. {
+            let runs = &w.frame.runs;
+            let at = runs.iter().position(|r| r.id == w.frame.run).unwrap_or(0);
+            let first = (at + 1).saturating_sub(ROWS);
+            let under = runs.get(first + (y / ROW) as usize).map(|r| r.id);
+            if let Some(id) = under.filter(|&id| id != w.frame.run) {
+                // One press chooses the run, the next one a place in it.
+                w.send(Command::Switch(id));
                 return;
             }
-            let all = Viewport::all(self.longest());
-            let (from, to) = (all.x(self.view.start, width), all.x(self.view.end(), width));
-            let grab = if (from..=to).contains(&x) {
-                x - from
-            } else {
-                (to - from) / 2.
-            };
-            self.drag = Some(Drag::Overview { grab });
-            return self.drag_overview(x, grab, cx);
         }
-        let block = self.block_under(e.position);
-        let run = block.as_ref().map_or(self.active, |b| b.run);
         if x < 0. {
-            if let Some(block) = block {
-                self.activate(block.run);
-                self.step_to(self.pos, cx);
-            }
             return;
         }
-        if e.click_count == 2
-            && let Some(block) = &block
-            && let Some((from, to)) = self.frame_under(block, e.position)
+        self.time_drag = Some(Drag::Playhead);
+        self.seek(x, cx);
+    }
+
+    fn seek(&mut self, x: f32, cx: &mut Context<Self>) {
+        let Some(w) = &self.workspace else { return };
+        let position = self.scrub(w, x);
+        if let Some(w) = &mut self.workspace
+            && position != w.wanted()
         {
-            self.look_at(Viewport::around(from, to, self.longest()));
-            return cx.notify();
+            w.look_at(position);
+            cx.notify();
         }
-        let pos = self.scrub_position(x, run);
-        self.activate(run);
-        self.seek(pos, cx);
-        self.drag = Some(Drag::Playhead { run });
     }
 
-    fn frame_under(&self, block: &Block, at: Point<Pixels>) -> Option<(usize, usize)> {
-        let trace = &self.runs[block.run].trace;
-        let y = f32::from(at.y - self.timeline_bounds.get().origin.y) - TOP + self.lanes_scroll;
-        let p = self.view.at(self.plot_x(at), self.plot_width()) as usize;
-        if y < block.calls || p >= trace.len() {
-            return None;
-        }
-        let depth = ((y - block.calls) / block.row) as usize;
-        // Below the deepest call the innermost one is meant.
-        let (deepest, frame) = trace.frame_at(p);
-        if depth >= deepest {
-            return Some((frame.start, frame.end));
-        }
-        let frames = trace.frames(depth);
-        let i = frames.partition_point(|f| f.end <= p);
-        frames.get(i).map(|f| (f.start, f.end))
-    }
-
-    fn dragged(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(drag) = self.drag else { return };
+    fn drag_time(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.time_drag else { return };
         if e.pressed_button.is_none() {
-            self.drag = None;
+            self.time_drag = None;
             return cx.notify();
         }
-        let x = self.plot_x(e.position);
+        let Some(w) = &mut self.workspace else { return };
+        let width = plot_width(f32::from(w.timeline_bounds.get().size.width));
         match drag {
-            Drag::Playhead { run } => {
+            Drag::Playhead => {
+                let x = f32::from(e.position.x - w.timeline_bounds.get().origin.x) - GUTTER;
                 // Dragging past an edge scrolls time under the pointer.
-                let width = self.plot_width();
                 let over = if x < 0. { x } else { (x - width).max(0.) };
-                if over != 0. {
-                    self.view = self.view.panned(over * 0.15, width, self.longest());
+                if over != 0. && !w.shows_all {
+                    w.set_view(w.view.panned(over * 0.15, width, w.longest()));
                 }
-                let pos = self.scrub_position(x, run);
-                if pos != self.pos {
-                    self.seek(pos, cx);
-                } else if over != 0. {
-                    cx.notify();
-                }
+                self.seek(x, cx);
             }
-            Drag::Overview { grab } => self.drag_overview(x, grab, cx),
             Drag::Pan { x: from } => {
                 let x = f32::from(e.position.x);
-                self.view = self
-                    .view
-                    .panned(from - x, self.plot_width(), self.longest());
-                self.drag = Some(Drag::Pan { x });
+                w.set_view(w.view.panned(from - x, width, w.longest()));
+                self.time_drag = Some(Drag::Pan { x });
                 cx.notify();
             }
         }
-    }
-
-    fn drag_overview(&mut self, x: f32, grab: f32, cx: &mut Context<Self>) {
-        let all = Viewport::all(self.longest());
-        self.view.start = all.at(x - grab, self.plot_width());
-        self.view = self.view.clamped(self.longest());
-        cx.notify();
     }
 
     fn wheel(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(w) = &mut self.workspace else { return };
         let delta = e.delta.pixel_delta(px(40.));
         let (mut dx, mut dy) = (f32::from(delta.x), f32::from(delta.y));
-        let x = self.plot_x(e.position);
-        if x < 0. {
-            self.lanes_scroll = (self.lanes_scroll - dy).max(0.);
-            return cx.notify();
-        }
         if e.modifiers.shift && dx == 0. {
             (dx, dy) = (dy, 0.);
         }
-        let (width, longest) = (self.plot_width(), self.longest());
-        let mut target = self.target_view();
+        let x = f32::from(e.position.x - w.timeline_bounds.get().origin.x) - GUTTER;
+        let (width, longest) = (
+            plot_width(f32::from(w.timeline_bounds.get().size.width)),
+            w.longest(),
+        );
         // One axis at a time: trackpads rarely move along just one.
-        if dx.abs() > dy.abs() {
-            target = target.panned(-dx, width, longest);
+        w.set_view(if dx.abs() > dy.abs() {
+            w.view.panned(-dx, width, longest)
         } else {
-            target = target.zoomed((-f64::from(dy) * 0.006).exp(), x, width, longest);
-        }
-        if e.delta.precise() {
-            self.view = target;
-            self.animation = None;
-        } else {
-            self.look_at(target);
-        }
+            let factor = (-f64::from(dy) * 0.006).exp();
+            w.view.zoomed(factor, x.clamp(0., width), width, longest)
+        });
         cx.notify();
-    }
-}
-
-/// Small numbers in decimal, large ones in hexadecimal.
-fn short(value: u64) -> String {
-    if value < 100_000 {
-        value.to_string()
-    } else {
-        format!("{value:#x}")
     }
 }
 
@@ -521,7 +292,7 @@ impl Pen<'_> {
                 len: content.len(),
                 font: Font {
                     weight: style.weight,
-                    ..font(style.family)
+                    ..font(SANS)
                 },
                 color: style.color,
                 background_color: None,
@@ -556,7 +327,6 @@ struct Label {
     color: Hsla,
     size: f32,
     max: f32,
-    family: &'static str,
     weight: FontWeight,
 }
 
@@ -565,18 +335,11 @@ fn label(color: impl Into<Hsla>, size: f32, max: f32) -> Label {
         color: color.into(),
         size,
         max,
-        family: SANS,
         weight: FontWeight::NORMAL,
     }
 }
 
 impl Label {
-    fn mono(self) -> Self {
-        Self {
-            family: MONO,
-            ..self
-        }
-    }
     fn medium(self) -> Self {
         Self {
             weight: FontWeight::MEDIUM,
@@ -585,127 +348,59 @@ impl Label {
     }
 }
 
-/// Merges sorted steps into bars of at least a pixel, skipping whole pixels
-/// by binary search so that cost follows the width, not the recording.
-fn bars(steps: &[usize], view: &Viewport, width: f32, mut draw: impl FnMut(f32, f32)) {
-    let mut i = steps.partition_point(|&s| ((s + 1) as f64) < view.start);
-    let step = view.step_width(width).max(1.5);
-    while i < steps.len() && (steps[i] as f64) < view.end() {
-        let x = view.x(steps[i] as f64, width);
-        draw(x, step);
-        let next = view.at(x.floor() + 1., width);
-        i += 1;
-        i += steps[i..].partition_point(|&s| (s as f64) < next);
-    }
-}
-
 impl Scene {
     fn paint(self, area: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let width = plot_width(f32::from(area.size.width));
         let height = f32::from(area.size.height);
-        let (left, top) = (f32::from(area.origin.x), f32::from(area.origin.y));
         let mut pen = Pen {
             window,
             cx,
-            x: left + GUTTER,
-            y: top,
+            x: f32::from(area.origin.x) + GUTTER,
+            y: f32::from(area.origin.y),
         };
-        self.paint_overview(&mut pen, width);
         self.paint_ruler(&mut pen, width, height);
-
-        let lanes = ContentMask {
-            bounds: bounds(
-                point(area.origin.x, area.origin.y + px(TOP)),
-                size(area.size.width, area.size.height - px(TOP)),
-            ),
-        };
-        pen.window.with_content_mask(Some(lanes), |window| {
-            let mut pen = Pen {
-                window,
-                cx: pen.cx,
-                x: left,
-                y: top + TOP - self.scroll,
-            };
-            for block in &self.blocks {
-                self.paint_gutter(block, &mut pen);
-            }
-        });
+        for (i, run) in self.runs.iter().enumerate() {
+            self.paint_name(run, RULER + i as f32 * ROW, &mut pen);
+        }
         let plot = ContentMask {
-            bounds: bounds(
-                point(px(left + GUTTER), px(top + TOP)),
-                size(px(width + RIGHT), px((height - TOP).max(0.))),
-            ),
+            bounds: pen.bounds(0., 0., width + RIGHT, height),
         };
+        let (x, y) = (pen.x, pen.y);
         pen.window.with_content_mask(Some(plot), |window| {
             let mut pen = Pen {
                 window,
                 cx: pen.cx,
-                x: left + GUTTER,
-                y: top + TOP - self.scroll,
+                x,
+                y,
             };
-            for block in &self.blocks {
-                self.paint_block(block, &mut pen, width);
+            for (i, run) in self.runs.iter().enumerate() {
+                self.paint_run(run, RULER + i as f32 * ROW, &mut pen, width);
             }
         });
-        self.paint_markers(&mut pen, width, height);
         self.paint_playhead(&mut pen, width, height);
         self.paint_hover(&mut pen, width, height);
     }
 
-    fn paint_overview(&self, pen: &mut Pen, width: f32) {
-        let all = Viewport::all(self.longest);
-        pen.fill(-GUTTER, 0., width + GUTTER + RIGHT, OVERVIEW, rgb(BG));
-        pen.text(
-            &steps(self.longest),
-            12. - GUTTER,
-            0.,
-            OVERVIEW,
-            label(rgb(FAINT), 11., GUTTER - 20.),
-        );
-        // Bars thin out so that any number of runs fits the strip.
-        let pitch = (16. / self.runs.len() as f32).min(6.);
-        let bar = (pitch - 2.).max(1.);
-        let mut y = (OVERVIEW - pitch * self.runs.len() as f32) / 2. + 1.;
-        for (i, run) in self.runs.iter().enumerate() {
-            let from = all.x(run.shared as f64, width);
-            let to = all.x(run.trace.len() as f64, width).max(from + 2.);
-            if run.shared > 0 {
-                pen.fill(from - 1., y - pitch, 1., pitch + bar, run_color(i));
-            }
-            pen.rounded(from, y, to - from, bar, 1., alpha(run_color(i), 0.75));
-            y += pitch;
+    fn end(&self, run: &Run) -> u64 {
+        let recorded = run.recording.end();
+        if run.id == self.present {
+            recorded.max(self.now)
+        } else {
+            recorded
         }
-        let from = all.x(self.view.start, width);
-        let to = all.x(self.view.end(), width).max(from + 3.);
-        if self.view.span < all.span * 0.999 {
-            pen.fill(0., 0., from, OVERVIEW, shade(BG, 0xa0));
-            pen.fill(to, 0., width - to, OVERVIEW, shade(BG, 0xa0));
-            let window = pen.bounds(from, 1., to - from, OVERVIEW - 2.);
-            pen.window.paint_quad(quad(
-                window,
-                px(3.),
-                shade(0xffffff, 0x0c),
-                px(1.),
-                shade(0xffffff, 0x38),
-                BorderStyle::Solid,
-            ));
-        }
-        let x = all.x(self.pos as f64, width);
-        pen.fill(x - 0.5, 0., 1., OVERVIEW, rgb(TEXT));
     }
 
     fn paint_ruler(&self, pen: &mut Pen, width: f32, height: f32) {
-        pen.fill(-GUTTER, OVERVIEW, width + GUTTER + RIGHT, 1., rgb(LINE));
         let every = tick(self.view.span, width);
-        let mut at = (self.view.start / every as f64).ceil() as usize * every;
-        while (at as f64) <= self.view.end().min(self.longest as f64) {
+        let mut at = (self.view.start / every as f64).ceil() as u64 * every;
+        while at as f64 <= self.view.end() {
             let x = self.view.x(at as f64, width);
-            pen.fill(x, OVERVIEW + 1., 1., 5., rgb(0x3a3d45));
-            pen.fill(x, TOP, 1., height - TOP, shade(0xffffff, 0x07));
+            pen.fill(x, 0., 1., 5., rgb(0x3a3d45));
+            pen.fill(x, RULER, 1., height - RULER, shade(0xffffff, 0x07));
             pen.text(
-                &count(at),
+                &short_count(at),
                 x + 5.,
-                OVERVIEW,
+                0.,
                 RULER,
                 label(rgb(FAINT), 11., 90.),
             );
@@ -713,468 +408,177 @@ impl Scene {
         }
     }
 
-    fn paint_gutter(&self, block: &Block, pen: &mut Pen) {
-        let active = block.run == self.active;
-        let run = &self.runs[block.run];
-        if block.run > 0 {
-            pen.fill(0., block.top - 1., 10_000., 1., rgb(LINE));
+    fn paint_name(&self, run: &Run, y: f32, pen: &mut Pen) {
+        let present = run.id == self.present;
+        if present && self.runs.len() > 1 {
+            pen.fill(-GUTTER, y, GUTTER, ROW, shade(0xffffff, 0x08));
+            pen.fill(-GUTTER, y, 2., ROW, run_color(run.id));
         }
-        if active {
-            pen.fill(0., block.top, GUTTER, block.height, shade(0xffffff, 0x06));
-            pen.fill(0., block.top, 2., block.height, run_color(block.run));
-        }
-        let color = if active { TEXT } else { MUTED };
-        pen.rounded(12., block.top + 12., 7., 7., 2., run_color(block.run));
-        let name = label(rgb(color), 12.5, GUTTER - 34.).medium();
-        let used = pen.text(&run.name, 26., block.top + 6., 18., name);
-        let (tone, end) = outcome_text(run.trace.outcome());
-        // Compact runs have room for one line only.
-        let (x, y) = if active {
-            (26., 23.)
-        } else {
-            (34. + used, 7.5)
+        pen.rounded(12. - GUTTER, y + 9.5, 7., 7., 2., run_color(run.id));
+        let color = if present { TEXT } else { MUTED };
+        let style = label(rgb(color), 12.5, GUTTER - 72.).medium();
+        let used = pen.text(&run.name, 26. - GUTTER, y + 4., 18., style);
+        let (tone, end) = match &run.status {
+            Status::Halted(0) => (OK, "exit 0".to_string()),
+            Status::Halted(code) => (ERROR, format!("exit {}", *code as i32)),
+            Status::Fault(_) => (ERROR, "fault".into()),
+            _ => return,
         };
-        pen.text(
-            &end,
-            x,
-            block.top + y,
-            15.,
-            label(alpha(rgb(tone), 0.9), 11., GUTTER - x - 8.),
-        );
-        let deeper = (run.trace.max_depth() + 1).saturating_sub(FULL_ROWS);
-        if active && deeper > 0 && block.rows > 3 {
-            pen.text(
-                &format!("{deeper} deeper levels"),
-                26.,
-                block.top + 39.,
-                15.,
-                label(rgb(FAINT), 11., GUTTER - 34.),
-            );
-        }
-        let mut name = |lane: Option<(f32, f32)>, text: &str, color: u32| {
-            if let Some((y, h)) = lane {
-                pen.text(text, 26., y, h, label(rgb(color), 11., GUTTER - 34.));
-            }
-        };
-        name(block.writes, "Memory writes", FAINT);
-        name(block.io, "Input, output", FAINT);
-        if let Some((_, selected)) = &self.selection {
-            name(block.selected, selected, ACCENT);
-        }
+        let x = 34. - GUTTER + used;
+        pen.text(&end, x, y + 5., 16., label(rgb(tone), 11., -x - 6.));
     }
 
-    fn paint_block(&self, block: &Block, pen: &mut Pen, width: f32) {
-        let run = &self.runs[block.run];
-        let trace = &run.trace;
-        let full = block.run == self.active;
-        let view = &self.view;
-        self.paint_calls(block, pen, width);
-        if let Some((y, _)) = block.writes {
-            paint_writes(trace, view, pen, y, width, block.run);
-        }
-        if let Some((y, h)) = block.io {
-            bars(trace.outputs(), view, width, |x, w| {
-                pen.fill(x, y + h * 0.5, w.min(8.), h * 0.5, rgb(FAINT));
-            });
-            bars(trace.inputs(), view, width, |x, w| {
-                pen.fill(x, y, w.min(8.), h, rgb(INPUT));
-            });
-        }
-        if let Some(lane) = block.selected {
-            self.paint_selected(run, lane, pen, width);
-        }
-
-        // Steps shared with the parent recede: they are the same history.
-        let start = view.x(0., width);
-        let fork = view.x(run.shared as f64, width);
-        if run.shared > 0 && fork > 0. {
-            let from = start.max(0.);
-            pen.fill(
-                from,
-                block.top,
-                fork - from,
-                block.height,
-                shade(PANEL, if full { 0x78 } else { 0xa6 }),
-            );
-        }
-        let end = view.x(trace.len() as f64, width);
-        if (-1. ..width + RIGHT).contains(&end) {
-            let (tone, text) = outcome_text(trace.outcome());
-            let height = block.rows as f32 * block.row;
-            pen.fill(end, block.calls, 2., height, rgb(tone));
-            if full || height > 12. {
-                pen.text(
-                    &text,
-                    end + 7.,
-                    block.calls + (height - 15.).min(1.),
-                    15.,
-                    label(rgb(tone), 11., (width + RIGHT - end - 9.).max(0.)),
-                );
-            }
-        }
-    }
-
-    fn paint_calls(&self, block: &Block, pen: &mut Pen, width: f32) {
-        let trace = &self.runs[block.run].trace;
-        let full = block.run == self.active;
-        let view = &self.view;
-        let cap = if full { FULL_ROWS } else { COMPACT_ROWS };
-        let at_playhead = full
-            .then(|| self.pos.checked_sub(1))
-            .flatten()
-            .filter(|&s| s < trace.len())
-            .map(|s| trace.frame_at(s));
-        for depth in 0..(trace.max_depth() + 1).min(cap) {
-            let frames = trace.frames(depth);
-            let y = block.calls + depth as f32 * block.row;
-            let mut i = frames.partition_point(|f| (f.end as f64) <= view.start);
-            while i < frames.len() && (frames[i].start as f64) < view.end() {
-                let frame = &frames[i];
-                let from = view.x(frame.start as f64, width);
-                let to = view.x(frame.end as f64, width);
-                if to - from < SMALL {
-                    i = self.paint_small_calls(frames, i, (y, block.row - 1.), pen, width);
-                    continue;
-                }
-                let (left, right) = (from.max(-4.), to.min(width + RIGHT + 4.));
-                let current = at_playhead
-                    .as_ref()
-                    .is_some_and(|(d, f)| *d == depth && f.start == frame.start);
-                let enclosing = (frame.end - frame.start) as f64 > trace.len() as f64 * 0.85;
-                let tint = if enclosing {
-                    neutral_tint()
-                } else {
-                    self.tint(frame.func)
-                };
-                let color = if current { tint.current } else { tint.fill };
-                pen.rounded(left, y, right - left - 1., block.row - 1., 2., color);
-                if full {
-                    // Long calls keep their name in sight.
-                    let x = left.max(0.) + 5.;
-                    let room = right.min(width + RIGHT) - x - 2.;
-                    if room > 18. {
-                        let name = trace.function_name(frame.func);
-                        pen.text(&name, x, y, block.row - 1., label(tint.text, 11., room));
-                    }
-                }
-                i += 1;
-            }
-        }
-        let step = view.step_width(width);
-        if full && step >= 5. {
-            self.paint_instructions(block, pen, width, step);
-        }
-    }
-
-    fn tint(&self, func: u64) -> Tint {
-        self.tints.get(&func).copied().unwrap_or_else(neutral_tint)
-    }
-
-    /// Draws neighbouring calls that are too small to tell apart as one calm
-    /// block, in the colour of their function if it is the same one. Returns
-    /// the index of the first call after them.
-    fn paint_small_calls(
-        &self,
-        frames: &[Frame],
-        mut i: usize,
-        (y, height): (f32, f32),
-        pen: &mut Pen,
-        width: f32,
-    ) -> usize {
-        let span = |f: &Frame| {
-            let from = self.view.x(f.start as f64, width);
-            (from, self.view.x(f.end as f64, width).max(from + 1.))
-        };
-        let func = frames[i].func;
-        let (from, mut to) = span(&frames[i]);
-        let mut same = true;
-        loop {
-            // Whatever ends in the pixels already covered changes nothing.
-            let covered = self.view.at(to, width);
-            i += 1;
-            i += frames[i..].partition_point(|f| (f.end as f64) < covered);
-            let Some(next) = frames.get(i) else { break };
-            let (start, end) = span(next);
-            if start - to > 2. || end - start >= SMALL || start > width + RIGHT {
-                break;
-            }
-            same &= next.func == func;
-            to = to.max(end);
-        }
-        let tint = if same {
-            self.tint(func)
-        } else {
-            neutral_tint()
-        };
-        pen.fill(from, y, to - from, height, alpha(tint.fill, 0.85));
-        i
-    }
-
-    /// Individual instructions, one row below the call that executed them.
-    fn paint_instructions(&self, block: &Block, pen: &mut Pen, width: f32, step: f32) {
-        let trace = &self.runs[block.run].trace;
-        let program = trace.program();
-        let first = self.view.start.max(0.) as usize;
-        let last = (self.view.end().ceil() as usize).min(trace.len());
-        for i in first..last {
-            let (depth, _) = trace.frame_at(i);
-            let row = (depth + 1).min(block.rows - 1);
-            let y = block.calls + row as f32 * block.row;
-            let x = self.view.x(i as f64, width);
-            let current = i + 1 == self.pos;
-            let color = if current {
-                shade(CHANGED, 0x38)
-            } else {
-                shade(0xffffff, 0x0d)
-            };
-            pen.rounded(x, y, step - 1., block.row - 1., 2., color);
-            if step >= 34. {
-                let instruction = trace.step(i);
-                let asm =
-                    program
-                        .target
-                        .disassemble(instruction.inst, instruction.pc, &program.symbols);
-                let full = format!("{} {}", asm.mnemonic, asm.operands);
-                let text = if step >= 150. { &full } else { &asm.mnemonic };
-                pen.text(
-                    text,
-                    x + 5.,
-                    y,
-                    block.row - 1.,
-                    label(rgb(if current { CHANGED } else { MUTED }), 10.5, step - 7.).mono(),
-                );
-            }
-        }
-    }
-
-    /// Writes to the selected location. A value holds from one write to the
-    /// next, so quiet stretches are long boxes rather than nothing.
-    fn paint_selected(&self, run: &Lane, (y, h): (f32, f32), pen: &mut Pen, width: f32) {
-        let Some((location, _)) = &self.selection else {
-            return;
-        };
-        let view = &self.view;
-        let end = view.x(run.trace.len() as f64, width).min(width + RIGHT);
-        let start = view.x(0., width).max(0.);
-        if end <= start {
+    fn paint_run(&self, run: &Run, y: f32, pen: &mut Pen, width: f32) {
+        let present = run.id == self.present;
+        let top = y + (ROW - BAR) / 2.;
+        let from = self.view.x(run.recording.start() as f64, width).max(-2.);
+        let end = self.view.x(self.end(run) as f64, width).min(width + RIGHT);
+        if end <= from {
             return;
         }
-        pen.fill(start, y + h - 1., end - start, 1., shade(ACCENT, 0x50));
-        let mut previous = start;
-        // Text for the value that held up to `x` since the last bar.
-        let value = |pen: &mut Pen, from: f32, to: f32| {
-            if to - from > 26. {
-                let middle = view.at((from + to) / 2., width).max(0.) as usize;
-                let at = middle.min(run.trace.len());
-                if let Some(v) = run.trace.value(*location, at) {
-                    pen.text(
-                        &short(v),
-                        from + 5.,
-                        y,
-                        h - 1.,
-                        label(rgb(MUTED), 10.5, to - from - 8.).mono(),
-                    );
+        pen.rounded(from, top, end - from, BAR, 2., neutral_tint().fill);
+
+        // One bar for as long as samples stay in one function.
+        let points = run.samples.points();
+        let mut i = points.partition_point(|(at, _)| (*at as f64) < self.view.start);
+        i = i.saturating_sub(1);
+        while i < points.len() && (points[i].0 as f64) < self.view.end() {
+            let function = |pc| self.symbols.function_at(pc).map(|f| f.addr);
+            let this = function(points[i].1);
+            let mut next = i + 1;
+            let x = self.view.x(points[i].0 as f64, width).max(from);
+            // One pixel shows one function.
+            while next < points.len()
+                && (function(points[next].1) == this
+                    || self.view.x(points[next].0 as f64, width) < x + 1.)
+            {
+                next += 1;
+            }
+            let to = points
+                .get(next)
+                .map_or(end, |p| self.view.x(p.0 as f64, width));
+            if let Some(tint) = this.and_then(|function| self.tints.get(&function)) {
+                let strength = if present { 1. } else { 0.5 };
+                pen.fill(
+                    x,
+                    top,
+                    (to.min(end) - x).max(0.5),
+                    BAR,
+                    alpha(tint.fill, strength),
+                );
+                let room = to.min(width) - x.max(0.) - 8.;
+                if present
+                    && room > 36.
+                    && let Some(function) = self.symbols.function_at(points[i].1)
+                {
+                    let style = label(tint.text, 10.5, room);
+                    pen.text(&function.name, x.max(0.) + 4., top, BAR, style);
                 }
             }
-        };
-        bars(&run.writes, view, width, |x, w| {
-            // The new value exists from the end of the writing step.
-            let written = x + view.step_width(width);
-            value(pen, previous, x);
-            pen.fill(x, y, w.min(4.), h, rgb(ACCENT));
-            previous = written.max(x + w.min(4.)).max(start);
-        });
-        value(pen, previous, end);
-    }
+            i = next;
+        }
 
-    fn paint_markers(&self, pen: &mut Pen, width: f32, height: f32) {
-        let mut free = 0.;
-        for marker in &self.markers {
-            let x = self.view.x(marker.pos as f64, width);
-            if !(-0.5..=width).contains(&x) {
+        // What a branch shares with its parent recedes: it is the same past.
+        if let Some((_, position)) = run.parent {
+            let fork = self.view.x(position as f64, width);
+            if fork > from {
+                pen.fill(from, top, fork - from, BAR, shade(PANEL, 0xb8));
+            }
+            pen.fill(fork - 0.5, y + 2., 1.5, ROW - 4., run_color(run.id));
+        }
+
+        // What came from outside, at most one mark for each pixel.
+        let mut last = f32::MIN;
+        for (at, event) in run.recording.events() {
+            let x = self.view.x(*at as f64, width);
+            if x < last + 1. || !(-1. ..=width).contains(&x) {
                 continue;
             }
-            let top = OVERVIEW + RULER;
-            if marker.dashed {
-                let mut y = TOP;
-                while y < height {
-                    pen.fill(x - 0.5, y, 1., 3., alpha(marker.color, 0.45));
-                    y += 6.;
-                }
-            } else {
-                pen.fill(
-                    x - 0.5,
-                    top + 4.,
-                    1.,
-                    height - top - 4.,
-                    alpha(marker.color, 0.6),
-                );
-            }
-            // Labels give way to each other; the line itself stays.
-            if x >= free {
-                pen.rounded(x - 3., top + 5., 6., 6., 3., marker.color);
-                let used = pen.text(
-                    &marker.label,
-                    x + 8.,
-                    top,
-                    MARKERS - 2.,
-                    label(alpha(marker.color, 0.95), 11., (width - x).max(0.)),
-                );
-                free = x + used + 20.;
-            }
+            last = x;
+            let color = match event {
+                Event::Input(_) => INPUT,
+                Event::Edit(_) => CHANGED,
+            };
+            pen.fill(x, top + BAR, 1.5, 4., rgb(color));
+        }
+
+        let tone = match &run.status {
+            Status::Halted(0) => Some(OK),
+            Status::Halted(_) | Status::Fault(_) => Some(ERROR),
+            _ => None,
+        };
+        if let Some(tone) = tone {
+            pen.fill(end, top - 2., 2., BAR + 4., rgb(tone));
         }
     }
 
+    /// The present is a line at the end of its run. The past is a flag wherever
+    /// it is looked at, in the colour of the past.
     fn paint_playhead(&self, pen: &mut Pen, width: f32, height: f32) {
-        let x = self.view.x(self.pos as f64, width);
+        let now = self.view.x(self.now as f64, width);
+        if (0. ..=width + 1.).contains(&now) {
+            let color = if self.past.is_some() { FAINT } else { TEXT };
+            pen.fill(now - 0.5, RULER - 4., 1.5, height - RULER + 4., rgb(color));
+        }
+        let Some(position) = self.past else { return };
+        let x = self.view.x(position as f64, width);
+        let text = count(position);
+        let w = text.len() as f32 * 6.6 + 12.;
         if !(-1. ..=width + 1.).contains(&x) {
             // Out of view: tell the direction in which it can be found.
             let (at, text) = if x < 0. {
-                (0., format!("‹ {}", count(self.pos)))
+                (0., format!("‹ {text}"))
             } else {
-                let text = format!("{} ›", count(self.pos));
-                (width - text.len() as f32 * 6.2 - 8., text)
+                (width - w - 12., format!("{text} ›"))
             };
-            let w = text.chars().count() as f32 * 6.6 + 12.;
-            pen.rounded(at, OVERVIEW + 3., w, 17., 4., rgb(RAISED));
-            pen.text(
-                &text,
-                at + 6.,
-                OVERVIEW + 3.,
-                17.,
-                label(rgb(MUTED), 11., w),
-            );
+            pen.rounded(at, 2., w + 14., 17., 4., rgb(CHANGED_BG));
+            pen.text(&text, at + 6., 2., 17., label(rgb(CHANGED), 11., w + 10.));
             return;
         }
-        let top = OVERVIEW + RULER - 2.;
-        pen.fill(x - 0.5, top, 1., height - top, rgb(TEXT));
-        let text = count(self.pos);
-        let w = text.len() as f32 * 6.6 + 12.;
+        pen.fill(x - 0.5, RULER - 4., 1.5, height - RULER + 4., rgb(CHANGED));
         let at = (x - w / 2.).clamp(-w / 2., width + RIGHT - w);
-        pen.rounded(at, OVERVIEW + 3., w, 17., 4., rgb(TEXT));
-        pen.text(
-            &text,
-            at + 6.,
-            OVERVIEW + 3.,
-            17.,
-            label(rgb(BG), 11., w).medium(),
-        );
+        pen.rounded(at, 2., w, 17., 4., rgb(CHANGED));
+        pen.text(&text, at + 6., 2., 17., label(rgb(BG), 11., w).medium());
     }
 
     fn paint_hover(&self, pen: &mut Pen, width: f32, height: f32) {
-        let Some((at, run, pos)) = self.hover else {
+        let Some((x, position, place)) = &self.hover else {
             return;
         };
-        let x = f32::from(at.x) - pen.x;
-        let y = f32::from(at.y) - pen.y;
-        pen.fill(x, TOP, 1., height - TOP, shade(0xffffff, 0x2c));
-        let Some(step) = pos.checked_sub(1) else {
-            return;
-        };
-        let trace = &self.runs[run].trace;
-        if step >= trace.len() {
-            return;
-        }
-        let program = trace.program();
-        let instruction = trace.step(step);
-        let asm = program
-            .target
-            .disassemble(instruction.inst, instruction.pc, &program.symbols);
-        let (_, frame) = trace.frame_at(step);
-        let title = format!("{}   {}", count(pos), trace.function_name(frame.func));
-        let code = format!("{} {}", asm.mnemonic, asm.operands);
-        let access = instruction.mem.map(|m| describe_access(&m, program));
-        let lines = [Some(title), Some(code), access];
-        let wide = lines
-            .iter()
-            .flatten()
-            .map(|l| l.chars().count())
-            .max()
-            .unwrap_or(0) as f32
-            * 6.9
-            + 20.;
-        let tall = lines.iter().flatten().count() as f32 * 17. + 10.;
-        let left = if x + 14. + wide > width + RIGHT {
-            x - 14. - wide
+        pen.fill(*x, RULER, 1., height - RULER, shade(0xffffff, 0x2c));
+        let text = format!("{}   {place}", count(*position));
+        let w = text.chars().count() as f32 * 6.6 + 14.;
+        let at = if x + w + 10. > width {
+            x - w - 8.
         } else {
-            x + 14.
+            x + 8.
         };
-        let top = (y + 16.).min(height - tall - 4.).max(2.);
-        // Above every lane, whatever was painted before.
         pen.window.paint_layer(|_| ());
-        let area = pen.bounds(left, top, wide, tall);
-        pen.window.paint_quad(quad(
-            area,
-            px(5.),
-            rgb(RAISED),
-            px(1.),
-            rgb(0x363a43),
-            BorderStyle::Solid,
-        ));
-        for (i, (line, color)) in lines.iter().flatten().zip([TEXT, MUTED, MUTED]).enumerate() {
-            pen.text(
-                line,
-                left + 10.,
-                top + 5. + i as f32 * 17.,
-                17.,
-                if i == 0 {
-                    label(rgb(color), 11.5, wide).medium()
-                } else {
-                    label(rgb(color), 11., wide).mono()
-                },
-            );
-        }
+        pen.rounded(at, 2., w, 18., 4., rgb(RAISED));
+        pen.text(&text, at + 7., 2., 18., label(rgb(MUTED), 11., w));
     }
 }
 
-/// Written addresses over time. Addresses are ranked, so distant regions sit
-/// next to each other and loops over arrays show as slopes.
-fn paint_writes(trace: &Trace, view: &Viewport, pen: &mut Pen, y: f32, width: f32, run: usize) {
-    let stores = trace.stores();
-    let rows = trace.store_rows().max(1);
-    let from = stores.partition_point(|&s| ((s as usize + 1) as f64) < view.start);
-    let to = stores.partition_point(|&s| (s as f64) < view.end());
-    let step = view.step_width(width).clamp(1.5, 24.);
-    let color = alpha(run_color(run), 0.8);
-    // One pending bar per address row, extended while stores stay adjacent.
-    let mut open: [Option<(f32, f32)>; WRITE_ROWS as usize] = [None; WRITE_ROWS as usize];
-    let mut flush = |row: usize, (a, b): (f32, f32)| {
-        // Low addresses at the bottom, like an axis.
-        let line = (WRITE_ROWS as usize - 1 - row) as f32 * WRITE_ROW;
-        pen.fill(a, y + line, b - a, WRITE_ROW, color);
-    };
-    for (k, &step_index) in (from..to).zip(&stores[from..to]) {
-        let x = view.x(step_index as f64, width);
-        let row =
-            (u64::from(trace.store_row(k)) * u64::from(WRITE_ROWS) / u64::from(rows)) as usize;
-        match &mut open[row] {
-            Some((_, end)) if x <= *end + 0.5 => *end = x + step,
-            slot => {
-                if let Some(done) = slot.replace((x, x + step)) {
-                    flush(row, done);
-                }
-            }
+/// Positions on the ruler: 1,500 or 250 M.
+fn short_count(n: u64) -> String {
+    match n {
+        n if n >= 1_000_000_000 && n.is_multiple_of(10_000_000) => {
+            format!("{} G", n as f64 / 1e9)
         }
-    }
-    for (row, slot) in open.iter().enumerate() {
-        if let Some(bar) = slot {
-            flush(row, *bar);
-        }
+        n if n >= 1_000_000 && n.is_multiple_of(10_000) => format!("{} M", n as f64 / 1e6),
+        n => count(n),
     }
 }
 
-pub fn describe_access(access: &Access, program: &Program) -> String {
-    let place = program
-        .symbols
-        .label(access.addr)
-        .unwrap_or_else(|| format!("{:#x}", access.addr));
-    match access.kind {
-        AccessKind::Store => format!("{place} = {}", short(access.value)),
-        AccessKind::Load => format!("read {} from {place}", short(access.value)),
-        AccessKind::Input => format!("input {}", short(access.value)),
-        AccessKind::Output => match char::from_u32(access.value as u32) {
-            Some(c) => format!("output {c:?}"),
-            None => format!("output {}", access.value),
-        },
+#[cfg(test)]
+mod tests {
+    use super::short_count;
+
+    #[test]
+    fn long_positions_are_short_on_the_ruler() {
+        assert_eq!(short_count(1500), "1,500");
+        assert_eq!(short_count(2_500_000), "2.5 M");
+        assert_eq!(short_count(1_234_567), "1,234,567");
+        assert_eq!(short_count(12_000_000_000), "12 G");
     }
 }

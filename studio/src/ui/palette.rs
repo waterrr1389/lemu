@@ -1,16 +1,17 @@
-//! Go to a step, a symbol or an address by typing it.
+//! Every command, symbol and address, found by typing a part of it.
 
 use super::{widgets::*, *};
 
-const SHOWN: usize = 9;
+const SHOWN: usize = 12;
 
-#[derive(Default)]
 pub struct Palette {
     input: TextInput,
     choice: usize,
+    /// Whether commands are among the results, or only places.
+    commands: bool,
 }
 
-struct Target {
+struct Found {
     label: String,
     detail: String,
     go: Go,
@@ -18,114 +19,129 @@ struct Target {
 
 #[derive(Clone, Copy)]
 enum Go {
-    Position(usize),
+    Act(Action),
+    Code(u64),
     Memory(u64, u8),
 }
 
+/// How well `text` matches: words in the order typed, earlier is better.
+fn score(text: &str, query: &str) -> Option<usize> {
+    let text = text.to_lowercase();
+    let mut from = 0;
+    let mut first = None;
+    for word in query.split_whitespace() {
+        let at = from + text[from..].find(word)?;
+        first.get_or_insert(at);
+        from = at + word.len();
+    }
+    Some(first.unwrap_or(0))
+}
+
 impl Studio {
-    pub(super) fn open_palette(&mut self, cx: &mut Context<Self>) {
-        self.palette = Some(Palette::default());
-        self.message = None;
+    pub(super) fn open_palette(&mut self, commands: bool, cx: &mut Context<Self>) {
+        self.palette = Some(Palette {
+            input: TextInput::default(),
+            choice: 0,
+            commands,
+        });
         cx.notify();
     }
 
-    /// Next execution of `addr` after the playhead, else the first one.
-    fn next_visit(&self, addr: u64) -> Option<usize> {
-        let visits = self.trace().visits(addr);
-        let after = visits.partition_point(|&s| s as usize <= self.pos);
-        visits
-            .get(after)
-            .or(visits.first())
-            .map(|&s| s as usize + 1)
-    }
-
-    fn targets(&self, query: &str) -> Vec<Target> {
-        let query = query.trim();
-        let mut targets = vec![];
-        let digits = query.trim_start_matches('#').replace([',', '_'], "");
-        if let Ok(pos) = digits.parse::<usize>() {
-            let pos = pos.min(self.trace().len());
-            targets.push(Target {
-                label: format!("Step {}", count(pos)),
-                detail: self.runs[self.active].name.to_string(),
-                go: Go::Position(pos),
-            });
+    fn found(&self, palette: &Palette) -> Vec<Found> {
+        let query = palette.input.text().trim().to_lowercase();
+        let mut found = vec![];
+        if palette.commands {
+            for entry in actions::ENTRIES {
+                let usable = self.can(entry.action) && entry.action != Action::Palette;
+                if let Some(at) = score(entry.title, &query).filter(|_| usable) {
+                    let label = entry.title.into();
+                    let detail = actions::shortcut(entry.action);
+                    let go = Go::Act(entry.action);
+                    found.push((at, Found { label, detail, go }));
+                }
+            }
         }
-        let hex = query.strip_prefix("0x").unwrap_or(query);
-        if (query.starts_with("0x") || hex.len() >= 6)
-            && let Ok(addr) = u64::from_str_radix(hex, 16)
+        if let Some(w) = &self.workspace
+            && !(palette.commands && query.is_empty())
         {
-            if let Some(pos) = self.next_visit(addr) {
-                targets.push(Target {
-                    label: format!("Code at 0x{}", self.hex(addr)),
-                    detail: format!("step {}", count(pos)),
-                    go: Go::Position(pos),
-                });
-            }
-            if self.program.memory.contains(&addr) {
-                targets.push(Target {
-                    label: format!("Memory at 0x{}", self.hex(addr & !3)),
-                    detail: self.program.symbols.label(addr).unwrap_or_default(),
-                    go: Go::Memory(addr & !3, 4),
-                });
-            }
-        }
-        let query = query.to_lowercase();
-        let mut named = vec![];
-        for symbol in self.program.symbols.objects() {
-            let name = symbol.name.to_lowercase();
-            if let Some(at) = name.find(&query) {
-                let size = symbol.size.clamp(1, 4) as u8;
-                named.push((
-                    at,
-                    Target {
-                        label: symbol.name.clone(),
-                        detail: format!("memory, {} bytes", symbol.size),
-                        go: Go::Memory(symbol.addr, if size == 3 { 2 } else { size }),
-                    },
-                ));
-            }
-        }
-        for item in self.listing.iter().zip(self.listing.iter().skip(1)) {
-            let (Row::Function(name), Row::Instruction(addr)) = item else {
-                continue;
-            };
-            if let (Some(at), Some(pos)) =
-                (name.to_lowercase().find(&query), self.next_visit(*addr))
+            let symbols = &w.program.symbols;
+            let hex = query.strip_prefix("0x").unwrap_or(&query);
+            if let Ok(addr) = u64::from_str_radix(hex, 16)
+                && w.state().read(addr, &mut [0])
             {
-                let calls = self.trace().visits(*addr).len();
-                named.push((
-                    at,
-                    Target {
-                        label: name.to_string(),
-                        detail: match calls {
-                            1 => "called once".into(),
-                            n => format!("called {} times", count(n)),
-                        },
-                        go: Go::Position(pos),
+                let detail = symbols.label(addr).unwrap_or_default();
+                let shown = w.hex(addr);
+                found.push((
+                    0,
+                    Found {
+                        label: format!("Memory at 0x{shown}"),
+                        detail: detail.clone(),
+                        go: Go::Memory(addr & !3, 4),
+                    },
+                ));
+                found.push((
+                    0,
+                    Found {
+                        label: format!("Code at 0x{shown}"),
+                        detail,
+                        go: Go::Code(addr),
                     },
                 ));
             }
+            // Commands come first where both match equally well.
+            for function in symbols.functions() {
+                if let Some(at) = score(&function.name, &query) {
+                    found.push((
+                        at + 1,
+                        Found {
+                            label: function.name.clone(),
+                            detail: "function".into(),
+                            go: Go::Code(function.addr),
+                        },
+                    ));
+                }
+            }
+            for object in symbols.objects() {
+                if let Some(at) = score(&object.name, &query) {
+                    let size = match object.size {
+                        8.. => u8::min(8, w.isa.word),
+                        4.. => 4,
+                        2.. => 2,
+                        _ => 1,
+                    };
+                    found.push((
+                        at + 1,
+                        Found {
+                            label: object.name.clone(),
+                            detail: format!("{} bytes", object.size),
+                            go: Go::Memory(object.addr, size),
+                        },
+                    ));
+                }
+            }
         }
-        named.sort_by_key(|(at, _)| *at);
-        targets.extend(named.into_iter().map(|(_, target)| target));
-        targets.truncate(SHOWN);
-        targets
+        // Without a query the table's own order is the best one.
+        if !query.is_empty() {
+            found.sort_by_key(|(at, found)| (*at, found.label.len()));
+        }
+        let found = found.into_iter().map(|(_, found)| found);
+        found.collect()
     }
 
     pub(super) fn palette_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let Some(mut palette) = self.palette.take() else {
             return;
         };
-        let targets = self.targets(palette.input.text());
+        cx.notify();
+        let found = self.found(&palette);
         match event.keystroke.key.as_str() {
-            "escape" => return cx.notify(),
+            "escape" => return,
             "enter" => {
-                if let Some(target) = targets.get(palette.choice) {
-                    return self.go(target.go, cx);
+                if let Some(found) = found.get(palette.choice) {
+                    return self.go(found.go, cx);
                 }
             }
-            "down" => palette.choice = (palette.choice + 1).min(targets.len().saturating_sub(1)),
+            "down" => palette.choice = (palette.choice + 1).min(found.len().saturating_sub(1)),
             "up" => palette.choice = palette.choice.saturating_sub(1),
             _ => {
                 palette.input.key(event, cx);
@@ -133,18 +149,24 @@ impl Studio {
             }
         }
         self.palette = Some(palette);
-        cx.notify();
     }
 
     fn go(&mut self, go: Go, cx: &mut Context<Self>) {
         self.palette = None;
         match go {
-            Go::Position(pos) => self.jump(self.active, pos, None, cx),
+            Go::Act(action) => self.act(action, cx),
             Go::Memory(addr, size) => {
-                self.select(Location::Mem { addr, size });
-                cx.notify();
+                self.layout.show(Panel::Memory);
+                self.select(Location::Memory { addr, size }, cx);
+            }
+            Go::Code(addr) => {
+                if let Some(w) = &mut self.workspace {
+                    w.cursor = Some(addr);
+                    w.show_code(addr);
+                }
             }
         }
+        cx.notify();
     }
 
     pub(super) fn palette_overlay(
@@ -152,13 +174,21 @@ impl Studio {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let palette = self.palette.as_ref()?;
-        let targets = self.targets(palette.input.text());
+        let found = self.found(palette);
+        // The choice stays in sight in a list longer than the room for it.
+        let first = (palette.choice + 1).saturating_sub(SHOWN);
         let mut list = column().pt_1();
-        for (i, target) in targets.iter().enumerate() {
-            let go = target.go;
+        for (i, found) in found.iter().enumerate().skip(first).take(SHOWN) {
+            let go = found.go;
+            let is_action = matches!(go, Go::Act(_));
+            let label = if is_action {
+                text(found.label.clone(), TEXT)
+            } else {
+                mono(found.label.clone(), TEXT)
+            };
             list = list.child(
                 row()
-                    .id(("target", i))
+                    .id(("found", i))
                     .h(px(26.))
                     .px_2()
                     .gap_3()
@@ -167,14 +197,19 @@ impl Studio {
                     .when(i == palette.choice, |s| s.bg(rgb(ACCENT_BG)))
                     .hover(|s| s.bg(rgb(ACCENT_BG)))
                     .on_click(cx.listener(move |this, _, _, cx| this.go(go, cx)))
-                    .child(mono(target.label.clone(), TEXT).truncate())
+                    .child(label.truncate())
                     .child(div().flex_1())
-                    .child(text(target.detail.clone(), FAINT).flex_shrink_0()),
+                    .child(text(found.detail.clone(), FAINT).flex_shrink_0()),
             );
         }
-        if targets.is_empty() {
-            list = list.child(text("Nothing here matches", FAINT).px_2().py_1());
+        if found.is_empty() {
+            list = list.child(text("Nothing matches", FAINT).px_2().py_1());
         }
+        let placeholder = if palette.commands {
+            "Command, symbol or 0x address"
+        } else {
+            "Symbol or 0x address"
+        };
         Some(
             div()
                 .id("palette-backdrop")
@@ -192,7 +227,7 @@ impl Studio {
                 .child(
                     column()
                         .id("palette")
-                        .w(px(420.))
+                        .w(px(460.))
                         .p_2()
                         .rounded_lg()
                         .bg(rgb(PANEL))
@@ -200,9 +235,22 @@ impl Studio {
                         .border_color(rgb(0x363a43))
                         .shadow_lg()
                         .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(field(&palette.input, "Step, symbol or 0x address"))
+                        .child(field(&palette.input, placeholder, true))
                         .child(list),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::score;
+
+    #[test]
+    fn words_match_in_order() {
+        assert_eq!(score("Step over a call", "over"), Some(5));
+        assert_eq!(score("Step over a call", "st call"), Some(0));
+        assert_eq!(score("Step over a call", "call step"), None);
+        assert_eq!(score("Quit", ""), Some(0));
     }
 }

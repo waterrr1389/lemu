@@ -1,7 +1,8 @@
 use super::*;
 use rvbranch::{
-    Computer, Config, Machine,
-    riscv::{Ebreak, RAM_BASE},
+    Config, Program,
+    history::{Accesses, Watch},
+    riscv::{Board, RAM_BASE},
 };
 
 const PORT: u32 = 0x1000_02b7; // lui t0, 0x10000
@@ -15,12 +16,9 @@ const CHATTER: [u32; 4] = [PORT, 0x0780_0313, 0x0062_8023, 0xffdf_f06f];
 /// Reads a number and ends with it.
 const ASK: [u32; 3] = [PORT, 0x0002_a503, EBREAK];
 
-/// Programs end with EBREAK.
-fn config() -> Config {
-    Config {
-        ebreak: Ebreak::Halt,
-        ..Config::default()
-    }
+/// The machine whose port and EBREAK the programs above rely on.
+fn basic() -> Config {
+    Board::find("basic").unwrap().config()
 }
 
 struct Rig {
@@ -29,11 +27,11 @@ struct Rig {
 }
 
 fn rig(config: Config, program: &[u32]) -> Rig {
-    let mut machine = Machine::new(config).unwrap();
     let image: Vec<u8> = program.iter().flat_map(|i| i.to_le_bytes()).collect();
-    assert!(machine.write(RAM_BASE, &image));
+    let program = Program::flat("test", &image, RAM_BASE).unwrap();
+    let machine = program.machine_with(config).unwrap();
     let (notify, changed) = channel();
-    let session = Session::start(machine, move || {
+    let session = Session::start(Execution::new(machine), program.symbols, move || {
         notify.send(()).ok();
     });
     Rig {
@@ -68,7 +66,7 @@ impl Rig {
 
 #[test]
 fn nothing_runs_until_it_is_asked_to() {
-    let rig = rig(config(), &COUNT);
+    let rig = rig(basic(), &COUNT);
     std::thread::sleep(Duration::from_millis(30));
     let frame = rig.session.frame();
     assert_eq!(frame.status, Status::Paused(Cause::Start));
@@ -77,7 +75,7 @@ fn nothing_runs_until_it_is_asked_to() {
 
 #[test]
 fn an_endless_program_is_watched_and_paused_at_once() {
-    let rig = rig(config(), &COUNT);
+    let rig = rig(basic(), &COUNT);
     rig.send([Command::Run]);
     let first = rig.until(|f| f.state.position() > 1000);
     let later = rig.until(|f| f.state.position() > first.state.position() && f.rate > 0.);
@@ -97,7 +95,7 @@ fn an_endless_program_is_watched_and_paused_at_once() {
 
 #[test]
 fn endless_printing_keeps_only_the_end() {
-    let rig = rig(config(), &CHATTER);
+    let rig = rig(basic(), &CHATTER);
     rig.send([Command::Run]);
     let frame = rig.until(|f| f.console.is_cut());
     assert_eq!(frame.console.tail(4), "xxxx");
@@ -107,7 +105,7 @@ fn endless_printing_keeps_only_the_end() {
 
 #[test]
 fn a_waiting_program_goes_on_when_the_number_arrives() {
-    let rig = rig(config(), &ASK);
+    let rig = rig(basic(), &ASK);
     let wait = Wait::Answer {
         addr: 0x1000_0000,
         size: 4,
@@ -117,7 +115,7 @@ fn a_waiting_program_goes_on_when_the_number_arrives() {
         wait,
         resumes: true,
     });
-    rig.send([Command::Send(Stimulus::Answer(42))]);
+    rig.send([Command::Send(Input::Answer(42))]);
     rig.status(Status::Halted(42));
 
     // After stepping there, an answer leaves the next move to the person.
@@ -128,7 +126,7 @@ fn a_waiting_program_goes_on_when_the_number_arrives() {
         wait,
         resumes: false,
     });
-    rig.send([Command::Send(Stimulus::Answer(7))]);
+    rig.send([Command::Send(Input::Answer(7))]);
     let ready = rig.status(Status::Paused(Cause::Asked));
     assert_eq!(ready.state.position(), 1);
     rig.send([Command::Step(1)]);
@@ -137,7 +135,7 @@ fn a_waiting_program_goes_on_when_the_number_arrives() {
 
 #[test]
 fn an_ended_program_is_run_again_only_after_a_reset() {
-    let rig = rig(config(), &[EBREAK]);
+    let rig = rig(basic(), &[EBREAK]);
     rig.send([Command::Run]);
     rig.status(Status::Halted(0));
     rig.send([Command::Run]);
@@ -149,14 +147,14 @@ fn an_ended_program_is_run_again_only_after_a_reset() {
 
 #[test]
 fn breakpoints_stop_every_time_and_are_left_again() {
-    let rig = rig(config(), &COUNT);
-    let stops = Stops {
-        breakpoints: [RAM_BASE].into(),
-        ..Stops::default()
+    let rig = rig(basic(), &COUNT);
+    let stops = Breakpoints {
+        code: [RAM_BASE].into(),
+        ..Breakpoints::default()
     };
     // The machine already stands there, so the first stop is the next visit.
-    rig.send([Command::Stops(stops), Command::Run]);
-    let met = Status::Paused(Cause::Breakpoint(RAM_BASE));
+    rig.send([Command::Breakpoints(stops), Command::Run]);
+    let met = Status::Paused(Cause::Breakpoint);
     assert_eq!(rig.status(met.clone()).state.position(), 2);
     rig.send([Command::Run]);
     let frame = rig.until(|f| f.state.position() == 4);
@@ -171,12 +169,17 @@ fn a_store_to_a_watched_address_stops_after_it() {
         0x0062_a223, // sw t1, 4(t0)
         LOOP,
     ];
-    let rig = rig(config(), &program);
-    let stops = Stops {
-        watched: vec![0x8000_1000..0x8000_1004, 0x8000_1006..0x8000_1007],
-        ..Stops::default()
+    let rig = rig(basic(), &program);
+    let watch = |addr, size| Watch {
+        addr,
+        size,
+        accesses: Accesses::Writes,
     };
-    rig.send([Command::Stops(stops), Command::Run]);
+    let stops = Breakpoints {
+        watches: vec![watch(0x8000_1000, 4), watch(0x8000_1006, 1)],
+        ..Breakpoints::default()
+    };
+    rig.send([Command::Breakpoints(stops), Command::Run]);
     let frame = rig.until(|f| matches!(f.status, Status::Paused(Cause::Watched(_))));
     let Status::Paused(Cause::Watched(access)) = frame.status else {
         unreachable!()
@@ -187,18 +190,24 @@ fn a_store_to_a_watched_address_stops_after_it() {
 
 #[test]
 fn running_to_an_address_and_changing_the_present() {
-    let rig = rig(config(), &[COUNT[0], LOOP]);
+    let rig = rig(basic(), &[COUNT[0], LOOP]);
     rig.send([Command::RunTo(RAM_BASE + 4)]);
     let frame = rig.status(Status::Paused(Cause::Asked));
     assert_eq!(frame.state.pc(), RAM_BASE + 4);
     rig.send([
         Command::Edit(Edit::Register(6, 99)),
-        Command::Edit(Edit::Memory(RAM_BASE + 4, EBREAK.to_le_bytes().into())),
+        Command::Edit(Edit::Memory {
+            addr: RAM_BASE + 4,
+            bytes: EBREAK.to_le_bytes().into(),
+        }),
         Command::Edit(Edit::Register(10, 5)),
         Command::Run,
     ]);
     assert_eq!(rig.status(Status::Halted(5)).state.register(6), 99);
-    rig.send([Command::Edit(Edit::Memory(0x10, vec![1]))]);
+    rig.send([Command::Edit(Edit::Memory {
+        addr: 0x10,
+        bytes: vec![1],
+    })]);
     rig.until(|f| f.refusal.is_some());
     // Reset undoes edits: they belong to the run, not to the program.
     rig.send([Command::Reset, Command::Run]);
@@ -207,7 +216,7 @@ fn running_to_an_address_and_changing_the_present() {
 
 #[test]
 fn a_slow_speed_is_kept_and_can_be_raised_midway() {
-    let rig = rig(config(), &COUNT);
+    let rig = rig(basic(), &COUNT);
     rig.send([Command::Speed(Speed::Steps(50.)), Command::Run]);
     std::thread::sleep(Duration::from_millis(200));
     let position = rig.session.frame().state.position();
@@ -230,7 +239,7 @@ fn a_machine_with_a_screen_starts_in_real_time() {
 #[test]
 fn dropping_a_session_ends_its_thread() {
     for running in [false, true] {
-        let rig = rig(config(), &CHATTER);
+        let rig = rig(basic(), &CHATTER);
         if running {
             rig.send([Command::Run]);
             rig.until(|f| f.state.position() > 1000);
@@ -245,4 +254,177 @@ fn dropping_a_session_ends_its_thread() {
             assert!(Instant::now() < deadline);
         }
     }
+}
+
+#[test]
+fn what_a_machine_cannot_receive_is_refused() {
+    let key = Input::Key {
+        code: 1,
+        down: true,
+    };
+    for input in [Input::Serial(b'a'), key, Input::Interrupt(5)] {
+        let rig = rig(basic(), &COUNT);
+        rig.send([Command::Send(input)]);
+        rig.until(|f| f.refusal.is_some());
+    }
+}
+
+#[test]
+fn an_ended_program_stays_ended_unless_it_is_moved() {
+    let rig = rig(basic(), &[EBREAK, LOOP]);
+    rig.send([Command::Run]);
+    rig.status(Status::Halted(0));
+    rig.send([Command::Edit(Edit::Register(10, 3))]);
+    let frame = rig.until(|f| f.state.register(10) == 3);
+    assert_eq!(frame.status, Status::Halted(0));
+    rig.send([Command::Edit(Edit::Pc(RAM_BASE + 4))]);
+    rig.status(Status::Paused(Cause::Asked));
+    rig.send([Command::Run]);
+    rig.until(|f| f.status == Status::Running && f.state.position() > 1000);
+}
+
+#[test]
+fn a_machine_that_sleeps_keeps_real_time_too() {
+    // Sleeps for a tenth of a second and counts in t1, forever.
+    let program = [
+        0x0200_42b7, // lui t0, 0x2004
+        0x0010_03b7, // lui t2, 0x100
+        0xfff0_0513, // li a0, -1
+        0x3045_1073, // csrw mie, a0
+        0x0000_0e13, // li t3, 0
+        0x007e_0e33, // loop: add t3, t3, t2
+        0x01c2_a023, // sw t3, 0(t0)
+        0x0002_a223, // sw zero, 4(t0)
+        0x1050_0073, // wfi
+        0x0013_0313, // addi t1, t1, 1
+        0xfedf_f06f, // j loop
+    ];
+    let rig = rig(basic(), &program);
+    rig.send([Command::Speed(Speed::Real(1.)), Command::Run]);
+    let first = rig.until(|f| f.state.register(6) >= 1);
+    let since = Instant::now();
+    let later = rig.until(|f| f.state.register(6) >= first.state.register(6) + 3);
+    // 0x100000 ticks of 100 ns each time.
+    let slept = later.state.register(6) - first.state.register(6);
+    let wanted = slept as f64 * 0.1048;
+    let took = since.elapsed().as_secs_f64();
+    assert!(took > wanted - 0.06, "{slept} sleeps in {took} s");
+    assert_eq!(later.status, Status::Running);
+}
+
+#[test]
+fn a_branch_becomes_the_present_and_its_parent_stays() {
+    let rig = rig(basic(), &COUNT);
+    rig.send([Command::Step(1000)]);
+    let parent = rig.until(|f| f.state.position() == 1000);
+    rig.send([Command::Branch {
+        run: parent.run,
+        position: 500,
+        change: Some(Change::Edit(Edit::Register(6, 0))),
+        start: false,
+    }]);
+    let branch = rig.until(|f| f.run != parent.run);
+    assert_eq!(
+        (branch.state.position(), branch.state.register(6)),
+        (500, 0)
+    );
+    assert_eq!(branch.status, Status::Paused(Cause::Asked));
+    let runs: Vec<_> = branch.runs.iter().map(|r| (r.id, r.parent)).collect();
+    assert_eq!(runs, [(0, None), (1, Some((0, 500)))]);
+    assert_eq!(branch.runs[0].recording.end(), 1000);
+
+    // Both can go on, and neither notices the other.
+    rig.send([Command::Step(500)]);
+    let end = rig.until(|f| f.state.position() == 1000);
+    assert_eq!(end.state.register(6), 250);
+    rig.send([Command::Switch(0), Command::Step(10)]);
+    let back = rig.until(|f| f.run == 0 && f.state.position() == 1010);
+    assert_eq!(back.state.register(6), 505);
+
+    // A parent stays as long as it has branches, and so does the present.
+    rig.send([Command::Discard(0)]);
+    rig.until(|f| f.refusal.is_some());
+    rig.send([Command::Rename(1, "zero".into())]);
+    assert_eq!(rig.until(|f| f.runs[1].name == "zero").runs.len(), 2);
+    rig.send([Command::Discard(1)]);
+    rig.until(|f| f.runs.len() == 1);
+}
+
+#[test]
+fn a_branch_with_another_answer_runs_at_once() {
+    let rig = rig(basic(), &ASK);
+    rig.send([Command::Run]);
+    rig.until(|f| matches!(f.status, Status::Waiting { .. }));
+    rig.send([Command::Send(Input::Answer(1))]);
+    rig.status(Status::Halted(1));
+    rig.send([Command::Branch {
+        run: 0,
+        position: 1,
+        change: Some(Change::Answer(2)),
+        start: true,
+    }]);
+    let frame = rig.status(Status::Halted(2));
+    assert_eq!(frame.runs[0].status, Status::Halted(1));
+    // Without a change the run is repeated.
+    rig.send([Command::Branch {
+        run: 0,
+        position: 0,
+        change: None,
+        start: true,
+    }]);
+    rig.until(|f| f.run == 2 && f.status == Status::Halted(1));
+}
+
+#[test]
+fn a_machine_whose_thread_died_does_not_look_alive() {
+    let program = Program::flat("test", &0x0000_006f_u32.to_le_bytes(), RAM_BASE).unwrap();
+    let machine = program.machine_with(basic()).unwrap();
+    let session = Session::start(Execution::new(machine), program.symbols, || {
+        panic!("on purpose")
+    })
+    .unwrap();
+    session.send(Command::Run);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !matches!(session.frame().status, Status::Fault(_)) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    session.send(Command::Pause);
+}
+
+/// Calls a function that counts to 1000 and then ends.
+const CALL: [u32; 7] = [
+    0x00c0_00ef, // jal ra, .+12
+    0x0070_0513, // li a0, 7
+    EBREAK,
+    0x3e80_0313, // li t1, 1000
+    0xfff3_0313, // addi t1, t1, -1
+    0xfe03_1ee3, // bnez t1, .-4
+    0x0000_8067, // ret
+];
+
+#[test]
+fn calls_are_stepped_over_and_out_of() {
+    let rig = rig(basic(), &CALL);
+    rig.send([Command::StepOver]);
+    let over = rig.until(|f| f.state.position() > 0 && f.status == Status::Paused(Cause::Asked));
+    assert_eq!((over.state.pc(), over.state.register(6)), (RAM_BASE + 4, 0));
+
+    rig.send([Command::Reset, Command::Step(3)]);
+    rig.until(|f| f.state.position() == 3);
+    rig.send([Command::StepOut]);
+    rig.until(|f| f.state.pc() == RAM_BASE + 4 && f.status == Status::Paused(Cause::Asked));
+
+    // What stops a run stops this, too.
+    let inside = Breakpoints {
+        code: [RAM_BASE + 24].into(),
+        ..Breakpoints::default()
+    };
+    rig.send([
+        Command::Reset,
+        Command::Breakpoints(inside),
+        Command::StepOver,
+    ]);
+    let hit = rig.status(Status::Paused(Cause::Breakpoint));
+    assert_eq!(hit.state.pc(), RAM_BASE + 24);
 }

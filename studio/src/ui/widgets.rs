@@ -37,17 +37,6 @@ pub fn icon(name: &'static str, color: u32) -> Svg {
         .text_color(rgb(color))
 }
 
-/// A label that behaves as a link to another place in time.
-pub fn link(id: impl Into<ElementId>, content: impl Into<SharedString>) -> Stateful<Div> {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .rounded_sm()
-        .text_color(rgb(ACCENT))
-        .hover(|s| s.bg(rgb(ACCENT_BG)).text_color(rgb(TEXT)))
-        .child(content.into())
-}
-
 pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     row()
         .id(id)
@@ -78,6 +67,17 @@ pub fn tool(id: &'static str, name: &'static str, enabled: bool) -> Stateful<Div
         .child(icon(name, if enabled { MUTED } else { 0x3c4048 }))
 }
 
+/// One of several words of which one is chosen.
+pub fn choice(id: &'static str, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(if on { TEXT } else { FAINT }))
+        .hover(|s| s.text_color(rgb(TEXT)))
+        .child(label.into())
+}
+
 pub fn key_hint(key: impl Into<SharedString>) -> Div {
     div()
         .px(px(5.))
@@ -90,7 +90,8 @@ pub fn key_hint(key: impl Into<SharedString>) -> Div {
         .child(key.into())
 }
 
-pub fn field(input: &TextInput, placeholder: &'static str) -> Div {
+/// A line being typed. The caret is there while the keyboard goes to it.
+pub fn field(input: &TextInput, placeholder: &'static str, active: bool) -> Div {
     let empty = input.text().is_empty();
     row()
         .h(px(28.))
@@ -98,7 +99,7 @@ pub fn field(input: &TextInput, placeholder: &'static str) -> Div {
         .rounded_md()
         .bg(rgb(BG))
         .border_1()
-        .border_color(rgb(ACCENT))
+        .border_color(rgb(if active { ACCENT } else { 0x33363e }))
         .font_family(MONO)
         .text_size(px(12.))
         .child(
@@ -106,7 +107,9 @@ pub fn field(input: &TextInput, placeholder: &'static str) -> Div {
                 .when(input.is_selected(), |s| s.bg(rgb(0x3a3f6b)))
                 .child(input.text().to_owned()),
         )
-        .child(div().w(px(1.)).h(px(15.)).bg(rgb(TEXT)))
+        .when(active, |s| {
+            s.child(div().w(px(1.)).h(px(15.)).bg(rgb(TEXT)))
+        })
         .when(empty, |s| s.child(text(placeholder, FAINT).pl_1()))
 }
 
@@ -148,7 +151,7 @@ pub fn tip(
 }
 
 /// 1234567 as "1,234,567".
-pub fn count(n: usize) -> String {
+pub fn count(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, digit) in digits.chars().enumerate() {
@@ -160,8 +163,13 @@ pub fn count(n: usize) -> String {
     out
 }
 
-pub fn steps(n: usize) -> String {
-    format!("{} {}", count(n), if n == 1 { "step" } else { "steps" })
+/// Steps per second in a few characters.
+pub fn rate(steps: f64) -> String {
+    match steps {
+        s if s >= 1e6 => format!("{:.0} M/s", s / 1e6),
+        s if s >= 1e4 => format!("{:.0} k/s", s / 1e3),
+        s => format!("{s:.0}/s"),
+    }
 }
 
 #[cfg(test)]

@@ -5,19 +5,7 @@ use std::process::ExitCode;
 use ui::Studio;
 
 fn main() -> ExitCode {
-    let path = std::env::args_os().nth(1);
-    let example = path.is_none();
-    let loaded = match &path {
-        Some(path) => ui::load(std::path::Path::new(path)),
-        None => Ok(ui::load_demo()),
-    };
-    let (program, traces) = match loaded {
-        Ok(loaded) => loaded,
-        Err(message) => {
-            eprintln!("{message}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let path = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     gpui_platform::application()
         .with_assets(ui::assets::Assets)
         .run(move |cx| {
@@ -45,7 +33,7 @@ fn main() -> ExitCode {
                     app_id: Some("rvbranch-studio".into()),
                     ..Default::default()
                 },
-                move |window, cx| cx.new(|cx| Studio::new(program, traces, example, window, cx)),
+                move |window, cx| cx.new(|cx| Studio::new(path, window, cx)),
             );
             cx.spawn(async move |_| {
                 if let Err(error) = opening.await {

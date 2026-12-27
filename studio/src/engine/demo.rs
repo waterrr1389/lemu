@@ -1,9 +1,7 @@
 //! The built-in example: a sensor monitor (`demo/monitor.c`) whose window
 //! overflows into its alarm limit when a frame claims one sample too many.
 
-use legacy::{Edit, Program, Trace};
-
-const ELF: &[u8] = include_bytes!("../../demo/monitor.elf");
+pub const ELF: &[u8] = include_bytes!("../../demo/monitor.elf");
 
 const LIMIT: u64 = 70;
 /// Valid samples, eight sample slots, and a timestamp in milliseconds.
@@ -33,77 +31,59 @@ fn inputs() -> Vec<u64> {
     words
 }
 
-pub fn demo() -> Program {
-    let mut program = Program::load("monitor.elf", ELF).expect("the embedded program is valid");
-    program.inputs = inputs().into();
-    program
-}
-
-/// The change that makes a recording of the demo go wrong.
-pub fn demo_fork(trace: &Trace) -> (usize, Edit) {
-    let count = 1 + FORKED * FRAMES[0].len();
-    (trace.inputs()[count], Edit::Input(FRAMES[FORKED][0] + 1))
+/// The same with one frame that announces a sample more than there is room for.
+pub fn faulty_inputs() -> Vec<u64> {
+    let mut words = inputs();
+    words[1 + FORKED * FRAMES[0].len()] += 1;
+    words
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use legacy::{Location, Outcome, SymbolKind, Via, compare};
-    use std::sync::Arc;
+    use rvbranch::{
+        Computer, Input, Location, Machine, Program, Stop, Symbols,
+        history::{Execution, Write},
+        riscv::Board,
+    };
 
-    #[test]
-    fn demo_symbols_name_code_and_data() {
-        let program = demo();
-        let symbols = &program.symbols;
-        let names: Vec<_> = symbols.functions().map(|s| s.name.as_str()).collect();
-        // `halt` is a label inside `_start`, and `$x` marks code for tools.
-        assert_eq!(names[..2], ["_start", "main"]);
-        assert!(!names.contains(&"halt") && !names.iter().any(|n| n.starts_with('$')));
-        let window = symbols.find("window").unwrap();
-        assert_eq!((window.kind, window.size), (SymbolKind::Object, 32));
-        assert_eq!(symbols.label(window.addr + 32).unwrap(), "limit");
-        assert_eq!(symbols.label(window.addr + 8).unwrap(), "window+0x8");
-        let main = symbols.find("main").unwrap();
-        assert!(program.code[0].contains(&main.addr));
-        assert_eq!(symbols.function_at(main.addr + main.size - 1), Some(main));
-        assert_eq!(symbols.label(0), None);
+    /// Runs the example to its end, which has to come with this exit code.
+    fn run(answers: Vec<u64>, code: u64) -> (Execution<Machine>, Symbols) {
+        let program = Program::load("monitor.elf", ELF).unwrap();
+        let config = Board::find("basic").unwrap().config();
+        let mut execution = Execution::new(program.machine_with(config).unwrap());
+        for answer in answers {
+            assert!(execution.provide(Input::Answer(answer)));
+        }
+        assert_eq!(execution.run(100_000), Stop::Halted(code));
+        (execution, Symbols::clone(&program.symbols))
     }
 
     #[test]
-    fn demo_goes_wrong_through_the_overflowing_window() {
-        let good = Trace::record(Arc::new(demo()));
-        assert_eq!(*good.outcome(), Outcome::Exited(0));
-        assert!((5_000..20_000).contains(&good.len()));
-        assert_eq!(good.inputs().len(), good.program().inputs.len());
-
-        let (pos, edit) = demo_fork(&good);
-        let bad = good.fork(pos, edit).unwrap();
-        assert_eq!(*bad.outcome(), Outcome::Exited(1));
-        assert_eq!(bad.inputs().len(), good.inputs().len());
-        let diff = compare(&good, &bad);
-        assert_eq!(diff.shared, pos);
-        assert!(diff.split.unwrap() > pos + 100);
+    fn the_example_goes_wrong_through_the_overflowing_window() {
+        let ((good, symbols), (bad, _)) = (run(inputs(), 0), run(faulty_inputs(), 1));
 
         // The round that overflows still prints the right result.
-        let lines = |t: &Trace| {
-            t.output(t.len())
-                .lines()
-                .map(String::from)
-                .collect::<Vec<_>>()
+        let lines = |run: &Execution<Machine>| {
+            let text = String::from_utf8(run.recording().output().to_vec()).unwrap();
+            text.lines().map(String::from).collect::<Vec<_>>()
         };
-        let (good_lines, bad_lines) = (lines(&good), lines(&bad));
-        assert_eq!(good_lines[..5], bad_lines[..5]);
-        assert_ne!(good_lines[5], bad_lines[5]);
+        assert_eq!(lines(&good)[..5], lines(&bad)[..5]);
+        assert_ne!(lines(&good)[5], lines(&bad)[5]);
 
-        let limit = Location::Mem {
-            addr: bad.program().symbols.find("limit").unwrap().addr,
+        let limit = Location::Memory {
+            addr: symbols.find("limit").unwrap().addr,
             size: 4,
         };
-        let hops = bad.origin(limit, bad.len());
-        let writer = bad.step(hops[0].pos - 1).pc;
-        assert_eq!(bad.function_name(writer), "push_sample");
-        assert!(matches!(hops.last().unwrap().via, Via::Input { .. }));
-        assert_eq!(good.writes(limit).len(), 1);
-        assert_eq!(bad.writes(limit).len(), 2);
+        let writer = |run: &Execution<Machine>| {
+            let recording = run.recording();
+            let Some(Write::Step(step)) = recording.last_write(limit, recording.end()) else {
+                panic!("nothing wrote the limit");
+            };
+            let pc = recording.at(step).unwrap().pc();
+            symbols.function_at(pc).unwrap().name.clone()
+        };
+        assert_eq!(writer(&good), "main");
+        assert_eq!(writer(&bad), "push_sample");
     }
 }

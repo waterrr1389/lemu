@@ -5,9 +5,10 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
+async-channel = "2"
 gpui = "0.3"
+image = { version = "0.25", default-features = false }
 gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
-legacy = { path = "../legacy", package = "rvbranch-legacy" }
 rvbranch = { path = "../crates/rvbranch" }
 
 # A package of its own wherever the repository is checked out.
@@ -16,9 +17,10 @@ rvbranch = { path = "../crates/rvbranch" }
 [profile.dev]
 debug = 0
 
-# Recording and scrubbing execute guest code, so they stay fast in every build.
-[profile.dev.package.rvbranch-legacy]
-opt-level = 3
+# Machines stay fast in every build. The interpreter is generic, so a part of it
+# is compiled with Studio itself.
+[profile.dev.package.rvbranch-studio]
+opt-level = 2
 
 [profile.dev.package.rvbranch]
 opt-level = 3

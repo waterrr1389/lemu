@@ -15,6 +15,9 @@ pub enum Speed {
 /// A machine that fell behind by more than this does not hurry to catch up.
 const LAG: Duration = Duration::from_millis(100);
 
+/// How far a machine may get ahead, so that it is not interrupted at every step.
+const LEAD: Duration = Duration::from_millis(2);
+
 /// Compares how far a machine has come with how far it may be by now.
 #[derive(Clone, Copy, Debug)]
 pub struct Pace {
@@ -33,6 +36,18 @@ impl Pace {
 
     pub fn speed(&self) -> Speed {
         self.speed
+    }
+
+    /// Guest time at which a run that begins now has to be interrupted. Steps do
+    /// not tell: a machine that sleeps passes any time in one.
+    pub fn deadline(&self, now: Instant) -> Option<Duration> {
+        let Speed::Real(factor) = self.speed else {
+            return None;
+        };
+        let (began, guest, _) = self.since;
+        let host = now.duration_since(began).as_secs_f64();
+        let passed = Duration::try_from_secs_f64(host * factor).unwrap_or(Duration::MAX);
+        Some(guest.saturating_add(passed).saturating_add(LEAD))
     }
 
     /// Steps the machine may take now, or how long it has to wait first.
@@ -84,6 +99,15 @@ mod tests {
         // Two guest seconds at double speed are one host second.
         assert_eq!(pace.allowance(start, 3 * SECOND, 9), Err(SECOND));
         assert_eq!(pace.allowance(start + SECOND, 3 * SECOND, 9), Ok(u64::MAX));
+    }
+
+    #[test]
+    fn the_deadline_follows_the_host() {
+        let start = Instant::now();
+        let pace = Pace::new(Speed::Real(0.5), start, SECOND, 0);
+        assert_eq!(pace.deadline(start + 4 * SECOND), Some(3 * SECOND + LEAD));
+        let pace = Pace::new(Speed::Unlimited, start, SECOND, 0);
+        assert_eq!(pace.deadline(start), None);
     }
 
     #[test]
