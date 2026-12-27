@@ -6,7 +6,8 @@ use super::{
 };
 use crate::{load, number::grouped};
 use rvbranch::{
-    Access, AccessKind, Computer, Location, Machine, Scope, Step, Stop, Symbols, Wait,
+    Access, AccessKind, Computer, DiskTransfer, Location, Machine, Scope, Step, Stop, Symbols,
+    Wait,
     history::{Comparison, Via},
     riscv::{Exception, disassemble},
 };
@@ -76,6 +77,17 @@ pub fn access(access: &Access, symbols: Option<&Scope<Machine>>) -> String {
     }
 }
 
+/// The accesses of a step without those that its disk transfers consist of,
+/// which may be hundreds.
+pub fn other_accesses(step: &Step) -> impl Iterator<Item = &Access> {
+    let of_disk = |access: &Access| {
+        let mut moved = step.disk.iter().filter(|moved| !moved.to_disk);
+        access.kind == AccessKind::Transfer
+            && moved.any(|moved| access.addr.wrapping_sub(moved.addr) < moved.len)
+    };
+    step.accesses.iter().filter(move |access| !of_disk(access))
+}
+
 /// What a step did: `a0 = 0x5, wrote 0x5 to 0x80000100 (4 bytes)`.
 pub fn effects(step: &Step, machine: &Machine, symbols: &Scope<Machine>) -> String {
     let isa = machine.isa();
@@ -84,8 +96,19 @@ pub fn effects(step: &Step, machine: &Machine, symbols: &Scope<Machine>) -> Stri
         let found = controls.iter().find(|control| control.0 == number);
         found.map_or(format!("control register {number:#x}"), |c| c.1.clone())
     };
-    let parts = step.accesses.iter();
-    let mut parts: Vec<_> = parts.map(|a| access(a, Some(symbols))).collect();
+    let accesses = other_accesses(step);
+    let mut parts: Vec<_> = accesses.map(|a| access(a, Some(symbols))).collect();
+    for moved in &step.disk {
+        let DiskTransfer {
+            offset, addr, len, ..
+        } = moved;
+        let (size, addr) = (bytes(*len), format!("physical {addr:#x}"));
+        parts.push(if moved.to_disk {
+            format!("the disk got {size} at {offset:#x} from {addr}")
+        } else {
+            format!("the disk gave {size} at {offset:#x} to {addr}")
+        });
+    }
     for (number, value) in &step.controls {
         parts.push(format!("{} = {value:#x}", name(*number)));
     }
@@ -317,4 +340,43 @@ pub fn value(value: u64, machine: &Machine, symbols: &Scope<Machine>) -> String 
         text += &format!(" <{label}>");
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvbranch::Config;
+
+    #[test]
+    fn what_a_disk_moves_is_told_once() {
+        let machine = Machine::new(Config::default()).unwrap();
+        let transfer = |addr| Access {
+            addr,
+            virt: addr,
+            value: 1,
+            size: 8,
+            kind: AccessKind::Transfer,
+        };
+        let step = Step {
+            // The last one tells the driver that the disk is done.
+            accesses: vec![
+                transfer(0x8000_1000),
+                transfer(0x8000_1008),
+                transfer(0x8000_2000),
+            ],
+            disk: vec![DiskTransfer {
+                offset: 0x400,
+                addr: 0x8000_1000,
+                len: 16,
+                to_disk: false,
+            }],
+            ..Step::default()
+        };
+        let symbols = Symbols::default();
+        assert_eq!(
+            effects(&step, &machine, &symbols.scope(&machine)),
+            "a device wrote 0x1 to 0x80002000 (8 bytes), \
+             the disk gave 16 bytes at 0x400 to physical 0x80001000"
+        );
+    }
 }

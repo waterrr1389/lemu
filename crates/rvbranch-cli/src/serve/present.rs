@@ -123,9 +123,21 @@ pub fn step(subject: &Subject, done: &Done) -> Value {
             written.map(|(r, value)| (machine.isa().registers[usize::from(*r)].into(), *value));
         result.insert("registers".into(), values(written.collect()));
     }
-    if !step.accesses.is_empty() {
-        let accesses: Vec<_> = step.accesses.iter().map(|a| access(a, &symbols)).collect();
+    let accesses = describe::other_accesses(step).map(|a| access(a, &symbols));
+    let accesses: Vec<_> = accesses.collect();
+    if !accesses.is_empty() {
         result.insert("memory".into(), accesses.into());
+    }
+    if !step.disk.is_empty() {
+        let moved = step.disk.iter().map(|moved| {
+            json!({
+                "to_disk": moved.to_disk,
+                "offset": hex(moved.offset),
+                "physical": hex(moved.addr),
+                "size": moved.len,
+            })
+        });
+        result.insert("disk".into(), moved.collect::<Vec<_>>().into());
     }
     if !step.controls.is_empty() {
         let written = step.controls.iter().map(|(number, value)| {
