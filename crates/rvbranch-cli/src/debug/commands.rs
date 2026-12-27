@@ -317,6 +317,11 @@ bare if its program is not in memory yet, changes its own code, or was loaded
 elsewhere than linked; then give the OFFSET, such as 0x2aaaaaa000. The names of
 frames, `last`, `trace` and `origin` are those of the time.
 
+Linux puts programs that can be anywhere, and shared libraries, at other places
+in every process. `set randomize_va_space = 0` at `start_kernel` ends that. Then,
+at a stop at `start_thread`, a1 less the entry address in the ELF file is the
+OFFSET: of the dynamic loader if the program has one, otherwise of the program.
+
 `init:main` is `main` of the program init. `break init:main` can be set before
 init runs, and stops only in its processes; in its condition, a name that several
 programs have is that of init. Other expressions need the program in the present
