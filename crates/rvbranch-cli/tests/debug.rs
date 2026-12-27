@@ -249,3 +249,39 @@ fn two_futures_are_compared_where_they_part() {
         ],
     );
 }
+
+#[test]
+fn a_call_that_took_long_is_still_one_step_back() {
+    const LONG: [u32; 9] = [
+        0x8000_1137, // 00: lui sp, 0x80001
+        0x0080_00ef, // 04: jal start
+        0x0010_0073, // 08: ebreak
+        0x0010_0337, // 0c: start: lui t1, 0x100
+        0x0080_02ef, // 10: jal t0, 0x18
+        0x0010_0073, // 14: ebreak
+        0xfff3_0313, // 18: addi t1, t1, -1
+        0xfe03_1ee3, // 1c: bnez t1, 0x18
+        0x0002_8067, // 20: jr t0
+    ];
+    let path = file("long.bin");
+    let image = LONG.iter().flat_map(|word| word.to_le_bytes());
+    std::fs::write(&path, image.collect::<Vec<_>>()).unwrap();
+    let (text, _) = debug(
+        &path,
+        "break 0x80000014\ncontinue\nstack\nback-next\nback-next\ngoto end\nback-out\n",
+    );
+    assert_order(
+        &text,
+        &[
+            "Stopped at 1",
+            "#0 ",
+            "at 2,097,157",
+            "#1 ",
+            "0x80000004",
+            "at 1",
+            "> back-next\n0x80000010",
+            "> back-next\n0x8000000c",
+            "> back-out\n0x80000004",
+        ],
+    );
+}

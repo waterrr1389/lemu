@@ -9,8 +9,8 @@ use super::{
 };
 use crate::{load::Loaded, number};
 use rvbranch::{
-    Accesses, Edit, Execution, Location, Machine, Origin, Program, Step, Stop, Symbols, Watch,
-    Write,
+    Accesses, Computer, Edit, Execution, Flow, Location, Machine, Origin, Program, Step, Stop,
+    Symbols, Watch, Write,
     history::{Frame, Hop, Trace, Via},
 };
 use std::{
@@ -245,47 +245,88 @@ impl Subject {
         })
     }
 
+    /// The open calls at a position, outermost first. `None` if interrupted.
+    fn frames(&self, position: u64, interrupted: &AtomicBool) -> Option<Vec<Frame>> {
+        let trace = self.trace(position, WINDOW, interrupted)?;
+        let frames = trace.call_stack(position);
+        if !frames[0].partial || trace.begin() == self.timeline.recording().start() {
+            return Some(frames);
+        }
+        // Someone was called before the window. This looks at the whole past.
+        self.timeline.ask(interrupted, |recording| {
+            recording.call_stack(position, &self.program.symbols)
+        })
+    }
+
     /// The open calls here, innermost first, with the place each one is at.
     /// `None` if interrupted.
     pub fn call_stack(&self, interrupted: &AtomicBool) -> Option<Vec<Call>> {
-        let position = self.timeline.position();
-        let trace = self.trace(position, WINDOW, interrupted)?;
-        let mut at = position;
-        let frames = trace.call_stack(position).into_iter().rev();
-        let calls = frames.map(|frame| {
-            let pc = trace.state(at).map_or(0, |state| state.pc());
-            let call = Call {
-                function: trace.function_name(frame.func),
-                pc,
-                position: at,
+        let mut position = self.timeline.position();
+        let mut calls = vec![];
+        for frame in self.frames(position, interrupted)?.into_iter().rev() {
+            let symbols = self.symbols();
+            let function = symbols.function_at(frame.func);
+            calls.push(Call {
+                function: function.map_or(format!("{:#x}", frame.func), |f| f.name.clone()),
+                pc: self.timeline.recording().at(position)?.pc(),
+                position,
                 frame,
-            };
+            });
             // The step before the frame began is the call.
-            at = frame.start.saturating_sub(1).max(trace.begin());
-            call
-        });
-        Some(calls.collect())
+            position = frame.start.saturating_sub(1);
+        }
+        Some(calls)
     }
 
-    /// The position a step back over or out of a call leads to. An error if it
-    /// is too far back to be found this way.
+    /// The position a step back over or out of a call leads to.
     pub fn step_back(&self, out: bool, interrupted: &AtomicBool) -> Result<u64, String> {
+        const INTERRUPTED: &str = "interrupted";
         let position = self.timeline.position();
         let trace = self
             .trace(position, WINDOW, interrupted)
-            .ok_or("interrupted")?;
-        let to = if out {
-            trace.step_out(position, false)
-        } else {
-            trace.step_over(position, false)
-        };
-        if to == trace.begin() && to > self.timeline.recording().start() {
-            return Err(format!(
-                "that call began more than {} ago; go there with `break` and `reverse`",
-                describe::steps(WINDOW)
-            ));
+            .ok_or(INTERRUPTED)?;
+        let start = self.timeline.recording().start();
+        let returned = position
+            .checked_sub(1)
+            .and_then(|before| trace.step(before));
+        let returned = returned.and_then(|step| step.inst).is_some_and(|(raw, _)| {
+            let flow = self.machine().flow(raw);
+            matches!(flow, Flow::Return | Flow::TrapReturn)
+        });
+        if !out && !returned {
+            return Ok(position.saturating_sub(1).max(start));
         }
-        Ok(to)
+        // What was entered before the window looks like the function that it
+        // returned to.
+        if trace.begin() == start || trace.frame_at(position).0 > 0 {
+            let to = if out {
+                trace.step_out(position, false)
+            } else {
+                trace.step_over(position, false)
+            };
+            if to > trace.begin() || trace.begin() == start {
+                return Ok(to);
+            }
+        }
+        // The call was made before the window. The frame that begins with it is
+        // open just before the return, or here for a step out.
+        let frames = |position| self.frames(position, interrupted).ok_or(INTERRUPTED);
+        let here = frames(position)?;
+        let entered = if out {
+            here.last().copied()
+        } else {
+            frames(position - 1)?.get(here.len()).copied()
+        };
+        let call = entered.map_or(0, |frame| frame.start.saturating_sub(1));
+        let caller = if out { here.len() - 1 } else { here.len() };
+        // A frame also begins where its thread goes on after another one.
+        if frames(call)?.len() == caller {
+            Ok(call)
+        } else {
+            Err("another thread ran in between, so the call was not found; \
+                 go there with `break` and `reverse`"
+                .into())
+        }
     }
 
     /// Where the value in a location came from: every place it was copied from,
