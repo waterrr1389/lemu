@@ -124,15 +124,14 @@ compared with QEMU by hand so far, not in the test suite.
   operating systems such as xv6 and Linux.
 - Floating point.
 - Reverse execution on the command line; the library and the web page have it.
-- Following a value through copies to its origin, call structure, and comparing
-  two runs. An earlier version in `legacy/` does this for RV32 programs of up to
-  two million steps.
+- Comparing two runs and following a value to its origin in Studio; the library
+  has both.
 - A second architecture. AArch64 is next.
 
 ## Studio
 
-`studio/` holds a desktop window that explores a recorded run on a timeline. It
-still uses the earlier version and is being rebuilt to operate live machines.
+`studio/` holds a desktop window that operates a live machine: run, pause and
+step it, type to it, change it, and go back to any position in its past.
 
 ```sh
 cd studio
@@ -145,6 +144,7 @@ On Linux it needs a Vulkan driver. It has not been tried on macOS.
 ## More
 
 - [Architecture](docs/architecture.md): the rules that everything relies on.
+- [History](docs/history.md): recording, going back, and what the answers mean.
 - [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
 

@@ -47,7 +47,7 @@ same two places.
 **History is bought when it is wanted.** Running records nothing. A recording
 keeps sparse snapshots and the inputs between them, so its size does not follow
 the number of steps. Detailed indexes are made for a window by executing it
-again.
+again. [history.md](history.md) says what the answers mean.
 
 **The specification decides.** Conventions of other emulators, such as EBREAK
 ending a program, are choices in a machine's configuration and never change what

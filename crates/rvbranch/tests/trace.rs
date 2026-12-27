@@ -721,3 +721,25 @@ fn wide_registers_are_traced_whole() {
     assert_eq!(hops[2].via, Via::Constant);
     assert_eq!(run.machine().flow(0x0000_8067), Flow::Return);
 }
+
+#[test]
+fn a_fault_keeps_what_was_before_it_and_can_be_repaired() {
+    // addi a0, a0, 1; lw a0, 0(a1); ebreak
+    let mut run = load(&[0x0015_0513, 0x0005_a503, EBREAK]);
+    assert!(matches!(run.run(100), Stop::Fault(_)));
+    // The load has not happened.
+    assert_eq!(run.position(), 1);
+    let symbols = Arc::new(Symbols::default());
+    let trace = Trace::new(run.recording(), 0..1, symbols).unwrap();
+    assert_eq!(trace.value(Location::Register(10), 1), Some(1));
+    assert_eq!(trace.step(1), None);
+    assert_eq!(
+        (trace.step_over(1, true), trace.step_over(1, false)),
+        (1, 0)
+    );
+
+    let mut repaired = run.fork_at(1).unwrap();
+    repaired.edit(Edit::Register(11, 0x8000_0000)).unwrap();
+    assert_eq!(repaired.run(100), Stop::Halted(0x0015_0513));
+    assert!(matches!(run.run(100), Stop::Fault(_)));
+}

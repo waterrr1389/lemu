@@ -162,3 +162,28 @@ fn machines_with_other_memory_are_compared_too() {
     assert_eq!(found.memory.first(), Some(&(0x8000_0010..0x8000_0014)));
     assert_eq!(found.memory.last(), Some(&(0x8000_1000..0x8800_0000)));
 }
+
+#[test]
+fn an_answer_replaced_by_its_equal_changes_nothing() {
+    let run = echo([65, 66]);
+    let mut same = run.fork_at(1).unwrap();
+    assert!(same.replace_answer(Input::Answer(65)));
+    same.run(100);
+    let found = compare(run.recording(), same.recording()).unwrap();
+    assert_eq!((found.shared, found.diverged), (Some(run.position()), None));
+    assert!(found.end.equal && !found.output);
+
+    // Equal edits after it are recognized as equal, too.
+    let edited = |run: &Execution<Machine>| {
+        let mut fork = run.fork_at(2).unwrap();
+        fork.edit(Edit::Register(7, 1)).unwrap();
+        fork.run(100);
+        fork
+    };
+    let (a, b) = (edited(&run), edited(&same));
+    let shared = |a: &Execution<Machine>, b: &Execution<Machine>| {
+        compare(a.recording(), b.recording()).unwrap().shared
+    };
+    assert_eq!(shared(&a, &b), Some(a.position()));
+    assert_eq!(shared(&run, &b), Some(2));
+}

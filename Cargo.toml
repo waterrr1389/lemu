@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*", "legacy"]
+members = ["crates/*"]
 exclude = ["studio", "bindings/python"]
 resolver = "3"
 

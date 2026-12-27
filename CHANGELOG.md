@@ -25,4 +25,7 @@ may change the interface.
 
 ### Changed
 
-- The library for recorded runs is in `legacy/` until its replacement covers it.
+- `Trace` indexes a window of a recording instead of a whole run from its start.
+  It works for RV64, traps and threads, grows with a live machine, and gives the
+  origin of a value and the call structure as before.
+- `compare` takes two recordings of any length.
