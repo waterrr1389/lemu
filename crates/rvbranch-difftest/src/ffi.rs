@@ -7,7 +7,7 @@ use rvbranch::{
 };
 use std::ffi::{CString, c_char};
 
-const ABI_VERSION: u32 = 1;
+const ABI_VERSION: u32 = 2;
 const ACCESSES: usize = 4;
 
 const PC: u32 = 1 << 0;
@@ -17,6 +17,7 @@ const ACCESS: u32 = 1 << 3;
 const TRAP: u32 = 1 << 4;
 const TVAL: u32 = 1 << 5;
 const NEXT: u32 = 1 << 6;
+const FFLAGS: u32 = 1 << 7;
 const FAILED: u32 = 1 << 31;
 
 const STORE: u8 = 1;
@@ -35,6 +36,7 @@ pub struct RvbConfig {
     xlen: u32,
     compressed: bool,
     misaligned_traps: bool,
+    flen: u8,
     ram: *const RvbRange,
     ram_count: usize,
     devices: *const RvbRange,
@@ -63,6 +65,7 @@ pub struct RvbCommit {
     rd: u8,
     trap: u8,
     access_count: u8,
+    fflags: u8,
     access: [RvbAccess; ACCESSES],
 }
 
@@ -128,10 +131,11 @@ fn claim(commit: &RvbCommit) -> Result<Claim, String> {
         accesses: has(ACCESS).then(|| accesses.collect()),
         trap: has(TRAP).then_some(trap),
         next: has(NEXT).then_some(commit.next),
+        fflags: has(FFLAGS).then_some(commit.fflags),
     })
 }
 
-fn commit(step: &Step) -> RvbCommit {
+fn commit(step: &Step, machine: &Machine) -> RvbCommit {
     let mut commit = RvbCommit {
         has: PC | REGISTER | ACCESS | TRAP | TVAL | NEXT,
         pc: step.pc,
@@ -141,6 +145,10 @@ fn commit(step: &Step) -> RvbCommit {
     if let Some((raw, _)) = step.inst {
         commit.has |= INST;
         commit.inst = raw;
+    }
+    if let Some(flags) = machine.control(0x001) {
+        commit.has |= FFLAGS;
+        commit.fflags = flags as u8;
     }
     if let Some(&(index, value)) = step.registers.last() {
         (commit.rd, commit.rd_value) = (index, value);
@@ -213,6 +221,9 @@ unsafe fn new(config: &RvbConfig) -> Result<Reference, String> {
         64 => Xlen::Rv64,
         other => return Err(format!("xlen must be 32 or 64, not {other}")),
     };
+    if !matches!(config.flen, 0 | 32 | 64) {
+        return Err(format!("flen must be 0, 32 or 64, not {}", config.flen));
+    }
     // SAFETY: promised by the caller.
     let (ram, devices) = unsafe {
         (
@@ -221,8 +232,9 @@ unsafe fn new(config: &RvbConfig) -> Result<Reference, String> {
         )
     };
     let devices = devices.iter().map(|d| (d.base, d.size, Device::External));
-    Reference::new(Config {
+    let mut reference = Reference::new(Config {
         xlen,
+        float: config.flen != 0,
         compressed: config.compressed,
         misaligned: if config.misaligned_traps {
             Misaligned::Trap
@@ -233,7 +245,9 @@ unsafe fn new(config: &RvbConfig) -> Result<Reference, String> {
         ram: ram.iter().map(|r| (r.base, r.size)).collect(),
         devices: devices.collect(),
         ..Config::default()
-    })
+    })?;
+    reference.single_only = config.flen == 32;
+    Ok(reference)
 }
 
 /// # Safety
@@ -255,7 +269,10 @@ pub unsafe extern "C" fn rvb_free(reference: *mut RvbRef) {
 pub unsafe extern "C" fn rvb_fork(reference: &mut RvbRef) -> *mut RvbRef {
     let machine = reference.reference.machine.snapshot().fork();
     Box::into_raw(Box::new(RvbRef {
-        reference: Reference { machine },
+        reference: Reference {
+            machine,
+            single_only: reference.reference.single_only,
+        },
         message: CString::default(),
     }))
 }
@@ -349,23 +366,27 @@ pub extern "C" fn rvb_set_pc(reference: &mut RvbRef, pc: u64) {
     reference.reference.machine.set_pc(pc);
 }
 
+fn register(machine: &Machine, index: u32) -> Option<u8> {
+    let index = u8::try_from(index).ok()?;
+    (usize::from(index) < machine.isa().registers.len()).then_some(index)
+}
+
 /// Zero for a register that does not exist.
 #[unsafe(no_mangle)]
 pub extern "C" fn rvb_register(reference: &RvbRef, index: u32) -> u64 {
-    match u8::try_from(index) {
-        Ok(index @ 0..32) => reference.reference.machine.register(index),
-        _ => 0,
-    }
+    let machine = &reference.reference.machine;
+    register(machine, index).map_or(0, |index| machine.register(index))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rvb_set_register(reference: &mut RvbRef, index: u32, value: u64) -> bool {
-    match u8::try_from(index) {
-        Ok(index @ 0..32) => {
-            reference.reference.machine.set_register(index, value);
+    let machine = &mut reference.reference.machine;
+    match register(machine, index) {
+        Some(index) => {
+            machine.set_register(index, value);
             true
         }
-        _ => {
+        None => {
             reference.say(&format!("there is no register {index}"));
             false
         }
@@ -440,6 +461,7 @@ pub unsafe extern "C" fn rvb_check(
                 Field::Access => ACCESS,
                 Field::Trap => TRAP,
                 Field::Next => NEXT,
+                Field::Fflags => FFLAGS,
             });
             let failed = if mismatch.step.is_none() { FAILED } else { 0 };
             (mismatch.step, bits.fold(failed, |all, bit| all | bit))
@@ -447,7 +469,8 @@ pub unsafe extern "C" fn rvb_check(
     };
     // SAFETY: promised by the caller.
     if let Some(expected) = unsafe { expected.as_mut() } {
-        *expected = step.as_ref().map(commit).unwrap_or_default();
+        let machine = &reference.reference.machine;
+        *expected = step.map_or_else(RvbCommit::default, |step| commit(&step, machine));
     }
     differing
 }

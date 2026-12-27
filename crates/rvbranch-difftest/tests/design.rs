@@ -82,6 +82,7 @@ fn claim(step: &Step) -> Claim {
             value: None,
         })),
         next: Some(step.next),
+        fflags: None,
     }
 }
 
@@ -504,4 +505,121 @@ fn what_only_the_design_knows_has_to_be_reported() {
     let unknown = reference.check(&quiet).unwrap_err();
     assert_eq!(unknown.fields, [Field::Register]);
     assert!(unknown.report.contains("must report the register"));
+}
+
+/// One divided by three, as a single and then as a double, and a number from a
+/// device.
+const FLOAT_PROGRAM: [u32; 11] = [
+    0x0000_22b7, //  0: lui t0, 2
+    0x3002_a073, //  4: csrs mstatus, t0
+    0x4040_0537, //  8: lui a0, 0x40400
+    0xf005_0553, //  c: fmv.w.x fa0, a0
+    0x3f80_05b7, // 10: lui a1, 0x3f800
+    0xf005_85d3, // 14: fmv.w.x fa1, a1
+    0x18a5_f653, // 18: fdiv.s fa2, fa1, fa0
+    0x4206_06d3, // 1c: fcvt.d.s fa3, fa2
+    0xe006_0653, // 20: fmv.x.w a2, fa2
+    0x1000_07b7, // 24: lui a5, 0x10000
+    0x0047_a707, // 28: flw fa4, 4(a5)     device
+];
+const DIVISION: usize = 6;
+
+/// What a design with floating point reports. It answers a read from the device
+/// with 1.5.
+fn float_claims() -> Vec<Claim> {
+    let mut design = float_reference(false).machine;
+    assert!(design.send(Input::Answer(0x3fc0_0000)));
+    let claims = FLOAT_PROGRAM.map(|_| {
+        let claim = claim(&Step::take(&mut design).unwrap());
+        Claim {
+            fflags: design.control(0x001).map(|flags| flags as u8),
+            ..claim
+        }
+    });
+    claims.into()
+}
+
+fn float_reference(single_only: bool) -> Reference {
+    let mut reference = Reference::new(Config {
+        float: true,
+        ..config()
+    })
+    .unwrap();
+    reference.single_only = single_only;
+    let image: Vec<u8> = FLOAT_PROGRAM.iter().flat_map(|i| i.to_le_bytes()).collect();
+    assert!(reference.machine.write(RAM_BASE, &image));
+    reference
+}
+
+/// Checks claims up to the first mismatch.
+fn first_mismatch(mut reference: Reference, claims: &[Claim]) -> Option<(usize, Vec<Field>)> {
+    let mut claims = claims.iter().enumerate();
+    claims.find_map(|(i, claim)| {
+        let mismatch = reference.check(claim).err()?;
+        println!("{mismatch}");
+        Some((i, mismatch.fields))
+    })
+}
+
+#[test]
+fn floating_point_is_checked_with_its_flags() {
+    let right = float_claims();
+    assert_eq!(right[DIVISION].fflags, Some(1), "a third is not exact");
+    assert_eq!(first_mismatch(float_reference(false), &right), None);
+
+    type Change = fn(&mut Claim);
+    let mistakes: [(Change, Field); 3] = [
+        (
+            |claim| claim.register.as_mut().unwrap().as_mut().unwrap().1 ^= 1,
+            Field::Register,
+        ),
+        // The ones above a single are missing.
+        (
+            |claim| claim.register.as_mut().unwrap().as_mut().unwrap().1 &= 0xffff_ffff,
+            Field::Register,
+        ),
+        (|claim| claim.fflags = Some(0), Field::Fflags),
+    ];
+    for (change, field) in mistakes {
+        let mut wrong = right.clone();
+        change(&mut wrong[DIVISION]);
+        let found = first_mismatch(float_reference(false), &wrong);
+        assert_eq!(found, Some((DIVISION, vec![field])));
+    }
+}
+
+#[test]
+fn a_design_without_double_precision_shows_32_bits() {
+    let mut claims = float_claims();
+    // It cannot have FCVT.D.S.
+    claims.truncate(DIVISION + 1);
+    for claim in &mut claims {
+        if let Some(Some((32.., value))) = &mut claim.register {
+            *value &= 0xffff_ffff;
+        }
+    }
+    assert_eq!(first_mismatch(float_reference(true), &claims), None);
+    let (_, value) = claims[DIVISION]
+        .register
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap();
+    *value ^= 1;
+    let found = first_mismatch(float_reference(true), &claims);
+    assert_eq!(found, Some((DIVISION, vec![Field::Register])));
+}
+
+#[test]
+fn all_registers_can_be_compared_and_no_more() {
+    let reference = float_reference(false);
+    let mut registers = [0; 64];
+    assert_eq!(reference.check_registers(&registers), Ok(()));
+    registers[42] = 1.5_f64.to_bits();
+    let difference = reference.check_registers(&registers).unwrap_err();
+    assert!(difference.contains("fa0") && difference.contains("(1.5)"));
+    // A reference without floating point must not pass over the others.
+    let without = Reference::new(config()).unwrap();
+    assert!(without.check_registers(&[0; 32]).is_ok());
+    assert!(without.check_registers(&[0; 64]).is_err());
 }

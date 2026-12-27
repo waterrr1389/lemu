@@ -125,6 +125,37 @@ static void own_interface(void) {
   p_rvb_free(third);
 }
 
+/* fmv.w.x fa0, a0 on a design that has F without D, and on a copy of it. */
+static void floating_point(void) {
+  LOAD(rvb_new);
+  LOAD(rvb_free);
+  LOAD(rvb_fork);
+  LOAD(rvb_write);
+  LOAD(rvb_set_csr);
+  LOAD(rvb_set_register);
+  LOAD(rvb_register);
+  LOAD(rvb_check);
+  static const uint32_t move = 0xf0050553;
+  rvb_range ram = {0x80000000, 1 << 20};
+  rvb_config config = {.xlen = 32, .flen = 16, .ram = &ram, .ram_count = 1};
+  char error[100] = "";
+  assert(!p_rvb_new(&config, error, sizeof error) && strstr(error, "flen"));
+  config.flen = 32;
+  rvb_ref *ref = p_rvb_new(&config, NULL, 0);
+  assert(ref && p_rvb_write(ref, 0x80000000, &move, sizeof move));
+  assert(p_rvb_set_csr(ref, 0x300, 0x3800) && p_rvb_set_register(ref, 10, 0x3fc00000));
+  assert(p_rvb_set_register(ref, 63, 1) && !p_rvb_set_register(ref, 64, 1));
+  rvb_ref *copy = p_rvb_fork(ref);
+  rvb_commit design = {.has = RVB_REGISTER | RVB_FFLAGS, .rd = 32 + 10, .rd_value = 0x3fc00000};
+  rvb_commit expected;
+  assert(p_rvb_check(ref, &design, &expected) == 0);
+  assert(p_rvb_check(copy, &design, NULL) == 0);
+  assert(expected.has & RVB_FFLAGS && expected.rd == 42);
+  assert(p_rvb_register(ref, 42) == 0xffffffff3fc00000);
+  p_rvb_free(ref);
+  p_rvb_free(copy);
+}
+
 int main(int argc, char **argv) {
   assert(argc == 2);
   library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
@@ -134,6 +165,7 @@ int main(int argc, char **argv) {
   }
   nemu_interface();
   own_interface();
+  floating_point();
   puts("ok");
   return 0;
 }

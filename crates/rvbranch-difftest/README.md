@@ -45,6 +45,19 @@ step 676, pc 0x8000120c: lw a4, 0(a4)
             reference load 0x02000000, 4 bytes, 0x0
 ```
 
+A design with floating point sets `flen` in the configuration to 64, or to 32 if
+it has F without D. `f0` to `f31` are the registers 32 to 63, and `RVB_FFLAGS`
+compares the flags after each instruction:
+
+```text
+step 7, pc 0x80000018: fdiv.s fa2, fa1, fa0
+  fflags    design    none
+            reference 0x01 (NX)
+```
+
+The interface of NEMU has no place for these registers. There the reference has
+no floating point, so that its instructions are illegal.
+
 There can be any number of references in a process, and `rvb_fork` copies one,
 for instance to see what another answer would have led to.
 

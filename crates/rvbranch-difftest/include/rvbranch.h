@@ -32,7 +32,7 @@ extern "C" {
 #endif
 
 /* rvb_abi_version() returns this if the library matches the header. */
-#define RVB_ABI_VERSION 1u
+#define RVB_ABI_VERSION 2u
 
 typedef struct rvb_ref rvb_ref;
 
@@ -46,6 +46,10 @@ typedef struct {
   /* Whether a misaligned load or store in RAM raises an exception. If not, it
    * has to succeed. */
   bool misaligned_traps;
+  /* Width of the floating point registers: 0 if there are none, 64 with F and
+   * D, 32 with F alone. The reference always has D too, so with 32 a program
+   * must not use double precision, not even to see it fail. */
+  uint8_t flen;
   const rvb_range *ram;
   size_t ram_count;
   /* Loads from here take their value from the design. */
@@ -62,6 +66,7 @@ typedef struct {
 #define RVB_TRAP     (1u << 4) /* trap and cause */
 #define RVB_TVAL     (1u << 5)
 #define RVB_NEXT     (1u << 6)
+#define RVB_FFLAGS   (1u << 7)
 /* Only in results: the reference could not make the step. */
 #define RVB_FAILED   (1u << 31)
 
@@ -71,7 +76,7 @@ enum { RVB_NO_TRAP = 0, RVB_EXCEPTION = 1, RVB_INTERRUPT = 2 };
 typedef struct {
   uint64_t addr;
   uint64_t value; /* the bytes transferred, starting at the lowest bit */
-  uint8_t size;   /* 1, 2, 4 or 8 */
+  uint8_t size;   /* 1, 2, 4 or 8; FLD and FSD are one access of 8 everywhere */
   uint8_t kind;   /* RVB_LOAD or RVB_STORE */
 } rvb_access;
 
@@ -86,9 +91,10 @@ typedef struct {
   uint64_t rd_value;
   uint64_t cause; /* without the bit that marks interrupts in mcause */
   uint64_t tval;
-  uint8_t rd;     /* 0 if no register was written */
+  uint8_t rd;     /* 0 if no register was written; 32 to 63 are f0 to f31 */
   uint8_t trap;   /* RVB_NO_TRAP, RVB_EXCEPTION or RVB_INTERRUPT */
   uint8_t access_count;
+  uint8_t fflags; /* the whole register after the instruction */
   rvb_access access[RVB_ACCESSES]; /* in order; an atomic loads, then stores */
 } rvb_commit;
 
@@ -108,6 +114,8 @@ bool rvb_read(rvb_ref *ref, uint64_t addr, void *data, size_t size);
 
 uint64_t rvb_pc(const rvb_ref *ref);
 void rvb_set_pc(rvb_ref *ref, uint64_t pc);
+/* Registers 32 to 63 are f0 to f31. They have 64 bits here whatever flen says;
+ * a single has ones in the upper half. */
 uint64_t rvb_register(const rvb_ref *ref, uint32_t index);
 bool rvb_set_register(rvb_ref *ref, uint32_t index, uint64_t value);
 bool rvb_csr(rvb_ref *ref, uint32_t number, uint64_t *value);
@@ -137,7 +145,8 @@ bool rvb_set_privilege(rvb_ref *ref, uint32_t level);
  * EBREAK is a breakpoint exception; a harness that ends there does not report
  * it. */
 uint32_t rvb_check(rvb_ref *ref, const rvb_commit *design, rvb_commit *expected);
-/* Compares the first `count` registers, for a design that shows them. */
+/* Compares the first `count` registers, for a design that shows them. False
+ * too if the reference has fewer: 32, or 64 with floating point. */
 bool rvb_check_registers(rvb_ref *ref, const uint64_t *registers, size_t count);
 
 /* Why the last call failed or what differed. Valid until the next call with

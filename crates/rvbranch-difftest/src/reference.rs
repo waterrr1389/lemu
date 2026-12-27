@@ -1,7 +1,7 @@
 use rvbranch::{
     Access, AccessKind, Computer, Config, Input, Machine, Step, Stop, Trap, Wait,
     riscv::{
-        Exception, REGISTERS, Xlen,
+        Exception, Xlen, float,
         inst::{Inst, Op},
     },
 };
@@ -15,7 +15,7 @@ pub struct Claim {
     /// The instruction; of a compressed one the low 16 bits count.
     pub inst: Option<u32>,
     /// The register written and its value, or that none was. Writing `x0` is
-    /// writing none.
+    /// writing none. Floating point registers have the numbers from 32.
     pub register: Option<Option<(u8, u64)>>,
     /// Loads and stores in order. The value of a load from a device is what the
     /// device answered, and the reference takes it from here.
@@ -26,6 +26,8 @@ pub struct Claim {
     pub trap: Option<Option<Cause>>,
     /// Address of the next instruction.
     pub next: Option<u64>,
+    /// The register `fflags` after the step.
+    pub fflags: Option<u8>,
 }
 
 /// A trap as a design reports it.
@@ -46,6 +48,7 @@ pub enum Field {
     Access,
     Trap,
     Next,
+    Fflags,
 }
 
 /// Where a design and the reference disagree.
@@ -71,7 +74,12 @@ impl std::error::Error for Mismatch {}
 #[derive(Clone)]
 pub struct Reference {
     pub machine: Machine,
+    /// Whether the floating point registers of the design have 32 bits: it has F
+    /// without D. The upper halves of those of the machine are not compared then.
+    pub single_only: bool,
 }
+
+const FFLAGS: u16 = 0x001;
 
 const LOAD_FAULT: u64 = 5;
 const STORE_FAULT: u64 = 7;
@@ -101,6 +109,18 @@ fn reads_external(step: &Step, xlen: Xlen) -> bool {
         })
 }
 
+/// The flags with the letters of the specification.
+fn flags_text(flags: u8) -> String {
+    let names = [(16, "NV"), (8, "DZ"), (4, "OF"), (2, "UF"), (1, "NX")];
+    let raised = names.iter().filter(|(bit, _)| flags & bit != 0);
+    let raised: Vec<_> = raised.map(|(_, name)| *name).collect();
+    if raised.is_empty() {
+        "none".into()
+    } else {
+        format!("{flags:#04x} ({})", raised.join(" "))
+    }
+}
+
 fn is_store(access: &Access) -> bool {
     use AccessKind::{DeviceStore, Output, Store};
     matches!(access.kind, Store | DeviceStore | Output)
@@ -114,6 +134,7 @@ impl Reference {
     pub fn new(config: Config) -> Result<Self, String> {
         Ok(Self {
             machine: Machine::new(config)?,
+            single_only: false,
         })
     }
 
@@ -165,15 +186,23 @@ impl Reference {
     }
 
     /// Compares all registers, for designs that show them. `registers` may be
-    /// the first 16 only.
+    /// the first 16 or 32 only; those for floating point follow.
     pub fn check_registers(&self, registers: &[u64]) -> Result<(), String> {
-        let differences: Vec<_> = (0..32)
+        let names = self.machine.isa().registers;
+        if registers.len() > names.len() {
+            let (design, own) = (registers.len(), names.len());
+            return Err(format!("the reference has {own} registers, not {design}"));
+        }
+        let differences: Vec<_> = (0..)
+            .zip(names)
             .zip(registers)
-            .map(|(index, &design)| (index, self.narrow(design), self.machine.register(index)))
+            .map(|((index, name), &design)| {
+                let reference = self.machine.register(index);
+                (name, self.held(index, design), self.held(index, reference))
+            })
             .filter(|(_, design, reference)| design != reference)
-            .map(|(index, design, reference)| {
-                let name = REGISTERS[usize::from(index)];
-                format!("  {name:<9} design {design:#010x}  reference {reference:#010x}")
+            .map(|(name, design, reference)| {
+                format!("  {name:<9} design {design}  reference {reference}")
             })
             .collect();
         if differences.is_empty() {
@@ -350,8 +379,9 @@ impl Reference {
         if let Some(claimed) = claim.register {
             let text = |write: Option<(u8, u64)>| match write {
                 Some((index, value)) if index != 0 => {
-                    let name = REGISTERS.get(usize::from(index)).unwrap_or(&"?");
-                    format!("{name} = {}", hex(value))
+                    let names = self.machine.isa().registers;
+                    let name = names.get(usize::from(index)).unwrap_or(&"?");
+                    format!("{name} = {}", self.held(index, value))
                 }
                 _ => "none".into(),
             };
@@ -375,6 +405,11 @@ impl Reference {
             };
             differ(Field::Access, "access", text(claimed), text(&step.accesses));
         }
+        if let Some(claimed) = claim.fflags {
+            let raised = self.machine.control(FFLAGS);
+            let raised = raised.map_or("no such register".into(), |flags| flags_text(flags as u8));
+            differ(Field::Fflags, "fflags", flags_text(claimed), raised);
+        }
         if let Some(next) = claim.next {
             differ(Field::Next, "next pc", hex(next), hex(step.next));
         }
@@ -393,6 +428,20 @@ impl Reference {
         let asm = asm.as_deref().unwrap_or("no instruction");
         let position = self.machine.position();
         format!("step {position}, pc {pc:#010x}: {asm}")
+    }
+
+    /// What the design can hold of a value in this register, and for floating
+    /// point the number.
+    fn held(&self, register: u8, value: u64) -> String {
+        if !self.machine.isa().is_float(register) {
+            return format!("{:#010x}", self.narrow(value));
+        }
+        if self.single_only {
+            // Text for a single needs the ones that a wider register has.
+            let single = value | 0xffff_ffff << 32;
+            return format!("{:#010x} ({})", value as u32, float::text(single));
+        }
+        format!("{value:#018x} ({})", float::text(value))
     }
 
     fn narrow(&self, value: u64) -> u64 {

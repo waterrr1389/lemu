@@ -27,7 +27,8 @@ may change the interface.
   that count only in their own processes (`Symbols::add`, `Symbols::add_program`,
   `--symbols` and `--user-symbols`).
 - A reference for differential testing that takes a design's device reads and
-  interrupts as inputs (`crates/rvbranch-difftest`).
+  interrupts as inputs (`crates/rvbranch-difftest`). It checks floating point
+  with its flags, for designs with F and D or F alone.
 - Studio operates live machines and branches off from any point of their past.
 - Disassembly, and loading of ELF files and flat images with their symbols.
 - `Execution` and `Recording`: a machine that keeps its past in sparse
