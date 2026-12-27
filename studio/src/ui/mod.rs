@@ -106,7 +106,7 @@ const LOST: &str = "That position has not been recorded.";
 const CALLED_LONG_AGO: &str = "That call began more than two million steps before.";
 
 impl Studio {
-    pub fn new(path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         // A key released in another window is never reported here.
@@ -135,8 +135,8 @@ impl Studio {
             title: String::new(),
             focus,
         };
-        if let Some(path) = path {
-            studio.open(path, cx);
+        if !paths.is_empty() {
+            studio.open(paths, cx);
         }
         studio
     }
@@ -167,17 +167,13 @@ impl Studio {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
+            multiple: true,
             prompt: Some("Open".into()),
         });
         cx.spawn(async move |this, cx| {
             let chosen = paths.await;
             this.update(cx, |this, cx| match chosen {
-                Ok(Ok(Some(paths))) => {
-                    if let Some(path) = paths.into_iter().next() {
-                        this.open(path, cx);
-                    }
-                }
+                Ok(Ok(Some(paths))) => this.open(paths, cx),
                 Ok(Err(e)) => {
                     eprintln!("Cannot show a file dialog: {e:#}");
                     this.say(
@@ -192,23 +188,12 @@ impl Studio {
         .detach();
     }
 
-    fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let name = name.into_owned();
-        self.prepare(
-            name.clone(),
-            move || {
-                let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                let source = Source {
-                    name,
-                    bytes: bytes.into(),
-                    answers: vec![],
-                    about: None,
-                };
-                Prepared::new(source, None)
-            },
-            cx,
-        );
+    /// Opens a program, which may come with its disk.
+    fn open(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let names = paths.iter().filter_map(|path| path.file_name());
+        let names: Vec<_> = names.map(|name| name.to_string_lossy()).collect();
+        let name = names.join(" and ");
+        self.prepare(name, move || Prepared::new(Source::read(&paths)?, None), cx);
     }
 
     fn open_source(
@@ -891,9 +876,7 @@ impl Render for Studio {
             .on_key_up(cx.listener(|this, event, _, _| this.key_up(event)))
             .on_modifiers_changed(cx.listener(|this, event, _, _| this.modifiers(event)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                if let Some(path) = paths.paths().first() {
-                    this.open(path.clone(), cx);
-                }
+                this.open(paths.paths().to_vec(), cx);
             }))
             .child(self.toolbar(window, cx))
             .children(time)

@@ -35,6 +35,20 @@ pub fn has_keyboard(machine: &Machine) -> bool {
     devices.any(|(_, device)| matches!(device, Device::Keyboard(_)))
 }
 
+/// Whether there is a place for a disk, as in machines for operating systems.
+pub fn has_disk(machine: &Machine) -> bool {
+    let mut devices = machine.devices();
+    devices.any(|(_, device)| matches!(device, Device::Disk(_)))
+}
+
+/// Whether a machine of this kind has a place for a disk.
+pub fn takes_disk(board: &Board) -> bool {
+    let devices = board.config().devices;
+    devices
+        .iter()
+        .any(|(_, _, device)| matches!(device, Device::Disk(_)))
+}
+
 /// Another machine that has memory or a device at `addr`, where this one has
 /// nothing.
 pub fn board_with(addr: u64, this: &Board) -> Option<&'static Board> {

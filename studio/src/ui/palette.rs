@@ -73,9 +73,9 @@ impl Studio {
                 let detail = symbols.label(addr).unwrap_or_default();
                 let in_memory = match place == addr {
                     true => detail.clone(),
-                    false => format!("really at 0x{}", w.hex(place)),
+                    false => format!("really at 0x{}", w.address(place)),
                 };
-                let shown = w.hex(addr);
+                let shown = w.address(addr);
                 found.push((
                     0,
                     Found {

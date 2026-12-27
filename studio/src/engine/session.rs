@@ -6,7 +6,7 @@
 
 use super::{
     console::Console,
-    machine::{elapsed, ticks},
+    machine::{elapsed, has_disk, ticks},
     pace::{Pace, Speed},
     samples::Samples,
 };
@@ -184,8 +184,9 @@ impl Session {
         changed: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
         let machine = execution.machine();
-        // A screen shows real time; everything else is better done sooner.
-        let speed = if machine.screen().is_some() {
+        // A screen shows real time, and an operating system that has nothing to do
+        // sleeps until its timer. Everything else is better done sooner.
+        let speed = if machine.screen().is_some() || has_disk(machine) {
             Speed::Real(1.)
         } else {
             Speed::Unlimited

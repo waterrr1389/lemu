@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use ui::Studio;
 
 fn main() -> ExitCode {
-    let path = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    let paths = std::env::args_os().skip(1).map(Into::into).collect();
     gpui_platform::application()
         .with_assets(ui::assets::Assets)
         .run(move |cx| {
@@ -33,7 +33,7 @@ fn main() -> ExitCode {
                     app_id: Some("rvbranch-studio".into()),
                     ..Default::default()
                 },
-                move |window, cx| cx.new(|cx| Studio::new(path, window, cx)),
+                move |window, cx| cx.new(|cx| Studio::new(paths, window, cx)),
             );
             cx.spawn(async move |_| {
                 if let Err(error) = opening.await {

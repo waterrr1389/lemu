@@ -143,7 +143,7 @@ impl Studio {
             }))
             .child(margin)
             .child(
-                text(w.hex(addr), if next { TEXT } else { FAINT })
+                text(w.address(addr), if next { TEXT } else { FAINT })
                     .flex_shrink_0()
                     .mr_4(),
             )

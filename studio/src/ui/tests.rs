@@ -4,6 +4,7 @@ use super::*;
 use core::prelude::v1::test;
 use gpui::TestAppContext;
 use rvbranch::{Input, history::Event};
+use rvbranch_studio::engine::examples::EXAMPLES;
 use std::time::{Duration, Instant};
 
 /// Counts in t1 forever.
@@ -17,21 +18,27 @@ struct Rig<'a> {
 
 /// Opens the counter on a board and has it run some steps.
 fn rig<'a>(cx: &'a mut TestAppContext, board: &str, steps: u64) -> Rig<'a> {
-    cx.executor().allow_parking();
-    let window = cx.add_window(|window, cx| Studio::new(None, window, cx));
     let source = Source {
         name: "test".into(),
         bytes: COUNT.iter().flat_map(|i| i.to_le_bytes()).collect(),
+        disk: None,
         answers: vec![],
         about: None,
     };
-    let prepared = Prepared::new(source, Board::find(board)).unwrap();
-    let mut rig = Rig { window, cx };
-    rig.with(|studio, cx| studio.workspace = Some(Workspace::new(prepared, cx).unwrap()));
+    let mut rig = open(cx, source, board);
     if steps > 0 {
         rig.with(|studio, _| studio.workspace().send(Command::Step(steps)));
         rig.until(|w| w.frame.state.position() == steps && !w.is_running());
     }
+    rig
+}
+
+fn open<'a>(cx: &'a mut TestAppContext, source: Source, board: &str) -> Rig<'a> {
+    cx.executor().allow_parking();
+    let window = cx.add_window(|window, cx| Studio::new(vec![], window, cx));
+    let prepared = Prepared::new(source, Board::find(board)).unwrap();
+    let mut rig = Rig { window, cx };
+    rig.with(|studio, cx| studio.workspace = Some(Workspace::new(prepared, cx).unwrap()));
     rig
 }
 
@@ -258,4 +265,40 @@ fn borders_between_panels_can_be_dragged(cx: &mut TestAppContext) {
         let after = rig.with(|studio, _| studio.layout.wanted(split));
         assert_eq!(after - before, wider, "{split:?}");
     }
+}
+
+#[test]
+fn a_program_and_its_disk_are_told_apart() {
+    let dir = std::env::temp_dir().join(format!("rvbranch-studio-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str, bytes: &[u8]| {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let xv6 = EXAMPLES.iter().find(|e| e.disk.is_some()).unwrap();
+    let kernel = file("kernel", xv6.file);
+    let disk = file("fs.img", &[7; 1024]);
+    let other = file("other.img", &[7; 1024]);
+    for paths in [
+        [kernel.clone(), disk.clone()],
+        [disk.clone(), kernel.clone()],
+    ] {
+        let source = Source::read(&paths).unwrap();
+        assert_eq!(source.name, "kernel");
+        assert_eq!(source.disk.as_deref(), Some(&[7; 1024][..]));
+        let prepared = Prepared::new(source.clone(), None).unwrap();
+        assert_eq!(prepared.board.name, "virt");
+        assert!(Prepared::new(source, Board::find("basic")).is_err());
+    }
+    assert!(
+        Source::read(std::slice::from_ref(&kernel))
+            .unwrap()
+            .disk
+            .is_none()
+    );
+    assert!(Source::read(&[kernel.clone(), kernel.clone()]).is_err());
+    assert!(Source::read(&[disk.clone(), other.clone()]).is_err());
+    assert!(Source::read(&[kernel, disk, other]).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -203,8 +203,9 @@ point of its past, and compare what became of the branches.
 
 ```sh
 cd studio
-cargo run --release --locked                      # a built-in example
+cargo run --release --locked                      # choose an example, such as xv6
 cargo run --release --locked -- path/to/prog.elf
+cargo run --release --locked -- kernel fs.img      # an operating system and its disk
 ```
 
 On Linux it needs a Vulkan driver. It has not been tried on macOS.

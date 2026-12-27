@@ -1,6 +1,7 @@
 //! The selected value, and where the machine stops.
 
 use super::{widgets::*, *};
+use rvbranch::riscv::Device;
 use rvbranch_studio::engine::session::Run;
 
 impl Studio {
@@ -32,7 +33,7 @@ impl Studio {
         let detail = match location {
             Location::Register(r) => format!("register {r}"),
             Location::Control(number) => format!("control register {number:#x}"),
-            Location::Memory { addr, size } => format!("{size} bytes at 0x{}", w.hex(addr)),
+            Location::Memory { addr, size } => format!("{size} bytes at 0x{}", w.address(addr)),
         };
         let editing = self
             .field
@@ -238,20 +239,28 @@ impl Studio {
             lines = lines.child(text(about, MUTED).pb_2());
         }
         lines = lines.child(text(format!("{}, {}", w.isa.name, w.board.name), MUTED));
+        let readable = |size: u64| match size {
+            s if s % (1 << 20) == 0 => format!("{} MiB", s >> 20),
+            s => format!("{} KiB", s >> 10),
+        };
         for range in w.state().memory() {
-            let size = range.end - range.start;
-            let size = match size {
-                s if s >= 1 << 20 => format!("{} MiB", s >> 20),
-                s => format!("{} KiB", s >> 10),
-            };
+            let size = readable(range.end - range.start);
             lines = lines.child(
                 row()
                     .gap_2()
-                    .child(mono(format!("0x{}", w.hex(range.start)), FAINT))
+                    .child(mono(format!("0x{}", w.address(range.start)), FAINT))
                     .child(text(size, FAINT)),
             );
         }
-        section("Machine").child(lines)
+        let disk = w.state().devices().find_map(|(_, device)| match device {
+            Device::Disk(disk) => Some(disk.size()),
+            _ => None,
+        });
+        let disk = disk.map(|size| match size {
+            Some(size) => format!("disk of {}", readable(size)),
+            None => "no disk in it".into(),
+        });
+        section("Machine").child(lines.children(disk.map(|disk| text(disk, FAINT))))
     }
 }
 

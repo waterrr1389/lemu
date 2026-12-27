@@ -4,7 +4,7 @@ use super::{screen::ScreenView, text_input::TextInput, viewport::Viewport, *};
 use rvbranch::{Computer, Input, Isa, Snapshot, riscv::Board};
 use rvbranch_studio::engine::{
     listing::Listing,
-    machine::{has_console, line},
+    machine::{has_console, line, takes_disk},
     past::{Answer, Moment, Past, Question, Survey, is_edited, writes},
     session::{Cause, Change, Command, Frame, Run, RunId, Session, Status},
 };
@@ -18,6 +18,8 @@ use std::{
 pub struct Source {
     pub name: String,
     pub bytes: Arc<[u8]>,
+    /// What the disk of the machine contains at the start.
+    pub disk: Option<Arc<[u8]>>,
     /// Answers the program will ask for, if they are known in advance.
     pub answers: Vec<u64>,
     pub about: Option<&'static str>,
@@ -32,12 +34,53 @@ pub struct Prepared {
     pub listing: Listing,
 }
 
+impl Source {
+    /// A program, which may come with a disk. Files that are chosen together
+    /// arrive in any order, so the program has to be recognizable then.
+    pub fn read(paths: &[PathBuf]) -> Result<Self, String> {
+        let mut files = Vec::new();
+        for path in paths {
+            let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            files.push((path, bytes));
+        }
+        files.sort_by_key(|(_, bytes)| !Program::is_elf(bytes));
+        let elves = files.iter().filter(|(_, b)| Program::is_elf(b)).count();
+        let mut files = files.into_iter();
+        let (Some((path, bytes)), disk, None) = (files.next(), files.next(), files.next()) else {
+            return Err("Open one program, alone or with its disk".into());
+        };
+        if disk.is_some() && elves != 1 {
+            return Err("Of a program and its disk, exactly one has to be an ELF file".into());
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        Ok(Self {
+            name: name.into_owned(),
+            bytes: bytes.into(),
+            disk: disk.map(|(_, bytes)| bytes.into()),
+            answers: vec![],
+            about: None,
+        })
+    }
+}
+
 impl Prepared {
     pub fn new(source: Source, board: Option<&'static Board>) -> Result<Self, String> {
         let name = &source.name;
         let program = Program::load(name, &source.bytes).map_err(|e| format!("{name}: {e}"))?;
-        let board = board.unwrap_or_else(|| program.board());
-        let machine = program.machine_with(program.adapt(board.config()));
+        let with_disk = || Board::ALL.iter().find(|board| takes_disk(board));
+        let board = board
+            .or_else(|| source.disk.as_ref().and_then(|_| with_disk()))
+            .unwrap_or_else(|| program.board());
+        let mut config = program.adapt(board.config());
+        if let Some(disk) = &source.disk
+            && !config.insert_disk(disk)
+        {
+            return Err(format!(
+                "The machine {} has no place for a disk",
+                board.name
+            ));
+        }
+        let machine = program.machine_with(config);
         let machine = machine.map_err(|e| format!("{name}: {e}"))?;
         let listing = Listing::new(&machine, &program.symbols);
         let mut execution = Execution::new(machine);
@@ -756,7 +799,13 @@ impl Workspace {
     /// The name of an address, or the address.
     pub fn label(&self, addr: u64) -> String {
         let name = self.program.symbols.label(addr);
-        name.unwrap_or_else(|| format!("0x{}", self.hex(addr)))
+        name.unwrap_or_else(|| format!("0x{}", self.address(addr)))
+    }
+
+    /// An address as wide as those of a small machine. Most of a large one's
+    /// address space is empty, and so would be the front of each address.
+    pub fn address(&self, addr: u64) -> String {
+        format!("{addr:08x}")
     }
 
     /// Fixed-width hexadecimal for a machine word.

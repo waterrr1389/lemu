@@ -66,7 +66,7 @@ impl Studio {
             .px_3()
             .font_family(MONO)
             .text_size(px(12.))
-            .child(text(w.hex(addr), FAINT).mr_3().flex_shrink_0());
+            .child(text(w.address(addr), FAINT).mr_3().flex_shrink_0());
         for at in (addr..addr + 16).step_by(4) {
             let location = Location::Memory { addr: at, size: 4 };
             let changed = w.has_changed(location);
