@@ -36,6 +36,19 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: rustup target add wasm32-unknown-unknown
+      - run: web/build.sh
+      - run: node web/test.mjs
+        env:
+          CHROMIUM: google-chrome
+
   studio:
     runs-on: ubuntu-latest
     defaults:
