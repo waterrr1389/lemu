@@ -57,6 +57,17 @@ static void nemu_interface(void) {
   raise_intr(0x80000007);
   regcpy(&state, 0);
   assert(state.pc == 0x80000004 && state.mcause == 0);
+  /* EBREAK, then MRET, which leaves mstatus alone: the caller asked for it. */
+  static const uint32_t end[] = {0x00100073, 0x30200073};
+  copy(0x80000004, (void *)end, sizeof end, true);
+  state.mepc = 0x80000040;
+  regcpy(&state, 1);
+  exec(1);
+  regcpy(&state, 0);
+  assert(state.pc == 0x80000008);
+  exec(1);
+  regcpy(&state, 0);
+  assert(state.pc == 0x80000040 && state.mstatus == 0x1808);
 }
 
 static void own_interface(void) {

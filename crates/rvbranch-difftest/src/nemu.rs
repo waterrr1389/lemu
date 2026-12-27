@@ -3,14 +3,19 @@
 //!
 //! It knows one reference in a process and no devices. A harness that can tell
 //! more is better served by [`Reference`](crate::Reference).
+//!
+//! The reference follows the specification, by which traps and MRET change
+//! `mstatus`. Designs without interrupts often leave it alone, as NEMU does in
+//! many projects. For those, set `RVBRANCH_DIFFTEST=keep-mstatus` in the
+//! environment: then only CSR instructions change it.
 
 use rvbranch::{
     Computer, Config, Input, Machine, Step, Stop,
-    riscv::{Ebreak, RAM_BASE, Xlen},
+    riscv::{Ebreak, Exception, RAM_BASE, Xlen},
 };
 use std::{
     ffi::c_int,
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, Once, OnceLock},
 };
 
 const ABI_VERSION: u32 = 1;
@@ -37,6 +42,50 @@ pub struct State {
 const _: () = assert!(size_of::<State>() == 152);
 
 static REFERENCE: Mutex<Option<Machine>> = Mutex::new(None);
+
+const SETTING: &str = "RVBRANCH_DIFFTEST";
+const KEEP_MSTATUS: &str = "keep-mstatus";
+
+/// Whether traps and MRET leave `mstatus` as it was.
+fn keeps_mstatus() -> bool {
+    static KEEPS: OnceLock<bool> = OnceLock::new();
+    *KEEPS.get_or_init(|| match std::env::var(SETTING) {
+        Ok(value) if value == KEEP_MSTATUS => true,
+        Ok(value) => {
+            complain(&format!(
+                "{SETTING}={value} means nothing; there is {KEEP_MSTATUS}"
+            ));
+            false
+        }
+        Err(_) => false,
+    })
+}
+
+/// Executes one step under the convention that was chosen.
+fn step(machine: &mut Machine) -> Result<Step, Stop<Exception>> {
+    static HINT: Once = Once::new();
+    let before = machine.csr(MSTATUS).unwrap_or(0);
+    let step = Step::take(machine)?;
+    let after = machine.csr(MSTATUS).unwrap_or(0);
+    if after != before && step.controls.is_empty() {
+        if keeps_mstatus() {
+            machine.set_csr(MSTATUS, before);
+        } else {
+            HINT.call_once(|| {
+                complain(&format!(
+                    "mstatus went from {before:#x} to {after:#x} at pc {:#010x}, by a trap or \
+                     MRET; for a design that leaves it alone set {SETTING}={KEEP_MSTATUS}",
+                    step.pc
+                ));
+            });
+        }
+    }
+    // NEMU goes on behind an EBREAK too.
+    if machine.halted().is_some() {
+        machine.set_pc(step.pc + 4);
+    }
+    Ok(step)
+}
 
 fn complain(message: &str) {
     eprintln!("rvbranch reference: {message}");
@@ -177,17 +226,16 @@ pub unsafe extern "C" fn difftest_regcpy(state: *mut State, direction: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn difftest_exec(count: u64) {
     with(|machine| {
-        let end = machine.position().saturating_add(count);
-        while machine.position() < end {
-            match machine.run(end - machine.position()) {
-                // NEMU goes on behind an EBREAK too.
-                Stop::Halted(_) => machine.set_pc(machine.pc() + 4),
-                Stop::Limit => {}
-                Stop::Fault(trap) => {
-                    return complain(&format!("{trap}, at pc {:#010x}", machine.pc()));
-                }
-                stop => return complain(&format!("{stop:?}, at pc {:#010x}", machine.pc())),
-            }
+        for _ in 0..count {
+            let stop = match step(machine) {
+                Ok(_) => continue,
+                Err(stop) => stop,
+            };
+            let reason = match stop {
+                Stop::Fault(trap) => trap.to_string(),
+                stop => format!("{stop:?}"),
+            };
+            return complain(&format!("{reason}, at pc {:#010x}", machine.pc()));
         }
     });
 }
@@ -202,7 +250,7 @@ pub extern "C" fn difftest_raise_intr(number: u64) {
         // pending: the harness could not take it back.
         let mut taken = machine.snapshot().fork();
         let known = u8::try_from(cause).is_ok_and(|cause| taken.send(Input::Interrupt(cause)));
-        match Step::take(&mut taken) {
+        match step(&mut taken) {
             Ok(step) if known && step.trap.is_some_and(|trap| trap.interrupt) => *machine = taken,
             _ => complain(&format!("interrupt {cause} is not enabled")),
         }

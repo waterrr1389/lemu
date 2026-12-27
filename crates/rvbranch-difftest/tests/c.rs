@@ -35,7 +35,13 @@ fn a_c_program_can_load_and_use_it() {
         .arg("-o")
         .arg(&program);
     check(cc.arg("-ldl").output().unwrap());
-    let output = check(Command::new(program).arg(library()).output().unwrap());
+    let output = check(
+        Command::new(program)
+            .arg(library())
+            .env("RVBRANCH_DIFFTEST", "keep-mstatus")
+            .output()
+            .unwrap(),
+    );
     assert!(output.ends_with("ok\n"), "{output}");
 }
 
