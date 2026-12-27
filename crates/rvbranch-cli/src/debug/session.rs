@@ -172,33 +172,50 @@ impl Subject {
     }
 
     /// A register, control register or place in memory: `a0`, `mepc`,
-    /// `*counter`, `u8[sp + 3]`, or the name of an object.
+    /// `*counter`, `u8[sp + 3]`. An address means the word there, or the object
+    /// if it is a small one.
     pub fn location(&self, text: &str) -> Result<Location, String> {
-        let location = match self.parse(text)? {
-            Expr::Register(index) => Location::Register(index),
-            Expr::Control(index) => Location::Control(index),
-            Expr::Load(addr, size) => Location::Memory {
-                addr: addr.eval(self.machine())?,
-                size,
-            },
-            Expr::Number(addr) if self.symbols().object_at(addr).is_some() => {
-                let size = self
-                    .symbols()
-                    .object_at(addr)
-                    .map_or(0, |object| object.size);
-                Location::Memory {
-                    addr,
-                    size: size.clamp(1, 255) as u8,
-                }
+        let machine = self.machine();
+        let expr = self.parse(text)?;
+        let addr = match &expr {
+            Expr::Register(index) => return Ok(Location::Register(*index)),
+            Expr::Control(index) => return Ok(Location::Control(*index)),
+            Expr::Load(addr, size) => {
+                return Ok(Location::Memory {
+                    addr: addr.eval(machine)?,
+                    size: *size,
+                });
             }
-            _ => {
-                return Err(format!(
-                    "`{text}` does not name a place that holds a value; \
-                     name a register, or memory as `*ADDRESS` or `u8[ADDRESS]`"
-                ));
-            }
+            Expr::Pc | Expr::Step => None,
+            address => Some(address.eval(machine)?),
         };
-        Ok(location)
+        let addr = addr.filter(|addr| machine.read(*addr, &mut [0]));
+        let addr = addr.ok_or_else(|| {
+            format!(
+                "`{text}` does not name a place that holds a value; \
+                 name a register, or memory by its address or as `u8[ADDRESS]`"
+            )
+        })?;
+        let object = self.symbols().object_at(addr);
+        let object = object.filter(|object| object.addr == addr && (1..=8).contains(&object.size));
+        Ok(Location::Memory {
+            addr,
+            size: object.map_or(machine.isa().word, |object| object.size as u8),
+        })
+    }
+
+    /// The value a location has here. `None` if there is no such place.
+    pub fn value(&self, location: Location) -> Option<u64> {
+        let machine = self.machine();
+        match location {
+            Location::Register(index) => Some(machine.register(index)),
+            Location::Control(index) => machine.control(index),
+            Location::Memory { addr, size } => {
+                let mut bytes = [0; 8];
+                let read = machine.read(addr, &mut bytes[..usize::from(size)]);
+                read.then_some(u64::from_le_bytes(bytes))
+            }
+        }
     }
 
     /// The edit that gives a location a value.
@@ -464,6 +481,31 @@ impl Session {
                 )
             }
         })
+    }
+
+    /// The machine to compare one with: the one named, or the other future of
+    /// the same past.
+    pub fn other(&self, index: usize, name: Option<&str>) -> Result<usize, String> {
+        let this = &self.subjects[index];
+        let related = this
+            .parent
+            .as_ref()
+            .and_then(|(parent, _)| self.find(parent).ok())
+            .or_else(|| {
+                let children = |s: &Subject| s.parent.as_ref().is_some_and(|p| p.0 == this.name);
+                self.subjects.iter().rposition(children)
+            });
+        match name {
+            Some(name) if name != this.name => self.find(name),
+            None if related.is_some() => related.ok_or_else(String::new),
+            _ => Err(match related {
+                Some(related) => format!(
+                    "`{}` is this machine itself; its other future is `{}`",
+                    this.name, self.subjects[related].name
+                ),
+                None => "name another machine; `machines` lists them".into(),
+            }),
+        }
     }
 
     /// A name that is free, such as `main.2` beside `main`.

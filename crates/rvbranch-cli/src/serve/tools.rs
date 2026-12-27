@@ -86,7 +86,7 @@ fn location() -> Value {
     json!({
         "type": "string",
         "description": "A register (`a0`, `mepc`), memory (`*0x80001000`, `*counter`, `u8[sp + 3]`), \
-                        or the name of an object",
+                        or an address or object, which means the value there",
     })
 }
 
@@ -316,8 +316,13 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "compare",
         about: "Where two machines took different ways, and what differs at their ends.",
-        parameters: || json!({"machine": machine(), "with": {"type": "string"}}),
-        required: &["with"],
+        parameters: || {
+            json!({"machine": machine(), "with": {
+                "type": "string",
+                "description": "The other machine; the other future of this one if left out",
+            }})
+        },
+        required: &[],
         looks: true,
         run: compare,
     },
@@ -822,7 +827,7 @@ fn compare(server: &mut Server, arguments: &Arguments) -> Outcome {
     server.choose(arguments)?;
     let other = server
         .session
-        .find(arguments.text("with")?.unwrap_or_default())?;
+        .other(server.current, arguments.text("with")?)?;
     let subjects = &server.session.subjects;
     let (a, b) = (&subjects[server.current], &subjects[other]);
     let result = a.timeline.ask(&interrupted, |recording| {

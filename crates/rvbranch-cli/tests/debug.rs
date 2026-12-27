@@ -231,8 +231,8 @@ fn calls_are_steps_and_values_have_origins() {
 fn two_futures_are_compared_where_they_part() {
     let (text, _) = debug(
         &program("comparing.bin"),
-        "continue\nanswer 3\nstep\nfork other\nset a0 = 1\ncontinue\nswitch main\ncontinue\ncompare other\n\
-         compare main\n",
+        "continue\nanswer 3\nstep\nfork other\nset a0 = 1\ncontinue\nswitch main\ncontinue\ncompare\n\
+         compare main\nlast sp + 0x80000004\nset sp + 0x80000004 = 77\nset pc = 0x80000004\n",
     );
     assert_order(
         &text,
@@ -245,7 +245,10 @@ fn two_futures_are_compared_where_they_part() {
             "a0 = 0x2",
             "At their ends (main, other):",
             "a0: 0xc, 0x4",
-            "main and main are the same.",
+            "`main` is this machine itself; its other future is `other`",
+            "sp + 0x80000004 has had its value since the start",
+            "sp + 0x80000004 = 0x4d",
+            "pc = 0x80000004",
         ],
     );
 }

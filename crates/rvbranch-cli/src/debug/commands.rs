@@ -261,7 +261,7 @@ const GROUPS: &[(&str, &[Command])] = &[
             command(&["switch"], "NAME", "look at another machine", switch),
             command(
                 &["compare"],
-                "NAME",
+                "[NAME]",
                 "where another machine took another way, and what differs",
                 compare,
             ),
@@ -908,9 +908,8 @@ fn stack(debugger: &mut Debugger, _: &str) -> Result<String, String> {
 }
 
 fn compare(debugger: &mut Debugger, name: &str) -> Result<String, String> {
-    let other = debugger
-        .session
-        .find(needed(name, "the name of a machine")?)?;
+    let name = (!name.is_empty()).then_some(name);
+    let other = debugger.session.other(debugger.current, name)?;
     let (a, b) = (debugger.subject(), &debugger.session.subjects[other]);
     let result = a.timeline.ask(&debugger.interrupted, |recording| {
         rvbranch::history::compare(recording, b.timeline.recording())
@@ -987,11 +986,18 @@ fn set(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     let place = text[..text.len() - rest.len()].trim();
     let value = expr::parse(value, &names)?.eval(subject.machine())?;
     let edit = subject.assignment(place, value)?;
+    let location = subject.location(place).ok();
     drop(names);
     let kept = debugger
         .session
         .change(debugger.current, |timeline| timeline.edit(edit))?;
-    let shown = print(debugger, place)?;
+    let subject = debugger.subject();
+    // Read back, because a register may not keep all bits.
+    let kept_value = match location {
+        Some(location) => subject.value(location).unwrap_or(value),
+        None => subject.machine().pc(),
+    };
+    let shown = describe::value(kept_value, subject.machine(), subject.symbols());
     Ok(debugger.changed(kept, format!("{place} = {shown}")))
 }
 

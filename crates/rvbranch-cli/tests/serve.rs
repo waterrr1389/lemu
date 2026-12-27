@@ -133,7 +133,7 @@ fn a_wrong_value_is_followed_to_its_origin_and_corrected_in_the_past() {
     let end = client.call("run", json!({}));
     assert_eq!(end["stopped"], "the program ended with exit code 44");
 
-    let result = client.call("compare", json!({"with": kept}));
+    let result = client.call("compare", json!({}));
     assert_eq!(result["same_until"], 2);
     let step = &result["first_step_with_another_effect"];
     assert_eq!(step["main"]["registers"]["a0"], "0x2c");
