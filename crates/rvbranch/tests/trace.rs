@@ -651,6 +651,11 @@ fn threads_have_stacks_of_their_own() {
     assert_eq!(live.step_over(1000, &symbols), Stop::Met);
     assert_eq!(live.position(), back);
     assert_eq!(trace.step_over(back, false), yields);
+    for end in 0..run.position() {
+        let trace = Trace::new(run.recording(), 0..end, symbols.clone()).unwrap();
+        let stack = run.recording().call_stack(end, &symbols).unwrap();
+        assert_eq!(stack, trace.call_stack(end));
+    }
     // A window cannot tell a new thread from one it has not seen before.
     let window = Trace::new(run.recording(), yields..run.position(), symbols).unwrap();
     assert_eq!(window.max_depth(), 2);
@@ -742,4 +747,24 @@ fn a_fault_keeps_what_was_before_it_and_can_be_repaired() {
     repaired.edit(Edit::Register(11, 0x8000_0000)).unwrap();
     assert_eq!(repaired.run(100), Stop::Halted(0x0015_0513));
     assert!(matches!(run.run(100), Stop::Fault(_)));
+}
+
+#[test]
+fn a_recording_knows_the_callers_of_a_compiled_program() {
+    let program = Program::load("monitor.elf", MONITOR).unwrap();
+    let mut run = Execution::new(program.machine_with(config()).unwrap());
+    finish(&mut run, &[70, 8, 41, 38, 44, 40, 39, 43, 45, 42], 100_000);
+    let trace = whole(&run, program.symbols.clone());
+    let past = run.recording();
+    let mut deepest = 0;
+    for position in (0..=run.position()).step_by(97) {
+        let mut expected = trace.call_stack(position);
+        // The trace knows how the calls went on.
+        expected.iter_mut().for_each(|frame| frame.end = position);
+        deepest = deepest.max(expected.len());
+        let stack = past.call_stack(position, &program.symbols).unwrap();
+        assert_eq!(stack, expected);
+    }
+    assert!(deepest > 3);
+    assert_eq!(past.call_stack(run.position() + 1, &program.symbols), None);
 }

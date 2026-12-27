@@ -663,3 +663,16 @@ fn compare_finds_what_a_look_at_every_step_finds() {
         );
     });
 }
+
+#[test]
+fn a_recording_and_a_trace_know_the_same_calls() {
+    for_random_samples(120, |random, sample| {
+        let recording = sample.run.recording();
+        for _ in 0..5 {
+            let position = random.below(recording.end() + 1);
+            let trace = Trace::new(recording, 0..position, no_symbols()).unwrap();
+            let stack = recording.call_stack(position, &no_symbols()).unwrap();
+            assert_eq!(stack, trace.call_stack(position));
+        }
+    });
+}

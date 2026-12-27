@@ -7,6 +7,7 @@
 //! returning with that one brings it back.
 
 use super::address_map::AddressMap;
+use super::recording::Recording;
 use crate::{Computer, Execution, Flow, Observer, Stop, Symbols, Trap};
 use std::sync::Arc;
 
@@ -32,12 +33,27 @@ pub struct Frame {
 }
 
 struct Open {
+    /// Where the visible part of the frame begins.
+    start: u64,
     func: u64,
     /// `None` if the frame was entered by a jump and has no caller.
     returns_to: Option<u64>,
     /// The stack pointer when a trap entered it, `None` for other frames.
     trapped_at: Option<u64>,
     partial: bool,
+}
+
+impl Open {
+    fn visible(&self, thread: u32, end: u64) -> Frame {
+        Frame {
+            start: self.start,
+            end,
+            func: self.func,
+            thread,
+            trap: self.trapped_at.is_some(),
+            partial: self.partial,
+        }
+    }
 }
 
 /// Open frames of one thread, indexed so that an unwind of any distance is
@@ -103,15 +119,13 @@ impl Calls {
     fn push_bottom(&mut self, start: u64, pc: u64, partial: bool) {
         let function = self.symbols.function_at(pc).filter(|_| partial);
         let func = function.map_or(pc, |f| f.addr);
-        self.push(
+        self.push(Open {
             start,
-            Open {
-                func,
-                returns_to: None,
-                trapped_at: None,
-                partial,
-            },
-        );
+            func,
+            returns_to: None,
+            trapped_at: None,
+            partial,
+        });
     }
 
     /// Depth of the instruction that executes next, 0 outside of calls.
@@ -119,7 +133,14 @@ impl Calls {
         self.stack.open.len() - 1
     }
 
-    fn push(&mut self, start: u64, frame: Open) {
+    /// The open frames, the outermost first, as far as they got until `end`.
+    fn open_frames(&self, end: u64) -> Vec<Frame> {
+        let thread = self.stack.thread;
+        let open = self.stack.open.iter();
+        open.map(|frame| frame.visible(thread, end)).collect()
+    }
+
+    fn push(&mut self, frame: Open) {
         let depth = self.stack.open.len();
         if let Some(addr) = frame.returns_to {
             self.stack.by_return.entry(addr).or_default().push(depth);
@@ -132,23 +153,16 @@ impl Calls {
         if frame.trapped_at.is_some() {
             self.stack.traps.push(depth);
         }
-        self.show(depth, start, &frame);
+        self.show(depth, &frame);
         self.stack.open.push(frame);
     }
 
-    fn show(&mut self, depth: usize, start: u64, frame: &Open) {
+    fn show(&mut self, depth: usize, frame: &Open) {
         if let Some(frames) = &mut self.frames {
             if frames.len() == depth {
                 frames.push(vec![]);
             }
-            frames[depth].push(Frame {
-                start,
-                end: OPEN,
-                func: frame.func,
-                thread: self.stack.thread,
-                trap: frame.trapped_at.is_some(),
-                partial: frame.partial,
-            });
+            frames[depth].push(frame.visible(self.stack.thread, OPEN));
         }
     }
 
@@ -192,24 +206,26 @@ impl Calls {
         let next = jump.next;
         if jump.trap {
             let frame = Open {
+                start: end,
                 func: next,
                 returns_to: Some(jump.pc),
                 trapped_at: Some(stack_pointer),
                 partial: false,
             };
-            return self.push(end, frame);
+            return self.push(frame);
         }
         match jump.flow {
             Flow::Next => return,
             Flow::TrapReturn => return self.return_from_trap(end, next, stack_pointer),
             Flow::Call => {
                 let frame = Open {
+                    start: end,
                     func: next,
                     returns_to: Some(jump.pc.wrapping_add(jump.len.into())),
                     trapped_at: None,
                     partial: false,
                 };
-                return self.push(end, frame);
+                return self.push(frame);
             }
             Flow::Return | Flow::Jump { .. } => {}
         }
@@ -251,15 +267,13 @@ impl Calls {
             if replaced {
                 self.unwind(depth, end);
             }
-            self.push(
-                end,
-                Open {
-                    func: next,
-                    returns_to: returns_to.filter(|_| replaced),
-                    trapped_at: None,
-                    partial,
-                },
-            );
+            self.push(Open {
+                start: end,
+                func: next,
+                returns_to: returns_to.filter(|_| replaced),
+                trapped_at: None,
+                partial,
+            });
         }
     }
 
@@ -302,9 +316,10 @@ impl Calls {
         let old = match resumed {
             Some(stack) => {
                 let old = std::mem::replace(&mut self.stack, stack);
-                let open = std::mem::take(&mut self.stack.open);
-                for (depth, frame) in open.iter().enumerate() {
-                    self.show(depth, end, frame);
+                let mut open = std::mem::take(&mut self.stack.open);
+                for (depth, frame) in open.iter_mut().enumerate() {
+                    frame.start = end;
+                    self.show(depth, frame);
                 }
                 self.stack.open = open;
                 old
@@ -361,19 +376,101 @@ impl Calls {
     }
 }
 
+/// Remembers how recently seen instructions make execution go on.
+pub(super) struct Flows(Vec<(u32, Flow)>);
+
+impl Flows {
+    const SIZE: usize = 1024;
+
+    pub fn new() -> Self {
+        // Zero is no instruction, so these entries match nothing.
+        Self(vec![(0, Flow::Next); Self::SIZE])
+    }
+
+    pub fn of<C: Computer>(&mut self, computer: &C, raw: u32) -> Flow {
+        let slot = &mut self.0[(raw ^ raw >> 12) as usize % Self::SIZE];
+        if slot.0 != raw {
+            *slot = (raw, computer.flow(raw));
+        }
+        slot.1
+    }
+}
+
+/// Listens to a run and keeps the calls that are open.
+struct Listener {
+    calls: Calls,
+    flows: Flows,
+    /// The step that is being executed.
+    position: u64,
+    pc: u64,
+    inst: Option<(u32, u8)>,
+    trap: bool,
+}
+
+impl Listener {
+    fn new<C: Computer>(computer: &C, symbols: &Arc<Symbols>, partial: bool) -> Self {
+        let (position, pc) = (computer.position(), computer.pc());
+        Self {
+            calls: Calls::new(symbols.clone(), position, pc, partial, false),
+            flows: Flows::new(),
+            position,
+            pc,
+            inst: None,
+            trap: false,
+        }
+    }
+
+    /// Takes note of the step that led to the present state, if there was one.
+    fn follow<C: Computer>(&mut self, computer: &C) -> Option<Jump> {
+        let next = computer.pc();
+        if computer.position() == self.position {
+            // It may have been changed from outside.
+            self.pc = next;
+            return None;
+        }
+        let (raw, len) = self.inst.take().unwrap_or((0, 0));
+        let trap = std::mem::take(&mut self.trap);
+        let jump = Jump {
+            pc: self.pc,
+            len,
+            next,
+            flow: match trap || len == 0 {
+                true => Flow::Next,
+                false => self.flows.of(computer, raw),
+            },
+            trap,
+        };
+        if trap || jump.flow != Flow::Next {
+            let stack_pointer = computer.register(computer.isa().stack_pointer);
+            self.calls.follow(self.position, &jump, stack_pointer);
+        }
+        self.position = computer.position();
+        self.pc = next;
+        Some(jump)
+    }
+}
+
+impl<C: Computer> Observer<C> for Listener {
+    fn stop(&mut self, computer: &C) -> bool {
+        self.follow(computer);
+        false
+    }
+    fn fetch(&mut self, _: u64, raw: u32, len: u8) {
+        self.inst = Some((raw, len));
+    }
+    fn trap(&mut self, _: Trap, _: u64) {
+        self.trap = true;
+    }
+}
+
 /// An observer that stops a run once the machine is out of what a step enters,
 /// or out of the present function. It may be used for several runs of one
 /// machine in succession.
 ///
 /// Other threads that run in between, and handlers of interrupts, do not count.
 pub struct Stepper {
-    calls: Calls,
+    listener: Listener,
     out: bool,
-    position: u64,
-    pc: u64,
-    len: u8,
-    raw: Option<u32>,
-    trap: bool,
     /// Where a trap interrupted the present function.
     interrupted: Option<u64>,
 }
@@ -390,53 +487,65 @@ impl Stepper {
     }
 
     fn new<C: Computer>(computer: &C, symbols: &Arc<Symbols>, out: bool) -> Self {
-        let (position, pc) = (computer.position(), computer.pc());
         Self {
-            calls: Calls::new(symbols.clone(), position, pc, true, false),
+            listener: Listener::new(computer, symbols, true),
             out,
-            position,
-            pc,
-            len: 0,
-            raw: None,
-            trap: false,
             interrupted: None,
         }
+    }
+
+    fn is_home(&self) -> bool {
+        let calls = &self.listener.calls;
+        calls.stack.thread == 0 && calls.depth() == 0
     }
 }
 
 impl<C: Computer> Observer<C> for Stepper {
     fn stop(&mut self, computer: &C) -> bool {
-        let position = computer.position();
-        if position == self.position {
+        let was_home = self.is_home();
+        let Some(jump) = self.listener.follow(computer) else {
             return false;
-        }
-        let next = computer.pc();
-        let raw = self.raw.take();
-        let jump = Jump {
-            pc: self.pc,
-            len: self.len,
-            next,
-            flow: raw.map_or(Flow::Next, |raw| computer.flow(raw)),
-            trap: std::mem::take(&mut self.trap),
         };
-        let home = |calls: &Calls| calls.stack.thread == 0 && calls.depth() == 0;
-        if jump.trap && home(&self.calls) {
+        if jump.trap && was_home {
             self.interrupted = Some(jump.pc);
         }
         // After an interrupt or a page fault, the instruction is still to come.
-        let again = jump.flow == Flow::TrapReturn && self.interrupted == Some(next);
-        let stack_pointer = computer.register(computer.isa().stack_pointer);
-        self.calls.follow(self.position, &jump, stack_pointer);
-        self.position = position;
-        self.pc = next;
-        home(&self.calls) && (self.calls.left || !self.out && !again)
+        let again = jump.flow == Flow::TrapReturn && self.interrupted == Some(jump.next);
+        self.is_home() && (self.listener.calls.left || !self.out && !again)
     }
-    fn fetch(&mut self, _: u64, raw: u32, len: u8) {
-        self.raw = Some(raw);
-        self.len = len;
+    fn fetch(&mut self, pc: u64, raw: u32, len: u8) {
+        Observer::<C>::fetch(&mut self.listener, pc, raw, len);
     }
-    fn trap(&mut self, _: Trap, _: u64) {
-        self.trap = true;
+    fn trap(&mut self, trap: Trap, to: u64) {
+        Observer::<C>::trap(&mut self.listener, trap, to);
+    }
+}
+
+impl<C: Computer> Recording<C> {
+    /// The calls that the step from `position` is in, or that the next one
+    /// would be in, the outermost first. Their `end` is `position`.
+    ///
+    /// This says the same as a [`Trace`](super::Trace) from the start, and needs
+    /// no memory for the steps, but executes all of them again. `None` if the
+    /// position is not in the recording or if this was cancelled.
+    pub fn call_stack(&self, position: u64, symbols: &Arc<Symbols>) -> Option<Vec<Frame>> {
+        if !(self.start()..=self.end()).contains(&position) {
+            return None;
+        }
+        let mut replay = self.replay_at(self.start())?;
+        let mut listener = Listener::new(&replay.computer, symbols, false);
+        // What an edit does to the machine is not the work of the step before
+        // it, so the listener looks at each such position before and after.
+        while let Some(&(at, _)) = replay.events.get(replay.next)
+            && at < position
+        {
+            replay.run(at, &mut listener);
+            if self.is_cancelled() {
+                return None;
+            }
+        }
+        replay.run(position, &mut listener);
+        (!self.is_cancelled()).then(|| listener.calls.open_frames(position))
     }
 }
 

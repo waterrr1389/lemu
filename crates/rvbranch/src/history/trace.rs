@@ -2,7 +2,7 @@
 
 use super::{
     address_map::AddressMap,
-    calls::{Calls, Frame, Jump},
+    calls::{Calls, Flows, Frame, Jump},
     memory_index::{MemoryIndex, Time, seen},
     recording::{Edit, Event, Recording, Replay},
     search::{Write, overlap},
@@ -118,8 +118,7 @@ struct Index {
     /// Entered functions without a symbol, ascending.
     unnamed: Vec<u64>,
     symbols: Arc<Symbols>,
-    /// Flow of recently seen instructions, by a hash of them.
-    flows: Vec<(u32, Flow)>,
+    flows: Flows,
     /// The step that is being executed, and where its entries in the lists
     /// start.
     pc: u64,
@@ -154,8 +153,6 @@ impl Stacks {
     }
 }
 
-const FLOWS: usize = 1024;
-
 impl Index {
     /// An index without steps for a machine that has seen `events` just now.
     fn at_start<C: Computer>(
@@ -188,7 +185,7 @@ impl Index {
             calls: Calls::new(symbols.clone(), base, pc, !from_start, true),
             unnamed: vec![],
             symbols,
-            flows: vec![(0, Flow::Next); FLOWS],
+            flows: Flows::new(),
             pc,
             inst: None,
             trap: None,
@@ -203,15 +200,6 @@ impl Index {
 
     fn end(&self) -> u64 {
         self.base + self.steps.len() as u64
-    }
-
-    fn flow<C: Computer>(&mut self, computer: &C, raw: u32) -> Flow {
-        let slot = &mut self.flows[(raw ^ raw >> 12) as usize % FLOWS];
-        // Zero is no instruction, so the initial entries match nothing.
-        if slot.0 != raw {
-            *slot = (raw, computer.flow(raw));
-        }
-        slot.1
     }
 
     /// Adds the step that just completed.
@@ -270,7 +258,7 @@ impl Index {
         }
         let next = computer.pc();
         let flow = match inst {
-            Some((raw, _)) if trap.is_none() => self.flow(computer, raw),
+            Some((raw, _)) if trap.is_none() => self.flows.of(computer, raw),
             _ => Flow::Next,
         };
         let jump = Jump {

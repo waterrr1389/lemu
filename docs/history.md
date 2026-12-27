@@ -40,7 +40,9 @@ environment are treated differently:
   for the fork at the same positions, including what arrived at *p* itself after
   the last edit there, and so is what the parent still expects.
 - Answers are matched by read: the *k*-th read gets the *k*-th answer, wherever
-  it happens. `replace_answer` changes one and leaves the others.
+  it happens. `replace_answer` changes one and leaves the others. A bus error
+  is an answer, too. One that was meant to refuse a store goes to a read
+  instead if a changed fork comes to a read first.
 - A program that sleeps until an interrupt cannot reach a later position by
   itself, so the next scheduled input reaches it in its sleep.
 
@@ -107,6 +109,10 @@ If the handler returns with another stack pointer than it was entered with, it
 has switched threads: the interrupted stack is set aside under its stack
 pointer, and returning with that one brings it back. This follows the threads of
 AM's yield-os and of RT-Thread.
+
+A trace knows only the calls in its window. `Recording::call_stack` finds the
+callers of any position without an index, by listening to the whole run up to
+there. That takes about twice as long as running it did.
 
 A switch without a trap, by a function that stores one stack pointer and loads
 another, is not recognized. The frames of both threads then appear in one stack.

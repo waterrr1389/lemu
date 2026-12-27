@@ -3,7 +3,7 @@
 use rvbranch::{
     Accesses, Breakpoints, Computer, Config, Edit, Execution, Input, Location, Machine, Observer,
     Program, Progress, Recording, Stop, Wait, Watch, Write,
-    riscv::{Ebreak, RAM_BASE},
+    riscv::{Device, Ebreak, RAM_BASE},
 };
 use std::sync::Arc;
 
@@ -375,4 +375,43 @@ fn a_copy_of_the_past_can_be_searched_on_another_thread() {
     let search = std::thread::spawn(move || (past.end(), past.rfind(4, |m| m.register(10) == 0)));
     run.run(100);
     assert_eq!(search.join().unwrap(), (4, Some(1)));
+}
+
+#[test]
+fn a_bus_error_for_a_store_is_repeated_by_a_fork() {
+    // lui t0, 0x10000; then 1: lw a0, 0(t0); sw a0, 0(t0); j 1b
+    let code = [0x1000_02b7, 0x0002_a503, 0x00a2_a023, 0xff9f_f06f];
+    let image: Vec<u8> = code.iter().flat_map(|i: &u32| i.to_le_bytes()).collect();
+    let config = Config {
+        devices: vec![(0x1000_0000, 8, Device::External)],
+        ..Config::default()
+    };
+    let program = Program::load("test", &image).unwrap();
+    let mut machine = program.machine_with(config).unwrap();
+    // csrr t1, mepc; addi t1, t1, 4; csrw mepc, t1; mret
+    let handler = [0x3410_2373, 0x0043_0313, 0x3413_1073, 0x3020_0073u32];
+    let handler: Vec<u8> = handler.iter().flat_map(|i| i.to_le_bytes()).collect();
+    assert!(machine.write(RAM_BASE + 0x100, &handler));
+    assert!(machine.set_control(0x305, RAM_BASE + 0x100));
+    assert!(machine.set_control(0x300, 3 << 11));
+
+    let mut run = Execution::new(machine);
+    for answer in 1..=9 {
+        assert!(run.provide(Input::Answer(answer)));
+    }
+    let store = |m: &Machine| m.pc() == RAM_BASE + 8;
+    assert_eq!(run.run_until(100, store), Stop::Met);
+    let failed = run.position();
+    assert!(run.send(Input::BusError));
+    run.run(20);
+    assert_eq!(run.machine().control(0x342), Some(7));
+    for position in 0..=run.position() {
+        let mut fork = run.fork_at(position).unwrap();
+        fork.run(run.position() - position);
+        assert!(fork.machine() == run.machine(), "from {position}");
+        assert_eq!(fork.recording().events(), run.recording().events());
+    }
+    let cause = Location::Control(0x342);
+    let last = run.recording().last_write(cause, run.position());
+    assert_eq!(last, Some(Write::Step(failed)));
 }

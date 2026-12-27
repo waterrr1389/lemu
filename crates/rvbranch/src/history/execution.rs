@@ -276,7 +276,9 @@ impl<C: Computer> Execution<C> {
     /// from outside is scheduled for the fork at the same positions, including
     /// what arrived at `position` itself, and so is what is still scheduled
     /// here. Reads are matched by order: the k-th read gets the k-th answer.
-    /// So a fork that nobody changes repeats this execution exactly.
+    /// So a fork that nobody changes repeats this execution exactly. In one that
+    /// was changed, an answer meant to refuse a store goes to a read that comes
+    /// before it.
     pub fn fork_at(&self, position: u64) -> Option<Self> {
         let events = self.recording.events();
         // Edits at the position are part of its state, and with them what came

@@ -125,8 +125,6 @@ compared with QEMU by hand so far, not in the test suite.
   operating systems such as xv6 and Linux.
 - Floating point.
 - Reverse execution on the command line; the library and the web page have it.
-- Comparing two runs and following a value to its origin in Studio; the library
-  has both.
 - A second architecture. AArch64 is next.
 
 ## Studio
