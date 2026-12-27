@@ -178,7 +178,6 @@ cargo test --release --test long_run -- --ignored --nocapture
 - Supervisor mode, address translation and block devices, and with them
   operating systems such as xv6 and Linux.
 - Floating point.
-- An interface for agents and scripts other than Python.
 - A second architecture. AArch64 is next.
 
 ## Studio
