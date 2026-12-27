@@ -39,6 +39,7 @@ pub(super) fn explain(step: &Step, xlen: Xlen, maker: &dyn Fn(u8) -> Option<u32>
     let mut hart = Tracker {
         accesses: &accesses,
         raises: step.controls.iter().any(|c| c.0 == FCSR),
+        gives_nan: step.registers.iter().any(|r| r.1 == NAN),
         xlen,
         maker,
         found: Explanation::default(),
@@ -47,11 +48,16 @@ pub(super) fn explain(step: &Step, xlen: Xlen, maker: &dyn Fn(u8) -> Option<u32>
     hart.found
 }
 
+/// What a register holds after an operation on singles, one of which was none.
+const NAN: u64 = Format::Single.boxed(Format::Single.nan());
+
 struct Tracker<'a> {
     /// Those that no operation has claimed yet.
     accesses: &'a [Access],
     /// Whether the instruction raised a floating point flag.
     raises: bool,
+    /// Whether its result is [`NAN`].
+    gives_nan: bool,
     xlen: Xlen,
     maker: &'a dyn Fn(u8) -> Option<u32>,
     found: Explanation,
@@ -279,7 +285,7 @@ impl Hart for Tracker<'_> {
     fn calculate<const N: usize>(
         &mut self,
         f: Fpu,
-        _: Format,
+        format: Format,
         rounding: Option<u8>,
         operands: [Value; N],
     ) -> Result<Value, Infallible> {
@@ -300,8 +306,9 @@ impl Hart for Tracker<'_> {
         }
         let copies = match f {
             Fpu::BitsToInteger | Fpu::BitsFromInteger => true,
-            // The sign of a number itself: a move between registers.
-            Fpu::Sign => from.len() == 1,
+            // The sign of a number itself: a move between registers. But what is
+            // no single becomes a NaN in it, which is not what was there.
+            Fpu::Sign => from.len() == 1 && !(format == Format::Single && self.gives_nan),
             _ => false,
         };
         let [first, ..] = &operands[..] else {
@@ -400,5 +407,23 @@ mod tests {
         ] {
             assert_eq!(flow(raw, Xlen::Rv64), expected, "{raw:#x}");
         }
+    }
+
+    #[test]
+    fn a_nan_made_from_a_double_is_no_copy() {
+        let fmv = |raw, result| {
+            let step = Step {
+                inst: Some((raw, 4)),
+                registers: vec![(42, result)],
+                ..Step::default()
+            };
+            explain(&step, Xlen::Rv64, &|_| None).results.remove(0).1
+        };
+        let source = Location::Register(43);
+        let (single, double) = (0x20b5_8553, 0x22b5_8553); // fmv.s, fmv.d fa0, fa1
+        assert_eq!(fmv(single, NAN), Derivation::Computed(vec![source]));
+        assert_eq!(fmv(double, NAN), Derivation::Copy(source));
+        let one = Format::Single.boxed(0x3f80_0000);
+        assert_eq!(fmv(single, one), Derivation::Copy(source));
     }
 }
