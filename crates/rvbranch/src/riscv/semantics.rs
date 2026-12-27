@@ -22,6 +22,7 @@ pub trait Hart {
     fn set_register(&mut self, index: u8, value: Self::Value);
     /// Address of the instruction plus `offset`.
     fn relative(&mut self, offset: i64) -> Self::Value;
+    /// The result of `f` for the low bits of `a` and `b` that `width` names.
     fn compute(&mut self, f: Alu, width: Width, a: Self::Value, b: Self::Value) -> Self::Value;
 
     /// Continues at `offset` from this instruction if the condition holds.
@@ -35,6 +36,7 @@ pub trait Hart {
     /// Continues at `target`, ignoring its lowest bit.
     fn jump(&mut self, target: Self::Value) -> Result<(), Self::Stop>;
 
+    /// Loads `size` bytes, filled up with their sign or with zeros.
     fn load(
         &mut self,
         addr: Self::Value,
@@ -68,6 +70,8 @@ pub trait Hart {
         csr: u16,
         change: Option<(CsrOp, Self::Value)>,
     ) -> Result<Self::Value, Self::Stop>;
+    /// Something about the hart itself. Without an error, it goes on with the
+    /// next instruction unless this has said otherwise.
     fn system(&mut self, system: System) -> Result<(), Self::Stop>;
 }
 
@@ -218,6 +222,7 @@ impl Alu {
         }
     }
 
+    /// The result for numbers of 64 bits.
     #[inline(always)]
     pub fn on_u64(self, a: u64, b: u64) -> u64 {
         let (sa, sb) = (a as i64, b as i64);

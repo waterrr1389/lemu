@@ -22,6 +22,7 @@ use std::{
     ops::{Deref, DerefMut, Range},
 };
 
+/// Where the RAM of every board begins, and where flat images are loaded and entered.
 pub const RAM_BASE: u64 = 0x8000_0000;
 /// Largest RAM. A machine keeps a table of the pages it owns, eight bytes each.
 const RAM_LIMIT: u64 = 1 << 36;
@@ -48,6 +49,7 @@ pub enum Misaligned {
 /// What a machine is made of.
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Width of registers and addresses.
     pub xlen: Xlen,
     /// Whether the hart has compressed instructions. Without them, a jump to
     /// an address that is not a multiple of four is an exception.
@@ -58,7 +60,9 @@ pub struct Config {
     /// Entries for physical memory protection: 0, 16 or 64. With any, lower
     /// levels can use only the memory that machine mode allows them to.
     pub pmp: u8,
+    /// What EBREAK does.
     pub ebreak: Ebreak,
+    /// What misaligned loads and stores do.
     pub misaligned: Misaligned,
     /// Address and size of each RAM. The program goes to the first one.
     pub ram: Vec<(u64, u64)>,
@@ -102,7 +106,12 @@ pub enum Input {
     Serial(u8),
     /// A key was pressed or released. The code is AM's, see
     /// [`KEYS`](super::nemu::KEYS).
-    Key { code: u8, down: bool },
+    Key {
+        /// Which key.
+        code: u8,
+        /// Whether it was pressed.
+        down: bool,
+    },
     /// Makes an interrupt pending until the hart takes it. The number is its
     /// cause: 3, 7 or 11 for the software, timer or external interrupt of
     /// machine mode, 1, 5 or 9 for those of supervisor mode.
@@ -296,10 +305,13 @@ impl Machine {
         Ok(machine)
     }
 
+    /// Width of its registers and addresses.
     pub fn xlen(&self) -> Xlen {
         self.xlen
     }
 
+    /// The integer registers, `x0` first. In a 32-bit machine they are
+    /// sign-extended.
     pub fn registers(&self) -> &[u64; 32] {
         &self.regs
     }
@@ -339,6 +351,7 @@ impl Machine {
         self.ram.ranges()
     }
 
+    /// Each device, and the address where it begins.
     pub fn devices(&self) -> impl Iterator<Item = (u64, &Device)> {
         self.devices
             .iter()
@@ -351,6 +364,8 @@ impl Machine {
         (self.steps / STEPS_PER_TICK).wrapping_add(self.clock)
     }
 
+    /// A copy to start other machines from. It shares memory with this one
+    /// until either writes to it, so it costs little.
     pub fn snapshot(&mut self) -> Snapshot<Self> {
         Snapshot::of(self)
     }
@@ -363,6 +378,7 @@ impl Machine {
         }
     }
 
+    /// Executes at most `limit` steps, and tells why it stopped.
     pub fn run(&mut self, limit: u64) -> Stop<Exception> {
         self.run_with(limit, &mut ())
     }

@@ -27,6 +27,7 @@ pub trait Observer<C: ?Sized> {
     fn register(&mut self, index: u8, value: u64) {
         let _ = (index, value);
     }
+    /// Memory or a device was accessed.
     fn access(&mut self, access: Access) {
         let _ = access;
     }
@@ -46,6 +47,7 @@ pub trait Observer<C: ?Sized> {
 /// Runs without looking.
 impl<C: ?Sized> Observer<C> for () {}
 
+/// One access to memory or to a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Access {
     /// The physical address, as for [`Computer::read`].
@@ -58,15 +60,20 @@ pub struct Access {
     /// From 1 to 8. An access that spans two pages is reported in two parts,
     /// since they may be anywhere in memory.
     pub size: u8,
+    /// What it was, and with what.
     pub kind: AccessKind,
 }
 
+/// Kinds of accesses. Fetching instructions is not among them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AccessKind {
+    /// Read of memory.
     Load,
+    /// Write to memory.
     Store,
     /// Read of a device register. Its value is state of the machine.
     DeviceLoad,
+    /// Write to a device register.
     DeviceStore,
     /// A read answered from outside the machine.
     Input,
@@ -96,7 +103,9 @@ impl AccessKind {
 /// An exception or interrupt, with the numbers the architecture gives it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Trap {
+    /// Whether it is an interrupt, which no instruction caused.
     pub interrupt: bool,
+    /// The number of the cause; interrupts and exceptions are counted apart.
     pub cause: u64,
     /// Further information, such as the address or instruction at fault.
     pub value: u64,
@@ -113,9 +122,11 @@ pub struct Step {
     pub inst: Option<(u32, u8)>,
     /// Registers and the values they got.
     pub registers: Vec<(u8, u64)>,
+    /// Accesses in the order in which they happened.
     pub accesses: Vec<Access>,
     /// Control registers and what was written to them.
     pub controls: Vec<(u16, u64)>,
+    /// The exception that ended it, or the interrupt that it consisted of.
     pub trap: Option<Trap>,
     /// Where execution continues.
     pub next: u64,

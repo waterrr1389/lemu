@@ -57,6 +57,7 @@
 //!
 //! The directory `examples` has a short program for each of these uses.
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 mod computer;
 mod elf;

@@ -10,40 +10,68 @@ use std::sync::OnceLock;
 /// and signed overflow have results defined by the ISA.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Alu {
+    /// `a + b`, without the bits that do not fit, like all of these.
     Add,
+    /// `a - b`.
     Sub,
+    /// `a` shifted left. Shifts use only as many low bits of `b` as they need.
     Sll,
+    /// 1 if `a < b` as signed numbers, else 0.
     Slt,
+    /// 1 if `a < b` as unsigned numbers, else 0.
     Sltu,
+    /// Exclusive or.
     Xor,
+    /// `a` shifted right, filled with zeros.
     Srl,
+    /// `a` shifted right, filled with its sign.
     Sra,
+    /// Or.
     Or,
+    /// And.
     And,
+    /// The low half of `a * b`.
     Mul,
+    /// The high half of `a * b`, both signed.
     Mulh,
+    /// The high half of `a * b`, `a` signed and `b` unsigned.
     Mulhsu,
+    /// The high half of `a * b`, both unsigned.
     Mulhu,
+    /// `a / b`, signed and rounded toward zero; all ones if `b` is 0.
     Div,
+    /// `a / b`, unsigned; all ones if `b` is 0.
     Divu,
+    /// What [`Div`](Self::Div) leaves, with the sign of `a`; `a` if `b` is 0.
     Rem,
+    /// What [`Divu`](Self::Divu) leaves; `a` if `b` is 0.
     Remu,
     /// The second operand.
     Second,
+    /// The smaller one, signed.
     Min,
+    /// The larger one, signed.
     Max,
+    /// The smaller one, unsigned.
     Minu,
+    /// The larger one, unsigned.
     Maxu,
 }
 
 /// Conditions of a branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Test {
+    /// `a == b`.
     Eq,
+    /// `a != b`.
     Ne,
+    /// `a < b`, signed.
     Lt,
+    /// `a >= b`, signed.
     Ge,
+    /// `a < b`, unsigned.
     Ltu,
+    /// `a >= b`, unsigned.
     Geu,
 }
 
@@ -56,96 +84,142 @@ pub enum Width {
     Word,
 }
 
+/// How an instruction changes a control register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CsrOp {
+    /// Replaces it by the operand.
     Write,
+    /// Sets the bits that the operand has.
     Set,
+    /// Clears the bits that the operand has.
     Clear,
 }
 
 /// Instructions whose effect is on the hart rather than on values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum System {
+    /// Orders accesses to memory, which are in order here anyway.
     Fence,
+    /// Lets the hart see instructions that it has written.
     FenceI,
+    /// Calls the environment: an exception.
     Ecall,
+    /// A breakpoint, see [`Ebreak`](super::Ebreak).
     Ebreak,
+    /// Returns from a trap to machine mode.
     Mret,
+    /// Returns from a trap to supervisor mode.
     Sret,
+    /// Sleeps until an interrupt is pending.
     Wfi,
+    /// Lets the hart see page tables that it has written.
     SfenceVma,
 }
 
+/// What an instruction does. Sizes are in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Op {
+    /// `rd` gets the immediate.
     Lui,
+    /// `rd` gets the address of the instruction plus the immediate.
     Auipc,
+    /// Jumps by the immediate; `rd` gets the address of the next instruction.
     Jal,
+    /// The same to `rs1` plus the immediate, ignoring the lowest bit.
     Jalr,
+    /// Jumps by the immediate if the condition holds for `rs1` and `rs2`.
     Branch(Test),
+    /// `rd` gets memory at `rs1` plus the immediate.
     Load {
+        /// 1, 2, 4 or 8.
         size: u8,
+        /// Whether the sign fills the rest of the register, or zeros.
         signed: bool,
     },
+    /// Memory at `rs1` plus the immediate gets `rs2`.
     Store {
+        /// 1, 2, 4 or 8.
         size: u8,
     },
     /// Register and immediate.
     Imm(Alu, Width),
     /// Two registers.
     Reg(Alu, Width),
+    /// Loads from `rs1` and reserves the place.
     LoadReserved {
+        /// 1, 2, 4 or 8.
         size: u8,
     },
+    /// Stores `rs2` at `rs1` if the place is still reserved. `rd` gets 0 if it
+    /// did, else 1.
     StoreConditional {
+        /// 1, 2, 4 or 8.
         size: u8,
     },
     /// Replaces memory by a function of it and `rs2`; `rd` gets the old value.
     Amo(Alu, u8),
+    /// `rd` gets a control register, which `rs1` then changes.
     Csr(CsrOp),
     /// The operand is the number in the `rs1` field.
     CsrImm(CsrOp),
+    /// Something about the hart itself.
     System(System),
 }
 
 /// Where the operands are, and how they are written in assembly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
+    /// `rd, rs1, rs2`
     R,
+    /// `rd, rs1, imm`
     I,
     /// Shift amount in place of `rs2`.
     Shift,
     /// `rd, imm(rs1)`
     Load,
+    /// `rs2, imm(rs1)`
     S,
+    /// `rs1, rs2, target`
     B,
+    /// `rd, imm`, the immediate being the upper 20 bits of 32.
     U,
+    /// `rd, target`
     J,
     /// `rd, rs2, (rs1)`
     Amo,
+    /// `rd, csr, rs1`
     Csr,
+    /// `rd, csr, imm`, a number from 0 to 31 in place of `rs1`.
     CsrImm,
     /// Which accesses come before and after.
     Fence,
     /// `rs1, rs2`
     Sfence,
+    /// No operands.
     None,
 }
 
+/// Width of registers and addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Xlen {
+    /// 32 bits. Values are kept sign-extended to 64 bits inside a machine.
     Rv32,
+    /// 64 bits.
     Rv64,
 }
 
 /// One row of the table.
 #[derive(Debug)]
 pub struct Encoding {
+    /// What assemblers call it.
     pub name: &'static str,
     /// Bits that identify the instruction.
     pub mask: u32,
+    /// What these bits are.
     pub bits: u32,
+    /// Where its operands are.
     pub format: Format,
+    /// What it does.
     pub op: Op,
     /// `None` if both widths have it.
     pub only: Option<Xlen>,
@@ -154,9 +228,13 @@ pub struct Encoding {
 /// A decoded instruction. Unused register fields are 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inst {
+    /// What it does.
     pub op: Op,
+    /// Number of the register that gets the result.
     pub rd: u8,
+    /// Number of the first register that is read.
     pub rs1: u8,
+    /// Number of the second one.
     pub rs2: u8,
     /// Length in bytes: 2 for compressed instructions.
     pub len: u8,
@@ -403,6 +481,8 @@ impl Inst {
         })
     }
 
+    /// The row of the [`TABLE`] that it was decoded from. For a compressed
+    /// instruction, that of the long one which does the same.
     pub fn encoding(&self) -> &'static Encoding {
         &TABLE[self.row as usize]
     }

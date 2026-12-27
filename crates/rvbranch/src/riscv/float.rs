@@ -16,7 +16,9 @@ use std::cmp::Ordering;
 /// A binary interchange format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Format {
+    /// `binary32`, a `float` in C.
     Single,
+    /// `binary64`, a `double` in C.
     Double,
 }
 
@@ -25,8 +27,11 @@ pub enum Format {
 pub enum Rounding {
     /// To the nearest, and from the middle to the even one.
     NearestEven,
+    /// To the one closer to zero.
     TowardZero,
+    /// To the smaller one.
     Down,
+    /// To the larger one.
     Up,
     /// To the nearest, and from the middle away from zero.
     NearestAway,
@@ -37,11 +42,17 @@ pub enum Rounding {
 pub struct Flags(pub u8);
 
 impl Flags {
+    /// Nothing happened.
     pub const NONE: Self = Self(0);
+    /// The result was rounded.
     pub const INEXACT: Self = Self(1);
+    /// It was rounded, and is too small for full precision.
     pub const UNDERFLOW: Self = Self(2);
+    /// It was too large for the format.
     pub const OVERFLOW: Self = Self(4);
+    /// A number other than zero was divided by zero.
     pub const DIVIDE_BY_ZERO: Self = Self(8);
+    /// There is no meaningful result.
     pub const INVALID: Self = Self(16);
 
     fn when(self, raised: bool) -> Self {
@@ -56,9 +67,13 @@ impl Flags {
 /// Integers that a number can be converted to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Integer {
+    /// Signed, 32 bits.
     I32,
+    /// Unsigned, 32 bits.
     U32,
+    /// Signed, 64 bits.
     I64,
+    /// Unsigned, 64 bits.
     U64,
 }
 
@@ -118,6 +133,7 @@ impl Format {
         }
     }
 
+    /// Whether these bits are a NaN of either kind.
     pub const fn is_nan(self, bits: u64) -> bool {
         bits & (self.sign_bit() - 1) > self.infinity()
     }
@@ -161,14 +177,17 @@ fn nan_from(format: Format, operands: &[u64]) -> Rounded {
     (format.nan(), Flags::INVALID.when(signaling))
 }
 
+/// `a + b`.
 pub fn add(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
     host::add(format, rounding, a, b).unwrap_or_else(|| exact::add(format, rounding, a, b))
 }
 
+/// `a - b`.
 pub fn subtract(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
     add(format, rounding, a, negate(format, b))
 }
 
+/// `a * b`.
 pub fn multiply(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
     host::multiply(format, rounding, a, b)
         .unwrap_or_else(|| exact::multiply(format, rounding, a, b))
@@ -180,10 +199,12 @@ pub fn multiply_add(format: Format, rounding: Rounding, a: u64, b: u64, c: u64) 
         .unwrap_or_else(|| exact::multiply_add(format, rounding, a, b, c))
 }
 
+/// `a / b`.
 pub fn divide(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
     host::divide(format, rounding, a, b).unwrap_or_else(|| exact::divide(format, rounding, a, b))
 }
 
+/// The square root, which is invalid for numbers below zero.
 pub fn square_root(format: Format, rounding: Rounding, a: u64) -> Rounded {
     host::square_root(format, rounding, a)
         .unwrap_or_else(|| exact::square_root(format, rounding, a))

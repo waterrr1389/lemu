@@ -10,6 +10,7 @@ pub const STEPS_PER_TICK: u64 = 10;
 const TICKS_PER_MICROSECOND: u64 = 10;
 pub(super) const TICKS_PER_SECOND: u32 = 10_000_000;
 
+/// What answers at a range of addresses that is not RAM.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Device {
     /// Every access is up to the outside: loads wait for an answer, stores are
@@ -38,9 +39,12 @@ pub enum Device {
     Finisher,
 }
 
+/// The part of a CLINT that can be set. Its clock is [`Machine::time`](super::Machine::time).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Clint {
+    /// Whether a software interrupt is pending.
     pub software: bool,
+    /// `mtimecmp`: a timer interrupt is pending from this time on.
     pub compare: u64,
 }
 
@@ -56,7 +60,9 @@ impl Default for Clint {
 /// A screen that shows a part of RAM, 32 bits for each pixel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Display {
+    /// Pixels in a line.
     pub width: u16,
+    /// Lines.
     pub height: u16,
     /// Address of the top left pixel.
     pub pixels: u64,
@@ -65,6 +71,7 @@ pub struct Display {
 }
 
 impl Display {
+    /// A screen of this size, whose picture begins at the address `pixels`.
     pub fn new(width: u16, height: u16, pixels: u64) -> Self {
         Self {
             width,
