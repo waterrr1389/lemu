@@ -52,7 +52,9 @@ impl Board {
             (segment.addr..segment.addr + segment.data.len() as u64).contains(&putch.addr)
         })?;
         let start = (putch.addr - segment.addr) as usize;
-        let end = segment.data.len().min(start + putch.size as usize);
+        let end = start
+            .saturating_add(putch.size as usize)
+            .min(segment.data.len());
         // LUI, with any destination, loads the upper bits of the address.
         segment.data[start..end].chunks_exact(4).find_map(|word| {
             match u32::from_le_bytes([word[0], word[1], word[2], word[3]]) & !0xf80 {
@@ -86,13 +88,39 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Machine;
+    use crate::{Machine, Symbol, SymbolKind, Symbols};
+    use std::sync::Arc;
 
     #[test]
     fn every_board_can_be_built_and_found() {
         for board in Board::ALL {
             assert!(Machine::new(board.config()).is_ok(), "{}", board.name);
             assert_eq!(Board::find(board.name).unwrap().about, board.about);
+        }
+    }
+
+    #[test]
+    fn the_serial_line_that_putch_uses_tells_the_board() {
+        let symbol = |name: &str, addr, size| Symbol {
+            name: name.into(),
+            addr,
+            size,
+            kind: SymbolKind::Function,
+        };
+        for (lui, board) in [
+            (0x1000_07b7u32, "npc"),
+            (0xa000_07b7, "nemu"),
+            (0x2000_07b7, "basic"),
+        ] {
+            // Whatever size the file claims.
+            for size in [4, 8, u64::MAX] {
+                let mut program = Program::load("hello", &lui.to_le_bytes()).unwrap();
+                let start = program.entry;
+                let symbols = [symbol("_trm_init", start, 0), symbol("putch", start, size)];
+                let code = std::iter::once(start..start + 4).collect();
+                program.symbols = Arc::new(Symbols::new(symbols, code));
+                assert_eq!(program.board().name, board, "{size}");
+            }
         }
     }
 

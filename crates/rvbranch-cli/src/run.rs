@@ -7,7 +7,10 @@ use crate::{
     terminal::{self, Raw, Typed},
 };
 use clap::Args;
-use rvbranch::{Computer, Input, Machine, Stop, Wait, riscv::Exception};
+use rvbranch::{
+    Computer, Input, Machine, Stop, Wait,
+    riscv::{Device, Exception},
+};
 use std::{
     fs,
     io::{self, Write},
@@ -69,12 +72,17 @@ pub struct Ended {
 
 /// Steps between looks at the terminal. The machine's clock advances by 2 ms.
 const BURST: u64 = 200_000;
-/// How long a key stays down on terminals that do not report releases.
-const KEY_HELD: u64 = 8_000_000;
+/// How far the clock may run ahead in real time, in its ticks of 100 ns.
+const AHEAD: u64 = 20_000;
+/// The longest pause without a look at the terminal and at signals.
+const PAUSE: u32 = 100;
+/// How long a key stays down on terminals that do not report releases. Real
+/// time, because the machine's clock may stand still while the program sleeps.
+const KEY_HELD: Duration = Duration::from_millis(80);
 
 pub fn run(options: &Options) -> Result<ExitCode, String> {
     let (_, mut machine) = load::load(&options.load)?;
-    let ended = follow(&mut machine, &options.console)?;
+    let ended = follow(&mut machine, &options.console, |_| Ok(()))?;
     if ended.halted.is_none() || options.verbose {
         let steps = grouped(machine.position());
         let pc = machine.pc();
@@ -91,8 +99,13 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
     Ok(ExitCode::from(ended.status))
 }
 
-/// Runs a machine with the terminal as its console until it ends.
-pub fn follow(machine: &mut Machine, options: &ConsoleOptions) -> Result<Ended, String> {
+/// Runs a machine with the terminal as its console until it ends. `begin` may
+/// run it first, when input that was there from the start has been sent.
+pub fn follow(
+    machine: &mut Machine,
+    options: &ConsoleOptions,
+    begin: impl FnOnce(&mut Machine) -> Result<(), String>,
+) -> Result<Ended, String> {
     for (wanted, option) in [
         (options.screen, "--screen"),
         (options.screenshot.is_some(), "--screenshot"),
@@ -105,6 +118,7 @@ pub fn follow(machine: &mut Machine, options: &ConsoleOptions) -> Result<Ended, 
     }
     let mut console = Console::new(options, machine)?;
     let started = Instant::now();
+    begin(machine)?;
     let stop = console.follow(machine);
     let elapsed = started.elapsed();
     let in_vain = console.sender.in_vain();
@@ -174,7 +188,7 @@ struct Console {
     output: Vec<u8>,
     sender: Sender,
     /// Keys to release, and when.
-    held: Vec<(u64, u8)>,
+    held: Vec<(Instant, u8)>,
 }
 
 impl Console {
@@ -189,14 +203,23 @@ impl Console {
         };
         let mut sender = Sender::default();
         if let Some(bytes) = file {
-            open = false;
+            // The keyboard stays with the terminal when a file has the serial line.
+            open = options.screen && options.input.is_some();
             sender.send(machine, &bytes);
             sender.finish(machine);
         }
+        // Only characters for a serial line are passed on one by one. Numbers for a
+        // port are typed as lines, which the terminal shows and lets people edit.
+        let mut devices = machine.devices();
+        let serial = devices.any(|(_, device)| matches!(device, Device::Uart(_)));
         let display = options.screen.then(terminal::Display::open).transpose()?;
         Ok(Self {
             interrupted: terminal::interruption(),
-            raw: if open { Raw::enter() } else { None },
+            raw: if open && (serial || options.screen) {
+                Raw::enter()
+            } else {
+                None
+            },
             display,
             open,
             realtime: options.realtime || options.screen,
@@ -213,7 +236,13 @@ impl Console {
         let mut drawn = None;
         loop {
             let left = self.limit - machine.position().min(self.limit);
-            let mut stop = machine.run(left.min(BURST));
+            let mut stop = if self.realtime && left > 0 {
+                // A sleeping program moves the clock on within a burst.
+                let due = started.elapsed().as_nanos() as u64 / 100 + AHEAD;
+                machine.run_until(left.min(BURST), |machine| machine.time() > due)
+            } else {
+                machine.run(left.min(BURST))
+            };
             if stop == Stop::Limit && machine.position() < self.limit {
                 stop = Stop::Met;
             }
@@ -237,10 +266,11 @@ impl Console {
                 return Ok(Some(stop));
             }
             self.release(machine);
-            let mut patience = if waiting { 100 } else { 0 };
+            let mut patience = if waiting { PAUSE } else { 0 };
             if self.realtime && !waiting {
                 let ahead = Duration::from_micros(machine.time() / 10);
-                patience = ahead.saturating_sub(started.elapsed()).as_millis() as u32;
+                let ahead = ahead.saturating_sub(started.elapsed()).as_millis();
+                patience = ahead.min(PAUSE.into()) as u32;
             }
             if self.open {
                 self.listen(machine, patience);
@@ -300,7 +330,7 @@ impl Console {
                         Some(false) => {
                             let _ = machine.send(Input::Key { code, down: false });
                         }
-                        None => self.held.push((machine.position() + KEY_HELD, code)),
+                        None => self.held.push((Instant::now() + KEY_HELD, code)),
                     }
                 }
             }
@@ -308,7 +338,7 @@ impl Console {
     }
 
     fn release(&mut self, machine: &mut Machine) {
-        let now = machine.position();
+        let now = Instant::now();
         for &(_, code) in self.held.iter().filter(|held| held.0 <= now) {
             let _ = machine.send(Input::Key { code, down: false });
         }
@@ -323,8 +353,6 @@ impl Console {
     }
 }
 
-/// Sends bytes to the serial line, and the numbers in them to loads that wait
-/// for one.
 /// Characters on their way into the machine: to its serial line, and as numbers
 /// to loads that wait for one.
 #[derive(Default)]
@@ -354,8 +382,13 @@ impl Sender {
             Some(hex) => i64::from_str_radix(hex, 16),
             None => text.parse(),
         };
-        if let Ok(value) = value {
-            self.answered |= machine.send(Input::Answer(value as u64));
+        match value {
+            Ok(value) => self.answered |= machine.send(Input::Answer(value as u64)),
+            // On a serial line it is text like any other.
+            Err(_) if self.refused && !text.is_empty() => {
+                eprintln!("rvbranch: `{text}` is not a number, which is all this machine reads");
+            }
+            Err(_) => {}
         }
     }
 

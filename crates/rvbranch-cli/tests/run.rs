@@ -43,6 +43,16 @@ fn run(path: &PathBuf, options: &[&str], input: &str) -> Output {
     child.wait_with_output().unwrap()
 }
 
+/// Runs a program with this file as its standard input.
+fn run_from(arguments: &[&str], program: &PathBuf, input: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rvbranch"))
+        .args(arguments)
+        .arg(program)
+        .stdin(std::fs::File::open(input).unwrap())
+        .output()
+        .unwrap()
+}
+
 fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).unwrap()
 }
@@ -130,4 +140,109 @@ fn nemu_scripts_get_what_they_expect() {
         log,
         "0x80000000: 00 70 05 13 li a0, 7\n0x80000004: 00 10 00 73 ebreak\n"
     );
+}
+
+/// Sleeps three times for 100 ms with WFI, or as often as `s0` is set to.
+const SLEEP: [u32; 13] = [
+    0x0200_42b7, // lui t0, 0x2004
+    0x0200_c337, // lui t1, 0x200c
+    0x0800_0393, // li t2, 0x80
+    0x3043_9073, // csrw mie, t2
+    0x0030_0413, // li s0, 3
+    0x0002_a223, // sw zero, 4(t0)
+    0xff83_2583, // again: lw a1, -8(t1)
+    0x000f_4637, // lui a2, 0xf4
+    0x00c5_85b3, // add a1, a1, a2
+    0x00b2_a023, // sw a1, 0(t0)
+    0x1050_0073, // wfi
+    0xfff4_0413, // addi s0, s0, -1
+    0xfe04_14e3, // bnez s0, again
+];
+
+#[test]
+fn real_time_also_holds_for_a_program_that_sleeps() {
+    let path = program("sleep.bin", &SLEEP, 0);
+    let timed = |options: &[&str]| {
+        let started = std::time::Instant::now();
+        assert_eq!(run(&path, options, "").status.code(), Some(0));
+        started.elapsed().as_millis()
+    };
+    assert!(timed(&["--realtime"]) >= 290);
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_ends_a_long_pause() {
+    let mut body = SLEEP;
+    body[4] = 0x7ff0_0413; // li s0, 2047
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rvbranch"))
+        .args(["run", "--realtime"])
+        .arg(program("sleep-long.bin", &body, 0))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let interrupt = |id: u32| {
+        Command::new("kill")
+            .args(["-INT", &id.to_string()])
+            .status()
+    };
+    assert!(interrupt(child.id()).unwrap().success());
+    let started = std::time::Instant::now();
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert!(started.elapsed().as_secs() < 5);
+}
+
+#[test]
+fn logging_does_not_change_when_input_arrives() {
+    // Ends with 0 if a character is there at once:
+    // lui t0, 0xa0000; lbu a0, 0x3fd(t0); andi a0, a0, 1; xori a0, a0, 1; ebreak
+    let body = [
+        0xa000_02b7,
+        0x3fd2_c503,
+        0x0015_7513,
+        0x0015_4513,
+        0x0010_0073,
+    ];
+    let path = program("ready-nemu.bin", &body, 0);
+    let input = path.with_extension("txt");
+    std::fs::write(&input, "x").unwrap();
+    let input = input.to_str().unwrap();
+    let log = format!("--log={}", path.with_extension("log").display());
+    for arguments in [&["nemu", "-b"][..], &["nemu", "-b", &log]] {
+        let output = run_from(arguments, &path, input);
+        assert_eq!(output.status.code(), Some(0), "{arguments:?}");
+    }
+}
+
+#[test]
+fn text_for_a_program_that_reads_numbers_is_refused() {
+    // lui t0, 0x10000; lw a0, 0(t0); ebreak
+    let path = program("number.bin", &[0x1000_02b7, 0x0002_a503, 0x0010_0073], 0);
+    let output = run(&path, &[], "five 5\n");
+    assert_eq!(output.status.code(), Some(5));
+    assert!(text(&output.stderr).contains("`five` is not a number"));
+}
+
+#[test]
+fn an_elf_file_keeps_its_width() {
+    // The headers of a 32-bit program with one segment, which holds an EBREAK.
+    let mut elf = b"\x7fELF\x01\x01\x01".to_vec();
+    elf.resize(16, 0);
+    elf.extend([2u8, 0, 243, 0]);
+    let header = [1, 0x8000_0000u32, 52, 0, 0, 52 | 32 << 16, 1 | 40 << 16, 0];
+    let segment = [1u32, 84, 0x8000_0000, 0x8000_0000, 4, 4, 5, 4, 0x0010_0073];
+    elf.extend(
+        header
+            .iter()
+            .chain(&segment)
+            .flat_map(|word| word.to_le_bytes()),
+    );
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("width.elf");
+    std::fs::write(&path, elf).unwrap();
+    assert_eq!(run(&path, &[], "").status.code(), Some(0));
+    let output = run(&path, &["--rv64"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("--rv64 is for flat images"));
 }

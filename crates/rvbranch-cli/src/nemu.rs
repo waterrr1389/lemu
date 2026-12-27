@@ -58,11 +58,13 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
         return Err("commands are not available here yet; run with --batch".into());
     }
     let started = Instant::now();
-    if let Some(path) = &options.log {
+    let ended = run::follow(&mut machine, &options.console, |machine| {
+        let Some(path) = &options.log else {
+            return Ok(());
+        };
         let limit = options.console.limit.unwrap_or(u64::MAX).min(LOGGED);
-        log(path, &program, &mut machine, limit).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    let ended = run::follow(&mut machine, &options.console)?;
+        log(path, &program, machine, limit).map_err(|e| format!("{}: {e}", path.display()))
+    })?;
     let result = match ended.halted {
         Some(0) => "\x1b[1;32mHIT GOOD TRAP\x1b[0m",
         Some(_) => "\x1b[1;31mHIT BAD TRAP\x1b[0m",

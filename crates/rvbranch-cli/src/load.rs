@@ -3,7 +3,7 @@
 use crate::number;
 use clap::Args;
 use rvbranch::{
-    Machine, Program,
+    Machine, Program, elf,
     riscv::{Board, Xlen},
 };
 use std::path::PathBuf;
@@ -96,6 +96,9 @@ pub fn load(options: &Options) -> Result<(Program, Machine), String> {
         Some(board) => program.adapt(board.config()),
         None => program.config(),
     };
+    if options.rv64 && elf::is_elf(&file) {
+        return Err("--rv64 is for flat images; an ELF file says its width itself".into());
+    }
     if options.rv64 {
         config.xlen = Xlen::Rv64;
     }
