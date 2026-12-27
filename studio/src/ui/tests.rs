@@ -302,3 +302,43 @@ fn a_program_and_its_disk_are_told_apart() {
     assert!(Source::read(&[kernel, disk, other]).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[gpui::test]
+fn a_sleeping_machine_is_found_where_it_is_paused(cx: &mut TestAppContext) {
+    let breakout = EXAMPLES.iter().find(|e| e.name == "breakout.elf").unwrap();
+    let source = Source {
+        name: breakout.name.into(),
+        bytes: breakout.file.into(),
+        disk: None,
+        answers: vec![],
+        about: None,
+    };
+    let mut rig = open(cx, source, breakout.board);
+    // So slow that it stands still after the head start that every machine has.
+    let slow = Speed::Real(1e-7);
+    rig.with(|studio, _| studio.workspace().send(Command::Speed(slow)));
+    rig.with(|studio, _| studio.workspace().send(Command::Run));
+    let last = std::cell::Cell::new((0, Instant::now()));
+    rig.until(|w| {
+        let position = w.frame.state.position();
+        if position != last.get().0 {
+            last.set((position, Instant::now()));
+        }
+        position > 0 && last.get().1.elapsed() > Duration::from_millis(200)
+    });
+    rig.with(|studio, _| studio.workspace().send(Command::Pause));
+    rig.until(|w| !w.is_running());
+    rig.cx.run_until_parked();
+    rig.with(|studio, _| {
+        let w = studio.workspace();
+        assert_eq!(w.frame.state.position(), last.get().0);
+        let row = w.listing.find(w.state().pc()).unwrap() as f32;
+        let list = w.code_scroll.0.borrow();
+        let top = f32::from(-list.base_handle.offset().y) / code::ROW;
+        let rows = f32::from(list.last_item_size.unwrap().item.height) / code::ROW;
+        assert!(
+            (top..top + rows).contains(&row),
+            "{row} not in {top}+{rows}"
+        );
+    });
+}

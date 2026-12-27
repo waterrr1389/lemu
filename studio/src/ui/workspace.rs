@@ -563,7 +563,9 @@ impl Workspace {
             self.moment = None;
             self.stop_searching();
         }
-        let moved = frame.generation != self.frame.generation;
+        // A machine that slept has not moved when it is paused, but nobody
+        // followed it there.
+        let behind = frame.generation != self.frame.generation || !self.is_readable();
         self.frame = frame;
         if self.frame.status != Status::Running && self.settled.0 != self.frame.generation {
             let new = (self.frame.generation, self.frame.state.clone());
@@ -576,7 +578,7 @@ impl Workspace {
         }
         if !self.is_past() {
             self.console.follow(&self.frame.console);
-            if moved && self.is_readable() {
+            if behind && self.is_readable() {
                 self.follow_pc();
             }
         }
