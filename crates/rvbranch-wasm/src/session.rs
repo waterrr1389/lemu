@@ -1,23 +1,27 @@
 //! What one page works with: a program, its execution, and the position that
 //! is on the screen.
 
-use crate::json::{Json, array, hex};
+use crate::json::{Json, array, hex, quote};
 use rvbranch::{
     Access, AccessKind, CallSearch, Computer, DiskTransfer, Edit, Event, Execution, Frame, Input,
-    Location, Machine, Opening, Program, Recording, Saved, Search, Sought, Source, Step, Stop,
-    Trap, Wait, WrittenBy,
+    Location, Machine, Opening, Program, Recording, Saved, Scope, Search, Sought, Source, Step,
+    Stop, Trap, UserProgram, Wait, WrittenBy,
     riscv::{
         Device,
         device::Disk,
-        disassemble,
+        disassemble, float,
         inst::{Inst, Op},
     },
 };
+use std::sync::Arc;
 
 /// Memory for going back quickly. A page has 4 GiB at most, often less.
 const SNAPSHOTS: u64 = 256 << 20;
 /// Longest execution that is opened: some ten seconds in a browser.
 const LONGEST: u64 = 1 << 30;
+
+/// Number of the first floating point register.
+const FIRST_FLOAT: u8 = 32;
 
 /// Causes of the exceptions that a program raises on purpose.
 const ENVIRONMENT_CALLS: std::ops::RangeInclusive<u64> = 8..=11;
@@ -34,9 +38,22 @@ pub struct Session {
     other: Option<Execution<Machine>>,
     /// Why the machine shown cannot go on, or did not.
     stop: Option<Stop<<Machine as Computer>::Trap>>,
-    breakpoints: Vec<u64>,
+    breakpoints: Vec<Breakpoint>,
     question: Option<Question>,
     known: Option<Known>,
+}
+
+/// An address to stop at. Processes share addresses, so one in a program that
+/// runs in processes counts only in those.
+struct Breakpoint {
+    addr: u64,
+    program: Option<Arc<UserProgram>>,
+}
+
+impl Breakpoint {
+    fn is_at(&self, machine: &Machine) -> bool {
+        machine.pc() == self.addr && self.program.as_ref().is_none_or(|p| p.is_in(machine))
+    }
 }
 
 /// A question about the past that takes long to answer.
@@ -58,7 +75,7 @@ enum About {
         otherwise: WrittenBy,
     },
     Failure,
-    Execution,
+    Execution(Breakpoint),
 }
 
 /// Something with a value that a step can write.
@@ -173,7 +190,7 @@ impl Session {
             let breakpoints = &self.breakpoints;
             // The breakpoint that a run starts at does not stop it.
             let at_breakpoint = |machine: &Machine| {
-                machine.position() != from && breakpoints.contains(&machine.pc())
+                machine.position() != from && breakpoints.iter().any(|b| b.is_at(machine))
             };
             let run = self.past.as_mut().unwrap_or(&mut self.run);
             let stop = run.run_until(limit, |machine| {
@@ -277,12 +294,33 @@ impl Session {
     }
 
     /// Adds or removes a breakpoint.
-    pub fn toggle_breakpoint(&mut self, pc: u64) {
-        match self.breakpoints.iter().position(|&b| b == pc) {
+    pub fn toggle_breakpoint(&mut self, addr: u64) {
+        let place = self.breakpoint(addr);
+        match self.breakpoints.iter().position(|b| is_same(b, &place)) {
             Some(index) => {
                 self.breakpoints.remove(index);
             }
-            None => self.breakpoints.push(pc),
+            None => self.breakpoints.push(place),
+        }
+    }
+
+    fn breakpoint(&self, addr: u64) -> Breakpoint {
+        let program = program_at(self.machine(), &self.scope(), addr).cloned();
+        Breakpoint { addr, program }
+    }
+
+    /// The names that count in the state shown.
+    fn scope(&self) -> Scope<'_, Machine> {
+        self.program.symbols.scope(self.machine())
+    }
+
+    /// Takes names from another ELF file. Those of a `user` program count only
+    /// in the processes that run it.
+    pub fn add_names(&mut self, name: &str, file: &[u8], user: bool) -> Result<(), String> {
+        let symbols = Arc::make_mut(&mut self.program.symbols);
+        match user {
+            true => symbols.add_program(name, file, 0),
+            false => symbols.add(file, 0),
         }
     }
 
@@ -298,7 +336,11 @@ impl Session {
 
     pub fn state(&self) -> String {
         let machine = self.machine();
-        let registers = machine.registers().iter().map(|&value| hex(value));
+        let isa = machine.isa();
+        let all = 0..isa.registers.len() as u8;
+        let floats = all.clone().filter(|&index| isa.is_float(index));
+        let numbers = floats.map(|index| quote(&float::text(machine.register(index))));
+        let registers = all.map(|index| hex(machine.register(index)));
         let pc = machine.pc();
         let display = machine.devices().find_map(|(_, device)| match device {
             Device::Display(display) => Some(display),
@@ -313,8 +355,9 @@ impl Session {
             .raw("time", machine.time())
             .raw("bits", machine.bits())
             .hex("pc", pc)
-            .maybe("place", self.program.symbols.label(pc).as_deref())
+            .maybe("place", name(machine, &self.scope(), pc).as_deref())
             .raw("registers", array(registers))
+            .raw("numbers", array(numbers))
             .raw("disk", disk(machine).and_then(Disk::size).unwrap_or(0))
             .raw("events", self.recording().events().len())
             .raw("other", self.other.is_some())
@@ -384,6 +427,18 @@ impl Session {
         }))
     }
 
+    /// Names of all registers. If there are more than 32, those after are for
+    /// floating point.
+    pub fn registers(&self) -> String {
+        array(
+            self.machine()
+                .isa()
+                .registers
+                .iter()
+                .map(|name| quote(name)),
+        )
+    }
+
     /// Instructions around the one at `pc`: about `before` ahead of it, and
     /// `count` in all.
     pub fn listing(&self, pc: u64, before: u64, count: usize) -> String {
@@ -391,12 +446,12 @@ impl Session {
         let mut addr = self.first_listed(pc, before);
         // What follows the code is not instructions.
         let end = self.program.symbols.code_at(pc).map_or(u64::MAX, |r| r.end);
+        let symbols = self.scope();
         let mut lines = vec![];
         while lines.len() < count && addr < end {
             let Some((raw, len)) = self.instruction(addr) else {
                 break;
             };
-            let symbols = &self.program.symbols;
             let asm = disassemble(raw, addr, machine.xlen(), |to| symbols.label(to));
             let function = symbols.function_at(addr).filter(|f| f.addr == addr);
             lines.push(
@@ -406,12 +461,22 @@ impl Session {
                     .text("name", &asm.mnemonic)
                     .text("operands", &asm.operands)
                     .maybe("label", function.map(|f| &*f.name))
-                    .raw("breakpoint", self.breakpoints.contains(&addr))
+                    .raw("breakpoint", self.has_breakpoint(&symbols, addr))
                     .end(),
             );
             addr += len as u64;
         }
         array(lines)
+    }
+
+    fn has_breakpoint(&self, scope: &Scope<Machine>, addr: u64) -> bool {
+        let mut here = self.breakpoints.iter().filter(|b| b.addr == addr);
+        here.any(|b| {
+            let mut present = scope.programs();
+            b.program
+                .as_ref()
+                .is_none_or(|program| present.any(|p| Arc::ptr_eq(p, program)))
+        })
     }
 
     fn instruction(&self, addr: u64) -> Option<(u32, usize)> {
@@ -422,7 +487,7 @@ impl Session {
     /// at `pc`. Instructions of two lengths cannot be read backwards.
     fn first_listed(&self, pc: u64, before: u64) -> u64 {
         let earliest = pc.saturating_sub(4 * before);
-        if let Some(function) = self.program.symbols.function_at(pc)
+        if let Some(function) = self.scope().function_at(pc)
             && function.addr >= earliest
         {
             return function.addr;
@@ -489,7 +554,7 @@ impl Session {
     pub fn ask_execution(&mut self, addr: u64) {
         let range = self.recording().start()..self.position();
         self.question = Some(Question::Past {
-            about: About::Execution,
+            about: About::Execution(self.breakpoint(addr)),
             search: self.recording().search(Sought::Fetch(addr), range),
         });
     }
@@ -541,9 +606,25 @@ impl Session {
         };
         match about {
             About::Failure => Some(found.map_or("null".into(), |step| self.failure(step))),
-            About::Execution => Some(found.map_or("null".into(), |step| {
-                Json::object().raw("position", step).end()
-            })),
+            About::Execution(place) => {
+                let Some(step) = found else {
+                    return Some("null".into());
+                };
+                let recording = self.recording();
+                if recording
+                    .at(step)
+                    .is_some_and(|machine| place.is_at(&machine))
+                {
+                    return Some(Json::object().raw("position", step).end());
+                }
+                // Another program ran there.
+                let range = recording.start()..step;
+                self.question = Some(Question::Past {
+                    search: recording.search(Sought::Fetch(place.addr), range),
+                    about: About::Execution(place),
+                });
+                None
+            }
             About::Write {
                 place,
                 position,
@@ -583,15 +664,37 @@ impl Session {
     /// Calls, the innermost first: the name of the function, the step that
     /// entered it, and whether that was a trap.
     fn calls(&self, calls: &[Frame]) -> String {
-        array(calls.iter().rev().map(|frame| {
-            let name = self.label(frame.func);
+        let mut named = vec![];
+        // A kernel may have other addresses than the program that it serves. Its
+        // callers are named in the state in which the trap came. A process may
+        // even have begun with another program, so its calls are named in the
+        // state in which each was made.
+        let mut before: Option<Machine> = None;
+        for frame in calls.iter().rev() {
+            let entered = |machine: &Machine| {
+                let user = machine.page(frame.func).is_none_or(|page| page.user);
+                let step = frame.call.map_or(frame.start, |call| call + 1);
+                user.then(|| self.recording().at(step)).flatten()
+            };
+            let own = before.as_ref().and_then(entered);
+            let machine = own.as_ref().or(before.as_ref()).unwrap_or(self.machine());
+            let symbols = self.program.symbols.scope(machine);
+            let label = name(machine, &symbols, frame.func);
             let call = frame.call.map_or("null".into(), |step| step.to_string());
-            Json::object()
-                .text("name", &name.unwrap_or(format!("{:#x}", frame.func)))
-                .raw("call", call)
-                .raw("trap", frame.trap)
-                .end()
-        }))
+            named.push(
+                Json::object()
+                    .text("name", &label.unwrap_or(format!("{:#x}", frame.func)))
+                    .raw("call", call)
+                    .raw("trap", frame.trap)
+                    .end(),
+            );
+            if frame.trap
+                && let Some(step) = frame.call
+            {
+                before = self.recording().at(step);
+            }
+        }
+        array(named)
     }
 
     /// What wrote a place, and if one other place decided about the value,
@@ -603,18 +706,25 @@ impl Session {
             WrittenBy::Initial | WrittenBy::Earlier => ("start", self.recording().start()),
         };
         let json = Json::object().text("kind", kind).raw("position", position);
-        let step = matches!(write, WrittenBy::Step(_))
-            .then(|| self.step_at(position))
-            .flatten();
-        let Some((step, inst)) = step else {
+        let before = matches!(write, WrittenBy::Step(_)).then(|| self.recording().at(position));
+        let Some(mut machine) = before.flatten() else {
             return json.end();
         };
-        let within = self.label(step.pc);
-        let json = json.maybe("place", within.as_deref());
+        let symbols = self.program.symbols.scope(&machine);
+        let json = json.maybe("place", name(&machine, &symbols, machine.pc()).as_deref());
+        let decoded = instruction_in(&machine, machine.pc());
+        let text = decoded.map(|(raw, _)| {
+            disassemble(raw, machine.pc(), machine.xlen(), |to| symbols.label(to)).to_string()
+        });
+        let Ok(step) = Step::take(&mut machine) else {
+            return json.end();
+        };
+        // An interrupt may have come instead.
+        let inst = step.inst.and_then(|i| Inst::decode(i.0, machine.xlen()));
         let Some(inst) = inst else {
             return json.end();
         };
-        let json = json.text("text", &self.text(&inst, step.pc));
+        let json = json.text("text", &text.unwrap_or_default());
         // The step may have made the machine write there, not the instruction.
         let writer = match place {
             Place::Machine(Location::Memory { addr, size }) => {
@@ -646,7 +756,7 @@ impl Session {
                 let from = moved.find_map(|m| Some(m.offset + within_transfer(m.addr, m, addr)?));
                 from.map(|at| Json::object().raw("disk", at).end())
             }
-            (Place::Machine(Location::Register(_)), Op::Load { .. }) => {
+            (Place::Machine(Location::Register(_)), Op::Load { .. } | Op::FloatLoad(_)) => {
                 let load = step.accesses.iter().find(|a| a.kind == AccessKind::Load);
                 load.map(|load| Json::object().hex("addr", load.virt).end())
             }
@@ -655,6 +765,9 @@ impl Session {
                 if writer == Some(AccessKind::Store) =>
             {
                 register(inst.rs2)
+            }
+            (Place::Machine(Location::Memory { .. }), Op::FloatStore(_)) => {
+                register(FIRST_FLOAT | inst.rs2)
             }
             _ => None,
         };
@@ -669,7 +782,11 @@ impl Session {
             Inst::decode(raw, machine.xlen())
         });
         let base = inst.and_then(|inst| match inst.op {
-            Op::Load { .. } | Op::Store { .. } | Op::Jalr => register(inst.rs1),
+            Op::Load { .. }
+            | Op::Store { .. }
+            | Op::FloatLoad(_)
+            | Op::FloatStore(_)
+            | Op::Jalr => register(inst.rs1),
             _ => None,
         });
         Json::object()
@@ -678,25 +795,12 @@ impl Session {
             .end()
     }
 
-    /// What the step from a past position did, and its instruction.
-    fn step_at(&self, position: u64) -> Option<(Step, Option<Inst>)> {
-        let mut machine = self.recording().at(position)?;
-        let step = Step::take(&mut machine).ok()?;
-        let inst = step.inst.and_then(|i| Inst::decode(i.0, machine.xlen()));
-        Some((step, inst))
-    }
-
-    fn text(&self, inst: &Inst, pc: u64) -> String {
-        let label = |to| self.program.symbols.label(to);
-        inst.disassemble(pc, self.machine().xlen(), label)
-            .to_string()
-    }
-
     /// The address that a text names: a symbol or a number in hexadecimal, or
     /// one plus an offset, as in `table+0x10`.
     pub fn find(&self, text: &str) -> Option<u64> {
         let number = |text: &str| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok();
-        let place = |text: &str| match self.program.symbols.find(text) {
+        let symbols = self.scope();
+        let place = |text: &str| match symbols.find(text) {
             Some(symbol) => Some(symbol.addr),
             None => number(text),
         };
@@ -708,8 +812,38 @@ impl Session {
     }
 
     pub fn label(&self, addr: u64) -> Option<String> {
-        self.program.symbols.label(addr)
+        self.scope().label(addr)
     }
+}
+
+/// Whether two breakpoints are the same one.
+fn is_same(a: &Breakpoint, b: &Breakpoint) -> bool {
+    let programs = (&a.program, &b.program);
+    a.addr == b.addr
+        && match programs {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        }
+}
+
+/// The program that runs in the present process, if `addr` is in its memory.
+fn program_at<'a>(
+    machine: &Machine,
+    symbols: &Scope<'a, Machine>,
+    addr: u64,
+) -> Option<&'a Arc<UserProgram>> {
+    machine.page(addr).filter(|page| page.user)?;
+    symbols.programs().next()
+}
+
+/// The label of an address, with the program that it belongs to if that runs in
+/// a process.
+fn name(machine: &Machine, symbols: &Scope<Machine>, addr: u64) -> Option<String> {
+    let label = symbols.label(addr)?;
+    Some(match program_at(machine, symbols, addr) {
+        Some(program) => format!("{}: {label}", program.name()),
+        None => label,
+    })
 }
 
 fn disk(machine: &Machine) -> Option<&Disk> {

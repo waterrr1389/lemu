@@ -360,10 +360,52 @@ const scenarios = {
     assert.match(await text("#place"), /^syscall/);
     assert.ok(await position() < there);
     await picture("caller");
-    await click("#chain button");
-    assert.equal(await position(), there);
+
+    // The program that made the call has names, too, and they are its own.
+    await evaluate(`[...document.querySelectorAll("#chain button")]
+      .find((call) => call.textContent === "echo: main").click()`);
+    assert.match(await text("#place"), /^echo: main/);
+    // The process was a shell before, which did not call echo but became it.
+    assert.match(await evaluate(calls), /echo: write echo: main( echo: start)?$/);
+    await explains(/sees no memory at this address/);
+    await picture("program");
+    const called = await position();
+    await evaluate(`{
+      document.querySelector("#code").value = "write";
+      document.querySelector("#function").requestSubmit();
+      document.querySelector("#ran").click();
+    }`);
+    await until("the last run", `document.querySelector("#elsewhere").hidden
+      && Number(document.querySelector("#position").value.replaceAll(",", "")) < ${called}`, 60_000);
+    assert.equal(await text("#place"), "echo: write");
+
+    await evaluate(`{
+      const position = document.querySelector("#position");
+      position.value = "${there}";
+      position.dispatchEvent(new Event("change"));
+    }`);
+    await click("#calls");
+    await until("the calls", `/^memmove .*echo: main/.test(${calls})`, 60_000);
     await click("#step");
     assert.ok(await evaluate(`document.querySelector("#chain").hidden`));
+
+    // Programs share addresses, but not breakpoints: both have code at 0.
+    await evaluate(`[...document.querySelectorAll("#chain button")]
+      .find((call) => call.textContent === "echo: main").click()`);
+    await evaluate(`{
+      document.querySelector("#code").value = "0";
+      document.querySelector("#function").requestSubmit();
+    }`);
+    await click(`#listing [data-addr="0"] .mark`);
+    await click("#last");
+    await type("cat README\r");
+    await until("cat to end", consoleShows("$ cat README\nxv6 is"), 30_000);
+    await until("the prompt", `document.querySelector("#console").textContent.endsWith("\\n$ ")`, 30_000);
+    await type("echo more\r");
+    await until("the breakpoint",
+      `document.querySelector("#message").textContent.includes("breakpoint")`, 30_000);
+    assert.equal(await text("#place"), "echo: main");
+    await click("#listing .now .mark");
 
     // What was read from the disk leads there.
     await click("#first");
@@ -384,7 +426,7 @@ const scenarios = {
     await open(page);
     const { root: { nodeId } } = await call("DOM.getDocument");
     const input = await call("DOM.querySelector", { nodeId, selector: "#file" });
-    const files = ["disk.img", "linux.elf"].map((name) => join(folder, name));
+    const files = ["init", "disk.img", "kernel/vmlinux", "linux.elf"].map((name) => join(folder, name));
     await call("DOM.setFileInputFiles", { nodeId: input.nodeId, files });
     await until("the program", `document.querySelector("#board").textContent.includes("virt")`);
     await click("#run");
@@ -393,6 +435,10 @@ const scenarios = {
     const seconds = ((Date.now() - began) / 1000).toFixed(1);
     const steps = await position();
     assert.ok(await evaluate(`document.querySelector("#memory .word") !== null`));
+    await click("#run");
+    assert.match(await text("#place"), /idle/);
+    await click("#calls");
+    await until("the calls", `document.querySelector("#chain").textContent.includes("start_kernel")`, 60_000);
     await picture("linux");
     await type("mount\r");
     await until("the disk", consoleShows("mount: 0"));
@@ -461,6 +507,29 @@ const scenarios = {
       await evaluate(`document.querySelector("#registers").children[10].lastChild.textContent`),
       "ffffffff");
     await explains(/You changed it/);
+  },
+
+  async "floating point registers show numbers"() {
+    await open(page);
+    await pick("kernel");
+    await until("the shell", consoleShows("init: starting sh\n$ "), 60_000);
+    await click("#run");
+    const cell = (name) => `[...document.querySelectorAll("#registers .cell")]
+      .find((cell) => cell.firstChild.textContent === "${name}")`;
+    const set = async (name, number) => {
+      await evaluate(`${cell(name)}.click()`);
+      await evaluate(`{
+        document.querySelector("#new").value = "${number}";
+        document.querySelector("#change").requestSubmit();
+      }`);
+      return evaluate(`${cell(name)}.lastChild.textContent`);
+    };
+    assert.equal(await set("fa0", "-1.5"), "-1.5");
+    assert.equal(await set("ft11", "0.1f"), "0.1f");
+    await explains(/0xffffffff3dcccccd +0.1f.*You changed it/);
+    assert.equal(await set("ft0", "0x3ff0000000000000"), "1.0");
+    await evaluate(`${cell("ft0")}.scrollIntoView()`);
+    await picture("floating");
   },
 
   async "it fits a narrow window"() {

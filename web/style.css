@@ -132,6 +132,7 @@ section:focus-within > h2 { color: var(--accent); }
 #registers { display: grid; grid-template-columns: 1fr 1fr; align-content: start; column-gap: 8px; padding: 0 8px 8px; }
 #registers.wide { grid-template-columns: 1fr; }
 .cell { display: flex; justify-content: space-between; height: 20px; padding: 1px 8px; border: 0; border-radius: 3px; background: none; font: inherit; }
+#registers h3 { grid-column: 1 / -1; margin: 10px 8px 4px; font: 600 13px/1.5 system-ui, sans-serif; }
 .cell .name { color: var(--quiet); }
 .cell .zero { color: #5b646c; }
 .changed, .cell.changed span:last-child { color: var(--changed); }

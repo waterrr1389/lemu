@@ -208,6 +208,26 @@ pub extern "C" fn rv_disk(offset: u64, size: usize) -> *const u8 {
     give(session(|s| s.disk(offset, size)).unwrap_or_default())
 }
 
+/// Takes names from the ELF file in the buffer, which begins with a line that
+/// holds its name. See [`Session::add_names`]. Returns an error, or nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_add_names(user: bool) -> *const u8 {
+    let given = take();
+    let (name, file) = match given.iter().position(|&byte| byte == b'\n') {
+        Some(end) => (&given[..end], &given[end + 1..]),
+        None => (&[][..], &given[..]),
+    };
+    let name = String::from_utf8_lossy(name);
+    let result = session(|s| s.add_names(&name, file, user).err());
+    give(result.unwrap_or_default().into_bytes())
+}
+
+/// See [`Session::registers`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_registers() -> *const u8 {
+    give(session(|s| s.registers()).into_bytes())
+}
+
 /// See [`Session::typed`].
 #[unsafe(no_mangle)]
 pub extern "C" fn rv_typed() -> *const u8 {

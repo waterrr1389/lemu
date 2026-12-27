@@ -154,6 +154,23 @@ export class Engine {
     return state;
   }
 
+  // Names of all registers. If there are more than 32, those after are for
+  // floating point, and `numbers` of the state has them as texts.
+  registers() {
+    return JSON.parse(this.text(this.wasm.rv_registers()));
+  }
+
+  // Takes names from another ELF file. Those of a program that runs in
+  // processes count only there. Returns an error message or nothing.
+  addNames(name, file, user) {
+    const head = encoder.encode(`${name.replaceAll("\n", " ")}\n`);
+    const given = new Uint8Array(head.length + file.length);
+    given.set(head);
+    given.set(file, head.length);
+    this.give(given);
+    return this.text(this.wasm.rv_add_names(user));
+  }
+
   // False if the machine cannot go on, or is at a breakpoint.
   advance(limit, time = 2n ** 64n - 1n) {
     return this.wasm.rv_advance(BigInt(limit), BigInt(time)) !== 0;

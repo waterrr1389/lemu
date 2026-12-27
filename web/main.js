@@ -1,4 +1,5 @@
 import { Engine } from "./engine.js";
+import { programs as programsOfXv6 } from "./xv6.js";
 
 const PROGRAMS = [
   { name: "system-nemu.elf", board: "nemu", about: "Small system with a bug" },
@@ -7,9 +8,7 @@ const PROGRAMS = [
   { name: "monitor.elf", board: "basic", about: "Sensor monitor that asks for numbers" },
 ];
 
-const REGISTERS = ["zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2",
-  "a3", "a4", "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
-  "t3", "t4", "t5", "t6"];
+const INTEGERS = 32;            // registers; those after are for floating point
 
 // Keys of the machine whose names differ from those of the browser.
 const KEYS = {
@@ -27,11 +26,13 @@ const FRAME = 12;               // milliseconds of work per picture of the page
 const LONGEST_CONSOLE = 1 << 16; // bytes shown
 const ROWS = 32;                // of memory, 16 bytes each
 const DISK_ROWS = 64;
+const HIDDEN = "What runs here sees no memory at this address.";
 
 const $ = (id) => document.getElementById(id);
 let engine = await Engine.load("rvbranch.wasm");
 
 let state = null;
+let registers = [];       // their names
 let before = null;        // the state shown previously, to mark what changed
 let running = false;
 let selection = null;     // { register }, { addr } or { disk }
@@ -123,6 +124,11 @@ function opened() {
   selection = null;
   picture = -1;
   state = engine.state();
+  registers = engine.registers();
+  if (state.disk) {
+    const read = (offset, size) => engine.disk(offset, size);
+    for (const { name, bytes } of programsOfXv6(read)) engine.addNames(name, bytes, true);
+  }
   // Without a program there is nothing to use them on.
   for (const area of document.querySelectorAll("[inert]")) area.inert = false;
   $("link").disabled = $("save").disabled = false;
@@ -189,18 +195,38 @@ function showName(name) {
   $("program").value = name;
 }
 
-// One file, or a program and what its disk contains, in any order.
+// Where an ELF file begins to run.
+function entry(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset);
+  return bytes[4] === 2 ? view.getBigUint64(24, true) : BigInt(view.getUint32(24, true));
+}
+
+const RAM = 0x80000000n;
+
+// One file, or several in any order: a program, what its disk contains, and
+// ELF files that name what the program loads, such as a kernel and what runs in
+// its processes.
 async function openFiles(list) {
   const files = await Promise.all(Array.from(list, async (file) => (
     { name: file.name, bytes: new Uint8Array(await file.arrayBuffer()) })));
-  const programs = files.filter(({ bytes }) => isElf(bytes));
-  if (files.length > 2 || (files.length === 2 && programs.length !== 1)) {
-    return fail(new Error("it takes one program, or an ELF file and one disk"));
+  if (files.length === 1 && isSaved(files[0].bytes)) return openSaved(files[0].bytes);
+  const elves = files.filter(({ bytes }) => isElf(bytes) && bytes.length >= 64);
+  const disks = files.filter((file) => !elves.includes(file));
+  // The first in memory is what the machine starts.
+  const order = (a, b) => (entry(a.bytes) < entry(b.bytes) ? -1 : 1);
+  const [first] = elves.filter(({ bytes }) => entry(bytes) >= RAM).sort(order);
+  const program = files.length === 1 ? files[0] : first ?? elves[0];
+  if (!program || (files.length > 1 && disks.length > 1)) {
+    return fail(new Error("it takes one program, or ELF files and one disk"));
   }
-  const { name, bytes } = programs[0] ?? files[0];
-  const disk = files.find((file) => file.bytes !== bytes)?.bytes;
-  if (isSaved(bytes)) await openSaved(bytes);
-  else attempt(() => engine.open(name, bytes, "", disk));
+  const disk = files.length > 1 ? disks[0]?.bytes : undefined;
+  if (!attempt(() => engine.open(program.name, program.bytes, "", disk))) return;
+  for (const { name, bytes } of elves) {
+    if (bytes === program.bytes) continue;
+    const error = engine.addNames(name, bytes, entry(bytes) < RAM);
+    if (error) notify(`${name}: ${error}`);
+  }
+  refresh();
 }
 
 // Everything is executed again. Until then the program before stays. False if
@@ -464,28 +490,31 @@ function showScreen(jumped) {
 function showRegisters() {
   const box = $("registers");
   box.classList.toggle("wide", state.bits === 64);
-  const names = ["pc", ...REGISTERS.slice(1)];
   const stepped = before !== null && Math.abs(state.position - before.position) === 1;
-  if (box.childElementCount !== names.length) {
-    box.replaceChildren(...names.map((name, index) => {
+  if (box.dataset.names !== registers.join()) {
+    box.dataset.names = registers.join();
+    box.replaceChildren();
+    // The program counter takes the place of the register that is always zero.
+    ["pc", ...registers.slice(1)].forEach((name, index) => {
+      if (index === INTEGERS) box.append(element("h3", "", "Floating point"));
       const cell = element("button", "cell");
       cell.append(element("span", "name", name), element("span"));
+      cell.dataset.index = index;
       if (index > 0) cell.onclick = () => select({ register: index });
       else cell.onclick = () => showMemoryAt(state.pc);
-      return cell;
-    }));
+      box.append(cell);
+    });
   }
-  names.forEach((_, index) => {
+  for (const cell of box.querySelectorAll(".cell")) {
+    const index = Number(cell.dataset.index);
     const value = index === 0 ? state.pc : state.registers[index];
-    const old = index === 0 ? before?.pc : before?.registers[index];
-    const cell = box.children[index];
     const text = cell.lastChild;
-    text.textContent = hex(value, digits());
+    text.textContent = index < INTEGERS ? hex(value, digits()) : state.numbers[index - INTEGERS];
     text.className = value === 0n ? "zero" : "";
-    const changed = index > 0 && stepped && old !== value;
+    const changed = index > 0 && stepped && before.registers[index] !== value;
     cell.classList.toggle("changed", changed);
     cell.classList.toggle("chosen", index > 0 && selection?.register === index);
-  });
+  }
 }
 
 function showListing() {
@@ -548,7 +577,7 @@ function showMemory() {
     rows.push(line);
   }
   if (rows.length === 0) {
-    const missing = showsDisk ? "The disk ends before this." : "There is no memory at this address.";
+    const missing = showsDisk ? "The disk ends before this." : HIDDEN;
     rows.push(element("div", "quiet", missing));
   }
   $("memory").replaceChildren(...rows);
@@ -698,7 +727,7 @@ function select(place) {
 }
 
 function placeName({ register, addr, disk }) {
-  if (register) return REGISTERS[register];
+  if (register) return registers[register];
   if (disk !== undefined) return `the disk at ${hex(disk, 8)}`;
   return engine.label(addr) || `the word at ${hex(addr, 8)}`;
 }
@@ -732,7 +761,7 @@ function selectedValue() {
   if (selection.register) return state.registers[selection.register];
   const { addr, disk } = selection;
   const bytes = disk === undefined ? engine.memory(addr, 4) : engine.disk(disk, 4);
-  return bytes ? BigInt(new DataView(bytes.buffer).getUint32(0, true)) : 0n;
+  return bytes ? BigInt(new DataView(bytes.buffer).getUint32(0, true)) : null;
 }
 
 let explained = null;     // the place that the panel is about
@@ -740,7 +769,8 @@ let explained = null;     // the place that the panel is about
 async function showCause() {
   const box = $("cause");
   stopSearch();
-  $("change").hidden = selection === null || selection.disk !== undefined;
+  const value = selection && selectedValue();
+  $("change").hidden = value === null || selection.disk !== undefined;
   if (selection === null) {
     explained = null;
     $("selected").textContent = "Selection";
@@ -749,15 +779,23 @@ async function showCause() {
     return;
   }
   const { register, addr, disk } = selection;
-  const value = selectedValue();
   const name = placeName(selection);
   $("selected").textContent = register ? name : name.replace(/^the \w/, (start) => start.at(-1).toUpperCase());
-  const signed = BigInt.asIntN(register ? state.bits : 32, value);
-  const described = element("p", "mono", `0x${hex(value, 1)}  ${signed}`);
-  const meaning = engine.label(value);
+  if (value === null) {
+    explained = null;
+    box.replaceChildren(element("p", "quiet", HIDDEN));
+    return;
+  }
+  const number = register >= INTEGERS ? state.numbers[register - INTEGERS]
+    : BigInt.asIntN(register ? state.bits : 32, value);
+  const described = element("p", "mono", `0x${hex(value, 1)}  ${number}`);
+  // Programs may begin at 0, but a small value is rather a number.
+  const meaning = register >= INTEGERS || value < 100_000n ? "" : engine.label(value);
   if (meaning) described.append(element("span", "quiet", `  ${meaning}`));
 
-  if (document.activeElement !== $("new")) $("new").value = `0x${hex(value, 1)}`;
+  if (document.activeElement !== $("new")) {
+    $("new").value = register >= INTEGERS ? number : `0x${hex(value, 1)}`;
+  }
 
   // The value is known at once. Going step by step, the last explanation stays
   // until there is a new one, or the panel would flicker.
@@ -814,13 +852,31 @@ function parseNumber(text) {
   return match[1] ? -BigInt(match[2]) : BigInt(match[2]);
 }
 
+// What a floating point register holds for a number: a double, or a single if
+// it ends in f, as they are shown. In hexadecimal, the bits.
+function parseFloating(text) {
+  if (/^\s*0x/i.test(text)) return parseNumber(text);
+  const [, digits, single] = text.trim().match(/^(.*?)(f?)$/);
+  const number = digits === "" ? NaN : Number(digits);
+  if (Number.isNaN(number)) return null;
+  const view = new DataView(new ArrayBuffer(8));
+  if (!single) {
+    view.setFloat64(0, number);
+    return view.getBigUint64(0);
+  }
+  view.setUint32(0, 0xffffffff);
+  view.setFloat32(4, number);
+  return view.getBigUint64(0);
+}
+
 function change(event) {
   event.preventDefault();
-  const value = parseNumber($("new").value);
-  if (value === null) return notify("That is not a number");
   const { register, addr } = selection;
+  const isFloating = register >= INTEGERS;
+  const value = (isFloating ? parseFloating : parseNumber)($("new").value);
+  if (value === null) return notify("That is not a number");
   const error = register
-    ? engine.setRegister(register, BigInt.asUintN(state.bits, value))
+    ? engine.setRegister(register, BigInt.asUintN(isFloating ? 64 : state.bits, value))
     : engine.setWord(addr, value);
   $("new").blur();
   refresh();

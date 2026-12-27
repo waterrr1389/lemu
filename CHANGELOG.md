@@ -47,7 +47,9 @@ may change the interface.
   `Sought::Disk` finds the step that wrote to a place on the disk.
 - The web page shows the disk and what wrote it, goes back to before a line was
   typed, keeps the future that a change in the past leaves, and finds the last
-  and the next run of a function. It runs Linux from files.
+  and the next run of a function. It shows the calls that led to an
+  instruction, names the programs of xv6 and shows floating point registers. It
+  runs Linux from files.
 
 ### Changed
 

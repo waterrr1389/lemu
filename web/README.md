@@ -28,7 +28,8 @@ a second file together are a program and what its disk contains.
 - **Sensor monitor** waits for numbers. Its source is in `studio/demo`.
 
 Linux runs here too. It is not included; `crates/rvbranch/tests/linux` says how
-to build one. Open `linux.elf` and `disk.img` together, and press *Run*.
+to build one. Open `linux.elf` and `disk.img` together, with `kernel/vmlinux` and
+`init` for the names, and press *Run*.
 
 | Key | |
 | --- | --- |
@@ -44,6 +45,12 @@ Each line that was typed can be clicked, to go back to right before it. What is
 typed or changed there starts another future; the one that was left is kept, and
 *Go to the other future* switches between the two. Enter a function above the
 instructions, such as `sys_open`, to go to its last run or to stop at its next.
+*Calls* tells which calls led to the present instruction; each of them leads to
+where it was made. That executes the whole past again.
+
+The programs on a disk of xv6 are read from it, so their functions have names
+where they run. For other systems, open the ELF files that have the names
+together with the rest.
 
 While the console or the screen has the focus, keys go to the program.
 
