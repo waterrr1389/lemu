@@ -176,6 +176,30 @@ pub fn follow(
     })
 }
 
+/// The clock of a machine if it had kept pace with the real one since a moment.
+struct Clock {
+    since: Instant,
+    /// What the machine's clock was then.
+    from: u64,
+}
+
+const TICKS_PER_MILLISECOND: u64 = 10_000;
+
+impl Clock {
+    /// Begins at the present time of the machine.
+    fn set(run: &Run) -> Self {
+        Self {
+            since: Instant::now(),
+            from: run.machine().time(),
+        }
+    }
+
+    fn time(&self) -> u64 {
+        let passed = self.since.elapsed().as_nanos() as u64 / 100;
+        self.from + passed
+    }
+}
+
 /// The exit status and the words for an end; `None` is Ctrl+C.
 fn describe(stop: Option<Stop<Exception>>) -> (u8, String) {
     match stop {
@@ -268,13 +292,13 @@ impl Console {
 
     /// Runs the machine to its end; `None` if the user interrupted it.
     fn follow(&mut self, run: &mut Run) -> Result<Option<Stop<Exception>>, String> {
-        let started = Instant::now();
+        let mut clock = Clock::set(run);
         let mut drawn = None;
         loop {
             let left = self.limit - run.position().min(self.limit);
             let mut stop = if self.realtime && left > 0 {
                 // A sleeping program moves the clock on within a burst.
-                let due = started.elapsed().as_nanos() as u64 / 100 + AHEAD;
+                let due = clock.time() + AHEAD;
                 run.run_until(left.min(BURST), |machine| machine.time() > due)
             } else {
                 run.run(left.min(BURST))
@@ -304,12 +328,16 @@ impl Console {
             self.release(run);
             let mut patience = if waiting { PAUSE } else { 0 };
             if self.realtime && !waiting {
-                let ahead = Duration::from_micros(run.machine().time() / 10);
-                let ahead = ahead.saturating_sub(started.elapsed()).as_millis();
-                patience = ahead.min(PAUSE.into()) as u32;
+                let ahead = run.machine().time().saturating_sub(clock.time());
+                patience = (ahead / TICKS_PER_MILLISECOND).min(PAUSE.into()) as u32;
             }
             if self.open {
-                self.listen(run, patience);
+                let heard = self.listen(run, patience);
+                // The clock may be at the end of a sleep that this interrupts.
+                // The answer is not to wait for the rest of it.
+                if heard && run.machine().time() > clock.time() {
+                    clock = Clock::set(run);
+                }
             } else {
                 std::thread::sleep(Duration::from_millis(patience.into()));
             }
@@ -340,16 +368,17 @@ impl Console {
             .map_err(|e| format!("cannot draw: {e}"))
     }
 
-    /// Passes on what was typed.
+    /// Passes on what was typed, and says whether there was anything.
     ///
     /// Boards with a screen have a keyboard too. Elsewhere there is nothing a
     /// refused key could change.
-    fn listen(&mut self, run: &mut Run, patience: u32) {
+    fn listen(&mut self, run: &mut Run, patience: u32) -> bool {
         match terminal::typed(patience) {
-            Typed::Nothing => {}
+            Typed::Nothing => return false,
             Typed::Closed => {
                 self.open = false;
                 self.sender.finish(run);
+                return false;
             }
             Typed::Bytes(bytes) if self.display.is_none() => {
                 self.sender.send(run, &bytes);
@@ -371,6 +400,7 @@ impl Console {
                 }
             }
         }
+        true
     }
 
     fn release(&mut self, run: &mut Run) {
