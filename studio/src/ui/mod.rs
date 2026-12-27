@@ -90,6 +90,7 @@ pub struct Studio {
     /// Pointer over the timeline.
     hover: Option<Point<Pixels>>,
     typing: Typing,
+    details: details::DetailsView,
     field: Option<Field>,
     palette: Option<palette::Palette>,
     menu: Option<Menu>,
@@ -126,6 +127,7 @@ impl Studio {
             time_drag: None,
             hover: None,
             typing: Typing::Commands,
+            details: Default::default(),
             field: None,
             palette: None,
             menu: None,
@@ -267,7 +269,7 @@ impl Studio {
             LastWrite | NextWrite => w.selection.is_some(),
             BackToNow => past || w.is_asking(),
             Branch => past || w.frame.generation > 0,
-            NextRun | PreviousRun => w.frame.runs.len() > 1,
+            NextRun | PreviousRun | Compare => w.frame.runs.len() > 1,
             DiscardRun => w.other_run().is_some() && !w.has_branches(),
             ForgetInputs => w.frame.scheduled > 0 && !past,
             Reset => w.frame.generation > 0,
@@ -399,6 +401,10 @@ impl Studio {
                     w.send(Command::Discard(id));
                 }
             }
+            Compare => {
+                self.layout.show(Panel::Details);
+                self.details.show_comparison();
+            }
             ForgetInputs => w.send(Command::ForgetInputs),
             ZoomIn => w.zoom(0.5),
             ZoomOut => w.zoom(2.),
@@ -503,6 +509,7 @@ impl Studio {
             TypeToScreen | LargeScreen | ToggleScreen => "This machine has no screen.",
             LastWrite | NextWrite => "Select a register or a word in memory first.",
             DiscardRun => "This is the only run, or others are branches of it.",
+            Compare => "There is only one run. Branch off first.",
             RunBack => "Set a breakpoint or a watch to run back to.",
             _ => return None,
         })

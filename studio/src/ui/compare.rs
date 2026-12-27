@@ -155,7 +155,9 @@ impl Studio {
                     },
                 )))
             });
-        let section = section("Compared").child(title);
+        let section = section("Compared")
+            .debug_selector(|| "comparison".into())
+            .child(title);
         let Some(done) = &w.comparing.done else {
             let why = match &w.frame.status {
                 Status::Running => "Once the machine stands still.",

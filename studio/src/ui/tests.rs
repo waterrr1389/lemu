@@ -42,6 +42,12 @@ fn open<'a>(cx: &'a mut TestAppContext, source: Source, board: &str) -> Rig<'a> 
     rig
 }
 
+/// Types keys into the window, as a person would.
+fn press(rig: &mut Rig, keys: &str) {
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.simulate_keystrokes(keys);
+}
+
 impl Studio {
     fn workspace(&mut self) -> &mut Workspace {
         self.workspace.as_mut().unwrap()
@@ -341,4 +347,31 @@ fn a_sleeping_machine_is_found_where_it_is_paused(cx: &mut TestAppContext) {
             "{row} not in {top}+{rows}"
         );
     });
+}
+
+#[gpui::test]
+fn the_comparison_is_found_and_brought_into_view(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "basic", 1000);
+    assert!(!rig.with(|studio, _| studio.can(Action::Compare)));
+    for run in 1..40 {
+        rig.with(|studio, _| studio.workspace().branch(500, None, false));
+        rig.until(|w| w.frame.run == run);
+    }
+    let place = |rig: &mut Rig| {
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        window.run_until_parked();
+        let panel = window.debug_bounds("details").unwrap();
+        let part = window.debug_bounds("comparison").unwrap();
+        (
+            part.top() >= panel.top() && part.bottom() <= panel.bottom(),
+            part,
+        )
+    };
+    let (seen, before) = place(&mut rig);
+    assert!(!seen, "{before:?}");
+    rig.act(Action::Palette);
+    press(&mut rig, "c o m p a r e enter");
+    rig.with(|_, cx| cx.notify());
+    let (seen, after) = place(&mut rig);
+    assert!(seen, "{after:?}");
 }

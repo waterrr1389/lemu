@@ -27,6 +27,7 @@ pub enum Action {
     PreviousRun,
     RenameRun,
     DiscardRun,
+    Compare,
     ForgetInputs,
     Reset,
     Breakpoint,
@@ -103,6 +104,7 @@ table! {
         NextRun "Next run" ["cmd-down"];
         RenameRun "Rename this run" ["f2"];
         DiscardRun "Discard this run" [];
+        Compare "Compare with another run" ["d"];
         ForgetInputs "Forget the inputs still to come" [];
     }
     "Stop at": {

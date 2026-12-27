@@ -4,21 +4,48 @@ use super::{widgets::*, *};
 use rvbranch::riscv::Device;
 use rvbranch_studio::engine::session::Run;
 
+#[derive(Default)]
+pub struct DetailsView {
+    scroll: ScrollHandle,
+    /// Whether to scroll to the comparison, once it is there.
+    reveals_comparison: Cell<bool>,
+    /// Whether every hop of an origin is listed.
+    pub whole_origin: bool,
+}
+
+impl DetailsView {
+    pub fn show_comparison(&self) {
+        self.reveals_comparison.set(true);
+    }
+}
+
 impl Studio {
     pub(super) fn details(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let panel = div().id("details").size_full().overflow_y_scroll().pb_3();
+        let panel = div()
+            .id("details")
+            .debug_selector(|| "details".into())
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.details.scroll)
+            .pb_3();
         let Some(w) = &self.workspace else {
             return panel;
         };
-        panel
-            .child(self.value(w, cx))
-            .children(self.interrupt_field())
-            .children(self.origin(w, cx))
-            .children(self.calls(w, cx))
-            .when(w.frame.runs.len() > 1, |s| s.child(self.runs(w, cx)))
-            .children(self.comparison(w, cx))
-            .child(self.stops(w, cx))
-            .child(self.about(w))
+        let runs = (w.frame.runs.len() > 1).then(|| self.runs(w, cx));
+        let mut parts = vec![self.value(w, cx)];
+        parts.extend(self.interrupt_field());
+        parts.extend(self.origin(w, cx));
+        parts.extend(self.calls(w, cx));
+        parts.extend(runs);
+        if let Some(comparison) = self.comparison(w, cx) {
+            if self.details.reveals_comparison.take() {
+                self.details.scroll.scroll_to_top_of_item(parts.len());
+            }
+            parts.push(comparison);
+        }
+        parts.push(self.stops(w, cx));
+        parts.push(self.about(w));
+        panel.children(parts)
     }
 
     fn value(&self, w: &Workspace, cx: &mut Context<Self>) -> Div {

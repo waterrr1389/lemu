@@ -3,6 +3,9 @@
 use super::{widgets::*, *};
 use rvbranch::history::{Hop, Trace, Via};
 
+/// Hops shown at first: the newest ones, and the one where the value was made.
+const HOPS: usize = 3;
+
 /// Calls listed before the rest is only counted.
 const CALLS: usize = 12;
 
@@ -18,11 +21,34 @@ impl Studio {
         let to_come = w.value_to_come(location).is_some();
         let hops = trace.origin(location, here + u64::from(to_come));
         let last = hops.len().checked_sub(1)?;
-        let chain = hops
-            .iter()
-            .enumerate()
-            .map(|(i, hop)| self.hop(w, trace, (i, i == last), hop, cx));
-        Some(section("Where it came from").child(column().px_3().children(chain)))
+        // Leaving out a single hop would save nothing.
+        let long = hops.len() > HOPS + 1;
+        let hidden = match long && !self.details.whole_origin {
+            true => HOPS - 1..last,
+            false => 0..0,
+        };
+        let mut chain = column().px_3();
+        for (i, hop) in hops.iter().enumerate() {
+            if i == hidden.start && !hidden.is_empty() {
+                let label = format!("{} more steps between", hidden.len());
+                chain = chain.child(self.origin_switch(label, cx).ml(px(16.)).mb_2());
+            }
+            if !hidden.contains(&i) {
+                chain = chain.child(self.hop(w, trace, (i, i == last), hop, cx));
+            }
+        }
+        if long && hidden.is_empty() {
+            chain = chain.child(self.origin_switch("Show less".into(), cx).mb_2());
+        }
+        Some(section("Where it came from").child(chain))
+    }
+
+    fn origin_switch(&self, label: String, cx: &mut Context<Self>) -> Div {
+        let switch = link("whole-origin", label).on_click(cx.listener(|this, _, _, cx| {
+            this.details.whole_origin ^= true;
+            cx.notify();
+        }));
+        row().child(switch)
     }
 
     fn hop(
