@@ -4,7 +4,7 @@
 //! for any instruction set. The trait has only what they need; a machine's own
 //! type offers more.
 
-use crate::Observer;
+use crate::{Observer, Step};
 use std::ops::Range;
 
 /// Why a machine is not running.
@@ -55,6 +55,58 @@ pub struct Isa {
     pub stack_pointer: u8,
 }
 
+/// A place in a machine that holds a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Location {
+    Register(u8),
+    Control(u16),
+    Memory { addr: u64, size: u8 },
+}
+
+/// Where an instruction makes execution go on, by the conventions of its ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Flow {
+    /// At the next instruction or at a place in the same function.
+    Next,
+    /// Somewhere else, without a way back. `indirect` if the address is a
+    /// value and not part of the instruction.
+    Jump {
+        indirect: bool,
+    },
+    Call,
+    Return,
+    /// To what an exception or interrupt interrupted.
+    TrapReturn,
+}
+
+/// How an instruction made a value.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Derivation {
+    /// It does not depend on the state of the machine.
+    Constant,
+    /// The value is that of a location before the instruction, perhaps extended
+    /// or cut to its low bytes.
+    Copy(Location),
+    /// As a copy, but made by two instructions: the value is that of register
+    /// `from` before the instruction that last wrote register `shifted`.
+    CopyBefore { shifted: u8, from: u8 },
+    /// Read from outside the machine.
+    Input,
+    /// Read from a device.
+    Device,
+    /// Computed from the values of these locations before the instruction.
+    Computed(Vec<Location>),
+}
+
+/// What a step did with values.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Explanation {
+    /// Everything it read, also for addresses and conditions.
+    pub reads: Vec<Location>,
+    /// What it wrote, and how the values were made.
+    pub results: Vec<(Location, Derivation)>,
+}
+
 /// A deterministic computer whose whole state is a value.
 ///
 /// Two equal computers that are sent the same inputs at the same positions stay
@@ -97,6 +149,15 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
         let _ = input;
         false
     }
+    /// Where the instruction `raw`, as given to [`Observer::fetch`], makes
+    /// execution go on.
+    fn flow(&self, raw: u32) -> Flow;
+    /// What a completed step did with values. Only the instruction set of this
+    /// computer matters, not its state.
+    ///
+    /// Some values take two instructions to make. `maker` gives the instruction
+    /// that last wrote a register before the step, if it is known.
+    fn explain(&self, step: &Step, maker: &dyn Fn(u8) -> Option<u32>) -> Explanation;
     /// Runs at most `limit` steps.
     fn run_with<O: Observer<Self>>(&mut self, limit: u64, observer: &mut O) -> Stop<Self::Trap>;
     /// Takes what was printed since the last call.

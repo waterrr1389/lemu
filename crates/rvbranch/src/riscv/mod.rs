@@ -5,6 +5,7 @@ mod board;
 mod compressed;
 mod csr;
 pub mod device;
+mod explain;
 pub mod inst;
 mod interpreter;
 mod machine;

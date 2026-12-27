@@ -322,7 +322,7 @@ impl Session {
         let (kind, position) = match write {
             Some(Write::Step(position)) => ("step", position),
             Some(Write::Edit(position)) => ("edit", position),
-            Some(Write::Initial) | None => ("start", self.recording().start()),
+            Some(Write::Initial | Write::Earlier) | None => ("start", self.recording().start()),
         };
         let json = Json::object().text("kind", kind).raw("position", position);
         let step = matches!(write, Some(Write::Step(_)))

@@ -393,7 +393,9 @@ impl Machine {
         let (kind, position) = match found {
             Some(rvbranch::Write::Step(position)) => ("step", position),
             Some(rvbranch::Write::Edit(position)) => ("edit", position),
-            Some(rvbranch::Write::Initial) | None => ("start", recording.start()),
+            Some(rvbranch::Write::Initial | rvbranch::Write::Earlier) | None => {
+                ("start", recording.start())
+            }
         };
         Ok(Write { kind, position })
     }

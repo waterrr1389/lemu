@@ -12,10 +12,12 @@ pub mod riscv;
 mod saved;
 mod symbols;
 
-pub use computer::{Computer, Isa, Screen, Snapshot, Stop, Wait};
+pub use computer::{
+    Computer, Derivation, Explanation, Flow, Isa, Location, Screen, Snapshot, Stop, Wait,
+};
 pub use history::{
-    Accesses, Breakpoints, Edit, Event, Execution, Hit, Location, Lookout, Progress, Recording,
-    Watch, Write,
+    Accesses, Breakpoints, Edit, Event, Execution, Frame, Hit, Hop, Lookout, Progress, Recording,
+    State, Stepper, Trace, Via, Watch, Write,
 };
 pub use observe::{Access, AccessKind, Observer, Step, Trap};
 pub use program::{Program, Segment};

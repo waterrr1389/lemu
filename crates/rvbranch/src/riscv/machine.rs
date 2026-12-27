@@ -7,7 +7,7 @@ use super::{
     inst::{Inst, Xlen},
 };
 use crate::{
-    Computer, Isa, Observer, Screen, Snapshot, Stop, Trap,
+    Computer, Explanation, Flow, Isa, Observer, Screen, Snapshot, Step, Stop, Trap,
     memory::{PAGE, Ram},
 };
 use std::{
@@ -513,6 +513,12 @@ impl Computer for Machine {
     }
     fn is_answer(input: &Input) -> bool {
         matches!(input, Input::Answer(_))
+    }
+    fn flow(&self, raw: u32) -> Flow {
+        super::explain::flow(raw, self.xlen)
+    }
+    fn explain(&self, step: &Step, maker: &dyn Fn(u8) -> Option<u32>) -> Explanation {
+        super::explain::explain(step, self.xlen, maker)
     }
     fn run_with<O: Observer<Self>>(&mut self, limit: u64, observer: &mut O) -> Stop<Exception> {
         match self.xlen {

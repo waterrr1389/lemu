@@ -5,14 +5,20 @@
 //! and what arrived in between. Every other state, and what every instruction
 //! did, is found by executing again.
 
+mod address_map;
 mod breakpoints;
+mod calls;
 mod execution;
+mod memory_index;
 mod recording;
 mod search;
 #[cfg(test)]
 mod tests;
+mod trace;
 
 pub use breakpoints::{Accesses, Breakpoints, Hit, Lookout, Watch};
+pub use calls::{Frame, Stepper};
 pub use execution::Execution;
 pub use recording::{Edit, Event, Progress, Recording};
-pub use search::{Location, Write};
+pub use search::Write;
+pub use trace::{Hop, State, Trace, Via};

@@ -2,22 +2,16 @@
 //! end backwards, one stretch between two snapshots at a time.
 
 use super::recording::{Edit, Event, Recording, Replay};
-use crate::{Access, AccessKind, Computer, Observer};
+use crate::{Access, AccessKind, Computer, Location, Observer};
 use std::ops::Range;
-
-/// A place that holds a value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Location {
-    Register(u8),
-    Control(u16),
-    Memory { addr: u64, size: u8 },
-}
 
 /// What gave a location the value it has at some position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Write {
     /// Nothing did; the value was there when the recording started.
     Initial,
+    /// Nothing in the window of a [`Trace`](super::Trace) did.
+    Earlier,
     /// The step from this position.
     Step(u64),
     /// An edit at this position.
@@ -78,7 +72,7 @@ enum Effect<'a> {
     Access(&'a Access),
 }
 
-impl<C: Computer, F: FnMut(Effect) -> bool> Observer<C> for LastStep<F> {
+impl<C: Computer, F: Fn(Effect) -> bool> Observer<C> for LastStep<F> {
     #[inline]
     fn stop(&mut self, computer: &C) -> bool {
         let position = computer.position();
@@ -134,44 +128,91 @@ impl<C: Computer, F: FnMut(&C) -> bool> Observer<C> for First<F> {
 }
 
 impl<C: Computer> Recording<C> {
-    /// Executes `range` again in stretches, the last one first, until `search`
-    /// finds something in one. It gets a stretch as a replay at its start and
-    /// the position of its end.
-    pub(super) fn backwards<T>(
-        &self,
-        range: Range<u64>,
-        mut search: impl FnMut(&mut Replay<C>, Range<u64>) -> Option<T>,
-    ) -> Option<T> {
-        let range = range.start.max(self.start())..range.end.min(self.end());
-        let mut end = range.end;
-        while end > range.start {
-            let mark = self.mark_before(end - 1)?;
-            let start = self.position_of(mark).max(range.start);
-            let mut replay = self.replay_from(mark);
-            replay.go(start);
-            let found = search(&mut replay, start..end);
-            if self.is_cancelled() {
+    /// The stretches between snapshots that make up `range`, the last one first,
+    /// each with the mark before it.
+    fn stretches(&self, range: Range<u64>) -> impl Iterator<Item = (usize, Range<u64>)> {
+        let start = range.start.max(self.start());
+        let mut end = range.end.min(self.end());
+        std::iter::from_fn(move || {
+            if end <= start {
                 return None;
             }
-            if found.is_some() {
+            let mark = self.mark_before(end - 1)?;
+            let stretch = self.position_of(mark).max(start)..end;
+            end = stretch.start;
+            Some((mark, stretch))
+        })
+    }
+
+    /// Executes a stretch again for `search`, which gets a replay at its start.
+    /// `None` also if it was cancelled.
+    fn look<T>(
+        &self,
+        (mark, stretch): (usize, Range<u64>),
+        search: impl FnOnce(&mut Replay<C>, Range<u64>) -> Option<T>,
+    ) -> Option<T> {
+        let mut replay = self.replay_from(mark);
+        replay.go(stretch.start);
+        search(&mut replay, stretch).filter(|_| !self.is_cancelled())
+    }
+
+    /// Finds something in the last stretch of `range` that has it.
+    ///
+    /// Stretches do not depend on each other, so several are executed at once
+    /// if there are processors for it. The first one is executed alone, since
+    /// what is looked for is often close.
+    pub(super) fn backwards<T: Send>(
+        &self,
+        range: Range<u64>,
+        search: impl Fn(&mut Replay<C>, Range<u64>) -> Option<T> + Sync,
+    ) -> Option<T> {
+        let mut stretches = self.stretches(range);
+        // An error means that there are no threads here, as in a browser.
+        let limit = std::thread::available_parallelism().map_or(1, usize::from);
+        let mut count = 1;
+        loop {
+            let batch: Vec<_> = stretches.by_ref().take(count).collect();
+            if batch.is_empty() || self.is_cancelled() {
+                return None;
+            }
+            let found = if count == 1 {
+                batch.into_iter().find_map(|s| self.look(s, &search))
+            } else {
+                std::thread::scope(|scope| {
+                    let search = &search;
+                    let threads: Vec<_> = batch
+                        .into_iter()
+                        .map(|s| scope.spawn(move || self.look(s, search)))
+                        .collect();
+                    let results = threads.into_iter().map(|t| t.join());
+                    let results: Vec<_> = results
+                        .map(|r| r.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+                        .collect();
+                    results.into_iter().flatten().next()
+                })
+            };
+            // One that was cancelled may have missed a later place.
+            if found.is_some() && !self.is_cancelled() {
                 return found;
             }
-            end = start;
+            count = (2 * count).min(limit);
         }
-        None
     }
 
     /// The last position before `before` where `condition` holds. This looks at
     /// every state on the way back, so it can take as long as the whole run.
     pub fn rfind(&self, before: u64, mut condition: impl FnMut(&C) -> bool) -> Option<u64> {
-        self.backwards(0..before, |replay, part| {
-            let mut last = LastPosition {
-                end: part.end,
-                found: None,
-                condition: &mut condition,
-            };
-            replay.run(part.end, &mut last);
-            last.found
+        // The condition may count, so it sees one stretch after the other.
+        self.stretches(0..before).find_map(|stretch| {
+            self.look(stretch, |replay, part| {
+                let mut last = LastPosition {
+                    end: part.end,
+                    found: None,
+                    condition: &mut condition,
+                };
+                replay.run(part.end, &mut last);
+                last.found
+            })
         })
     }
 
@@ -223,7 +264,7 @@ impl<C: Computer> Recording<C> {
     pub fn last_access(
         &self,
         before: u64,
-        mut condition: impl FnMut(&Access) -> bool,
+        condition: impl Fn(&Access) -> bool + Sync,
     ) -> Option<u64> {
         self.last_step(0..before, |effect| match effect {
             Effect::Access(access) => condition(access),
@@ -231,13 +272,13 @@ impl<C: Computer> Recording<C> {
         })
     }
 
-    fn last_step(&self, range: Range<u64>, mut matches: impl FnMut(Effect) -> bool) -> Option<u64> {
+    fn last_step(&self, range: Range<u64>, matches: impl Fn(Effect) -> bool + Sync) -> Option<u64> {
         self.backwards(range, |replay, part| {
             let mut last = LastStep {
                 now: part.start,
                 does: false,
                 found: None,
-                matches: &mut matches,
+                matches: &matches,
             };
             replay.run(part.end, &mut last);
             last.found

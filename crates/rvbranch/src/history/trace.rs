@@ -1,0 +1,1035 @@
+//! What every instruction in a part of a recording did, indexed for questions.
+
+use super::{
+    address_map::AddressMap,
+    calls::{Calls, Frame, Jump},
+    memory_index::{MemoryIndex, Time, seen},
+    recording::{Edit, Event, Recording, Replay},
+    search::{Write, overlap},
+};
+use crate::{
+    Access, AccessKind, Computer, Derivation, Explanation, Flow, Location, Observer, Step, Symbols,
+    Trap,
+};
+use std::{ops::Range, sync::Arc};
+
+/// Longest chain of copies that [`Trace::origin`] follows.
+const MAX_HOPS: usize = 256;
+/// Steps between two machines that a trace keeps.
+const SPACING: u64 = 1 << 16;
+/// Longest window. Times have to fit into 32 bits.
+const MAX_STEPS: u64 = 1 << 30;
+
+/// One place a value has been on its way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hop {
+    /// Position at which the value arrived: just after the writing step, or the
+    /// start of the window if it was there already.
+    pub position: u64,
+    pub location: Location,
+    pub value: u64,
+    pub via: Via,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Via {
+    /// Copied from the location of the next hop, perhaps extended or cut to its
+    /// low bytes. As the last hop, it means that the walk was cut short.
+    Copy,
+    /// Read from outside the machine, as the read with this index in
+    /// [`Trace::inputs`].
+    Input {
+        index: usize,
+    },
+    /// Read from a device.
+    Device,
+    Constant,
+    /// Computed from the sources, or for memory, put together from separately
+    /// written parts or being an upper part of a stored register. The sources
+    /// held these values at position `at`.
+    Computed {
+        at: u64,
+        sources: Vec<(Location, u64)>,
+    },
+    /// There when the recording started.
+    Initial,
+    /// There when the window started. [`Recording::last_write`] finds out more.
+    Earlier,
+    Edited,
+    /// The machine changed it by itself, like a counter.
+    Machine,
+}
+
+/// A step without the parts that few steps have.
+#[derive(Clone, Copy)]
+struct Record {
+    pc: u64,
+    raw: u32,
+    /// 0 if no instruction was executed.
+    len: u8,
+    /// Where its entries in the lists of a trace start. They end where those
+    /// of the next step start.
+    registers: u32,
+    accesses: u32,
+    depth: u32,
+}
+
+/// Everything a program did in a window of a recording, indexed: who wrote
+/// this, when, and from what.
+///
+/// Positions are those of the recording. A trace costs some 100 bytes for each
+/// step, so make one for a few million steps around the place of interest. As
+/// the machine runs on, [`extend`](Self::extend) adds the new steps.
+pub struct Trace<C: Computer> {
+    symbols: Arc<Symbols>,
+    /// Whether the recording starts with the window.
+    from_start: bool,
+    index: Index,
+    /// What arrived from outside since the start, and how much of it the
+    /// machine at the end has seen.
+    events: Vec<(u64, Event<C::Input>)>,
+    applied: usize,
+    /// Machines on the way, with the number of events they have seen. The first
+    /// one is at the start.
+    machines: Vec<(C, usize)>,
+    /// The machine at the end.
+    end: C,
+    /// Events of the recording before the window.
+    skipped: usize,
+}
+
+/// The lists of a trace, filled in by listening to a run.
+struct Index {
+    base: u64,
+    steps: Vec<Record>,
+    registers: Vec<(u8, u64)>,
+    accesses: Vec<Access>,
+    controls: Vec<(u32, u16, u64)>,
+    traps: Vec<(u32, Trap)>,
+    /// Values by register, over time.
+    register_values: Vec<Vec<(Time, u64)>>,
+    control_values: AddressMap<Vec<(Time, u64)>>,
+    memory: MemoryIndex,
+    visits: AddressMap<Vec<u64>>,
+    stores: Vec<u64>,
+    inputs: Vec<u64>,
+    outputs: Vec<u64>,
+    calls: Calls,
+    /// Entered functions without a symbol, ascending.
+    unnamed: Vec<u64>,
+    symbols: Arc<Symbols>,
+    /// Flow of recently seen instructions, by a hash of them.
+    flows: Vec<(u32, Flow)>,
+    /// The step that is being executed, and where its entries in the lists
+    /// start.
+    pc: u64,
+    inst: Option<(u32, u8)>,
+    trap: Option<Trap>,
+    first: (usize, usize, usize),
+    stacks: Stacks,
+    stack_pointer: u8,
+}
+
+/// The ranges that the stack pointer moved through.
+#[derive(Default)]
+struct Stacks {
+    ranges: Vec<Range<u64>>,
+    current: usize,
+}
+
+impl Stacks {
+    /// Goes on at `to`, in the range that has it or else in a new one.
+    fn jump(&mut self, to: u64) {
+        let known = |r: &Range<u64>| r.start <= to && to <= r.end;
+        self.current = self.ranges.iter().position(known).unwrap_or_else(|| {
+            self.ranges.push(to..to);
+            self.ranges.len() - 1
+        });
+    }
+
+    fn grow(&mut self, to: u64) {
+        let range = &mut self.ranges[self.current];
+        range.start = range.start.min(to);
+        range.end = range.end.max(to);
+    }
+}
+
+const FLOWS: usize = 1024;
+
+impl Index {
+    /// An index without steps for a machine that has seen `events` just now.
+    fn at_start<C: Computer>(
+        computer: &C,
+        events: &[(u64, Event<C::Input>)],
+        symbols: &Arc<Symbols>,
+        from_start: bool,
+    ) -> Self {
+        let mut index = Self::new(computer, symbols.clone(), from_start);
+        index.edits(computer, events);
+        index
+    }
+
+    fn new<C: Computer>(computer: &C, symbols: Arc<Symbols>, from_start: bool) -> Self {
+        let (base, pc, isa) = (computer.position(), computer.pc(), computer.isa());
+        let mut index = Self {
+            base,
+            steps: vec![],
+            registers: vec![],
+            accesses: vec![],
+            controls: vec![],
+            traps: vec![],
+            register_values: vec![vec![]; isa.registers.len()],
+            control_values: AddressMap::default(),
+            memory: MemoryIndex::default(),
+            visits: AddressMap::default(),
+            stores: vec![],
+            inputs: vec![],
+            outputs: vec![],
+            calls: Calls::new(symbols.clone(), base, pc, !from_start, true),
+            unnamed: vec![],
+            symbols,
+            flows: vec![(0, Flow::Next); FLOWS],
+            pc,
+            inst: None,
+            trap: None,
+            first: (0, 0, 0),
+            stacks: Stacks::default(),
+            stack_pointer: isa.stack_pointer,
+        };
+        index.name(pc);
+        index.stacks.jump(computer.register(isa.stack_pointer));
+        index
+    }
+
+    fn end(&self) -> u64 {
+        self.base + self.steps.len() as u64
+    }
+
+    fn flow<C: Computer>(&mut self, computer: &C, raw: u32) -> Flow {
+        let slot = &mut self.flows[(raw ^ raw >> 12) as usize % FLOWS];
+        // Zero is no instruction, so the initial entries match nothing.
+        if slot.0 != raw {
+            *slot = (raw, computer.flow(raw));
+        }
+        slot.1
+    }
+
+    /// Adds the step that just completed.
+    fn commit<C: Computer>(&mut self, computer: &C) {
+        let step = self.steps.len();
+        let time = Time::after_step(step);
+        let position = self.base + step as u64;
+        let (registers, accesses, controls) = self.first;
+        for &(register, value) in &self.registers[registers..] {
+            let values = &mut self.register_values[usize::from(register)];
+            match values.last_mut() {
+                Some(last) if last.0 == time => last.1 = value,
+                _ => values.push((time, value)),
+            }
+        }
+        let mut stored = false;
+        for access in &self.accesses[accesses..] {
+            match access.kind {
+                AccessKind::Input => self.inputs.push(position),
+                AccessKind::Output => self.outputs.push(position),
+                AccessKind::Load | AccessKind::DeviceLoad | AccessKind::DeviceStore => {}
+                AccessKind::Store => {
+                    stored = true;
+                    let (addr, size) = (access.addr, access.size.into());
+                    self.memory
+                        .log(addr, size, time, |word| read_word(computer, word));
+                }
+            }
+        }
+        if stored {
+            self.stores.push(position);
+        }
+        for &(_, control, _) in &self.controls[controls..] {
+            // What it holds now, not what was written, can be recognized later.
+            let value = computer.control(control).unwrap_or(0);
+            let values = self.control_values.entry(control.into()).or_default();
+            if values.last().is_none_or(|last| last.0 != time) {
+                values.push((time, value));
+            }
+        }
+        self.visits.entry(self.pc).or_default().push(position);
+
+        let inst = self.inst.take();
+        let (raw, len) = inst.unwrap_or((0, 0));
+        self.steps.push(Record {
+            pc: self.pc,
+            raw,
+            len,
+            registers: registers as u32,
+            accesses: accesses as u32,
+            depth: self.calls.depth() as u32,
+        });
+        let trap = self.trap.take();
+        if let Some(trap) = trap {
+            self.traps.push((step as u32, trap));
+        }
+        let next = computer.pc();
+        let flow = match inst {
+            Some((raw, _)) if trap.is_none() => self.flow(computer, raw),
+            _ => Flow::Next,
+        };
+        let jump = Jump {
+            pc: self.pc,
+            len,
+            next,
+            flow,
+            trap: trap.is_some(),
+        };
+        let stack_pointer = computer.register(self.stack_pointer);
+        self.calls.follow(position, &jump, stack_pointer);
+        if (jump.trap || flow != Flow::Next) && self.symbols.function_at(next).is_none() {
+            let frame = self.calls.containing(self.calls.depth(), position + 1);
+            self.name(frame.func);
+        }
+        let moved = self.registers[registers..].iter().rev();
+        let moved = moved.copied().find(|r| r.0 == self.stack_pointer);
+        self.first = (
+            self.registers.len(),
+            self.accesses.len(),
+            self.controls.len(),
+        );
+        if let Some((_, value)) = moved {
+            self.move_stack(computer, step, value);
+        }
+    }
+
+    /// Remembers an entered function that has no symbol.
+    fn name(&mut self, func: u64) {
+        if self.symbols.function_at(func).is_none()
+            && let Err(place) = self.unnamed.binary_search(&func)
+        {
+            self.unnamed.insert(place, func);
+        }
+    }
+
+    /// The instruction that last wrote a register before a step.
+    fn maker(&self, register: u8, step: usize) -> Option<usize> {
+        let values = self.register_values.get(usize::from(register))?;
+        let last = seen(values, Time::visible(step)).checked_sub(1)?;
+        values[last].0.step()
+    }
+
+    fn step(&self, i: usize) -> Step {
+        let record = &self.steps[i];
+        let ends = self
+            .steps
+            .get(i + 1)
+            .map_or((self.registers.len(), self.accesses.len()), |s| {
+                (s.registers as usize, s.accesses as usize)
+            });
+        let at = i as u32;
+        let controls = self.controls.partition_point(|c| c.0 < at);
+        let trap = self.traps.binary_search_by_key(&at, |t| t.0).ok();
+        Step {
+            pc: record.pc,
+            inst: (record.len > 0).then_some((record.raw, record.len)),
+            registers: self.registers[record.registers as usize..ends.0].to_vec(),
+            accesses: self.accesses[record.accesses as usize..ends.1].to_vec(),
+            controls: self.controls[controls..]
+                .iter()
+                .take_while(|c| c.0 == at)
+                .map(|&(_, control, value)| (control, value))
+                .collect(),
+            trap: trap.map(|t| self.traps[t].1),
+            next: self.steps.get(i + 1).map_or(self.pc, |s| s.pc),
+        }
+    }
+
+    fn explain<C: Computer>(&self, computer: &C, i: usize) -> Explanation {
+        let maker = |register| {
+            let maker = &self.steps[self.maker(register, i)?];
+            (maker.len > 0).then_some(maker.raw)
+        };
+        computer.explain(&self.step(i), &maker)
+    }
+
+    /// Follows the stack pointer, which step `i` changed to `value`.
+    fn move_stack<C: Computer>(&mut self, computer: &C, i: usize, value: u64) {
+        let pointer = Location::Register(self.stack_pointer);
+        let relative = self
+            .explain(computer, i)
+            .results
+            .iter()
+            .any(|(to, origin)| {
+                *to == pointer
+                    && matches!(origin, Derivation::Computed(from) if from.contains(&pointer))
+            });
+        // Loaded or built from nothing, it is another stack.
+        if !relative {
+            self.stacks.jump(value);
+        }
+        self.stacks.grow(value);
+    }
+
+    /// Notes the edits among events that `computer` has just seen, at the end.
+    fn edits<C: Computer>(&mut self, computer: &C, events: &[(u64, Event<C::Input>)]) {
+        for (_, event) in events {
+            if let Event::Edit(edit) = event {
+                self.edit(computer, edit);
+            }
+        }
+    }
+
+    fn edit<C: Computer>(&mut self, computer: &C, edit: &Edit) {
+        let time = Time::edit(self.steps.len());
+        match *edit {
+            Edit::Register(register, value) => {
+                self.register_values[usize::from(register)].push((time, value));
+                if register == self.stack_pointer {
+                    self.stacks.jump(value);
+                }
+            }
+            Edit::Control(control, _) => {
+                let value = computer.control(control).unwrap_or(0);
+                let values = self.control_values.entry(control.into()).or_default();
+                values.push((time, value));
+            }
+            Edit::Pc(_) => {}
+            Edit::Memory { addr, ref bytes } => {
+                let size = bytes.len() as u64;
+                self.memory
+                    .log(addr, size, time, |word| read_word(computer, word));
+            }
+        }
+        self.pc = computer.pc();
+    }
+}
+
+impl<C: Computer> Observer<C> for Index {
+    fn stop(&mut self, computer: &C) -> bool {
+        if computer.position() > self.end() {
+            self.commit(computer);
+            self.pc = computer.pc();
+        }
+        false
+    }
+    fn fetch(&mut self, _: u64, raw: u32, len: u8) {
+        self.inst = Some((raw, len));
+    }
+    fn register(&mut self, index: u8, value: u64) {
+        self.registers.push((index, value));
+    }
+    fn access(&mut self, access: Access) {
+        self.accesses.push(access);
+    }
+    fn control(&mut self, index: u16, value: u64) {
+        self.controls.push((self.steps.len() as u32, index, value));
+    }
+    fn trap(&mut self, trap: Trap, _: u64) {
+        self.trap = Some(trap);
+    }
+}
+
+/// The word at `addr`, with zeros where there is no memory.
+fn read_word<C: Computer>(computer: &C, addr: u64) -> u64 {
+    let mut bytes = [0; 8];
+    if !computer.read(addr, &mut bytes) {
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            let mut one = [0];
+            if computer.read(addr.wrapping_add(i as u64), &mut one) {
+                *byte = one[0];
+            }
+        }
+    }
+    u64::from_le_bytes(bytes)
+}
+
+/// The registers and memory at one position of a trace.
+pub struct State<'a, C: Computer> {
+    trace: &'a Trace<C>,
+    /// Relative to the start of the window.
+    at: usize,
+}
+
+impl<C: Computer> Clone for State<'_, C> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<C: Computer> Copy for State<'_, C> {}
+
+impl<C: Computer> State<'_, C> {
+    /// Address of the next instruction.
+    pub fn pc(&self) -> u64 {
+        let index = &self.trace.index;
+        index.steps.get(self.at).map_or(index.pc, |s| s.pc)
+    }
+
+    /// Panics if there is no such register.
+    pub fn register(&self, register: u8) -> u64 {
+        let values = &self.trace.index.register_values[usize::from(register)];
+        match seen(values, Time::visible(self.at)).checked_sub(1) {
+            Some(last) => values[last].1,
+            None => self.trace.start().register(register),
+        }
+    }
+
+    /// Fills `buf` from memory at `addr`. False if any byte is not memory.
+    pub fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
+        let there = self.trace.start().read(addr, buf);
+        if there {
+            let time = Time::visible(self.at);
+            self.trace.index.memory.overlay(addr, buf, time);
+        }
+        there
+    }
+}
+
+impl<C: Computer> Trace<C> {
+    /// Indexes the steps from position `window.start` to `window.end`, at most
+    /// 2^30 of them. `None` if they are not all in the recording, or if it was
+    /// [cancelled](Recording::with_progress).
+    pub fn new(
+        recording: &Recording<C>,
+        window: Range<u64>,
+        symbols: Arc<Symbols>,
+    ) -> Option<Self> {
+        if window.start > window.end || window.end > recording.end() {
+            return None;
+        }
+        let mut start = recording.at(window.start)?;
+        start.freeze();
+        let from_start = window.start == recording.start();
+        let events = recording.events();
+        let skipped = events.partition_point(|e| e.0 < window.start);
+        let here = events[skipped..].partition_point(|e| e.0 == window.start);
+        let events = events[skipped..skipped + here].to_vec();
+        let mut trace = Self {
+            index: Index::at_start(&start, &events, &symbols, from_start),
+            symbols,
+            from_start,
+            events,
+            applied: here,
+            end: start.clone(),
+            machines: vec![(start, here)],
+            skipped,
+        };
+        trace.extend_to(recording, window.end);
+        (trace.end() == window.end || trace.is_full()).then_some(trace)
+    }
+
+    /// Adds what has been recorded since, up to the present. `recording` must
+    /// be the one that this trace was made from.
+    ///
+    /// [`end`](Self::end) tells how far it came: a window has at most 2^30
+    /// steps, and this may be cancelled.
+    pub fn extend(&mut self, recording: &Recording<C>) {
+        self.extend_to(recording, recording.end());
+    }
+
+    fn is_full(&self) -> bool {
+        self.index.steps.len() as u64 == MAX_STEPS
+    }
+
+    fn extend_to(&mut self, recording: &Recording<C>, to: u64) {
+        let to = to.min(self.index.base + MAX_STEPS);
+        let new = &recording.events()[self.skipped + self.events.len()..];
+        let new = &new[..new.partition_point(|e| e.0 <= to)];
+        self.events.extend_from_slice(new);
+
+        let first = self.machines[0].0.clone();
+        let end = std::mem::replace(&mut self.end, first);
+        let mut replay = Replay::new(end, &self.events, self.applied, Some(recording));
+        let mut until = replay.computer.position();
+        loop {
+            // The first time, only what arrived here since is new.
+            replay.run(until, &mut self.index);
+            let new = &self.events[self.applied..replay.next];
+            if !new.is_empty() && self.index.steps.is_empty() {
+                // What arrives at the start belongs to it.
+                let (computer, events) = (&mut replay.computer, &self.events[..replay.next]);
+                computer.freeze();
+                self.index = Index::at_start(computer, events, &self.symbols, self.from_start);
+                self.machines[0] = (computer.clone(), replay.next);
+            } else {
+                self.index.edits(&replay.computer, new);
+            }
+            self.applied = replay.next;
+            let now = replay.computer.position();
+            if now >= to || recording.is_cancelled() {
+                break;
+            }
+            let last = self.machines.last().expect("the start").0.position();
+            if now >= last + SPACING {
+                replay.computer.freeze();
+                self.machines.push((replay.computer.clone(), self.applied));
+            }
+            // In parts that end where events are, since these are indexed
+            // between the steps.
+            let next = self.events.get(self.applied).map_or(to, |e| e.0);
+            until = to.min(next).min(now + SPACING);
+        }
+        self.end = replay.computer;
+    }
+
+    fn start(&self) -> &C {
+        &self.machines[0].0
+    }
+
+    /// First position of the window.
+    pub fn begin(&self) -> u64 {
+        self.index.base
+    }
+
+    /// Last position of the window.
+    pub fn end(&self) -> u64 {
+        self.index.end()
+    }
+
+    pub fn symbols(&self) -> &Arc<Symbols> {
+        &self.symbols
+    }
+
+    /// The offset of a position in the window.
+    fn at(&self, position: u64) -> Option<usize> {
+        let at = position.checked_sub(self.index.base)?;
+        (position <= self.end()).then_some(at as usize)
+    }
+
+    fn position(&self, at: usize) -> u64 {
+        self.index.base + at as u64
+    }
+
+    /// What the step from `position` did, if it is in the window.
+    pub fn step(&self, position: u64) -> Option<Step> {
+        let at = self.at(position)?;
+        (at < self.index.steps.len()).then(|| self.index.step(at))
+    }
+
+    /// The state at a position in the window, looked up without executing
+    /// anything.
+    pub fn state(&self, position: u64) -> Option<State<'_, C>> {
+        let at = self.at(position)?;
+        Some(State { trace: self, at })
+    }
+
+    /// The whole machine at a position in the window, ready to run on by
+    /// itself. This executes a few thousand steps.
+    pub fn machine(&self, position: u64) -> Option<C> {
+        self.at(position)?;
+        let after = self
+            .machines
+            .partition_point(|m| m.0.position() <= position);
+        let (computer, seen) = &self.machines[after - 1];
+        let mut replay = Replay::new(computer.clone(), &self.events, *seen, None);
+        replay.go(position);
+        Some(replay.finish())
+    }
+
+    /// The value of a location at a position in the window. `None` if there is
+    /// no such location. Memory can be read up to 8 bytes at a time.
+    pub fn value(&self, location: Location, position: u64) -> Option<u64> {
+        let state = self.state(position)?;
+        match location {
+            Location::Register(register) => {
+                let exists = usize::from(register) < self.index.register_values.len();
+                exists.then(|| state.register(register))
+            }
+            Location::Control(control) => self.machine(position)?.control(control),
+            Location::Memory { addr, size } => {
+                let mut bytes = [0; 8];
+                let buf = bytes.get_mut(..usize::from(size))?;
+                (size > 0 && state.read(addr, buf)).then(|| u64::from_le_bytes(bytes))
+            }
+        }
+    }
+
+    /// Whether what happened at `time` left a value in some of these bytes.
+    fn writes_memory(&self, time: Time, addr: u64, size: u8) -> bool {
+        let location = Location::Memory { addr, size };
+        match time.step() {
+            Some(step) => {
+                let record = self.index.steps[step].accesses as usize;
+                let next = self.index.steps.get(step + 1);
+                let end = next.map_or(self.index.accesses.len(), |s| s.accesses as usize);
+                let mut accesses = self.index.accesses[record..end].iter();
+                accesses.any(|access| location.written_by(access))
+            }
+            None => {
+                let position = self.position(time.at());
+                let first = self.events.partition_point(|e| e.0 < position);
+                self.events[first..]
+                    .iter()
+                    .take_while(|e| e.0 == position)
+                    .any(|(_, event)| matches!(event, Event::Edit(e) if location.changed_by(e)))
+            }
+        }
+    }
+
+    fn last_time(&self, location: Location, at: usize) -> Option<Time> {
+        let visible = Time::visible(at);
+        let last = |values: &[(Time, u64)]| {
+            let last = seen(values, visible).checked_sub(1)?;
+            Some(values[last].0)
+        };
+        match location {
+            Location::Register(register) => {
+                last(self.index.register_values.get(usize::from(register))?)
+            }
+            Location::Control(control) => last(self.index.control_values.get(&control.into())?),
+            Location::Memory { addr, size } => self
+                .index
+                .memory
+                .overlapping(addr, size.into())
+                .filter_map(|values| {
+                    let times = values[..seen(values, visible)].iter().rev();
+                    times
+                        .map(|v| v.0)
+                        .find(|&time| self.writes_memory(time, addr, size))
+                })
+                .max(),
+        }
+    }
+
+    /// What gave `location` the value it has at `position`; for memory, any
+    /// byte of it. `None` if that is not in the window.
+    ///
+    /// [`Write::Earlier`] means that it was not written in the window. The
+    /// [recording](Recording::last_write) can tell more then.
+    pub fn last_write(&self, location: Location, position: u64) -> Option<Write> {
+        let time = self.last_time(location, self.at(position)?);
+        Some(match time {
+            Some(time) => {
+                let edit = Write::Edit(self.position(time.at()));
+                time.step().map_or(edit, |i| Write::Step(self.position(i)))
+            }
+            None if self.from_start => Write::Initial,
+            None => Write::Earlier,
+        })
+    }
+
+    /// Steps in the window that wrote the location, or for memory any byte of
+    /// it, ascending. A write of the value already there counts.
+    pub fn writes(&self, location: Location) -> Vec<u64> {
+        let steps = |values: &[(Time, u64)]| -> Vec<u64> {
+            let steps = values.iter().filter_map(|v| v.0.step());
+            steps.map(|i| self.position(i)).collect()
+        };
+        match location {
+            Location::Register(register) => {
+                let values = self.index.register_values.get(usize::from(register));
+                values.map_or(vec![], |values| steps(values))
+            }
+            Location::Control(control) => {
+                let values = self.index.control_values.get(&control.into());
+                values.map_or(vec![], |values| steps(values))
+            }
+            Location::Memory { addr, size } => {
+                let words = self.index.memory.overlapping(addr, size.into());
+                let mut steps: Vec<_> = words
+                    .flatten()
+                    .filter(|v| self.writes_memory(v.0, addr, size))
+                    .filter_map(|v| v.0.step())
+                    .map(|i| self.position(i))
+                    .collect();
+                // A write across two words is listed under both.
+                steps.sort_unstable();
+                steps.dedup();
+                steps
+            }
+        }
+    }
+
+    /// Follows the value held at `position` back through copies to where it was
+    /// made. Empty if the location does not exist.
+    ///
+    /// Only data is followed, not the addresses or branches that decided about
+    /// a write. The walk stops after 256 hops. If the last one is a
+    /// [`Via::Copy`], there is more: ask again with that hop's location and
+    /// position.
+    pub fn origin(&self, location: Location, position: u64) -> Vec<Hop> {
+        let mut hops = vec![];
+        let mut next = self.at(position).map(|at| (location, at));
+        while let Some((location, at)) = next
+            && hops.len() < MAX_HOPS
+            && let Some(value) = self.value(location, self.position(at))
+        {
+            let (arrived, via, source) = self.arrival(location, at, value);
+            hops.push(Hop {
+                position: self.position(arrived),
+                location,
+                value,
+                via,
+            });
+            next = source;
+        }
+        hops
+    }
+
+    /// When and how the value held at `at` got there, and for a copy, where and
+    /// when to find the original.
+    fn arrival(
+        &self,
+        location: Location,
+        at: usize,
+        value: u64,
+    ) -> (usize, Via, Option<(Location, usize)>) {
+        let time = self.last_time(location, at);
+        if let Location::Memory { addr, size } = location
+            && let Some(parts) = self.separate_writers(addr, size, at)
+        {
+            let at = time.map_or(0, Time::at);
+            return (at, self.computed(at, &parts), None);
+        }
+        if let Location::Control(control) = location {
+            let written = time.and_then(|time| {
+                let values = &self.index.control_values[&control.into()];
+                Some(values[seen(values, time).checked_sub(1)?].1)
+            });
+            if written.or(self.start().control(control)) != Some(value) {
+                return (at, Via::Machine, None);
+            }
+        }
+        let Some(time) = time else {
+            let via = if self.from_start {
+                Via::Initial
+            } else {
+                Via::Earlier
+            };
+            return (0, via, None);
+        };
+        let Some(i) = time.step() else {
+            return (time.at(), Via::Edited, None);
+        };
+        let (via, source) = self.effect(location, i);
+        (time.at(), via, source)
+    }
+
+    fn computed(&self, at: usize, from: &[Location]) -> Via {
+        let at = self.position(at);
+        let value = |&location| Some((location, self.value(location, at)?));
+        let sources = from.iter().filter_map(value).collect();
+        Via::Computed { at, sources }
+    }
+
+    /// How step `i` made the value it left in a location.
+    fn effect(&self, location: Location, i: usize) -> (Via, Option<(Location, usize)>) {
+        let results = self.index.explain(self.start(), i).results;
+        let hit = results
+            .into_iter()
+            .rev()
+            .find(|(to, _)| match (*to, location) {
+                (Location::Memory { addr: a, size: m }, Location::Memory { addr: b, size: n }) => {
+                    overlap((a, m.into()), (b, n.into()))
+                }
+                (to, location) => to == location,
+            });
+        // Traps and devices write without an instruction that says so.
+        let Some((to, origin)) = hit else {
+            return (Via::Machine, None);
+        };
+        // A copy keeps the low bytes; bytes further up are a part of the value.
+        let starts_lower = match (to, location) {
+            (Location::Memory { addr: a, .. }, Location::Memory { addr: b, .. }) => a != b,
+            _ => false,
+        };
+        match origin {
+            Derivation::Constant => (Via::Constant, None),
+            Derivation::Input => {
+                let position = self.position(i);
+                let index = self.index.inputs.partition_point(|&at| at < position);
+                (Via::Input { index }, None)
+            }
+            Derivation::Device => (Via::Device, None),
+            Derivation::Copy(from) if starts_lower => (self.computed(i, &[from]), None),
+            Derivation::Copy(from) => (Via::Copy, Some((from, i))),
+            Derivation::CopyBefore { shifted, from } => {
+                let maker = self.index.maker(shifted, i);
+                let from = maker.map(|maker| (Location::Register(from), maker));
+                (Via::Copy, from)
+            }
+            Derivation::Computed(from) => (self.computed(i, &from), None),
+        }
+    }
+
+    /// The parts of a memory range by the write that left them, or `None` if a
+    /// single write, or none, accounts for all of it.
+    fn separate_writers(&self, addr: u64, size: u8, at: usize) -> Option<Vec<Location>> {
+        let mut parts: Vec<(Option<Time>, u64, u8)> = vec![];
+        for byte in (addr..).take(size.into()) {
+            let one = Location::Memory {
+                addr: byte,
+                size: 1,
+            };
+            let time = self.last_time(one, at);
+            match parts.last_mut() {
+                Some((last, _, len)) if *last == time => *len += 1,
+                _ => parts.push((time, byte, 1)),
+            }
+        }
+        let place = |(_, addr, size)| Location::Memory { addr, size };
+        (parts.len() > 1).then(|| parts.into_iter().map(place).collect())
+    }
+
+    /// What the step from `position` read, with the values it saw: registers,
+    /// then memory. Constants and inputs are left out.
+    pub fn sources(&self, position: u64) -> Vec<(Location, u64)> {
+        let Some(at) = self.at(position).filter(|&at| at < self.index.steps.len()) else {
+            return vec![];
+        };
+        let reads = self.index.explain(self.start(), at).reads;
+        let value = |location| Some((location, self.value(location, position)?));
+        reads.into_iter().filter_map(value).collect()
+    }
+
+    /// The last step in the window before `position` for which `condition`
+    /// holds.
+    pub fn rfind(&self, position: u64, mut condition: impl FnMut(&Step) -> bool) -> Option<u64> {
+        let before = position.min(self.end()).saturating_sub(self.index.base);
+        (0..before as usize)
+            .rev()
+            .find(|&i| condition(&self.index.step(i)))
+            .map(|i| self.position(i))
+    }
+
+    /// Steps from the instruction at `pc`, ascending.
+    pub fn visits(&self, pc: u64) -> &[u64] {
+        self.index.visits.get(&pc).map_or(&[], Vec::as_slice)
+    }
+
+    /// Steps that stored to memory, ascending.
+    pub fn stores(&self) -> &[u64] {
+        &self.index.stores
+    }
+
+    /// Addresses of the 8-byte words that the window wrote to, ascending.
+    pub fn written_words(&self) -> Vec<u64> {
+        self.index.memory.words()
+    }
+
+    /// Steps that read something from outside the machine, ascending.
+    pub fn inputs(&self) -> &[u64] {
+        &self.index.inputs
+    }
+
+    /// Steps that printed a character, ascending.
+    pub fn outputs(&self) -> &[u64] {
+        &self.index.outputs
+    }
+
+    /// Steps that ended in an exception or were interrupts, ascending.
+    pub fn traps(&self) -> impl Iterator<Item = (u64, Trap)> {
+        let traps = self.index.traps.iter();
+        traps.map(|&(step, trap)| (self.position(step as usize), trap))
+    }
+
+    pub fn max_depth(&self) -> usize {
+        self.index.calls.max_depth(self.end())
+    }
+
+    fn closed(&self, frame: &Frame) -> Frame {
+        Frame {
+            end: frame.end.min(self.end()),
+            ..*frame
+        }
+    }
+
+    /// Calls at one nesting depth, by start. Depth 0 is what is around all
+    /// calls. A call that is still open ends with the window for now.
+    pub fn frames(&self, depth: usize) -> impl ExactSizeIterator<Item = Frame> {
+        let frames = self.index.calls.at_depth(depth);
+        // A call by the last step has no steps of its own yet.
+        let begun = frames.partition_point(|frame| frame.start < self.end());
+        let begun = begun.max(usize::from(depth == 0).min(frames.len()));
+        frames[..begun].iter().map(|frame| self.closed(frame))
+    }
+
+    /// The frame of the step from `position`, with its depth; at the end, of
+    /// the last step. Positions outside the window count as its closest one.
+    pub fn frame_at(&self, position: u64) -> (usize, Frame) {
+        let last = self.index.steps.len().saturating_sub(1);
+        let at = position.saturating_sub(self.index.base).min(last as u64);
+        let depth = self.index.steps.get(at as usize).map_or(0, |s| s.depth);
+        (
+            depth as usize,
+            self.containing(depth as usize, self.index.base + at),
+        )
+    }
+
+    fn containing(&self, depth: usize, position: u64) -> Frame {
+        self.closed(&self.index.calls.containing(depth, position))
+    }
+
+    /// The frames that are open at `position`, outermost first. If the first
+    /// one is [partial](Frame::partial), it has callers that are not known.
+    pub fn call_stack(&self, position: u64) -> Vec<Frame> {
+        let (depth, innermost) = self.frame_at(position);
+        let mut frames: Vec<_> = (0..depth)
+            .map(|depth| self.containing(depth, innermost.start))
+            .collect();
+        frames.push(innermost);
+        frames
+    }
+
+    /// The function containing `addr`. Without a symbol, it is named after the
+    /// closest entry before `addr` that was called in this window.
+    pub fn function_name(&self, addr: u64) -> String {
+        if let Some(function) = self.symbols.function_at(addr) {
+            return function.name.clone();
+        }
+        let unnamed = &self.index.unnamed;
+        let before = unnamed.partition_point(|&f| f <= addr);
+        match (self.symbols.code_at(addr), unnamed[..before].last()) {
+            (Some(code), Some(entry)) if code.contains(entry) => format!("fn_{entry:x}"),
+            _ => format!("{addr:#x}"),
+        }
+    }
+
+    /// The next or previous position in the same function that is not inside a
+    /// call from it, or the one in its caller where it returns to. Other
+    /// threads are passed over. Ends with the window.
+    pub fn step_over(&self, position: u64, forward: bool) -> u64 {
+        let (depth, frame) = self.frame_at(position);
+        self.travel(position, forward, frame.thread, depth)
+    }
+
+    /// The position after the present call returned, or the one before it was
+    /// made. Ends with the window.
+    pub fn step_out(&self, position: u64, forward: bool) -> u64 {
+        let (depth, frame) = self.frame_at(position);
+        match depth.checked_sub(1) {
+            Some(caller) => self.travel(position, forward, frame.thread, caller),
+            None if forward => self.end(),
+            None => self.index.base,
+        }
+    }
+
+    /// The closest position in one direction that is in `thread` and at most as
+    /// deep as `depth`.
+    fn travel(&self, position: u64, forward: bool, thread: u32, depth: usize) -> u64 {
+        let (first, end) = (self.index.base, self.end());
+        let mut to = if forward {
+            position.saturating_add(1)
+        } else {
+            position.min(end).saturating_sub(1)
+        };
+        while (first..end).contains(&to) {
+            let (here, frame) = self.frame_at(to);
+            // The outermost frame that is to be passed over as a whole.
+            let around = if frame.thread != thread {
+                self.containing(0, to)
+            } else if here > depth {
+                self.containing(depth + 1, to)
+            } else {
+                break;
+            };
+            to = match forward {
+                true => around.end,
+                false if around.start <= first => return first,
+                false => around.start - 1,
+            };
+        }
+        to.clamp(first, end)
+    }
+
+    /// Whether `addr` is in a range that a stack pointer moved through, also if
+    /// the program reserved that range as a named object.
+    pub fn is_stack(&self, addr: u64) -> bool {
+        self.index.stacks.ranges.iter().any(|r| r.contains(&addr))
+    }
+}

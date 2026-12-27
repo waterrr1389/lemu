@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    Access, AccessKind, Computer, Config, Input, Machine, Observer, Stop, Trap, Wait,
+    Access, AccessKind, Computer, Config, Input, Location, Machine, Observer, Stop, Trap, Wait,
     riscv::{Ebreak, RAM_BASE, Xlen, inst},
 };
 
@@ -476,6 +476,147 @@ fn searches_find_what_a_look_at_every_step_finds() {
                 Some(ahead) => assert_eq!(found, Some(ahead as u64)),
                 // The last state has no step of its own.
                 None => assert!(found.is_none_or(|at| at == recording.end())),
+            }
+        }
+    });
+}
+
+fn no_symbols() -> std::sync::Arc<crate::Symbols> {
+    Default::default()
+}
+
+#[test]
+fn a_trace_knows_every_state_and_write_of_its_window() {
+    for_random_samples(120, |random, sample| {
+        let recording = sample.run.recording();
+        let start = random.below(recording.end() + 1);
+        let end = start + random.below(recording.end() - start + 1);
+        let trace = Trace::new(recording, start..end, no_symbols()).unwrap();
+        assert_eq!((trace.begin(), trace.end()), (start, end));
+        assert!(end == recording.end() || trace.state(end + 1).is_none());
+        assert!(start == 0 || trace.last_write(Location::Register(1), start - 1).is_none());
+        for _ in 0..10 {
+            let position = start + random.below(end - start + 1);
+            let machine = recording.at(position).unwrap();
+            let state = trace.state(position).unwrap();
+            assert!(trace.machine(position).unwrap() == machine);
+            assert_eq!(state.pc(), machine.pc());
+            for register in 0..32 {
+                assert_eq!(state.register(register), machine.register(register));
+            }
+            let (mut seen, mut expected) = ([0; 90], [0; 90]);
+            assert!(state.read(DATA - 3, &mut seen) && machine.read(DATA - 3, &mut expected));
+            assert_eq!(seen, expected);
+
+            let location = random_location(random);
+            let write = slow_last_write(&sample, location, position);
+            let expected = match write {
+                Write::Initial if start == 0 => write,
+                Write::Step(at) if at >= start => write,
+                Write::Edit(at) if at >= start => write,
+                _ => Write::Earlier,
+            };
+            assert_eq!(trace.last_write(location, position), Some(expected));
+            let steps = trace.writes(location);
+            let mut at = position;
+            let mut last_steps = steps.iter().rev().skip_while(|&&s| s >= position);
+            // Without edits in between, one follows from the other.
+            while let Some(Write::Step(step)) = trace.last_write(location, at) {
+                assert_eq!(last_steps.next(), Some(&step));
+                at = step;
+            }
+        }
+        for position in start..end {
+            let step = trace.step(position).unwrap();
+            let done = &sample.log.steps[position as usize];
+            assert_eq!((step.pc, &step.accesses), (done.pc, &done.accesses));
+            let registers: Vec<_> = step.registers.iter().map(|r| r.0).collect();
+            assert_eq!(registers, done.registers);
+        }
+    });
+}
+
+fn random_location(random: &mut Random) -> Location {
+    match random.below(4) {
+        0 => Location::Register(random.pick(&[1, 6, 10, 30, 3])),
+        1 => Location::Control(0x340),
+        _ => Location::Memory {
+            addr: DATA + random.below(80),
+            size: random.pick(&[1, 2, 4, 8]),
+        },
+    }
+}
+
+#[test]
+fn a_trace_that_grows_equals_one_made_at_once() {
+    for seed in 0..60 {
+        let mut random = Random(seed);
+        let machine = random_machine(&mut random);
+        let mut run = Execution::new(machine);
+        run.set_spacing(50);
+        run.run(random.below(50));
+        let start = run.position();
+        let mut grown = Trace::new(run.recording(), start..start, no_symbols()).unwrap();
+        for _ in 0..80 {
+            let input = random_input(&mut random);
+            if !matches!(run.run(random.below(5)), Stop::Limit) || random.chance(5) {
+                assert!(run.send(input));
+            }
+            if random.chance(5) {
+                run.edit(random_edit(&mut random)).unwrap();
+            }
+            if random.chance(2) {
+                grown.extend(run.recording());
+                assert_eq!(grown.end(), run.position());
+            }
+        }
+        grown.extend(run.recording());
+        let whole = Trace::new(run.recording(), start..run.position(), no_symbols()).unwrap();
+        assert_eq!(grown.stores(), whole.stores());
+        assert_eq!(grown.written_words(), whole.written_words());
+        assert_eq!(grown.inputs(), whole.inputs());
+        assert_eq!(grown.max_depth(), whole.max_depth());
+        for depth in 0..=whole.max_depth() {
+            assert!(grown.frames(depth).eq(whole.frames(depth)), "seed {seed}");
+        }
+        for position in start..=run.position() {
+            assert_eq!(grown.step(position), whole.step(position));
+            let location = random_location(&mut random);
+            assert_eq!(
+                grown.origin(location, position),
+                whole.origin(location, position)
+            );
+            let state = |trace: &Trace<Machine>| trace.machine(position).unwrap();
+            assert!(position % 16 != 0 || state(&grown) == state(&whole));
+        }
+    }
+}
+
+/// Bytes of a register or of a piece of memory.
+fn size(location: Location, machine: &Machine) -> u8 {
+    match location {
+        Location::Memory { size, .. } => size,
+        _ => machine.isa().word,
+    }
+}
+
+#[test]
+fn a_copy_has_the_low_bytes_of_its_original() {
+    for_random_samples(80, |random, sample| {
+        let recording = sample.run.recording();
+        let trace = Trace::new(recording, 0..recording.end(), no_symbols()).unwrap();
+        for _ in 0..40 {
+            let position = random.below(recording.end() + 1);
+            let hops = trace.origin(random_location(random), position);
+            assert!(!hops.is_empty());
+            for pair in hops.windows(2) {
+                assert_eq!(pair[0].via, Via::Copy);
+                assert!(pair[0].position > pair[1].position);
+                let common = size(pair[0].location, &sample.direct)
+                    .min(size(pair[1].location, &sample.direct));
+                // A signed load of a byte may be all that is known of it.
+                let low = u64::MAX >> (64 - 8 * u32::from(common.min(1)));
+                assert_eq!(pair[0].value & low, pair[1].value & low);
             }
         }
     });

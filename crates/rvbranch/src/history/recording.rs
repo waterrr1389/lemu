@@ -18,7 +18,7 @@ const SNAPSHOTS: usize = 512;
 const MEMORY: u64 = 512 << 20;
 
 /// Bytes of output kept at least, if that much was printed.
-const OUTPUT: usize = 16 << 20;
+const OUTPUT: usize = 1 << 20;
 /// Steps replayed between two looks at a [`Progress`].
 const SLICE: u64 = 1 << 20;
 
@@ -215,7 +215,7 @@ impl<C: Computer> Recording<C> {
     }
 
     /// What was printed. Of very much, only the end is kept, but at least
-    /// 16 MiB.
+    /// 1 MiB.
     pub fn output(&self) -> &[u8] {
         &self.output.kept
     }
@@ -225,7 +225,7 @@ impl<C: Computer> Recording<C> {
         self.output.total()
     }
 
-    /// The last bytes printed, at most 16 MiB. Unlike [`output`](Self::output),
+    /// The last bytes printed, at most 1 MiB. Unlike [`output`](Self::output),
     /// this does not depend on the parts in which the machine was run.
     pub(crate) fn output_tail(&self) -> &[u8] {
         let kept = self.output();
@@ -413,16 +413,33 @@ impl<C: Computer> Recording<C> {
 
 /// A machine on its way through a recording.
 pub(super) struct Replay<'a, C: Computer> {
-    computer: C,
+    pub computer: C,
     events: &'a [(u64, Event<C::Input>)],
     /// Index of the event that comes next.
-    next: usize,
+    pub next: usize,
     /// Bytes printed before the mark it started from.
     printed: u64,
     progress: Option<&'a Progress>,
 }
 
-impl<C: Computer> Replay<'_, C> {
+impl<'a, C: Computer> Replay<'a, C> {
+    /// Continues with a machine that has seen the first `next` of the events.
+    /// `recording` tells when to give up.
+    pub fn new(
+        computer: C,
+        events: &'a [(u64, Event<C::Input>)],
+        next: usize,
+        recording: Option<&'a Recording<C>>,
+    ) -> Self {
+        Self {
+            computer,
+            events,
+            next,
+            printed: 0,
+            progress: recording.and_then(|r| r.progress.as_deref()),
+        }
+    }
+
     /// Runs up to position `to` and lets happen what arrives there. True if the
     /// observer stopped it before. It also ends early when it is cancelled, and
     /// then nothing found by it means anything.
@@ -492,7 +509,7 @@ impl<C: Computer> Replay<'_, C> {
     }
 
     /// The machine, without the output that a mark happens to be away from.
-    fn finish(mut self) -> C {
+    pub fn finish(mut self) -> C {
         self.computer.take_output();
         self.computer
     }
