@@ -2,8 +2,8 @@
 
 `build.sh` makes a small Linux for the board `virt`: a kernel that is configured
 by `kernel.config`, with the shell in `init.c` as its first process, behind the
-OpenSBI that comes with QEMU. The kernel has no floating point, since the
-machine has none.
+OpenSBI that comes with QEMU. The kernel is configured without
+floating point, so programs cannot use it.
 
 It needs the source of Linux 6.12 from <https://kernel.org>, a GCC for
 `riscv64-linux-gnu`, `mkfs.ext4`, and `opensbi-riscv64-generic-fw_dynamic.bin`,

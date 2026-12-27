@@ -4,6 +4,7 @@
 //! disassembler and everything that acts on instructions work from it, and
 //! the module `semantics` gives an [`Op`] its meaning.
 
+use super::float::{Format as Number, Integer};
 use std::sync::OnceLock;
 
 /// Two-operand functions on integers. Division never traps: dividing by zero
@@ -82,6 +83,114 @@ pub enum Width {
     Full,
     /// The low 32 bits of a 64-bit register; the result is sign-extended.
     Word,
+}
+
+/// Functions that have to do with floating point numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Fpu {
+    /// `a + b`
+    Add,
+    /// `a - b`
+    Sub,
+    /// `a * b`
+    Mul,
+    /// `a / b`
+    Div,
+    /// The square root.
+    Sqrt,
+    /// `a * b + c`, rounded once.
+    MulAdd {
+        /// Whether the product counts with the other sign.
+        negate_product: bool,
+        /// Whether `c` counts with the other sign.
+        negate_sum: bool,
+    },
+    /// The first operand with the sign of the second.
+    Sign,
+    /// With the other sign than the second has.
+    SignNot,
+    /// Negative if one of them is.
+    SignXor,
+    /// The smaller one; the other one if one is not a number.
+    Min,
+    /// The larger one; the other one if one is not a number.
+    Max,
+    /// 1 if both are equal, else 0.
+    Equal,
+    /// 1 if the first is smaller, else 0.
+    Less,
+    /// 1 if the first is smaller or both are equal, else 0.
+    LessOrEqual,
+    /// One bit that says what kind of number it is.
+    Classify,
+    /// From another format.
+    Convert(Number),
+    /// To the nearest integer that the rounding mode allows.
+    ToInteger(Integer),
+    /// From an integer register.
+    FromInteger(Integer),
+    /// The bits, unchanged, to an integer register.
+    BitsToInteger,
+    /// The bits, unchanged, from an integer register.
+    BitsFromInteger,
+}
+
+/// Where the operands of an [`Fpu`] function are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sources {
+    /// The integer register `rs1`.
+    Integer,
+    /// `rs1`
+    One,
+    /// `rs1` and `rs2`
+    Two,
+    /// `rs1`, `rs2` and `rs3`
+    Three,
+}
+
+impl Fpu {
+    /// Where its operands are.
+    pub fn sources(self) -> Sources {
+        match self {
+            Self::FromInteger(_) | Self::BitsFromInteger => Sources::Integer,
+            Self::Sqrt
+            | Self::Classify
+            | Self::Convert(_)
+            | Self::ToInteger(_)
+            | Self::BitsToInteger => Sources::One,
+            Self::MulAdd { .. } => Sources::Three,
+            _ => Sources::Two,
+        }
+    }
+
+    /// Whether the result goes to an integer register.
+    pub fn gives_integer(self) -> bool {
+        matches!(
+            self,
+            Self::Equal
+                | Self::Less
+                | Self::LessOrEqual
+                | Self::Classify
+                | Self::ToInteger(_)
+                | Self::BitsToInteger
+        )
+    }
+
+    /// Whether the instruction names a rounding mode.
+    pub fn rounds(self) -> bool {
+        matches!(
+            self,
+            Self::Add
+                | Self::Sub
+                | Self::Mul
+                | Self::Div
+                | Self::Sqrt
+                | Self::MulAdd { .. }
+                | Self::Convert(_)
+                | Self::ToInteger(_)
+                | Self::FromInteger(_)
+        )
+    }
 }
 
 /// How an instruction changes a control register.
@@ -164,6 +273,12 @@ pub enum Op {
     CsrImm(CsrOp),
     /// Something about the hart itself.
     System(System),
+    /// A floating point register from memory.
+    FloatLoad(Number),
+    /// A floating point register to memory.
+    FloatStore(Number),
+    /// The immediate is the rounding mode in three bits and `rs3` above them.
+    Float(Fpu, Number),
 }
 
 /// Where the operands are, and how they are written in assembly.
@@ -197,6 +312,12 @@ pub enum Format {
     Sfence,
     /// No operands.
     None,
+    /// `rd, imm(rs1)`, with a floating point register.
+    FloatLoad,
+    /// `rs2, imm(rs1)`, with a floating point register.
+    FloatStore,
+    /// Operands as the function has them, and a rounding mode.
+    Float,
 }
 
 /// Width of registers and addresses.
@@ -238,8 +359,8 @@ pub struct Inst {
     pub rs2: u8,
     /// Length in bytes: 2 for compressed instructions.
     pub len: u8,
-    /// Immediate, shift amount, CSR number, the sets of a fence, or the ordering
-    /// bits of an atomic.
+    /// Immediate, shift amount, CSR number, the sets of a fence, the ordering
+    /// bits of an atomic, or see [`Op::Float`].
     pub imm: i32,
     /// The row of the table.
     pub(super) row: u8,
@@ -253,6 +374,17 @@ const fn row(name: &'static str, mask: u32, bits: u32, format: Format, op: Op) -
         format,
         op,
         only: None,
+    }
+}
+
+const fn float(name: &'static str, mask: u32, bits: u32, f: Fpu, format: Number) -> Encoding {
+    row(name, mask, bits, Format::Float, Op::Float(f, format))
+}
+
+const fn fused(negate_product: bool, negate_sum: bool) -> Fpu {
+    Fpu::MulAdd {
+        negate_product,
+        negate_sum,
     }
 }
 
@@ -272,6 +404,14 @@ const F7: u32 = 0xfe00_707f;
 const F6: u32 = 0xfc00_707f;
 /// Atomics, whatever their ordering bits.
 const F5: u32 = 0xf800_707f;
+/// Opcode and funct7 of floating point; the rounding mode may be any.
+const FLOAT: u32 = 0xfe00_007f;
+/// As `FLOAT`, with a function in the place of `rs2`.
+const FLOAT1: u32 = 0xfff0_007f;
+/// As `FLOAT1`, with a function in the place of the rounding mode.
+const FLOAT2: u32 = 0xfff0_707f;
+/// Opcode and number format, with three operands.
+const FUSED: u32 = 0x0600_007f;
 const ALL: u32 = u32::MAX;
 
 /// Every instruction, in the order of the ISA manual.
@@ -280,7 +420,11 @@ pub static TABLE: &[Encoding] = ROWS;
 /// The same as a constant, from which code can be made for each row.
 #[rustfmt::skip]
 pub(super) const ROWS: &[Encoding] = {
-    use {Alu::*, Format::*, Op::*, Width::*, Xlen::*};
+    use {Alu::*, Format::*, Integer::*, Number::*, Op::*, Width::*, Xlen::*};
+    const MADD: Fpu = fused(false, false);
+    const MSUB: Fpu = fused(false, true);
+    const NMSUB: Fpu = fused(true, false);
+    const NMADD: Fpu = fused(true, true);
     &[
         row("lui",       OPCODE, 0x37, U, Lui),
         row("auipc",     OPCODE, 0x17, U, Auipc),
@@ -389,6 +533,71 @@ pub(super) const ROWS: &[Encoding] = {
         row("mret",       ALL, 0x3020_0073, None, System(self::System::Mret)),
         row("wfi",        ALL, 0x1050_0073, None, System(self::System::Wfi)),
         row("sfence.vma", 0xfe00_7fff, 0x1200_0073, Sfence, System(self::System::SfenceVma)),
+
+        // F and D. A row for doubles has the lowest bit of funct7 set.
+        row("flw", F3, 0x0000_2007, Format::FloatLoad, Op::FloatLoad(Single)),
+        row("fsw", F3, 0x0000_2027, Format::FloatStore, Op::FloatStore(Single)),
+        float("fmadd.s", FUSED, 0x0000_0043, MADD, Single),
+        float("fmsub.s", FUSED, 0x0000_0047, MSUB, Single),
+        float("fnmsub.s", FUSED, 0x0000_004b, NMSUB, Single),
+        float("fnmadd.s", FUSED, 0x0000_004f, NMADD, Single),
+        float("fadd.s", FLOAT, 0x0000_0053, Fpu::Add, Single),
+        float("fsub.s", FLOAT, 0x0800_0053, Fpu::Sub, Single),
+        float("fmul.s", FLOAT, 0x1000_0053, Fpu::Mul, Single),
+        float("fdiv.s", FLOAT, 0x1800_0053, Fpu::Div, Single),
+        float("fsqrt.s", FLOAT1, 0x5800_0053, Fpu::Sqrt, Single),
+        float("fsgnj.s", F7, 0x2000_0053, Fpu::Sign, Single),
+        float("fsgnjn.s", F7, 0x2000_1053, Fpu::SignNot, Single),
+        float("fsgnjx.s", F7, 0x2000_2053, Fpu::SignXor, Single),
+        float("fmin.s", F7, 0x2800_0053, Fpu::Min, Single),
+        float("fmax.s", F7, 0x2800_1053, Fpu::Max, Single),
+        float("feq.s", F7, 0xa000_2053, Fpu::Equal, Single),
+        float("flt.s", F7, 0xa000_1053, Fpu::Less, Single),
+        float("fle.s", F7, 0xa000_0053, Fpu::LessOrEqual, Single),
+        float("fclass.s", FLOAT2, 0xe000_1053, Fpu::Classify, Single),
+        float("fcvt.s.d", FLOAT1, 0x4010_0053, Fpu::Convert(Double), Single),
+        float("fcvt.w.s", FLOAT1, 0xc000_0053, Fpu::ToInteger(I32), Single),
+        float("fcvt.s.w", FLOAT1, 0xd000_0053, Fpu::FromInteger(I32), Single),
+        float("fcvt.wu.s", FLOAT1, 0xc010_0053, Fpu::ToInteger(U32), Single),
+        float("fcvt.s.wu", FLOAT1, 0xd010_0053, Fpu::FromInteger(U32), Single),
+        only(Rv64, float("fcvt.l.s", FLOAT1, 0xc020_0053, Fpu::ToInteger(I64), Single)),
+        only(Rv64, float("fcvt.s.l", FLOAT1, 0xd020_0053, Fpu::FromInteger(I64), Single)),
+        only(Rv64, float("fcvt.lu.s", FLOAT1, 0xc030_0053, Fpu::ToInteger(U64), Single)),
+        only(Rv64, float("fcvt.s.lu", FLOAT1, 0xd030_0053, Fpu::FromInteger(U64), Single)),
+        float("fmv.x.w", FLOAT2, 0xe000_0053, Fpu::BitsToInteger, Single),
+        float("fmv.w.x", FLOAT2, 0xf000_0053, Fpu::BitsFromInteger, Single),
+
+        row("fld", F3, 0x0000_3007, Format::FloatLoad, Op::FloatLoad(Double)),
+        row("fsd", F3, 0x0000_3027, Format::FloatStore, Op::FloatStore(Double)),
+        float("fmadd.d", FUSED, 0x0200_0043, MADD, Double),
+        float("fmsub.d", FUSED, 0x0200_0047, MSUB, Double),
+        float("fnmsub.d", FUSED, 0x0200_004b, NMSUB, Double),
+        float("fnmadd.d", FUSED, 0x0200_004f, NMADD, Double),
+        float("fadd.d", FLOAT, 0x0200_0053, Fpu::Add, Double),
+        float("fsub.d", FLOAT, 0x0a00_0053, Fpu::Sub, Double),
+        float("fmul.d", FLOAT, 0x1200_0053, Fpu::Mul, Double),
+        float("fdiv.d", FLOAT, 0x1a00_0053, Fpu::Div, Double),
+        float("fsqrt.d", FLOAT1, 0x5a00_0053, Fpu::Sqrt, Double),
+        float("fsgnj.d", F7, 0x2200_0053, Fpu::Sign, Double),
+        float("fsgnjn.d", F7, 0x2200_1053, Fpu::SignNot, Double),
+        float("fsgnjx.d", F7, 0x2200_2053, Fpu::SignXor, Double),
+        float("fmin.d", F7, 0x2a00_0053, Fpu::Min, Double),
+        float("fmax.d", F7, 0x2a00_1053, Fpu::Max, Double),
+        float("feq.d", F7, 0xa200_2053, Fpu::Equal, Double),
+        float("flt.d", F7, 0xa200_1053, Fpu::Less, Double),
+        float("fle.d", F7, 0xa200_0053, Fpu::LessOrEqual, Double),
+        float("fclass.d", FLOAT2, 0xe200_1053, Fpu::Classify, Double),
+        float("fcvt.d.s", FLOAT1, 0x4200_0053, Fpu::Convert(Single), Double),
+        float("fcvt.w.d", FLOAT1, 0xc200_0053, Fpu::ToInteger(I32), Double),
+        float("fcvt.d.w", FLOAT1, 0xd200_0053, Fpu::FromInteger(I32), Double),
+        float("fcvt.wu.d", FLOAT1, 0xc210_0053, Fpu::ToInteger(U32), Double),
+        float("fcvt.d.wu", FLOAT1, 0xd210_0053, Fpu::FromInteger(U32), Double),
+        only(Rv64, float("fcvt.l.d", FLOAT1, 0xc220_0053, Fpu::ToInteger(I64), Double)),
+        only(Rv64, float("fcvt.d.l", FLOAT1, 0xd220_0053, Fpu::FromInteger(I64), Double)),
+        only(Rv64, float("fcvt.lu.d", FLOAT1, 0xc230_0053, Fpu::ToInteger(U64), Double)),
+        only(Rv64, float("fcvt.d.lu", FLOAT1, 0xd230_0053, Fpu::FromInteger(U64), Double)),
+        only(Rv64, float("fmv.x.d", FLOAT2, 0xe200_0053, Fpu::BitsToInteger, Double)),
+        only(Rv64, float("fmv.d.x", FLOAT2, 0xf200_0053, Fpu::BitsFromInteger, Double)),
     ]
 };
 
@@ -454,14 +663,21 @@ impl Inst {
             raw & encoding.mask == encoding.bits && encoding.only.is_none_or(|only| only == xlen)
         })?;
         let encoding = &TABLE[row as usize];
+        // Rounding modes 5 and 6 do not exist.
+        if let Op::Float(f, _) = encoding.op
+            && f.rounds()
+            && matches!(raw >> 12 & 7, 5 | 6)
+        {
+            return None;
+        }
         let field = |shift: u32| (raw >> shift & 0x1f) as u8;
         let (rd, rs1, rs2) = (field(7), field(15), field(20));
         let (rd, rs1, rs2, imm) = match encoding.format {
             Format::R => (rd, rs1, rs2, 0),
             Format::Amo => (rd, rs1, rs2, (raw >> 25 & 3) as i32),
-            Format::I | Format::Load => (rd, rs1, 0, imm_i(raw)),
+            Format::I | Format::Load | Format::FloatLoad => (rd, rs1, 0, imm_i(raw)),
             Format::Shift => (rd, rs1, 0, (raw >> 20 & 0x3f) as i32),
-            Format::S => (0, rs1, rs2, imm_s(raw)),
+            Format::S | Format::FloatStore => (0, rs1, rs2, imm_s(raw)),
             Format::B => (0, rs1, rs2, imm_b(raw)),
             Format::U => (rd, 0, 0, (raw & 0xffff_f000) as i32),
             Format::J => (rd, 0, 0, imm_j(raw)),
@@ -469,6 +685,13 @@ impl Inst {
             Format::Fence => (0, 0, 0, (raw >> 20) as i32),
             Format::Sfence => (0, rs1, rs2, 0),
             Format::None => (0, 0, 0, 0),
+            Format::Float => {
+                let second = match encoding.op {
+                    Op::Float(f, _) if matches!(f.sources(), Sources::Two | Sources::Three) => rs2,
+                    _ => 0,
+                };
+                (rd, rs1, second, (raw >> 27 << 3 | raw >> 12 & 7) as i32)
+            }
         };
         Some(Self {
             op: encoding.op,

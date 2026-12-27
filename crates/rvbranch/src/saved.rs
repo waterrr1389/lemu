@@ -226,7 +226,8 @@ fn digest(execution: &Execution<Machine>) -> u64 {
         machine.pc(),
         recording.printed(),
     ];
-    let numbers = numbers.iter().chain(machine.registers());
+    let registers = (0..machine.isa().registers.len() as u8).map(|r| machine.register(r));
+    let numbers = numbers.into_iter().chain(registers);
     let output = recording.output_tail();
     let bytes = numbers.flat_map(|n| n.to_le_bytes());
     bytes

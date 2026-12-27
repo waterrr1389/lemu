@@ -60,8 +60,19 @@ pub struct Isa {
     pub word: u8,
     /// Names of the registers, by number.
     pub registers: &'static [&'static str],
+    /// The first of them that is for floating point, or their number if there
+    /// is none. See [`is_float`](Self::is_float).
+    pub first_float: u8,
     /// Number of the register that calls and traps leave as they found it.
     pub stack_pointer: u8,
+}
+
+impl Isa {
+    /// Whether a register is for floating point. Those come after the others,
+    /// and hold 64 bits however wide the others are.
+    pub fn is_float(&self, register: u8) -> bool {
+        register >= self.first_float
+    }
 }
 
 /// A place in a machine that holds a value.

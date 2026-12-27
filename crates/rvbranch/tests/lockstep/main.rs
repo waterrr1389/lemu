@@ -12,7 +12,8 @@ use rvbranch::{
     Access, AccessKind, Computer, Config, Machine, Observer, Stop, Trap,
     riscv::{
         RAM_BASE, Xlen, csr_name, disassemble,
-        inst::{Op, System, TABLE},
+        float::Format,
+        inst::{Inst, Op, System, TABLE},
     },
 };
 
@@ -71,6 +72,43 @@ impl Random {
         }
     }
 
+    /// The bits of a number, often a special one or close to a limit.
+    fn float(&mut self) -> u64 {
+        let format = self.pick(&[Format::Single, Format::Double]);
+        let (exponent, fraction) = match format {
+            Format::Single => (8, 23),
+            Format::Double => (11, 52),
+        };
+        let largest = (1u64 << exponent) - 1;
+        let middle = largest / 2;
+        let power = match self.below(8) {
+            0 => 0,
+            1 => 1,
+            2 => largest - 1,
+            3 => largest,
+            // Around the limits of integers.
+            4 => middle + self.pick(&[30, 31, 32, 62, 63, 64]),
+            5 => self.below(largest + 1),
+            _ => middle - 2 + self.below(5),
+        };
+        let ones = (1u64 << fraction) - 1;
+        let digits = match self.below(6) {
+            0 | 1 => 0,
+            2 => 1,
+            3 => ones,
+            4 => 1 << (fraction - 1),
+            _ => self.next() & ones,
+        };
+        let sign = self.below(2) << (exponent + fraction);
+        let number = sign | power << fraction | digits;
+        // Without ones above it, a single is not a number for the hart.
+        if self.one_in(16) {
+            number
+        } else {
+            format.boxed(number)
+        }
+    }
+
     fn data(&mut self) -> u64 {
         RAM_BASE + DATA + 0x400 + self.below(DATA_SIZE - 0x800)
     }
@@ -85,6 +123,7 @@ impl Random {
 struct Hart {
     xlen: Xlen,
     compressed: bool,
+    float: bool,
     /// Also protected memory.
     supervisor: bool,
 }
@@ -101,6 +140,8 @@ const SUPERVISOR: &[u16] = &[
 ];
 /// Other names for some of them, which programs use too.
 const ALIASES: &[u16] = &[0x100, 0x104, 0x144];
+/// Those of floating point.
+const FLOAT: &[u16] = &[0x001, 0x002, 0x003];
 /// CSRs that are only read, among them some that do not exist.
 const READ_ONLY: &[u16] = &[0xf11, 0xf14, 0x7c0, 0x5c0, 0xcff, 0x3ff];
 
@@ -113,6 +154,7 @@ impl Hart {
         Config {
             xlen: self.xlen,
             compressed: self.compressed,
+            float: self.float,
             supervisor: self.supervisor,
             pmp: if self.supervisor { 16 } else { 0 },
             ram: vec![(RAM_BASE, (MEGABYTES as u64) << 20)],
@@ -128,10 +170,11 @@ impl Hart {
             (_, 32) => "s=on,mmu=on,pmp=on,sv32=on,sstc=on,svadu=on",
             _ => "s=on,mmu=on,pmp=on,sv39=on,sstc=on,svadu=on",
         };
+        let float = if self.float { "on" } else { "off" };
         let cpu = format!(
-            "rv{bits}i,m=on,a=on,c={compressed},zicsr=on,zifencei=on,zicntr=on,u=on,{supervisor}"
+            "rv{bits}i,m=on,a=on,f={float},d={float},c={compressed},zicsr=on,zifencei=on,zicntr=on,u=on,{supervisor}"
         );
-        Qemu::start(bits, &cpu, MEGABYTES)
+        Qemu::start(bits, &cpu, self.float, MEGABYTES)
     }
 
     fn csrs(self) -> Vec<u16> {
@@ -158,7 +201,14 @@ impl Hart {
             };
         }
         match csr {
-            0x300 => 3 << 32 | 1 << 21 | 1 << 17 | 3 << 11 | 1 << 7 | 1 << 3,
+            0x300 => {
+                let float = if self.float {
+                    1 << (self.bits() - 1) | 3 << 13
+                } else {
+                    0
+                };
+                float | 3 << 32 | 1 << 21 | 1 << 17 | 3 << 11 | 1 << 7 | 1 << 3
+            }
             0x304 | 0x344 => 0x888,
             _ => u64::MAX,
         }
@@ -166,6 +216,16 @@ impl Hart {
 
     /// A value that leads somewhere more often than a random one.
     fn csr_value(self, csr: u16, random: &mut Random) -> u64 {
+        let value = self.csr_value_without_float(csr, random);
+        if csr == 0x300 && self.float {
+            // Mostly on.
+            let state = random.pick(&[0, 1, 2, 3, 3, 3, 3, 3]);
+            return value & !(3 << 13) | state << 13;
+        }
+        value
+    }
+
+    fn csr_value_without_float(self, csr: u16, random: &mut Random) -> u64 {
         match csr {
             0x30a | 0x31a if random.one_in(3) => 0,
             0x30a => 1 << 61,
@@ -268,7 +328,7 @@ impl Hart {
     fn instruction(self, random: &mut Random) -> u32 {
         loop {
             let raw = self.any_instruction(random);
-            let inst = rvbranch::riscv::inst::Inst::decode(raw, self.xlen);
+            let inst = Inst::decode(raw, self.xlen);
             // Time passes differently, and a sleeping QEMU does not answer.
             let differs = inst.is_some_and(|inst| match inst.op {
                 Op::System(System::Wfi) => true,
@@ -298,7 +358,9 @@ impl Hart {
         }
         let row = loop {
             let row = &TABLE[random.below(TABLE.len() as u64) as usize];
-            if row.only.is_none_or(|only| only == self.xlen) || random.one_in(16) {
+            let float = matches!(row.op, Op::Float(..) | Op::FloatLoad(_) | Op::FloatStore(_));
+            let exists = row.only.is_none_or(|only| only == self.xlen) && (self.float || !float);
+            if exists || random.one_in(16) {
                 break row;
             }
         };
@@ -310,13 +372,15 @@ impl Hart {
         let usually = !random.one_in(16);
         // Pointers are mostly left alone.
         let rd = random.below(32) as u32;
-        let writes = !matches!(row.op, Op::Store { .. } | Op::Branch(_));
+        let writes = !matches!(row.op, Op::Store { .. } | Op::FloatStore(_) | Op::Branch(_));
         if writes && usually && POINTERS.contains(&(rd as u8)) {
             put(7, 5, rd ^ 16);
         }
         let pointer = random.pick(&POINTERS).into();
         match row.op {
-            Op::Load { .. } | Op::Store { .. } if usually => {
+            Op::Load { .. } | Op::Store { .. } | Op::FloatLoad(_) | Op::FloatStore(_)
+                if usually =>
+            {
                 put(15, 5, pointer);
                 // Small offsets of either sign.
                 let high = random.pick(&[0, 1, 0x7e, 0x7f]);
@@ -324,6 +388,10 @@ impl Hart {
             }
             Op::Amo(..) | Op::LoadReserved { .. } | Op::StoreConditional { .. } if usually => {
                 put(15, 5, pointer);
+            }
+            // The mode of the instruction or that of the hart.
+            Op::Float(f, _) if f.rounds() && usually => {
+                put(12, 3, random.pick(&[0, 1, 2, 3, 4, 7, 7, 7]));
             }
             Op::Branch(_) if usually => put(25, 7, random.pick(&[0, 1, 0x7f])),
             Op::Jal if usually => {
@@ -339,6 +407,7 @@ impl Hart {
             Op::Csr(_) | Op::CsrImm(_) if usually => {
                 let csr = match random.below(4) {
                     0 => random.pick(READ_ONLY),
+                    1 if self.float && random.one_in(2) => random.pick(FLOAT),
                     1 if self.supervisor => random.pick(ALIASES),
                     _ => random.pick(&self.csrs()),
                 };
@@ -377,6 +446,27 @@ impl Hart {
             (-28i32 as u32) << 20 | 0x2_8293, // addi t0, t0, -28
         ];
         let mut slots = 0;
+        if self.float {
+            start.push(0x0000_6337); // lui t1, 6
+            start.push(0x3003_1073); // csrw mstatus, t1: floating point is on
+            for register in 0..32 {
+                put(TABLES + 8 * slots, &random.float().to_le_bytes());
+                // fld register, slot(t0)
+                start.push((slots as u32 * 8) << 20 | 5 << 15 | 3 << 12 | register << 7 | 0x07);
+                slots += 1;
+            }
+            // Any flags and a mode, seldom one that does not exist.
+            let mode = if random.one_in(12) {
+                5 + random.below(3)
+            } else {
+                random.below(5)
+            };
+            let state = mode << 5 | random.pick(&[0, 0, 0, 0x1f, 0x10]);
+            put(TABLES + 8 * slots, &state.to_le_bytes());
+            start.push(load(6, slots as u32));
+            start.push(0x0033_1073); // csrw fcsr, t1
+            slots += 1;
+        }
         for csr in self.csrs() {
             put(
                 TABLES + 8 * slots,
@@ -422,7 +512,12 @@ impl Hart {
             at += len as u64;
         }
         for at in (0..DATA_SIZE).step_by(8) {
-            put(DATA + at, &random.value().to_le_bytes());
+            let value = if self.float && random.one_in(2) {
+                random.float()
+            } else {
+                random.value()
+            };
+            put(DATA + at, &value.to_le_bytes());
         }
         (image, setup)
     }
@@ -441,6 +536,10 @@ struct Last {
     /// Where it loaded and stored, if it did.
     loaded: Option<u64>,
     stored: Option<std::ops::Range<u64>>,
+    /// The floating point register it wrote and the value.
+    float: Option<(u8, u64)>,
+    /// Whether it changed fcsr.
+    flags: bool,
 }
 
 impl Observer<Machine> for Last {
@@ -457,10 +556,18 @@ impl Observer<Machine> for Last {
             }
             _ => {}
         }
+        // QEMU takes only words at the registers for software interrupts.
+        self.outside |= access.size == 8 && (0x200_0000..0x200_4000).contains(&access.addr);
     }
     fn control(&mut self, index: u16, value: u64) {
         // Of several, the first is the one that the instruction names.
         self.control.get_or_insert((index, value));
+        self.flags |= index == 0x003;
+    }
+    fn register(&mut self, index: u8, value: u64) {
+        if index >= 32 {
+            self.float = Some((index - 32, value));
+        }
     }
     fn trap(&mut self, trap: Trap, _: u64) {
         self.trap = Some(trap);
@@ -556,11 +663,34 @@ fn round(hart: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
             last.pc, last.raw, last.trap
         ));
         qemu.step();
+        // QEMU may take floating point for changed although fcsr is the same,
+        // since it tells more kinds of exceptions apart. The manual allows that.
+        let same = last.float.is_none() && !last.flags;
+        if hart.float && last.raw & 0x7f == 0x53 && same {
+            let state = |mstatus: Option<u64>| mstatus.unwrap() >> 13 & 3;
+            if state(machine.csr(0x300)) != 3 && state(qemu.csr(0x300)) == 3 {
+                break;
+            }
+        }
         let theirs = qemu.registers();
         for (i, &theirs) in theirs[..32].iter().enumerate() {
             let ours = machine.register(i as u8);
             if ours != theirs {
                 different.push(format!("x{i}: {ours:#x}, QEMU {theirs:#x}"));
+            }
+        }
+        if let Some((register, ours)) = last.float {
+            let theirs = qemu.float(register.into());
+            if ours != theirs {
+                different.push(format!("f{register}: {ours:#x}, QEMU {theirs:#x}"));
+            }
+        }
+        if hart.float && last.raw & 0x7f == 0x53 {
+            let ours = machine.csr(0x003).unwrap();
+            // It cannot be read while floating point is off.
+            let theirs = qemu.csr(0x003).unwrap_or(ours);
+            if ours != theirs {
+                different.push(format!("fcsr: {ours:#x}, QEMU {theirs:#x}"));
             }
         }
         if machine.pc() != theirs[32] {
@@ -588,6 +718,14 @@ fn round(hart: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
     // A step that QEMU did not make may have changed memory.
     if steps < STEPS && different.is_empty() {
         return Ok(steps);
+    }
+    if hart.float {
+        for i in 0..32 {
+            let (ours, theirs) = (machine.register(32 + i), qemu.float(i.into()));
+            if ours != theirs {
+                different.push(format!("f{i}: {ours:#x}, QEMU {theirs:#x}"));
+            }
+        }
     }
     let mut ours = vec![0; SIZE];
     assert!(machine.read(RAM_BASE, &mut ours));
@@ -644,6 +782,7 @@ fn rv32() {
     compare(Hart {
         xlen: Xlen::Rv32,
         compressed: true,
+        float: false,
         supervisor: false,
     });
 }
@@ -654,6 +793,7 @@ fn rv32_without_compressed_instructions() {
     compare(Hart {
         xlen: Xlen::Rv32,
         compressed: false,
+        float: false,
         supervisor: false,
     });
 }
@@ -664,6 +804,7 @@ fn rv64() {
     compare(Hart {
         xlen: Xlen::Rv64,
         compressed: true,
+        float: false,
         supervisor: false,
     });
 }
@@ -674,6 +815,7 @@ fn rv32_with_supervisor_mode() {
     compare(Hart {
         xlen: Xlen::Rv32,
         compressed: true,
+        float: false,
         supervisor: true,
     });
 }
@@ -684,6 +826,51 @@ fn rv64_with_supervisor_mode() {
     compare(Hart {
         xlen: Xlen::Rv64,
         compressed: true,
+        float: false,
+        supervisor: true,
+    });
+}
+
+#[test]
+#[ignore = "needs qemu-system-riscv32"]
+fn rv32_with_floating_point() {
+    compare(Hart {
+        xlen: Xlen::Rv32,
+        compressed: true,
+        float: true,
+        supervisor: false,
+    });
+}
+
+#[test]
+#[ignore = "needs qemu-system-riscv32"]
+fn rv32_with_floating_point_and_supervisor_mode() {
+    compare(Hart {
+        xlen: Xlen::Rv32,
+        compressed: true,
+        float: true,
+        supervisor: true,
+    });
+}
+
+#[test]
+#[ignore = "needs qemu-system-riscv64"]
+fn rv64_with_floating_point() {
+    compare(Hart {
+        xlen: Xlen::Rv64,
+        compressed: true,
+        float: true,
+        supervisor: false,
+    });
+}
+
+#[test]
+#[ignore = "needs qemu-system-riscv64"]
+fn rv64_with_floating_point_and_supervisor_mode() {
+    compare(Hart {
+        xlen: Xlen::Rv64,
+        compressed: true,
+        float: true,
         supervisor: true,
     });
 }
@@ -722,6 +909,7 @@ fn every_step_is_the_same_for_a_fresh_copy() {
                 Xlen::Rv64
             },
             compressed: true,
+            float: seed % 4 > 1,
             supervisor: seed % 3 != 0,
         };
         let (image, _) = hart.program(&mut Random(seed));

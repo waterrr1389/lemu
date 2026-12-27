@@ -3,7 +3,7 @@
 use super::inst::Xlen;
 
 /// The 32-bit encoding of a compressed instruction. `None` for reserved
-/// encodings and for the floating-point ones.
+/// encodings.
 pub fn expand(c: u16, xlen: Xlen) -> Option<u32> {
     let c = u32::from(c);
     let rv64 = xlen == Xlen::Rv64;
@@ -24,6 +24,9 @@ pub fn expand(c: u16, xlen: Xlen) -> Option<u32> {
         funct7 << 25 | rs2 << 20 | rs1 << 15 | funct3 << 12 | rd << 7 | opcode
     };
 
+    // The same for floating point registers, which only the opcode tells.
+    let float = |integer: u32| integer | 4;
+
     let imm6 = sign(12, 5) | bits(2, 5, 0);
     let word = bits(10, 3, 3) | bits(6, 1, 2) | bits(5, 1, 6);
     let double = bits(10, 3, 3) | bits(5, 2, 6);
@@ -36,10 +39,14 @@ pub fn expand(c: u16, xlen: Xlen) -> Option<u32> {
             let imm = bits(11, 2, 4) | bits(7, 4, 6) | bits(6, 1, 2) | bits(5, 1, 3);
             (imm != 0).then(|| i(imm, 2, 0, low, 0x13))?
         }
+        (0, 1) => float(i(double, high, 3, low, 0x03)),
         (0, 2) => i(word, high, 2, low, 0x03),
         (0, 3) if rv64 => i(double, high, 3, low, 0x03),
+        (0, 3) => float(i(word, high, 2, low, 0x03)),
+        (0, 5) => float(s(double, low, high, 3)),
         (0, 6) => s(word, low, high, 2),
         (0, 7) if rv64 => s(double, low, high, 3),
+        (0, 7) => float(s(word, low, high, 2)),
 
         (1, 0) => i(imm6, rd, 0, rd, 0x13),
         (1, 1) if rv64 => (rd != 0).then(|| i(imm6, rd, 0, rd, 0x1b))?,
@@ -90,13 +97,15 @@ pub fn expand(c: u16, xlen: Xlen) -> Option<u32> {
         }
 
         (2, 0) if shift_fits => i(shamt, rd, 1, rd, 0x13),
-        (2, 2) => {
-            let imm = bits(12, 1, 5) | bits(4, 3, 2) | bits(2, 2, 6);
-            (rd != 0).then(|| i(imm, 2, 2, rd, 0x03))?
-        }
-        (2, 3) if rv64 => {
-            let imm = bits(12, 1, 5) | bits(5, 2, 3) | bits(2, 3, 6);
-            (rd != 0).then(|| i(imm, 2, 3, rd, 0x03))?
+        (2, funct3 @ 1..=3) => {
+            let word = bits(12, 1, 5) | bits(4, 3, 2) | bits(2, 2, 6);
+            let double = bits(12, 1, 5) | bits(5, 2, 3) | bits(2, 3, 6);
+            match funct3 {
+                1 => float(i(double, 2, 3, rd, 0x03)),
+                2 => (rd != 0).then(|| i(word, 2, 2, rd, 0x03))?,
+                _ if rv64 => (rd != 0).then(|| i(double, 2, 3, rd, 0x03))?,
+                _ => float(i(word, 2, 2, rd, 0x03)),
+            }
         }
         (2, 4) => match (c >> 12 & 1, rd, rs2) {
             (0, 0, 0) => return None,
@@ -106,8 +115,16 @@ pub fn expand(c: u16, xlen: Xlen) -> Option<u32> {
             (_, rs1, 0) => i(0, rs1, 0, 1, 0x67),
             (_, rd, rs2) => r(0, rs2, rd, 0, rd, 0x33),
         },
-        (2, 6) => s(bits(9, 4, 2) | bits(7, 2, 6), rs2, 2, 2),
-        (2, 7) if rv64 => s(bits(10, 3, 3) | bits(7, 3, 6), rs2, 2, 3),
+        (2, funct3 @ 5..=7) => {
+            let word = bits(9, 4, 2) | bits(7, 2, 6);
+            let double = bits(10, 3, 3) | bits(7, 3, 6);
+            match funct3 {
+                5 => float(s(double, rs2, 2, 3)),
+                6 => s(word, rs2, 2, 2),
+                _ if rv64 => s(double, rs2, 2, 3),
+                _ => float(s(word, rs2, 2, 2)),
+            }
+        }
         _ => return None,
     })
 }

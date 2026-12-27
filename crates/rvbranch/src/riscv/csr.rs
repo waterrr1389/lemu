@@ -9,6 +9,8 @@ pub(super) const SPIE: u64 = 1 << 5;
 pub(super) const MPIE: u64 = 1 << 7;
 pub(super) const SPP: u64 = 1 << 8;
 pub(super) const MPP: u64 = 3 << 11;
+/// Floating point: 0 if it is off, 3 if its registers have changed.
+pub(super) const FS: u64 = 3 << 13;
 pub(super) const MPRV: u64 = 1 << 17;
 pub(super) const SUM: u64 = 1 << 18;
 pub(super) const MXR: u64 = 1 << 19;
@@ -16,12 +18,13 @@ pub(super) const TVM: u64 = 1 << 20;
 pub(super) const TW: u64 = 1 << 21;
 pub(super) const TSR: u64 = 1 << 22;
 /// What `sstatus` shows and changes of it.
-const SSTATUS: u64 = SIE | SPIE | SPP | SUM | MXR;
+const SSTATUS: u64 = SIE | SPIE | SPP | FS | SUM | MXR;
 /// UXL and SXL: lower levels are as wide as machine mode.
 const UXL: u64 = 2 << 32;
 const SXL: u64 = 2 << 34;
 
 /// Numbers of the registers that traps write and returns read.
+pub(super) const FCSR: u16 = 0x003;
 pub(super) const MSTATUS: u16 = 0x300;
 pub(super) const MEPC: u16 = 0x341;
 pub(super) const MCAUSE: u16 = 0x342;
@@ -90,6 +93,8 @@ pub(super) struct Csrs {
     pub senvcfg: u64,
     pub stimecmp: u64,
     pub satp: u64,
+    /// Flags that were raised, and above them the rounding mode.
+    pub fcsr: u64,
     pub pmp: Pmp,
 }
 
@@ -131,13 +136,23 @@ impl Machine {
         if !self.supervisor && matches!(csr, 0x100..=0x1ff | 0x302 | 0x303) {
             return None;
         }
+        if !self.float && matches!(csr, 0x001..=0x003) {
+            return None;
+        }
+        // SD, the highest bit, says that something is to be saved.
+        let dirty = u64::from(c.mstatus & FS == FS) << (self.bits() - 1);
         Some(match csr {
-            0x300 if rv32 => c.mstatus,
-            0x300 => c.mstatus | UXL | if self.supervisor { SXL } else { 0 },
+            0x001 => c.fcsr & 0x1f,
+            0x002 => c.fcsr >> 5,
+            FCSR => c.fcsr,
+
+            0x300 if rv32 => c.mstatus | dirty,
+            0x300 => c.mstatus | dirty | UXL | if self.supervisor { SXL } else { 0 },
             0x310 if rv32 => 0,
             0x301 => {
                 let mut extensions = 1 << 20 | 1 << 12 | 1 << 8 | 1; // U, M, I, A
                 extensions |= u64::from(self.compressed) << 2 | u64::from(self.supervisor) << 18;
+                extensions |= if self.float { 1 << 5 | 1 << 3 } else { 0 }; // F and D
                 extensions | if rv32 { 1 << 30 } else { 2 << 62 }
             }
             0x302 => c.medeleg,
@@ -153,8 +168,8 @@ impl Machine {
             0x343 => c.mtval,
             MIP => self.pending(),
 
-            0x100 if rv32 => c.mstatus & SSTATUS,
-            0x100 => c.mstatus & SSTATUS | UXL,
+            0x100 if rv32 => c.mstatus & SSTATUS | dirty,
+            0x100 => c.mstatus & SSTATUS | dirty | UXL,
             0x104 => c.mie & c.mideleg,
             0x105 => c.stvec,
             0x106 => c.scounteren,
@@ -198,6 +213,9 @@ impl Machine {
         if u16::from(level) < csr >> 8 & 3 || read_only && writes {
             return false;
         }
+        if matches!(csr, 0x001..=0x003) && c.mstatus & FS == 0 {
+            return false;
+        }
         if level == MACHINE {
             return true;
         }
@@ -231,6 +249,7 @@ impl Machine {
         let value = self.narrow(value);
         let rv32 = self.xlen == Xlen::Rv32;
         let supervisor = self.supervisor;
+        let without_float = if self.float { 0 } else { FS };
         let interrupts = self.interrupts();
         // A write takes the place of the count of the writing instruction, for
         // the half that is not written too.
@@ -254,6 +273,7 @@ impl Machine {
                 if supervisor {
                     kept |= SSTATUS | TVM | TSR;
                 }
+                kept = (kept | FS) & !without_float;
                 // Only levels that exist can be stored.
                 let level = ((value & MPP) >> 11) as u8;
                 if level == USER || level == MACHINE || level == SUPERVISOR && supervisor {
@@ -261,7 +281,10 @@ impl Machine {
                 }
                 c.mstatus = replace(c.mstatus, kept);
             }
-            0x100 => c.mstatus = replace(c.mstatus, SSTATUS),
+            0x100 => c.mstatus = replace(c.mstatus, SSTATUS & !without_float),
+            0x001 => c.fcsr = replace(c.fcsr, 0x1f),
+            0x002 => c.fcsr = c.fcsr & 0x1f | (value & 7) << 5,
+            FCSR => c.fcsr = value & 0xff,
             0x302 => c.medeleg = value & EXCEPTIONS,
             0x303 => c.mideleg = value & DELEGATED,
             0x304 => c.mie = value & interrupts,

@@ -5,6 +5,8 @@ use std::ops::Range;
 
 const MAGIC: &[u8] = b"\x7fELF";
 const FLAG_RVC: u32 = 1;
+/// Which numbers are passed in floating point registers; 0 for none.
+const FLOAT_ABI: u32 = 6;
 
 /// The machine number of RISC-V.
 pub const RISCV: u16 = 243;
@@ -249,6 +251,12 @@ impl<'a> Elf<'a> {
             code,
             symbols,
         })
+    }
+
+    /// Whether the program passes floating point numbers in registers for them.
+    /// One that does not may have such instructions all the same.
+    pub fn passes_floats(&self) -> bool {
+        self.flags & FLOAT_ABI != 0
     }
 
     /// Whether the program may have compressed RISC-V instructions.

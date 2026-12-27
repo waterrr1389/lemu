@@ -103,6 +103,9 @@ impl Tree {
 /// The names of the instruction set extensions, the single letters first.
 fn extensions(config: &Config) -> Vec<&'static str> {
     let mut names = vec!["i", "m", "a"];
+    if config.float {
+        names.extend(["f", "d"]);
+    }
     if config.compressed {
         names.push("c");
     }

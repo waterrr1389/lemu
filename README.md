@@ -18,7 +18,7 @@ what became of them.
 - **The specification first.** Conventions of other emulators are available as
   ready machines that you choose, not as deviations you discover.
 
-RISC-V is the first architecture: RV32 and RV64, IMAC with Zicsr and Zifencei,
+RISC-V is the first architecture: RV32 and RV64, IMAFDC with Zicsr and Zifencei,
 machine, supervisor and user mode, Sv32 and Sv39 address translation, physical
 memory protection, traps and interrupts.
 
@@ -203,9 +203,8 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 ## What is not there yet
 
-- Floating point instructions, and with them Linux distributions for rv64gc. (Some
-  want more than that, such as vectors.) A small Linux that is
-  [built without them](crates/rvbranch/tests/linux/README.md) boots to a shell.
+- Vectors, which some Linux distributions want. [A small Linux](crates/rvbranch/tests/linux/README.md)
+  boots to a shell.
 - More than one hart.
 - A second architecture. AArch64 is next.
 

@@ -37,6 +37,20 @@ pub enum Rounding {
     NearestAway,
 }
 
+impl Rounding {
+    /// The mode with this number in an instruction or in `frm`.
+    pub const fn numbered(number: u8) -> Option<Self> {
+        Some(match number {
+            0 => Self::NearestEven,
+            1 => Self::TowardZero,
+            2 => Self::Down,
+            3 => Self::Up,
+            4 => Self::NearestAway,
+            _ => return None,
+        })
+    }
+}
+
 /// Exceptions that an operation raised, as bits of `fflags`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Flags(pub u8);
@@ -95,6 +109,11 @@ impl Format {
             Self::Single => 32,
             Self::Double => 64,
         }
+    }
+
+    /// Bytes that a number takes in memory.
+    pub const fn size(self) -> u8 {
+        (self.bits() / 8) as u8
     }
 
     /// The largest exponent field, which infinities and NaNs have.

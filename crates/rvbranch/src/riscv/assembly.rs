@@ -3,7 +3,8 @@
 use super::{
     Xlen,
     csr::csr_name,
-    inst::{Alu, CsrOp, Format, Inst, Op, System, Test, Width},
+    float,
+    inst::{Alu, CsrOp, Format, Fpu, Inst, Op, Sources, System, Test, Width},
 };
 
 /// ABI names of the registers, by number.
@@ -12,6 +13,25 @@ pub const REGISTERS: [&str; 32] = [
     "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4",
     "t5", "t6",
 ];
+
+/// ABI names of the floating point registers, by number.
+pub const FLOAT_REGISTERS: [&str; 32] = [
+    "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "fs0", "fs1", "fa0", "fa1", "fa2",
+    "fa3", "fa4", "fa5", "fa6", "fa7", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7", "fs8", "fs9",
+    "fs10", "fs11", "ft8", "ft9", "ft10", "ft11",
+];
+
+/// Both, as [`Isa::registers`](crate::Isa::registers) numbers them.
+pub(super) const ALL_REGISTERS: [&str; 64] = {
+    let mut all = [""; 64];
+    let mut i = 0;
+    while i < 32 {
+        all[i] = REGISTERS[i];
+        all[32 + i] = FLOAT_REGISTERS[i];
+        i += 1;
+    }
+    all
+};
 
 /// A disassembled instruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,8 +128,46 @@ impl Inst {
             }
             Format::Sfence => format!("{rs1}, {rs2}"),
             Format::None => String::new(),
+            Format::FloatLoad => format!("{}, {imm}({rs1})", float_name(self.rd)),
+            Format::FloatStore => format!("{}, {imm}({rs1})", float_name(self.rs2)),
+            Format::Float => self.float_operands(),
         };
         (mnemonic, operands)
+    }
+
+    fn float_operands(&self) -> String {
+        let Op::Float(f, format) = self.op else {
+            return String::new();
+        };
+        let integer = |r: u8| REGISTERS[usize::from(r)];
+        let mut names = vec![match f.gives_integer() {
+            true => integer(self.rd),
+            false => float_name(self.rd),
+        }];
+        match f.sources() {
+            Sources::Integer => names.push(integer(self.rs1)),
+            Sources::One => names.push(float_name(self.rs1)),
+            Sources::Two => names.extend([self.rs1, self.rs2].map(float_name)),
+            Sources::Three => {
+                let third = (self.imm >> 3) as u8;
+                names.extend([self.rs1, self.rs2, third].map(float_name));
+            }
+        }
+        // Conversions that are always exact ignore the mode, so 0 is usual.
+        let widens = match f {
+            Fpu::Convert(from) => from.size() < format.size(),
+            Fpu::FromInteger(from) => {
+                format == float::Format::Double
+                    && matches!(from, float::Integer::I32 | float::Integer::U32)
+            }
+            _ => false,
+        };
+        let usual = if widens { 0 } else { 7 };
+        let mode = self.imm & 7;
+        if f.rounds() && mode != usual {
+            names.push(["rne", "rtz", "rdn", "rup", "rmm", "", "", "dyn"][mode as usize]);
+        }
+        names.join(", ")
     }
 
     /// The shorter form that assemblers accept and programmers know.
@@ -176,6 +234,21 @@ impl Inst {
                 (mnemonic, format!("{}, {number}", csr_text(imm)))
             }
 
+            (Op::Float(f @ (Fpu::Sign | Fpu::SignNot | Fpu::SignXor), format), _, a, b)
+                if a == b =>
+            {
+                let mnemonic = match (f, format) {
+                    (Fpu::Sign, float::Format::Single) => "fmv.s",
+                    (Fpu::Sign, float::Format::Double) => "fmv.d",
+                    (Fpu::SignNot, float::Format::Single) => "fneg.s",
+                    (Fpu::SignNot, float::Format::Double) => "fneg.d",
+                    (_, float::Format::Single) => "fabs.s",
+                    (_, float::Format::Double) => "fabs.d",
+                };
+                let operands = [self.rd, self.rs1].map(float_name);
+                (mnemonic, operands.join(", "))
+            }
+
             (Op::System(System::Fence), ..) => match imm {
                 0x0ff => ("fence", String::new()),
                 0x833 => ("fence.tso", String::new()),
@@ -188,6 +261,10 @@ impl Inst {
         };
         Some((mnemonic.into(), operands))
     }
+}
+
+fn float_name(register: u8) -> &'static str {
+    FLOAT_REGISTERS[usize::from(register)]
 }
 
 fn csr_text(number: i32) -> String {

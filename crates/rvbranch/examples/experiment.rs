@@ -7,8 +7,7 @@
 
 use rvbranch::{
     Computer, Config, Edit, Execution, Input, Location, Machine, Program, Stop, Trace, Via,
-    WrittenBy, compare,
-    riscv::{Ebreak, REGISTERS},
+    WrittenBy, compare, riscv::Ebreak,
 };
 
 /// Source in `studio/demo/monitor.c`.
@@ -96,9 +95,10 @@ fn main() -> Result<(), String> {
     };
     let trace = Trace::new(register.recording(), 0..end, program.symbols.clone())
         .ok_or("the run is recorded from its start")?;
+    let names = register.machine().isa().registers;
     for hop in trace.origin(limit, end) {
         let place = match hop.location {
-            Location::Register(index) => REGISTERS[usize::from(index)].into(),
+            Location::Register(index) => names[usize::from(index)].into(),
             place => format!("{place:x?}"),
         };
         println!(

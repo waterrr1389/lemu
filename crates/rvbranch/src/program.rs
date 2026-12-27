@@ -21,8 +21,8 @@ pub struct Program {
     /// Names for its addresses as the program uses them, which are virtual ones
     /// if it translates addresses. A flat image has none.
     pub symbols: Arc<Symbols>,
-    /// Width and compressed instructions, if the file tells.
-    built_for: Option<(Xlen, bool)>,
+    /// What the file tells about the hart, if it does.
+    built_for: Option<Target>,
 }
 
 /// A part of memory that the program fills. Past `data` it is zero.
@@ -34,6 +34,14 @@ pub struct Segment {
     pub data: Vec<u8>,
     /// Size in memory.
     pub size: u64,
+}
+
+/// What a program needs from the hart.
+#[derive(Clone, Copy, Debug)]
+struct Target {
+    xlen: Xlen,
+    compressed: bool,
+    float: bool,
 }
 
 impl Program {
@@ -113,7 +121,11 @@ impl Program {
                 })
                 .collect(),
             symbols: Arc::new(Symbols::from_elf(&elf, 0)?),
-            built_for: Some((xlen, elf.has_compressed())),
+            built_for: Some(Target {
+                xlen,
+                compressed: elf.has_compressed(),
+                float: elf.passes_floats(),
+            }),
         })
     }
 
@@ -127,9 +139,11 @@ impl Program {
     /// Changes the width and the instructions of a machine to those the program
     /// was built for, if the file tells.
     pub fn adapt(&self, mut config: Config) -> Config {
-        if let Some((xlen, compressed)) = self.built_for {
-            config.xlen = xlen;
-            config.compressed = compressed;
+        if let Some(target) = self.built_for {
+            config.xlen = target.xlen;
+            config.compressed = target.compressed;
+            // An operating system does without, but not the programs it runs.
+            config.float |= target.float;
         }
         config
     }

@@ -13,12 +13,13 @@ const UART: u64 = 0x1000_0000;
 const DISK: u64 = 0x1000_1000;
 
 impl Config {
-    /// 128 MiB of RAM, supervisor mode, a serial line, a place for a
+    /// 128 MiB of RAM, floating point, supervisor mode, a serial line, a place for a
     /// [disk](Self::insert_disk), and a devicetree that describes all this.
     pub fn virt() -> Self {
         Self {
             xlen: Xlen::Rv64,
             compressed: true,
+            float: true,
             supervisor: true,
             pmp: 16,
             ebreak: Ebreak::Trap,

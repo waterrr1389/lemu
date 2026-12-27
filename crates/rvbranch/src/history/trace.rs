@@ -858,7 +858,9 @@ impl<C: Computer> Trace<C> {
                 Derivation::Computed(from) => from.clone(),
                 _ => vec![],
             };
-            from.push(holder);
+            if !from.contains(&holder) {
+                from.push(holder);
+            }
             return (self.computed(i, &from), None);
         }
         let hit = results

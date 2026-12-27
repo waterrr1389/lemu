@@ -4,11 +4,12 @@ use super::{
     Exception, Machine,
     cache::{Decoded, Tables, Translation, find, remember},
     csr::{
-        MACHINE, MCAUSE, MEPC, MIE, MIP, MPIE, MPP, MPRV, MSTATUS, MTVAL, SCAUSE, SEI, SEPC, SIE,
-        SIP, SPIE, SPP, STVAL, SUPERVISOR, TSR, TVM, TW, USER,
+        FCSR, FS, MACHINE, MCAUSE, MEPC, MIE, MIP, MPIE, MPP, MPRV, MSTATUS, MTVAL, SCAUSE, SEI,
+        SEPC, SIE, SIP, SPIE, SPP, STVAL, SUPERVISOR, TSR, TVM, TW, USER,
     },
     device::{Device, Loaded, Stored},
-    inst::{Alu, CsrOp, Inst, System, Test, Width},
+    float::{Format, Rounding},
+    inst::{Alu, CsrOp, Fpu, Inst, System, Test, Width},
     machine::{Ebreak, Misaligned, Reservation},
     pmp::Use,
     semantics::{Hart, execute},
@@ -703,6 +704,16 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         self.locate_data(virt, size, usage)
     }
 
+    /// Notes in `mstatus` that there is something to save.
+    #[inline(always)]
+    fn floats_changed(&mut self) {
+        let mstatus = self.machine.csrs.mstatus | FS;
+        if mstatus != self.machine.csrs.mstatus {
+            self.machine.csrs.mstatus = mstatus;
+            self.observer.control(MSTATUS, mstatus);
+        }
+    }
+
     fn illegal<T>(&self) -> Result<T, Stopped> {
         Err(exception(2, self.raw.into()))
     }
@@ -869,13 +880,67 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
                 0x100 => Some((MSTATUS, self.machine.csrs.mstatus)),
                 0x104 => Some((0x304, self.machine.csrs.mie)),
                 SIP => Some((MIP, self.machine.pending())),
+                0x001 | 0x002 => Some((FCSR, self.machine.csrs.fcsr)),
                 _ => None,
             };
             if let Some((csr, value)) = whole {
                 self.observer.control(csr, value);
             }
+            if matches!(csr, 0x001..=0x003) {
+                self.floats_changed();
+            }
         }
         Ok(old)
+    }
+
+    #[inline(always)]
+    fn need_floats(&mut self) -> Result<(), Stopped> {
+        // Always off if there are none.
+        if self.machine.csrs.mstatus & FS == 0 {
+            return self.illegal();
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    fn float(&mut self, index: u8) -> u64 {
+        self.machine.floats[usize::from(index & 31)]
+    }
+    #[inline(always)]
+    fn set_float(&mut self, index: u8, format: Format, value: u64) {
+        let value = format.boxed(value);
+        self.machine.floats[usize::from(index & 31)] = value;
+        self.observer.register(32 + (index & 31), value);
+        self.floats_changed();
+    }
+    #[inline(always)]
+    fn calculate<const N: usize>(
+        &mut self,
+        f: Fpu,
+        format: Format,
+        rounding: Option<u8>,
+        operands: [u64; N],
+    ) -> Result<u64, Stopped> {
+        let mode = match rounding {
+            Some(7) => (self.machine.csrs.fcsr >> 5) as u8,
+            Some(mode) => mode,
+            None => 0,
+        };
+        let Some(mode) = Rounding::numbered(mode) else {
+            return self.illegal();
+        };
+        let (value, flags) = f.on(format, mode, &operands);
+        // A flag that was already set changes nothing.
+        let fcsr = self.machine.csrs.fcsr | u64::from(flags.0);
+        if fcsr != self.machine.csrs.fcsr {
+            self.machine.csrs.fcsr = fcsr;
+            self.observer.control(FCSR, fcsr);
+            self.floats_changed();
+        }
+        Ok(if f.gives_integer() {
+            Self::canonical(value)
+        } else {
+            value
+        })
     }
 
     fn system(&mut self, system: System) -> Result<(), Stopped> {

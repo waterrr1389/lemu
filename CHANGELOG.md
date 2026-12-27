@@ -8,6 +8,9 @@ may change the interface.
 
 ### Added
 
+- Floating point (F and D) with the results and flags of IEEE 754 on every host.
+  It is there for programs built to pass numbers in its registers and on the
+  machine `virt`, or if `Config::float` says so.
 - A deterministic RISC-V machine as a value: RV32 and RV64 IMAC, machine,
   supervisor and user mode, Sv32 and Sv39, physical memory protection, traps,
   interrupts, and a clock that follows the step count.

@@ -29,6 +29,7 @@ fn run(name: &str, image: &[u8], tohost: u64) -> Result<(), String> {
         } else {
             Xlen::Rv64
         },
+        float: true,
         supervisor: true,
         pmp: 16,
         ..Config::default()

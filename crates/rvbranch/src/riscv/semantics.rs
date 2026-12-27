@@ -5,7 +5,10 @@
 //! instruction; with sets of locations it tells what a result depends on. So
 //! analyses cannot disagree with execution about what an instruction does.
 
-use super::inst::{Alu, CsrOp, Inst, Op, ROWS, System, Test, Width};
+use super::{
+    float::{self, Flags, Format, Rounded, Rounding},
+    inst::{Alu, CsrOp, Fpu, Inst, Op, ROWS, Sources, System, Test, Width},
+};
 
 /// What instructions act on.
 pub trait Hart {
@@ -73,6 +76,22 @@ pub trait Hart {
     /// Something about the hart itself. Without an error, it goes on with the
     /// next instruction unless this has said otherwise.
     fn system(&mut self, system: System) -> Result<(), Self::Stop>;
+
+    /// Stops unless floating point is there and turned on.
+    fn need_floats(&mut self) -> Result<(), Self::Stop>;
+    /// All 64 bits of a floating point register.
+    fn float(&mut self, index: u8) -> Self::Value;
+    /// Fills the bits above a number of this format with ones.
+    fn set_float(&mut self, index: u8, format: Format, value: Self::Value);
+    /// Applies `f` to the contents of registers and raises its flags. The
+    /// `rounding` mode is as in the instruction, `None` if it has none.
+    fn calculate<const N: usize>(
+        &mut self,
+        f: Fpu,
+        format: Format,
+        rounding: Option<u8>,
+        operands: [Self::Value; N],
+    ) -> Result<Self::Value, Self::Stop>;
 }
 
 /// Executes one instruction. When it stops, no register has been written.
@@ -90,10 +109,7 @@ pub fn execute<H: Hart>(hart: &mut H, inst: &Inst) -> Result<(), H::Stop> {
         }};
     }
     rows!(
-        0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33
-        34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64
-        65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95
-        96 97 98 99 100
+        0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162
     )
 }
 
@@ -177,6 +193,46 @@ fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: Op) -> Result<(), H::Stop> {
             hart.set_register(inst.rd, old);
         }
         Op::System(system) => hart.system(system)?,
+        Op::FloatLoad(format) => {
+            hart.need_floats()?;
+            let addr = address(hart, inst);
+            let value = hart.load(addr, format.size(), false)?;
+            hart.set_float(inst.rd, format, value);
+        }
+        Op::FloatStore(format) => {
+            hart.need_floats()?;
+            let addr = address(hart, inst);
+            let value = hart.float(inst.rs2);
+            hart.store(addr, format.size(), value)?;
+        }
+        Op::Float(f, format) => {
+            hart.need_floats()?;
+            let rounding = f.rounds().then_some(inst.imm as u8 & 7);
+            let value = match f.sources() {
+                Sources::Integer => {
+                    let operands = [hart.register(inst.rs1)];
+                    hart.calculate(f, format, rounding, operands)?
+                }
+                Sources::One => {
+                    let operands = [hart.float(inst.rs1)];
+                    hart.calculate(f, format, rounding, operands)?
+                }
+                Sources::Two => {
+                    let operands = [inst.rs1, inst.rs2].map(|r| hart.float(r));
+                    hart.calculate(f, format, rounding, operands)?
+                }
+                Sources::Three => {
+                    let third = (inst.imm >> 3) as u8;
+                    let operands = [inst.rs1, inst.rs2, third].map(|r| hart.float(r));
+                    hart.calculate(f, format, rounding, operands)?
+                }
+            };
+            if f.gives_integer() {
+                hart.set_register(inst.rd, value);
+            } else {
+                hart.set_float(inst.rd, format, value);
+            }
+        }
     }
     Ok(())
 }
@@ -252,6 +308,52 @@ impl Alu {
             Self::Max => sa.max(sb) as u64,
             Self::Minu => a.min(b),
             Self::Maxu => a.max(b),
+        }
+    }
+}
+
+impl Fpu {
+    /// The result for the contents of registers, as many as the function has.
+    /// Integers are sign-extended to 64 bits.
+    pub fn on(self, format: Format, rounding: Rounding, operands: &[u64]) -> Rounded {
+        let number = |i: usize| format.unboxed(operands[i]);
+        let exact = |bits: u64| (bits, Flags::NONE);
+        let sign = float::negate(format, 0);
+        let signed = |by: u64| exact(number(0) & !sign | by & sign);
+        let truth = |(holds, flags): (bool, Flags)| (u64::from(holds), flags);
+        match self {
+            Self::Add => float::add(format, rounding, number(0), number(1)),
+            Self::Sub => float::subtract(format, rounding, number(0), number(1)),
+            Self::Mul => float::multiply(format, rounding, number(0), number(1)),
+            Self::Div => float::divide(format, rounding, number(0), number(1)),
+            Self::Sqrt => float::square_root(format, rounding, number(0)),
+            Self::MulAdd {
+                negate_product,
+                negate_sum,
+            } => {
+                let a = number(0) ^ if negate_product { sign } else { 0 };
+                let c = number(2) ^ if negate_sum { sign } else { 0 };
+                float::multiply_add(format, rounding, a, number(1), c)
+            }
+            Self::Sign => signed(number(1)),
+            Self::SignNot => signed(!number(1)),
+            Self::SignXor => signed(number(0) ^ number(1)),
+            Self::Min => float::minimum(format, number(0), number(1)),
+            Self::Max => float::maximum(format, number(0), number(1)),
+            Self::Equal => truth(float::equal(format, number(0), number(1))),
+            Self::Less => truth(float::less(format, number(0), number(1))),
+            Self::LessOrEqual => truth(float::less_or_equal(format, number(0), number(1))),
+            Self::Classify => exact(float::classify(format, number(0))),
+            Self::Convert(from) => {
+                float::convert(from, format, rounding, from.unboxed(operands[0]))
+            }
+            Self::ToInteger(to) => float::to_integer(format, rounding, to, number(0)),
+            Self::FromInteger(from) => float::from_integer(format, rounding, from, operands[0]),
+            // Whatever the register holds, boxed or not.
+            Self::BitsToInteger | Self::BitsFromInteger => exact(match format {
+                Format::Single => operands[0] as i32 as u64,
+                Format::Double => operands[0],
+            }),
         }
     }
 }

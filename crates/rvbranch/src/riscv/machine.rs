@@ -1,7 +1,7 @@
 //! One RISC-V computer.
 
 use super::{
-    assembly::REGISTERS,
+    assembly::{ALL_REGISTERS, REGISTERS},
     cache::Caches,
     csr::{
         Csrs, MACHINE, MEI, MIE, MPIE, MPP, MSI, MTI, SEI, SIE, SPIE, SPP, SSI, STI, SUPERVISOR,
@@ -56,6 +56,9 @@ pub struct Config {
     /// Whether the hart has compressed instructions. Without them, a jump to
     /// an address that is not a multiple of four is an exception.
     pub compressed: bool,
+    /// Whether the hart has floating point numbers of single and double precision
+    /// (F and D). A program has to turn them on in `mstatus` first.
+    pub float: bool,
     /// Whether the hart has supervisor mode, with virtual memory (Sv32 or Sv39)
     /// and a timer for it (Sstc).
     pub supervisor: bool,
@@ -81,6 +84,7 @@ impl Default for Config {
         Self {
             xlen: Xlen::Rv32,
             compressed: true,
+            float: false,
             supervisor: false,
             pmp: 0,
             ebreak: Ebreak::Trap,
@@ -178,12 +182,15 @@ impl<T> DerefMut for Aside<T> {
 pub struct Machine {
     pub(super) xlen: Xlen,
     pub(super) compressed: bool,
+    pub(super) float: bool,
     pub(super) supervisor: bool,
     pub(super) ebreak: Ebreak,
     pub(super) misaligned: Misaligned,
     pub(super) pc: u64,
     /// On RV32 the upper halves are zero.
     pub(super) regs: [u64; 32],
+    /// Narrower numbers have ones above them.
+    pub(super) floats: [u64; 32],
     pub(super) privilege: u8,
     pub(super) csrs: Csrs,
     /// What the last load-reserved has reserved. A trap ends it, so that no
@@ -276,11 +283,13 @@ impl Machine {
         let mut machine = Self {
             xlen: config.xlen,
             compressed: config.compressed,
+            float: config.float,
             supervisor: config.supervisor,
             ebreak: config.ebreak,
             misaligned: config.misaligned,
             pc: first.0,
             regs: [0; 32],
+            floats: [0; 32],
             privilege: MACHINE,
             csrs: Csrs::new(config.pmp, config.supervisor),
             reservation: None,
@@ -608,19 +617,24 @@ impl Computer for Machine {
     type Trap = Exception;
 
     fn isa(&self) -> &'static Isa {
-        const fn isa(name: &'static str, word: u8) -> Isa {
+        const fn isa(name: &'static str, word: u8, registers: &'static [&'static str]) -> Isa {
             Isa {
                 name,
                 word,
-                registers: &REGISTERS,
+                registers,
+                first_float: 32,
                 stack_pointer: 2,
             }
         }
-        static RV32: Isa = isa("RV32", 4);
-        static RV64: Isa = isa("RV64", 8);
-        match self.xlen {
-            Xlen::Rv32 => &RV32,
-            Xlen::Rv64 => &RV64,
+        static RV32: Isa = isa("RV32", 4, &REGISTERS);
+        static RV64: Isa = isa("RV64", 8, &REGISTERS);
+        static RV32_FLOAT: Isa = isa("RV32", 4, &ALL_REGISTERS);
+        static RV64_FLOAT: Isa = isa("RV64", 8, &ALL_REGISTERS);
+        match (self.xlen, self.float) {
+            (Xlen::Rv32, false) => &RV32,
+            (Xlen::Rv64, false) => &RV64,
+            (Xlen::Rv32, true) => &RV32_FLOAT,
+            (Xlen::Rv64, true) => &RV64_FLOAT,
         }
     }
     fn position(&self) -> u64 {
@@ -636,12 +650,17 @@ impl Computer for Machine {
         self.asleep = false;
     }
     fn register(&self, index: u8) -> u64 {
-        self.regs[usize::from(index)]
+        match index {
+            0..32 => self.regs[usize::from(index)],
+            _ => self.floats[usize::from(index - 32)],
+        }
     }
     /// Writes to `x0` are ignored, as in the ISA.
     fn set_register(&mut self, index: u8, value: u64) {
-        if index != 0 {
-            self.regs[usize::from(index)] = self.narrow(value);
+        match index {
+            0 => {}
+            1..32 => self.regs[usize::from(index)] = self.narrow(value),
+            _ => self.floats[usize::from(index - 32)] = value,
         }
     }
     fn control(&self, index: u16) -> Option<u64> {
@@ -652,6 +671,7 @@ impl Computer for Machine {
     }
     fn whole(&self, control: u16) -> u16 {
         match control {
+            0x001 | 0x002 => 0x003,           // fflags and frm, fcsr
             0x100 => 0x300,                   // sstatus, mstatus
             0x104 => 0x304,                   // sie, mie
             0x144 => 0x344,                   // sip, mip

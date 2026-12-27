@@ -87,8 +87,8 @@ fn compare(xlen: Xlen) {
     }
     std::fs::write(&source, text).unwrap();
     let (target, march) = match xlen {
-        Xlen::Rv32 => ("riscv32", "rv32imac_zicsr_zifencei"),
-        Xlen::Rv64 => ("riscv64", "rv64imac_zicsr_zifencei"),
+        Xlen::Rv32 => ("riscv32", "rv32imafdc_zicsr_zifencei"),
+        Xlen::Rv64 => ("riscv64", "rv64imafdc_zicsr_zifencei"),
     };
     let run = |command: &mut Command| {
         let output = command.output().expect("LLVM is installed");

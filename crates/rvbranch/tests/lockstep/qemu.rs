@@ -16,17 +16,17 @@ pub struct Qemu {
     reader: BufReader<UnixStream>,
     /// Bytes of a register.
     word: usize,
+    /// Number of the privilege level among the registers. The CSRs follow it.
+    privilege: usize,
 }
 
-/// Number of the privilege level and of the first CSR among the registers, for
-/// a hart without floating point.
-const PRIVILEGE: usize = 33;
-const CSRS: usize = 34;
+/// Number of the first floating point register, if the hart has them.
+const FLOATS: usize = 33;
 
 impl Qemu {
     /// A `virt` machine that has not executed anything. `cpu` is the model and
     /// its extensions.
-    pub fn start(bits: usize, cpu: &str, megabytes: usize) -> Self {
+    pub fn start(bits: usize, cpu: &str, float: bool, megabytes: usize) -> Self {
         let socket = std::env::temp_dir().join(format!(
             "rvbranch-lockstep-{}-{bits}-{:?}",
             std::process::id(),
@@ -57,6 +57,7 @@ impl Qemu {
             reader: BufReader::new(writer.try_clone().unwrap()),
             writer,
             word: bits / 8,
+            privilege: if float { FLOATS + 32 } else { FLOATS },
         };
         // Registers beyond the general ones exist once they were described.
         qemu.ask("qSupported:xmlRegisters=riscv");
@@ -106,19 +107,25 @@ impl Qemu {
         assert_eq!(self.ask(&command), "OK");
     }
 
+    /// All 64 bits of a floating point register.
+    pub fn float(&mut self, index: usize) -> u64 {
+        number(&self.ask(&format!("p{:x}", FLOATS + index)))
+    }
+
     /// `None` if the hart may not read it now.
     pub fn csr(&mut self, csr: u16) -> Option<u64> {
-        self.register(CSRS + usize::from(csr))
+        self.register(self.privilege + 1 + usize::from(csr))
     }
 
     pub fn privilege(&mut self) -> u64 {
-        self.register(PRIVILEGE).expect("it can always be read")
+        self.register(self.privilege)
+            .expect("it can always be read")
     }
 
     /// Continues at `pc` in machine mode, with all registers zero.
     pub fn restart(&mut self, pc: u64) {
-        self.set_register(PRIVILEGE, 3);
-        self.set_register(CSRS + 0x300, 0);
+        self.set_register(self.privilege, 3);
+        self.set_register(self.privilege + 1 + 0x300, 0);
         let mut registers = vec![0; 33 * self.word];
         registers[32 * self.word..].copy_from_slice(&pc.to_le_bytes()[..self.word]);
         assert_eq!(self.ask(&format!("G{}", hex(&registers))), "OK");

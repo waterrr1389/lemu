@@ -2,7 +2,9 @@
 //! values that know their origin instead of numbers.
 
 use super::{
-    inst::{Alu, CsrOp, Inst, Op, System, Test, Width, Xlen},
+    csr::FCSR,
+    float::Format,
+    inst::{Alu, CsrOp, Fpu, Inst, Op, System, Test, Width, Xlen},
     semantics::{Hart, execute},
 };
 use crate::{Access, AccessKind, Derivation, Explanation, Flow, Location, Step};
@@ -36,6 +38,7 @@ pub(super) fn explain(step: &Step, xlen: Xlen, maker: &dyn Fn(u8) -> Option<u32>
     let accesses: Vec<_> = accesses.filter(|a| a.kind.by_instruction()).collect();
     let mut hart = Tracker {
         accesses: &accesses,
+        raises: step.controls.iter().any(|c| c.0 == FCSR),
         xlen,
         maker,
         found: Explanation::default(),
@@ -47,6 +50,8 @@ pub(super) fn explain(step: &Step, xlen: Xlen, maker: &dyn Fn(u8) -> Option<u32>
 struct Tracker<'a> {
     /// Those that no operation has claimed yet.
     accesses: &'a [Access],
+    /// Whether the instruction raised a floating point flag.
+    raises: bool,
     xlen: Xlen,
     maker: &'a dyn Fn(u8) -> Option<u32>,
     found: Explanation,
@@ -257,6 +262,55 @@ impl Hart for Tracker<'_> {
     }
     fn system(&mut self, _: System) -> Result<(), Infallible> {
         Ok(())
+    }
+
+    fn need_floats(&mut self) -> Result<(), Infallible> {
+        Ok(())
+    }
+    fn float(&mut self, index: u8) -> Value {
+        let location = Location::Register(32 + index);
+        self.reads(location);
+        Derivation::Copy(location).into()
+    }
+    fn set_float(&mut self, index: u8, _: Format, value: Value) {
+        let location = Location::Register(32 + index);
+        self.found.results.push((location, value.origin));
+    }
+    fn calculate<const N: usize>(
+        &mut self,
+        f: Fpu,
+        _: Format,
+        rounding: Option<u8>,
+        operands: [Value; N],
+    ) -> Result<Value, Infallible> {
+        // The mode in FCSR counts like a condition, not like a source.
+        if rounding == Some(7) {
+            self.reads(Location::Control(FCSR));
+        }
+        let mut from = vec![];
+        for source in operands.iter().flat_map(sources) {
+            if !from.contains(&source) {
+                from.push(source);
+            }
+        }
+        if self.raises {
+            let flags = from.iter().copied().chain([Location::Control(FCSR)]);
+            let flags = Derivation::Computed(flags.collect());
+            self.found.results.push((Location::Control(FCSR), flags));
+        }
+        let copies = match f {
+            Fpu::BitsToInteger | Fpu::BitsFromInteger => true,
+            // The sign of a number itself: a move between registers.
+            Fpu::Sign => from.len() == 1,
+            _ => false,
+        };
+        let [first, ..] = &operands[..] else {
+            unreachable!("every function has an operand");
+        };
+        Ok(match copies {
+            true => first.clone(),
+            false => Derivation::Computed(from).into(),
+        })
     }
 }
 
