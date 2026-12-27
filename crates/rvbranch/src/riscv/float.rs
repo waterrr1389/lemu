@@ -37,6 +37,19 @@ pub enum Rounding {
     NearestAway,
 }
 
+/// The number in a floating point register, for people: a double, or with the
+/// suffix `f` a single, which has ones above it. The digits are as many as it
+/// takes to tell the number from others.
+pub fn text(register: u64) -> String {
+    if Format::Single.boxed(register) == register {
+        let number = f32::from_bits(register as u32);
+        let suffix = if number.is_finite() { "f" } else { "" };
+        format!("{number:?}{suffix}")
+    } else {
+        format!("{:?}", f64::from_bits(register))
+    }
+}
+
 impl Rounding {
     /// The mode with this number in an instruction or in `frm`.
     pub const fn numbered(number: u8) -> Option<Self> {

@@ -378,3 +378,21 @@ fn a_single_in_a_register_has_ones_above_it() {
     assert_eq!(S.unboxed(0xffff_fffe_3f80_0000), S.nan());
     assert_eq!(Format::Double.unboxed(ONE), ONE);
 }
+
+#[test]
+fn a_register_is_shown_as_the_number_it_holds() {
+    let single = |number: f32| Format::Single.boxed(number.to_bits().into());
+    for (register, text) in [
+        (0, "0.0"),
+        ((-0.0f64).to_bits(), "-0.0"),
+        (2f64.sqrt().to_bits(), "1.4142135623730951"),
+        (1e300f64.to_bits(), "1e300"),
+        (f64::NEG_INFINITY.to_bits(), "-inf"),
+        (f64::NAN.to_bits(), "NaN"),
+        (single(1.5), "1.5f"),
+        (single(0.1), "0.1f"),
+        (single(f32::INFINITY), "inf"),
+    ] {
+        assert_eq!(float::text(register), text);
+    }
+}
