@@ -2,7 +2,7 @@
 name = "rvbranch"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.90"
 license.workspace = true
 description = "A programmable instruction set emulator: run, stop, copy, change and replay whole computers as ordinary values"
 
