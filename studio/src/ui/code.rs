@@ -151,7 +151,13 @@ impl Studio {
                 let raw = format!("{:0w$x}", line.raw, w = usize::from(line.len) * 2);
                 s.child(text(raw, GHOST).w(px(76.)).flex_shrink_0())
             })
-            .child(text(line.asm.mnemonic, 0xa9b4f7).w(px(66.)).flex_shrink_0())
+            .child(
+                text(line.asm.mnemonic, 0xa9b4f7)
+                    .min_w(px(66.))
+                    .pr_2()
+                    .flex_shrink_0()
+                    .whitespace_nowrap(),
+            )
             .child(text(line.asm.operands, TEXT).flex_1().min_w_0().truncate())
             .children(next.then(|| self.effect(w)).flatten())
             .into_any_element()

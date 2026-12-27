@@ -2,6 +2,7 @@
 
 use super::machine::instruction_len;
 use rvbranch::{Machine, Symbols};
+use std::ops::Range;
 
 /// Instructions added around code that the program did not declare.
 const FOUND: usize = 64;
@@ -66,30 +67,45 @@ impl Listing {
         self.rows.binary_search(&row).ok()
     }
 
-    /// Makes sure that the instruction at `addr` has a row. Programs also
-    /// execute what they were not declared to contain. True if that changed
-    /// anything.
-    pub fn include(&mut self, addr: u64, state: &Machine, symbols: &Symbols) -> bool {
-        if self.find(addr).is_some() || instruction_len(state, addr).is_none() {
-            return false;
-        }
+    /// Whether the rows from `addr` on are the instructions that are there now.
+    /// Programs also execute what they were not declared to contain, and one
+    /// address can be different code in every process.
+    pub fn fits(&self, addr: u64, state: &Machine, symbols: &Symbols) -> bool {
+        let (found, end) = Self::found(addr, state, symbols);
+        let rows = &self.rows[self.between(addr, end)];
+        // They may end earlier, like the declared code.
+        found.rows.is_empty() || (!rows.is_empty() && found.rows.starts_with(rows))
+    }
+
+    /// Replaces the rows from `addr` on by the instructions that are there now.
+    pub fn include(&mut self, addr: u64, state: &Machine, symbols: &Symbols) {
+        let (found, end) = Self::found(addr, state, symbols);
+        let old = self.between(addr, end);
+        self.rows.splice(old, found.rows);
+    }
+
+    fn between(&self, start: u64, end: u64) -> Range<usize> {
+        let index = |addr| self.rows.partition_point(|row| row.addr < addr);
+        index(start)..index(end)
+    }
+
+    /// Some instructions from `addr` on, and where they end.
+    fn found(addr: u64, state: &Machine, symbols: &Symbols) -> (Self, u64) {
         let mut found = Self::default();
+        // As in the whole listing, a function begins where it says.
+        let starts = symbols.functions().map(|f| f.addr);
+        let mut starts = starts.skip_while(|&start| start <= addr).peekable();
         let mut at = addr;
         for _ in 0..FOUND {
+            while starts.next_if(|&start| start <= at).is_some() {}
             let Some(len) = instruction_len(state, at) else {
                 break;
             };
             found.push(at, symbols);
-            at += u64::from(len);
-            if self.find(at).is_some() {
-                break;
-            }
+            let next = at.saturating_add(len.into());
+            at = starts.peek().map_or(next, |&start| next.min(start));
         }
-        // What the new rows cover was listed out of step with what runs.
-        let from = self.rows.partition_point(|row| row.addr < addr);
-        let to = self.rows.partition_point(|row| row.addr < at);
-        self.rows.splice(from..to, found.rows);
-        true
+        (found, at)
     }
 }
 
@@ -141,15 +157,49 @@ mod tests {
         let symbols = Symbols::default();
         let mut listing = Listing::new(&state, &symbols);
         assert!(listing.rows().is_empty());
-        assert!(listing.include(BASE + 8, &state, &symbols));
-        assert_eq!(listing.rows().len(), FOUND);
+        let mut include = |addr| {
+            let fitted = listing.fits(addr, &state, &symbols);
+            listing.include(addr, &state, &symbols);
+            assert!(listing.fits(addr, &state, &symbols));
+            (fitted, addrs(&listing))
+        };
+        let (fitted, rows) = include(BASE + 8);
+        assert!(!fitted);
+        assert_eq!(rows.len(), FOUND);
         // Jumping before it joins what is there, and into the middle of an
         // instruction replaces it.
-        assert!(listing.include(BASE, &state, &symbols));
-        assert_eq!(addrs(&listing)[..5], [0, 4, 8, 10, 12]);
-        assert!(listing.include(BASE + 2, &state, &symbols));
-        assert_eq!(addrs(&listing)[..4], [0, 2, 4, 8]);
-        assert!(!listing.include(BASE + 4, &state, &symbols));
-        assert!(!listing.include(0x10, &state, &symbols));
+        let (fitted, rows) = include(BASE);
+        assert!(!fitted);
+        assert_eq!(rows[..5], [0, 4, 8, 10, 12]);
+        let (fitted, rows) = include(BASE + 2);
+        assert!(!fitted);
+        assert_eq!(rows[..4], [0, 2, 4, 8]);
+        assert!(include(BASE + 4).0);
+        assert!(listing.fits(0x10, &state, &symbols));
+    }
+
+    #[test]
+    fn other_code_at_the_same_address_has_other_rows() {
+        // nop, nop; and in another process c.nop, nop, c.nop
+        let one = state(&[0x0013, 0, 0x0013, 0]);
+        let other = state(&[0x0001, 0x0013, 0, 0x0001]);
+        let symbols = Symbols::default();
+        let mut listing = Listing::default();
+        listing.include(BASE, &one, &symbols);
+        assert_eq!(addrs(&listing)[..3], [0, 4, 8]);
+        assert!(!listing.fits(BASE, &other, &symbols));
+        listing.include(BASE, &other, &symbols);
+        assert_eq!(addrs(&listing)[..4], [0, 2, 6, 8]);
+    }
+
+    #[test]
+    fn declared_code_is_not_continued_beyond_its_end() {
+        let state = state(&[0x0013, 0, 0x0013, 0, 0x0013, 0]);
+        let code = std::iter::once(BASE..BASE + 8).collect();
+        let symbols = Symbols::new([function(BASE)], code);
+        let listing = Listing::new(&state, &symbols);
+        assert!(listing.fits(BASE, &state, &symbols));
+        assert!(listing.fits(BASE + 4, &state, &symbols));
+        assert!(!listing.fits(BASE + 8, &state, &symbols));
     }
 }

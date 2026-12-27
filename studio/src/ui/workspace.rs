@@ -633,12 +633,13 @@ impl Workspace {
     }
 
     pub fn show_code(&mut self, addr: u64) {
-        if self.listing.find(addr).is_none() {
-            let state = match &self.moment {
-                Some(moment) => &moment.state,
-                None => &self.frame.state,
-            };
-            Rc::make_mut(&mut self.listing).include(addr, state, &self.program.symbols);
+        let state = match &self.moment {
+            Some(moment) => &moment.state,
+            None => &self.frame.state,
+        };
+        let symbols = &self.program.symbols;
+        if !self.listing.fits(addr, state, symbols) {
+            Rc::make_mut(&mut self.listing).include(addr, state, symbols);
         }
         if let Some(row) = self.listing.find(addr) {
             code::reveal(&self.code_scroll, row);
