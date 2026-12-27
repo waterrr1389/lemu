@@ -152,9 +152,15 @@ const DAMAGED: &str = "the saved execution is damaged or incomplete";
 /// FNV-1a over what a difference in execution would soon show up in.
 fn digest(execution: &Execution<Machine>) -> u64 {
     let machine = execution.machine();
-    let numbers = [machine.position(), machine.time(), machine.pc()];
+    let recording = execution.recording();
+    let numbers = [
+        machine.position(),
+        machine.time(),
+        machine.pc(),
+        recording.printed(),
+    ];
     let numbers = numbers.iter().chain(machine.registers());
-    let output = execution.recording().output();
+    let output = recording.output_tail();
     let bytes = numbers.flat_map(|n| n.to_le_bytes());
     bytes
         .chain(output.iter().copied())

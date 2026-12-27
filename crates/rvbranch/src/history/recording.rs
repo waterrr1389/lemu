@@ -225,6 +225,13 @@ impl<C: Computer> Recording<C> {
         self.output.total()
     }
 
+    /// The last bytes printed, at most 16 MiB. Unlike [`output`](Self::output),
+    /// this does not depend on the parts in which the machine was run.
+    pub(crate) fn output_tail(&self) -> &[u8] {
+        let kept = self.output();
+        &kept[kept.len().saturating_sub(OUTPUT)..]
+    }
+
     /// What had been printed at `position`, as far as it is still kept.
     pub fn output_at(&self, position: u64) -> Option<&[u8]> {
         if position == self.end {
@@ -542,5 +549,24 @@ mod tests {
         assert_eq!(output.kept.last(), Some(&3));
         assert_eq!(output.until(output.total() - 1).last(), Some(&2));
         assert_eq!(output.until(4), []);
+    }
+
+    #[test]
+    fn the_end_of_the_output_does_not_depend_on_the_parts_of_a_run() {
+        let recording = |parts: &[usize]| {
+            let mut machine = crate::Machine::new(crate::Config::default()).unwrap();
+            let mut recording = Recording::new(&mut machine);
+            let mut bytes = (0..).map(|i: u32| (i % 251) as u8);
+            for &part in parts {
+                let mut printed = bytes.by_ref().take(part).collect();
+                Arc::make_mut(&mut recording.output).append(&mut printed);
+            }
+            recording
+        };
+        let once = recording(&[2 * OUTPUT + 9]);
+        let parts = recording(&[OUTPUT + 7, OUTPUT, 2]);
+        let kept = |recording: &Recording<crate::Machine>| recording.output().len();
+        assert_ne!(kept(&once), kept(&parts));
+        assert_eq!(once.output_tail(), parts.output_tail());
     }
 }
