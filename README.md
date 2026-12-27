@@ -70,6 +70,10 @@ rvbranch run web/programs/xv6/kernel --disk web/programs/xv6/fs.img
 The disk belongs to the machine, so the file never changes, and every fork and
 every position in the past has a disk of its own.
 
+Linux runs too, up to a distribution: [Alpine](crates/rvbranch/tests/alpine/README.md)
+with its own packages, such as Python and SQLite. A script builds the kernel and
+the disk, since they are not in this repository.
+
 `rvbranch nemu` takes the options of NEMU, so that AM's Makefiles can call it
 in NEMU's place.
 
