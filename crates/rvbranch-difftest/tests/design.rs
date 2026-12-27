@@ -465,3 +465,43 @@ fn a_design_may_trap_on_misaligned_accesses_if_it_says_so() {
     let error = check(Misaligned::Complete).unwrap_err();
     assert!(error.fields.contains(&Field::Trap));
 }
+
+#[test]
+fn a_device_may_refuse_the_first_access_after_a_sleep() {
+    let mut reference = reference_for(&[
+        0x1050_0073, // wfi
+        0x0007_a503, // lw a0, 0(a5)
+    ]);
+    reference.machine.set_register(15, DEVICE);
+    assert!(reference.machine.set_csr(0x305, RAM_BASE + 0x40));
+    reference.check(&Claim::default()).unwrap();
+    let fault = Claim {
+        trap: Some(Some(Cause {
+            interrupt: false,
+            cause: 5,
+            value: Some(DEVICE),
+        })),
+        ..Claim::default()
+    };
+    let step = reference.check(&fault).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(step.next, RAM_BASE + 0x40);
+}
+
+#[test]
+fn what_only_the_design_knows_has_to_be_reported() {
+    // A store-conditional that fails, by a design that reports accesses only.
+    let mut reference = reference_for(&[0x1007_252f, 0x18f7_25af]);
+    reference.machine.set_register(14, RAM_BASE + 0x100);
+    reference.check(&Claim::default()).unwrap();
+    let quiet = Claim {
+        accesses: Some(vec![]),
+        ..Claim::default()
+    };
+    reference.check(&quiet).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(reference.machine.register(11), 1);
+
+    let mut reference = reference_for(&[0xb000_2673]); // csrr a2, mcycle
+    let unknown = reference.check(&quiet).unwrap_err();
+    assert_eq!(unknown.fields, [Field::Register]);
+    assert!(unknown.report.contains("must report the register"));
+}

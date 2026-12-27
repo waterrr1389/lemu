@@ -1,7 +1,7 @@
 use rvbranch::{
     Access, AccessKind, Computer, Config, Input, Machine, Step, Stop, Trap, Wait,
     riscv::{
-        Exception, REGISTERS,
+        Exception, REGISTERS, Xlen,
         inst::{Inst, Op},
     },
 };
@@ -83,14 +83,22 @@ fn is_external(csr: u16) -> bool {
     matches!(csr, 0x301 | 0x344 | 0xf11..=0xf15 | 0xb00 | 0xb02 | 0xb80 | 0xb82 | 0xc00..=0xc02 | 0xc80..=0xc82)
 }
 
-/// Whether a design says that its store-conditional failed. If the instruction
-/// throws the result away, only the missing store tells.
+/// Whether a design says that its store-conditional failed. If the result is
+/// not reported or thrown away, only the missing store tells.
 fn claims_failed_store(claim: &Claim) -> bool {
     match claim.register {
         Some(Some((_, failed))) => failed != 0,
-        Some(None) => claim.accesses.as_ref().is_some_and(Vec::is_empty),
-        None => false,
+        _ => claim.accesses.as_ref().is_some_and(Vec::is_empty),
     }
+}
+
+/// Whether a step put the value of such a register into another one.
+fn reads_external(step: &Step, xlen: Xlen) -> bool {
+    let inst = step.inst.and_then(|(raw, _)| Inst::decode(raw, xlen));
+    !step.registers.is_empty()
+        && inst.is_some_and(|inst| {
+            matches!(inst.op, Op::Csr(_) | Op::CsrImm(_)) && is_external(inst.imm as u16)
+        })
 }
 
 fn is_store(access: &Access) -> bool {
@@ -128,6 +136,18 @@ impl Reference {
             })
         })?;
         let step = self.adopt_external(claim, step);
+        if claim.register.is_none() && reads_external(&step, self.machine.xlen()) {
+            let raw = step.inst.map(|inst| inst.0);
+            return Err(Box::new(Mismatch {
+                report: format!(
+                    "{}\n  reads a register whose value the design decides; \
+                     it must report the register, to tell what it got",
+                    self.describe(before, raw)
+                ),
+                fields: vec![Field::Register],
+                step: Some(step),
+            }));
+        }
         let differences = self.compare(claim, &step);
         if differences.is_empty() {
             return Ok(step);
@@ -193,6 +213,8 @@ impl Reference {
             // Tried on a copy, because an error that nothing takes would wait
             // for a later access.
             let mut machine = self.machine.snapshot().fork();
+            // It may sleep, and WFI may end for any reason.
+            machine.set_pc(machine.pc());
             if bus_error && !machine.send(Input::BusError) {
                 break;
             }
@@ -274,12 +296,7 @@ impl Reference {
     /// Takes the value of a counter from the design, once it is clear that the
     /// instruction reads one into the register the design wrote.
     fn adopt_external(&mut self, claim: &Claim, mut step: Step) -> Step {
-        let inst = step
-            .inst
-            .and_then(|(raw, _)| Inst::decode(raw, self.machine.xlen()));
-        if let Some(inst) = inst
-            && matches!(inst.op, Op::Csr(_) | Op::CsrImm(_))
-            && is_external(inst.imm as u16)
+        if reads_external(&step, self.machine.xlen())
             && let [(index, value)] = &mut step.registers[..]
             && let Some(Some((claimed, theirs))) = claim.register
             && claimed == *index

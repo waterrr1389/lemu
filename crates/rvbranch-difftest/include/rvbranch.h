@@ -125,8 +125,10 @@ bool rvb_set_privilege(rvb_ref *ref, uint32_t level);
  * from a device.
  *
  * Reads of cycle, time and instret, of mip, and of the registers that identify
- * a design (misa, mvendorid, ...) get their value from rd_value. So does the
- * failure of a store-conditional, which a design may choose.
+ * a design (misa, mvendorid, ...) get their value from rd_value, so a commit
+ * without RVB_REGISTER differs in it there. A store-conditional may fail in a
+ * design at any time: rd_value tells, or if it is not reported or rd is 0, that
+ * RVB_ACCESS shows no store.
  *
  * A load or store access fault at a device means that the device answered with
  * a bus error, which is an input like any other answer. An access that ends

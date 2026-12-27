@@ -79,10 +79,13 @@ void report_write(int addr, int data, int strobe) {
   commit.access[commit.access_count++] = rvb_bus_write((uint32_t)addr, (uint32_t)data, strobe, 4);
 }
 
-void on_commit(uint32_t pc, uint32_t next, const uint64_t registers[16]) {
-  commit.has = RVB_PC | RVB_ACCESS | RVB_NEXT;
+void on_commit(uint32_t pc, uint32_t next, uint32_t rd, uint32_t value,
+               const uint64_t registers[16]) {
+  commit.has = RVB_PC | RVB_REGISTER | RVB_ACCESS | RVB_NEXT;
   commit.pc = pc;
   commit.next = next;
+  commit.rd = rd; /* 0 if the instruction writes none */
+  commit.rd_value = value;
   if (rvb_check(ref, &commit, NULL) != 0 || !rvb_check_registers(ref, registers, 16))
     fprintf(stderr, "%s\n", rvb_message(ref));
   commit = (rvb_commit){0};
