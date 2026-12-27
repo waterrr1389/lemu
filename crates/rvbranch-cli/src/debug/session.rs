@@ -413,11 +413,16 @@ impl Subject {
             let machine = self.timeline.recording().at(position)?;
             let scope = self.symbols().scope(&machine);
             // It was entered at another function if that one ended in a jump to
-            // this one.
-            let function = scope.function_at(machine.pc());
-            let function = function.or_else(|| scope.function_at(frame.func));
+            // this one, or if a new process began there and returned. A name that
+            // is known to be another's is worse than none.
+            let named = |addr| scope.function_at(addr).map(|f| f.name.clone());
+            let bare = match named(frame.func) {
+                Some(_) => machine.pc(),
+                None => frame.func,
+            };
+            let function = named(machine.pc()).unwrap_or_else(|| format!("{bare:#x}"));
             calls.push(Call {
-                function: function.map_or(format!("{:#x}", frame.func), |f| f.name.clone()),
+                function,
                 pc: machine.pc(),
                 place: describe::place(machine.pc(), &scope),
                 position,

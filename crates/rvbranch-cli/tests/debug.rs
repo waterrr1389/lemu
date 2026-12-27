@@ -402,6 +402,22 @@ fn addresses_are_those_of_the_program() {
 }
 
 #[test]
+fn a_frame_never_has_the_name_of_other_code() {
+    let monitor = concat!(env!("CARGO_MANIFEST_DIR"), "/../../studio/demo/monitor.elf");
+    // `main` returns to a place that called nothing, as a new process does from
+    // the function that made it.
+    let (text, _) = debug_with(
+        &["--machine", "virt"],
+        Path::new(monitor),
+        "set u32[main] = 0x8067\nset *0x80300000 = 0x13\nset ra = 0x80300000\n\
+         set pc = main\nstack\nstep 2\nstack\n",
+    );
+    let (before, after) = text.rsplit_once("> stack").unwrap();
+    assert!(before.contains("#0   main "), "{before}");
+    assert!(after.contains("#0   0x80300004 "), "{after}");
+}
+
+#[test]
 fn a_value_may_be_wider_than_the_registers() {
     let monitor = concat!(env!("CARGO_MANIFEST_DIR"), "/../../studio/demo/monitor.elf");
     let (text, _) = debug_with(
