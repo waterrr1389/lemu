@@ -176,7 +176,7 @@ impl Debugger {
     /// The instruction at the present position.
     fn here(&self) -> String {
         let machine = self.subject().machine();
-        describe::line(machine, machine.pc(), self.subject().symbols())
+        describe::line(machine, machine.pc(), &self.subject().scope())
     }
 
     fn prompt(&self) -> String {
@@ -259,8 +259,12 @@ impl Debugger {
     fn completion(&self) -> Completion {
         let symbols = self.subject().symbols();
         let machine = self.subject().machine();
-        let names = symbols.functions().chain(symbols.objects());
-        let mut names: Vec<_> = names.map(|symbol| symbol.name.clone()).collect();
+        let programs = symbols.programs().iter().map(|program| program.symbols());
+        let mut names: Vec<_> = std::iter::once(symbols)
+            .chain(programs)
+            .flat_map(|symbols| symbols.functions().chain(symbols.objects()))
+            .map(|symbol| symbol.name.clone())
+            .collect();
         names.extend(machine.isa().registers.iter().map(|name| (*name).into()));
         names.extend(machine.controls().into_iter().map(|control| control.1));
         Completion {

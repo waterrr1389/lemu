@@ -103,6 +103,18 @@ program has ended, and `rvbranch run --save FILE` keeps the run for it. Without
 `--batch`, `rvbranch nemu` opens it too, and it knows the commands of NEMU's
 debugger.
 
+An operating system and its programs have their names in further files:
+
+```sh
+rvbranch debug linux.elf --disk disk.img --symbols vmlinux --user-symbols init
+```
+
+Then `break start_kernel` and `break init:main` work, and `stack` leads from the
+driver of the disk through the system call into the program that made it.
+Programs share addresses, so the names of one count only in a process whose
+memory holds its code; elsewhere an address stays bare. `help add-symbols` says
+more.
+
 ## Let a program or an agent do it
 
 `rvbranch serve` offers the same things to programs: load, run, stop, inspect,

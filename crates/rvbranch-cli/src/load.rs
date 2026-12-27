@@ -3,10 +3,10 @@
 use crate::number;
 use clap::Args;
 use rvbranch::{
-    Edit, Execution, Machine, Program, Saved, Source,
+    Edit, Execution, Machine, Program, Saved, Source, Symbols,
     riscv::{Board, Exception},
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 #[derive(Args)]
 #[group(skip)]
@@ -23,12 +23,60 @@ pub struct Options {
     /// The contents of the machine's disk; the file itself is never changed
     #[arg(long, value_name = "FILE")]
     pub disk: Option<PathBuf>,
+    /// Names from another ELF file that hold everywhere, such as those of the
+    /// kernel in the image. With an offset, its code runs that much further on
+    /// than it was linked for
+    #[arg(long, value_name = "FILE[@OFFSET]", value_parser = symbol_file)]
+    pub symbols: Vec<SymbolFile>,
+    /// Names from an ELF file that runs in processes. They count only where
+    /// the memory of the process holds the code of the file
+    #[arg(long, value_name = "FILE[@OFFSET]", value_parser = symbol_file)]
+    pub user_symbols: Vec<SymbolFile>,
     /// Run a flat image as a 64-bit program; ELF files say it themselves
     #[arg(long)]
     pub rv64: bool,
     /// The string that an AM program receives as its arguments
     #[arg(long, value_name = "TEXT")]
     pub args: Option<String>,
+}
+
+/// An ELF file that names addresses, and what to add to them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolFile {
+    pub path: PathBuf,
+    pub offset: u64,
+}
+
+fn symbol_file(text: &str) -> Result<SymbolFile, String> {
+    // The name of a file may have an `@`, too.
+    let split = text.rsplit_once('@');
+    let split = split.and_then(|(path, offset)| Some((path, number::offset(offset).ok()?)));
+    let (path, offset) = split.unwrap_or((text, 0));
+    Ok(SymbolFile {
+        path: path.into(),
+        offset,
+    })
+}
+
+impl SymbolFile {
+    /// What the program of this file is called.
+    pub fn name(&self) -> String {
+        let name = self.path.file_name().unwrap_or_default();
+        name.to_string_lossy().into()
+    }
+
+    /// Adds the names. Those of a program for `user` mode count only in its
+    /// processes.
+    pub fn add_to(&self, symbols: &mut Symbols, user: bool) -> Result<(), String> {
+        let explain = |e: &dyn std::fmt::Display| format!("{}: {e}", self.path.display());
+        let file = std::fs::read(&self.path).map_err(|e| explain(&e))?;
+        let added = if user {
+            symbols.add_program(&self.name(), &file, self.offset)
+        } else {
+            symbols.add(&file, self.offset)
+        };
+        added.map_err(|e| explain(&e))
+    }
 }
 
 pub fn board(name: &str) -> Result<&'static Board, String> {
@@ -110,8 +158,13 @@ pub fn load(options: &Options) -> Result<Loaded, String> {
     let disk = options.disk.as_ref();
     let disk = disk.map(|path| std::fs::read(path).map_err(|e| format!("{}: {e}", path.display())));
     let name = options.program.file_name().unwrap_or_default();
-    read(&name.to_string_lossy(), file, disk.transpose()?, options)
-        .map_err(|e| format!("{path}: {e}"))
+    let mut loaded = read(&name.to_string_lossy(), file, disk.transpose()?, options)
+        .map_err(|e| format!("{path}: {e}"))?;
+    let files = options.symbols.iter().map(|file| (file, false));
+    for (file, user) in files.chain(options.user_symbols.iter().map(|file| (file, true))) {
+        file.add_to(Arc::make_mut(&mut loaded.program.symbols), user)?;
+    }
+    Ok(loaded)
 }
 
 fn read(

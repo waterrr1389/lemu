@@ -1,6 +1,6 @@
 //! Places and events at which the debugger pauses, forwards and backwards.
 
-use super::expr::{Expr, Reads};
+use super::expr::{Expr, Owner, Reads};
 use rvbranch::{Access, Accesses, Computer, Observer, Watch};
 use std::ops::Range;
 
@@ -15,8 +15,13 @@ pub struct Point {
 
 #[derive(Clone, Debug)]
 pub enum Kind {
-    /// Before the instruction at an address, if a condition holds.
-    Code { addr: u64, condition: Option<Expr> },
+    /// Before the instruction at an address, if a condition holds. With an
+    /// `owner`, only in processes of that program.
+    Code {
+        addr: u64,
+        condition: Option<Expr>,
+        owner: Option<Owner>,
+    },
     /// Before a step at which a condition begins to hold.
     When(Expr),
     /// After a step that changed a value.
@@ -209,8 +214,13 @@ impl<C: Computer> Observer<C> for Lookout<'_> {
         let pc = computer.pc();
         if self.hashes & hash(pc) != 0 && self.counted.contains(&position) {
             for (index, point) in self.points.iter().enumerate() {
-                if let Kind::Code { addr, condition } = &point.kind
+                if let Kind::Code {
+                    addr,
+                    condition,
+                    owner,
+                } = &point.kind
                     && *addr == pc
+                    && owner.as_ref().is_none_or(|owner| owner.is_at(computer, pc))
                     && condition
                         .as_ref()
                         .is_none_or(|c| c.eval(computer).is_ok_and(|value| value != 0))

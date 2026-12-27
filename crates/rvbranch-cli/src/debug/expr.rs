@@ -3,14 +3,39 @@
 //! `p64[0x80001000]` for a physical address.
 //!
 //! Values are unsigned and as wide as a register. The name of a symbol is its
-//! address, as in assembly; `*` reads the word there.
+//! address, as in assembly; `*` reads the word there. `init:main` is a symbol of
+//! the user program `init`.
 
 use super::memory;
-use rvbranch::{Computer, Symbols};
+use rvbranch::{Computer, Symbols, UserProgram};
+use std::sync::Arc;
+
+/// The program that an address belongs to.
+#[derive(Clone, Debug)]
+pub struct Owner(pub Arc<UserProgram>);
+
+impl PartialEq for Owner {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Owner {}
+
+impl Owner {
+    /// Whether the program is what the present address space has at `addr`. An
+    /// instruction that is not in memory yet will be reached once more.
+    pub fn is_at<C: Computer>(&self, computer: &C, addr: u64) -> bool {
+        computer.page(addr).is_some() && self.0.is_in(computer)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expr {
     Number(u64),
+    /// A symbol of a user program. The address is something else in other
+    /// processes.
+    Local(u64, Owner),
     Register(u8),
     Control(u16),
     Pc,
@@ -89,6 +114,10 @@ pub struct Names<'a> {
     pub controls: Vec<(u16, String)>,
     /// Bytes of a register.
     pub word: u8,
+    /// Programs that the present address space holds.
+    here: Vec<Owner>,
+    /// Whether symbols of other programs have a meaning, too.
+    anywhere: bool,
 }
 
 impl<'a> Names<'a> {
@@ -99,7 +128,59 @@ impl<'a> Names<'a> {
             registers: isa.registers,
             controls: computer.controls(),
             word: isa.word,
+            here: symbols
+                .scope(computer)
+                .programs()
+                .map(|program| Owner(Arc::clone(program)))
+                .collect(),
+            anywhere: false,
         }
+    }
+
+    /// The same for places in code, which a program may reach later.
+    pub fn anywhere(self) -> Self {
+        Self {
+            anywhere: true,
+            ..self
+        }
+    }
+
+    /// The user program that `text` begins with, as in `init:main`, and the
+    /// rest.
+    fn program<'t>(&self, text: &'t str) -> Option<(Owner, &'t str)> {
+        self.symbols.programs().iter().find_map(|program| {
+            let rest = text.strip_prefix(program.name())?.strip_prefix(':')?;
+            Some((Owner(Arc::clone(program)), rest))
+        })
+    }
+
+    fn local(&self, name: &str, owner: Owner) -> Result<Expr, String> {
+        let program = owner.0.name();
+        if !self.anywhere && !self.here.contains(&owner) {
+            return Err(format!(
+                "{name} is in the program {program}, which this process does not run"
+            ));
+        }
+        let symbol = owner.0.symbols().find(name);
+        let symbol = symbol.ok_or_else(|| format!("{program} has no symbol called {name}"))?;
+        Ok(Expr::Local(symbol.addr, owner))
+    }
+
+    /// The user program meant by a name alone: the one here, or else the only
+    /// one that has it.
+    fn owner(&self, name: &str) -> Result<Option<Owner>, String> {
+        let has = |owner: &&Owner| owner.0.symbols().find(name).is_some();
+        if let Some(owner) = self.here.iter().find(has) {
+            return Ok(Some(owner.clone()));
+        }
+        let all = self.symbols.programs().iter().cloned().map(Owner);
+        let mut all: Vec<_> = all.filter(|owner| has(&owner)).collect();
+        if all.len() > 1 {
+            let all = all.iter().take(5);
+            let all: Vec<_> = all.map(|o| format!("{}:{name}", o.0.name())).collect();
+            return Err(format!("several programs have it: {}", all.join(", ")));
+        }
+        Ok(all.pop())
     }
 
     pub fn register(&self, name: &str) -> Option<u8> {
@@ -134,21 +215,27 @@ impl<'a> Names<'a> {
             "0" => Some(Expr::Register(0)),
             _ => None,
         };
-        special
+        let known = special
             .or_else(|| self.register(plain).map(Expr::Register))
             .or_else(|| self.control(plain).map(Expr::Control))
             .or_else(|| {
                 let symbol = self.symbols.find(name)?;
                 Some(Expr::Number(symbol.addr))
-            })
-            .ok_or_else(|| self.unknown(name))
+            });
+        if let Some(known) = known {
+            return Ok(known);
+        }
+        match self.owner(name)? {
+            Some(owner) => self.local(name, owner),
+            None => Err(self.unknown(name)),
+        }
     }
 
     fn unknown(&self, name: &str) -> String {
-        let similar: Vec<_> = self
-            .symbols
-            .functions()
-            .chain(self.symbols.objects())
+        let programs = self.symbols.programs().iter();
+        let all = std::iter::once(self.symbols).chain(programs.map(|program| program.symbols()));
+        let similar: Vec<_> = all
+            .flat_map(|symbols| symbols.functions().chain(symbols.objects()))
             .map(|symbol| symbol.name.as_str())
             .filter(|known| name.len() > 2 && known.contains(name))
             .take(3)
@@ -268,6 +355,10 @@ impl Parser<'_> {
             let inner = self.level(0)?;
             return self.close(")", inner);
         }
+        let program = self.names.program(self.rest).map(|(owner, rest)| {
+            self.rest = rest;
+            owner
+        });
         let end = self.rest.find(|c| !is_name(c)).unwrap_or(self.rest.len());
         let (word, rest) = self.rest.split_at(end);
         if word.is_empty() {
@@ -278,6 +369,9 @@ impl Parser<'_> {
             });
         }
         self.rest = rest.trim_start();
+        if let Some(owner) = program {
+            return self.names.local(word, owner);
+        }
         let physical = word.starts_with('p');
         let size = match word {
             "u8" | "p8" => 1,
@@ -328,7 +422,7 @@ impl Expr {
         let bits = 8 * u32::from(computer.isa().word);
         let narrow = |value: u64| value & u64::MAX >> (64 - bits);
         Ok(match self {
-            Self::Number(value) => *value,
+            Self::Number(value) | Self::Local(value, _) => *value,
             Self::Register(index) => computer.register(*index),
             Self::Control(index) => computer.control(*index).unwrap_or(0),
             Self::Pc => computer.pc(),
@@ -405,7 +499,26 @@ impl Expr {
             Self::Invert(value) => Self::Invert(placed(value)),
             Self::Negate(value) => Self::Negate(placed(value)),
             Self::Binary(op, left, right) => Self::Binary(op, placed(left), placed(right)),
-            Self::Number(_) | Self::Register(_) | Self::Control(_) | Self::Pc | Self::Step => self,
+            Self::Number(_)
+            | Self::Local(..)
+            | Self::Register(_)
+            | Self::Control(_)
+            | Self::Pc
+            | Self::Step => self,
+        }
+    }
+
+    /// The user program whose symbols this uses, one of them if several.
+    pub fn owner(&self) -> Option<&Owner> {
+        match self {
+            Self::Local(_, owner) => Some(owner),
+            Self::Load(value, _)
+            | Self::LoadPhysical(value, _)
+            | Self::Not(value)
+            | Self::Invert(value)
+            | Self::Negate(value) => value.owner(),
+            Self::Binary(_, left, right) => left.owner().or_else(|| right.owner()),
+            _ => None,
         }
     }
 
@@ -417,7 +530,7 @@ impl Expr {
 
     fn collect(&self, reads: &mut Reads) {
         match self {
-            Self::Number(_) => {}
+            Self::Number(_) | Self::Local(..) => {}
             Self::Register(index) => reads.registers |= 1 << (index & 63),
             Self::Control(_) | Self::Pc | Self::Step => reads.other = true,
             Self::Load(addr, _) => {

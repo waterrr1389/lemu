@@ -1,15 +1,18 @@
 //! Machines and steps in words.
 
-use super::{memory, session::Subject};
+use super::{
+    memory,
+    session::{Done, Origins, Subject},
+};
 use crate::{load, number::grouped};
 use rvbranch::{
-    Access, AccessKind, Computer, Location, Machine, Step, Stop, Symbols, Wait,
+    Access, AccessKind, Computer, Location, Machine, Scope, Step, Stop, Symbols, Wait,
     history::{Comparison, Via},
     riscv::{Exception, disassemble},
 };
 
 /// An address with its name, if it has one.
-pub fn place(addr: u64, symbols: &Symbols) -> String {
+pub fn place(addr: u64, symbols: &Scope<Machine>) -> String {
     match symbols.label(addr) {
         Some(label) => format!("{addr:#010x} <{label}>"),
         None => format!("{addr:#010x}"),
@@ -18,7 +21,11 @@ pub fn place(addr: u64, symbols: &Symbols) -> String {
 
 /// First bytes, length and text of the instruction at an address. `None` where
 /// there is no memory.
-pub fn instruction(machine: &Machine, addr: u64, symbols: &Symbols) -> Option<(u32, u8, String)> {
+pub fn instruction(
+    machine: &Machine,
+    addr: u64,
+    symbols: &Scope<Machine>,
+) -> Option<(u32, u8, String)> {
     let mut bytes = [0; 4];
     if !memory::read(machine, addr, &mut bytes[..2]) {
         return None;
@@ -33,29 +40,33 @@ pub fn instruction(machine: &Machine, addr: u64, symbols: &Symbols) -> Option<(u
 }
 
 /// `0x80000010 <main+0x4>  addi sp, sp, -16`
-pub fn line(machine: &Machine, addr: u64, symbols: &Symbols) -> String {
+pub fn line(machine: &Machine, addr: u64, symbols: &Scope<Machine>) -> String {
     let text = instruction(machine, addr, symbols);
     let text = text.map_or("no memory here".into(), |instruction| instruction.2);
     format!("{:<34} {text}", place(addr, symbols))
 }
 
-pub fn access(access: &Access) -> String {
+/// An access, with the names for its address in the state that it was made in.
+pub fn access(access: &Access, symbols: Option<&Scope<Machine>>) -> String {
     let Access { value, size, .. } = access;
-    let addr = access.virt;
+    let label = symbols.and_then(|symbols| symbols.object_at(access.virt));
+    let label = label.and_then(|_| symbols?.label(access.virt));
+    let label = label.map_or(String::new(), |label| format!(" <{label}>"));
+    let addr = format!("{:#x}{label}", access.virt);
     let text = match access.kind {
-        AccessKind::Load => format!("read {value:#x} from {addr:#x}"),
-        AccessKind::Store => format!("wrote {value:#x} to {addr:#x} ({})", bytes((*size).into())),
+        AccessKind::Load => format!("read {value:#x} from {addr}"),
+        AccessKind::Store => format!("wrote {value:#x} to {addr} ({})", bytes((*size).into())),
         AccessKind::Transfer => format!(
-            "a device wrote {value:#x} to {addr:#x} ({})",
+            "a device wrote {value:#x} to {addr} ({})",
             bytes((*size).into())
         ),
         AccessKind::PageTable => format!(
             "marked the page table entry at {:#x}: {value:#x}",
             access.addr
         ),
-        AccessKind::DeviceLoad => format!("read {value:#x} from the device at {addr:#x}"),
-        AccessKind::DeviceStore => format!("wrote {value:#x} to the device at {addr:#x}"),
-        AccessKind::Input => format!("got {value:#x} from outside at {addr:#x}"),
+        AccessKind::DeviceLoad => format!("read {value:#x} from the device at {addr}"),
+        AccessKind::DeviceStore => format!("wrote {value:#x} to the device at {addr}"),
+        AccessKind::Input => format!("got {value:#x} from outside at {addr}"),
         AccessKind::Output => format!("printed {:?}", char::from(*value as u8)),
     };
     if access.virt == access.addr {
@@ -66,14 +77,15 @@ pub fn access(access: &Access) -> String {
 }
 
 /// What a step did: `a0 = 0x5, wrote 0x5 to 0x80000100 (4 bytes)`.
-pub fn effects(step: &Step, machine: &Machine) -> String {
+pub fn effects(step: &Step, machine: &Machine, symbols: &Scope<Machine>) -> String {
     let isa = machine.isa();
     let controls = machine.controls();
     let name = |number: u16| {
         let found = controls.iter().find(|control| control.0 == number);
         found.map_or(format!("control register {number:#x}"), |c| c.1.clone())
     };
-    let mut parts: Vec<_> = step.accesses.iter().map(access).collect();
+    let parts = step.accesses.iter();
+    let mut parts: Vec<_> = parts.map(|a| access(a, Some(symbols))).collect();
     for (number, value) in &step.controls {
         parts.push(format!("{} = {value:#x}", name(*number)));
     }
@@ -94,17 +106,51 @@ pub fn effects(step: &Step, machine: &Machine) -> String {
 }
 
 /// One line for a step: position, place, instruction and effects.
-pub fn step(position: u64, step: &Step, machine: &Machine, symbols: &Symbols) -> String {
+pub fn step(done: &Done, symbols: &Symbols) -> String {
+    let Done {
+        position,
+        step,
+        machine,
+    } = done;
+    let symbols = symbols.scope(&**machine);
     let asm = step.inst.map_or(String::new(), |(raw, _)| {
         disassemble(raw, step.pc, machine.xlen(), |to| symbols.label(to)).to_string()
     });
-    let place = place(step.pc, symbols);
-    let effects = effects(step, machine);
+    let place = place(step.pc, &symbols);
+    let effects = effects(step, machine, &symbols);
     let line = format!("{position:>8}  {place:<34} {asm:<28} {effects}");
     line.trim_end().into()
 }
 
-pub fn location(location: Location, machine: &Machine, symbols: &Symbols) -> String {
+/// Where a value has been and how it got there, with the names of the time.
+pub fn origin(origin: &Origins, subject: &Subject) -> (String, String) {
+    let hop = &origin.hop;
+    let (machine, step) = match &origin.done {
+        Some(done) => (&*done.machine, Some(&done.step)),
+        None => (subject.machine(), None),
+    };
+    let symbols = subject.symbols().scope(machine);
+    (
+        location(hop.location, step, machine, &symbols),
+        via(&hop.via, step, machine, &symbols),
+    )
+}
+
+/// The address by which a step used a place in memory.
+fn used_as(step: &Step, addr: u64) -> Option<u64> {
+    let mut accesses = step.accesses.iter();
+    let access = accesses.find(|a| addr.wrapping_sub(a.addr) < a.size.into())?;
+    Some(access.virt.wrapping_add(addr - access.addr))
+}
+
+/// A place by its name. Places in memory are physical ones; the address that the
+/// program has for them is known if a `step` is given that used it.
+pub fn location(
+    location: Location,
+    step: Option<&Step>,
+    machine: &Machine,
+    symbols: &Scope<Machine>,
+) -> String {
     match location {
         Location::Register(index) => machine.isa().registers[usize::from(index)].into(),
         Location::Control(index) => {
@@ -117,18 +163,17 @@ pub fn location(location: Location, machine: &Machine, symbols: &Symbols) -> Str
         }
         Location::Memory { addr, size } => {
             let bytes = bytes(size.into());
-            // Names are for the addresses that the program uses.
-            if machine.translate(addr) == Some(addr) {
-                format!("{bytes} at {}", place(addr, symbols))
-            } else {
-                format!("{bytes} at physical {addr:#x}")
+            let same = || machine.translate(addr).filter(|to| *to == addr);
+            match step.and_then(|step| used_as(step, addr)).or_else(same) {
+                Some(addr) => format!("{bytes} at {}", place(addr, symbols)),
+                None => format!("{bytes} at physical {addr:#x}"),
             }
         }
     }
 }
 
 /// How a value got to a place.
-pub fn via(via: &Via, machine: &Machine, symbols: &Symbols) -> String {
+fn via(via: &Via, step: Option<&Step>, machine: &Machine, symbols: &Scope<Machine>) -> String {
     match via {
         Via::Copy => "copied from the next".into(),
         Via::Input { .. } => "came from outside".into(),
@@ -136,7 +181,7 @@ pub fn via(via: &Via, machine: &Machine, symbols: &Symbols) -> String {
         Via::Constant => "a constant in the program".into(),
         Via::Computed { sources, .. } => {
             let sources = sources.iter().map(|(place, value)| {
-                format!("{} = {value:#x}", location(*place, machine, symbols))
+                format!("{} = {value:#x}", location(*place, step, machine, symbols))
             });
             let sources: Vec<_> = sources.collect();
             if sources.is_empty() {
@@ -165,8 +210,7 @@ pub fn comparison(result: &Comparison, (a, b): (&Subject, &Subject)) -> String {
         None => say("They differ from the start.".into()),
     }
     let step_of = |subject: &Subject, position: u64| {
-        let step = subject.step_at(position)?;
-        let line = self::step(position, &step, subject.machine(), subject.symbols());
+        let line = self::step(&subject.step_at(position)?, subject.symbols());
         Some(format!("  {:<10} {line}", subject.name))
     };
     for (position, what) in [
@@ -186,21 +230,22 @@ pub fn comparison(result: &Comparison, (a, b): (&Subject, &Subject)) -> String {
         say("They printed different things.".into());
     }
     let end = &result.end;
-    let (machine, symbols) = (a.machine(), a.symbols());
+    let (machine, symbols) = (a.machine(), &a.scope());
     say(format!("At their ends ({}, {}):", a.name, b.name));
     let pair = |(x, y): (u64, u64)| format!("{x:#x}, {y:#x}");
     if let Some((x, y)) = end.position {
         say(format!("  position: {}, {}", grouped(x), grouped(y)));
     }
-    if let Some(values) = end.pc {
-        say(format!("  pc: {}", pair(values)));
+    if let Some((x, y)) = end.pc {
+        let (x, y) = (place(x, symbols), place(y, &b.scope()));
+        say(format!("  pc: {x}, {y}"));
     }
     for (index, x, y) in &end.registers {
         let name = machine.isa().registers[usize::from(*index)];
         say(format!("  {name}: {}", pair((*x, *y))));
     }
     for (index, x, y) in &end.controls {
-        let name = location(Location::Control(*index), machine, symbols);
+        let name = location(Location::Control(*index), None, machine, symbols);
         say(format!("  {name}: {}", pair((*x, *y))));
     }
     for range in end.memory.iter().take(MOST) {
@@ -208,7 +253,7 @@ pub fn comparison(result: &Comparison, (a, b): (&Subject, &Subject)) -> String {
         say(format!(
             "  memory: {} at {}",
             bytes(size),
-            place(range.start, symbols)
+            physical(range.start, symbols, machine)
         ));
     }
     if end.memory.len() > MOST {
@@ -216,6 +261,15 @@ pub fn comparison(result: &Comparison, (a, b): (&Subject, &Subject)) -> String {
         say(format!("  and {left} more ranges of memory"));
     }
     text
+}
+
+/// A place in memory, with a name if the program uses the same address for it.
+fn physical(addr: u64, symbols: &Scope<Machine>, machine: &Machine) -> String {
+    if machine.translate(addr) == Some(addr) {
+        place(addr, symbols)
+    } else {
+        format!("physical {addr:#x}")
+    }
 }
 
 /// Why a machine does not go on by itself.
@@ -249,7 +303,7 @@ pub fn steps(count: u64) -> String {
 }
 
 /// A value in the notations people look for.
-pub fn value(value: u64, machine: &Machine, symbols: &Symbols) -> String {
+pub fn value(value: u64, machine: &Machine, symbols: &Scope<Machine>) -> String {
     let bits = machine.bits();
     let signed = (value << (64 - bits)) as i64 >> (64 - bits);
     let mut text = format!("{value:#x} = {value}");

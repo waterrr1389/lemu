@@ -3,10 +3,10 @@
 
 use crate::debug::{
     describe,
-    session::{Subject, Writer},
+    session::{Done, Subject, Writer},
 };
 use rvbranch::{
-    Access, AccessKind, Computer, Location, Step, WrittenBy,
+    Access, AccessKind, Computer, Location, Machine, Scope, WrittenBy,
     history::{Comparison, Difference},
     riscv::{Exception, disassemble},
 };
@@ -47,16 +47,16 @@ pub fn here(subject: &Subject) -> Map<String, Value> {
     if subject.timeline.is_past() {
         here.insert("end".into(), subject.timeline.end().into());
     }
-    here.extend(place(subject, machine.pc()));
-    let next = describe::instruction(machine, machine.pc(), subject.symbols());
+    here.extend(place(machine.pc(), &subject.scope()));
+    let next = describe::instruction(machine, machine.pc(), &subject.scope());
     here.insert("next".into(), next.map(|instruction| instruction.2).into());
     here
 }
 
-fn place(subject: &Subject, pc: u64) -> Map<String, Value> {
+fn place(pc: u64, symbols: &Scope<Machine>) -> Map<String, Value> {
     let mut place = Map::new();
     place.insert("pc".into(), hex(pc));
-    if let Some(label) = subject.symbols().label(pc) {
+    if let Some(label) = symbols.label(pc) {
         place.insert("in".into(), label.into());
     }
     place
@@ -79,7 +79,7 @@ pub fn output(to: &mut Map<String, Value>, output: &[u8]) {
     to.insert("output".into(), tail.into());
 }
 
-fn access(access: &Access) -> Value {
+fn access(access: &Access, symbols: &Scope<Machine>) -> Value {
     let what = match access.kind {
         AccessKind::Load => "read",
         AccessKind::Store => "wrote",
@@ -95,18 +95,21 @@ fn access(access: &Access) -> Value {
     if access.virt != access.addr {
         result["physical"] = hex(access.addr);
     }
+    if symbols.object_at(access.virt).is_some() {
+        result["in"] = symbols.label(access.virt).into();
+    }
     result
 }
 
 /// A step and everything it did.
-pub fn step(subject: &Subject, position: u64, step: &Step) -> Value {
-    let machine = subject.machine();
-    let names = subject.names();
+pub fn step(subject: &Subject, done: &Done) -> Value {
+    let (step, machine) = (&done.step, &*done.machine);
+    let symbols = subject.symbols().scope(machine);
     let mut result = Map::new();
-    result.insert("position".into(), position.into());
-    result.extend(place(subject, step.pc));
+    result.insert("position".into(), done.position.into());
+    result.extend(place(step.pc, &symbols));
     if let Some((raw, _)) = step.inst {
-        let label = |to| subject.symbols().label(to);
+        let label = |to| symbols.label(to);
         let text = disassemble(raw, step.pc, machine.xlen(), label).to_string();
         result.insert("instruction".into(), text.into());
     }
@@ -116,18 +119,19 @@ pub fn step(subject: &Subject, position: u64, step: &Step) -> Value {
     };
     if !step.registers.is_empty() {
         let written = step.registers.iter();
-        let written = written.map(|(r, value)| (names.registers[usize::from(*r)].into(), *value));
+        let written =
+            written.map(|(r, value)| (machine.isa().registers[usize::from(*r)].into(), *value));
         result.insert("registers".into(), values(written.collect()));
     }
     if !step.accesses.is_empty() {
-        let accesses: Vec<_> = step.accesses.iter().map(access).collect();
+        let accesses: Vec<_> = step.accesses.iter().map(|a| access(a, &symbols)).collect();
         result.insert("memory".into(), accesses.into());
     }
     if !step.controls.is_empty() {
         let written = step.controls.iter().map(|(number, value)| {
             let location = Location::Control(*number);
             (
-                describe::location(location, machine, subject.symbols()),
+                describe::location(location, None, machine, &symbols),
                 *value,
             )
         });
@@ -146,8 +150,8 @@ pub fn step(subject: &Subject, position: u64, step: &Step) -> Value {
 }
 
 pub fn writer(subject: &Subject, writer: &Writer) -> Value {
-    match (writer.write, &writer.step) {
-        (WrittenBy::Step(position), Some(done)) => json!({"step": step(subject, position, done)}),
+    match (writer.write, &writer.done) {
+        (WrittenBy::Step(_), Some(done)) => json!({"step": step(subject, done)}),
         (WrittenBy::Step(position), None) => json!({"step": {"position": position}}),
         (WrittenBy::Edit(position), _) => json!({"changed_by_hand_at": position}),
         (WrittenBy::Initial | WrittenBy::Earlier, _) => {
@@ -168,7 +172,7 @@ pub fn comparison(result: &Comparison, a: &Subject, b: &Subject) -> Value {
             let done = subject.step_at(position);
             (
                 subject.name.clone(),
-                done.map(|done| step(subject, position, &done)).into(),
+                done.map(|done| step(subject, &done)).into(),
             )
         };
         Value::Object([of(a), of(b)].into_iter().collect())
@@ -187,7 +191,7 @@ pub fn comparison(result: &Comparison, a: &Subject, b: &Subject) -> Value {
 /// Pairs of values, in the order in which the machines were named.
 fn difference(end: &Difference, a: &Subject, b: &Subject) -> Value {
     const MOST: usize = 32;
-    let machine = a.machine();
+    let (machine, symbols) = (a.machine(), a.scope());
     let mut out = Map::new();
     out.insert("values_of".into(), json!([a.name, b.name]));
     if let Some((x, y)) = end.position {
@@ -201,11 +205,13 @@ fn difference(end: &Difference, a: &Subject, b: &Subject) -> Value {
         out.insert(name.into(), json!([hex(*x), hex(*y)]));
     }
     for (index, x, y) in &end.controls {
-        let name = describe::location(Location::Control(*index), machine, a.symbols());
+        let name = describe::location(Location::Control(*index), None, machine, &symbols);
         out.insert(name, json!([hex(*x), hex(*y)]));
     }
     let ranges = end.memory.iter().take(MOST).map(|range| {
-        let label = a.symbols().label(range.start);
+        // These are physical addresses.
+        let same = machine.translate(range.start) == Some(range.start);
+        let label = symbols.label(range.start).filter(|_| same);
         json!({"address": hex(range.start), "in": label, "size": range.end - range.start})
     });
     let ranges: Vec<_> = ranges.collect();

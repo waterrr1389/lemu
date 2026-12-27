@@ -3,19 +3,23 @@
 
 use super::{
     describe,
-    expr::{self, Expr, Names, Reads},
+    expr::{self, Expr, Names, Owner, Reads},
     memory,
     stops::{Detail, Kind, Point},
     timeline::{Reason, Timeline},
 };
-use crate::{load::Loaded, number};
+use crate::{
+    load::{Loaded, SymbolFile},
+    number,
+};
 use rvbranch::{
-    Accesses, Computer, Edit, Execution, Flow, Location, Machine, Program, Source, Step, Stop,
-    Symbols, Watch, WrittenBy,
+    Accesses, Computer, Edit, Execution, Flow, Location, Machine, Program, Scope, Source, Step,
+    Stop, Symbols, Watch, WrittenBy,
     history::{Frame, Hop, Trace, Via},
 };
 use std::{
     path::Path,
+    rc::Rc,
     sync::{Arc, atomic::AtomicBool},
 };
 
@@ -40,22 +44,31 @@ pub struct Call {
     pub function: String,
     /// Where it is: the present instruction, or the one that made the next call.
     pub pc: u64,
+    /// The same with its name.
+    pub place: String,
     pub position: u64,
     pub frame: Frame,
 }
 
-/// A place a value has been, and the step that brought it there, with its
-/// position.
+/// A step in the recording.
+pub struct Done {
+    pub position: u64,
+    pub step: Step,
+    /// A machine with the address space and in the mode in which it was made.
+    pub machine: Rc<Machine>,
+}
+
+/// A place a value has been, and the step that brought it there.
 pub struct Origins {
     pub hop: Hop,
-    pub step: Option<(u64, Step)>,
+    pub done: Option<Done>,
 }
 
 /// Something that gave a value to a location.
 pub struct Writer {
     pub write: WrittenBy,
-    /// What the step did, if a step it was.
-    pub step: Option<Step>,
+    /// The step, if a step it was.
+    pub done: Option<Done>,
 }
 
 impl Subject {
@@ -79,6 +92,11 @@ impl Subject {
         &self.program.symbols
     }
 
+    /// The names that count at the present position.
+    pub fn scope(&self) -> Scope<'_, Machine> {
+        self.symbols().scope(self.machine())
+    }
+
     pub fn names(&self) -> Names<'_> {
         Names::new(self.machine(), self.symbols())
     }
@@ -93,13 +111,13 @@ impl Subject {
 
     /// `PLACE [if CONDITION]`
     pub fn code_point(&self, text: &str) -> Result<Kind, String> {
-        let names = self.names();
+        let names = self.names().anywhere();
         // gdb writes an address as `*0x80000000`.
         let start = text.strip_prefix('*');
         let start = start.filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
         let (place, rest) = expr::parse_prefix(start.unwrap_or(text), &names)?;
         let condition = match rest.strip_prefix("if ") {
-            Some(condition) => Some(expr::parse(condition, &names)?),
+            Some(condition) => Some(self.condition(condition, place.owner())?),
             None if rest.is_empty() => None,
             None => {
                 return Err(format!(
@@ -110,7 +128,39 @@ impl Subject {
         Ok(Kind::Code {
             addr: place.eval(self.machine())?,
             condition,
+            owner: place.owner().cloned(),
         })
+    }
+
+    /// Something to ask whenever the machine is at a place that belongs to
+    /// `owner`, or at any if there is none. The variables of another program
+    /// are found where they are now, whatever process runs then.
+    fn condition(&self, text: &str, owner: Option<&Owner>) -> Result<Expr, String> {
+        let expression = expr::parse(text, &self.names().anywhere())?;
+        if expression.owner().is_none() || expression.owner() == owner {
+            return Ok(expression);
+        }
+        let expression = self.parse(text)?.placed(self.machine());
+        match expression.owner() {
+            None => Ok(expression),
+            Some(owner) => Err(format!(
+                "`{text}` needs a variable of {} that is in memory now",
+                owner.0.name()
+            )),
+        }
+    }
+
+    /// `CONDITION`, to be asked before every step.
+    pub fn when_point(&self, text: &str) -> Result<Kind, String> {
+        self.condition(text, None).map(Kind::When)
+    }
+
+    /// An address to run to, or a condition.
+    pub fn until_point(&self, text: &str) -> Result<Kind, String> {
+        match expr::parse(text, &self.names().anywhere())? {
+            Expr::Number(_) | Expr::Local(..) => self.code_point(text),
+            _ => self.when_point(text),
+        }
     }
 
     /// A value to follow.
@@ -121,11 +171,13 @@ impl Subject {
         }
         // The address of an object never changes. Its value is meant.
         let addr = expression.eval(self.machine())?;
-        let object = self.symbols().object_at(addr);
+        let object = self.scope().object_at(addr);
         let value = match object.map(|object| (object.addr == addr, object.size)) {
             // The word there may have more than this variable.
             Some((true, size @ (1 | 2 | 4 | 8))) => format!("u{}[{text}]", 8 * size),
-            Some(_) if matches!(expression, Expr::Number(_)) => format!("*{text}"),
+            Some(_) if matches!(expression, Expr::Number(_) | Expr::Local(..)) => {
+                format!("*{text}")
+            }
             Some(_) => format!("*({text})"),
             None => return Err(format!("`{text}` never changes")),
         };
@@ -141,7 +193,7 @@ impl Subject {
         let (addr, rest) = expr::parse_prefix(text, &names)?;
         let addr = addr.eval(self.machine())?;
         let size = if rest.is_empty() {
-            let object = self.symbols().object_at(addr);
+            let object = self.scope().object_at(addr);
             let object = object.filter(|object| object.addr == addr && object.size > 0);
             object.map_or(names.word.into(), |object| object.size)
         } else {
@@ -165,7 +217,7 @@ impl Subject {
         let kind = match command {
             _ if rest.is_empty() => Err(format!("`{text}` does not say what to stop for")),
             "break" => self.code_point(rest),
-            "when" => self.parse(rest).map(Kind::When),
+            "when" => self.when_point(rest),
             "watch" => self.change_point(rest),
             "access" => self.access_point(rest, Accesses::All),
             "rwatch" => self.access_point(rest, Accesses::Reads),
@@ -181,9 +233,14 @@ impl Subject {
         })
     }
 
-    /// What the step from a position in the recording did.
-    pub fn step_at(&self, position: u64) -> Option<Step> {
-        Step::take(&mut self.timeline.recording().at(position)?).ok()
+    /// The step from a position in the recording.
+    pub fn step_at(&self, position: u64) -> Option<Done> {
+        let machine = self.timeline.recording().at(position)?;
+        Some(Done {
+            position,
+            step: Step::take(&mut machine.clone()).ok()?,
+            machine: Rc::new(machine),
+        })
     }
 
     /// A register, control register or place in memory: `a0`, `mepc`,
@@ -214,7 +271,7 @@ impl Subject {
                  name a register, or memory by its address or as `u8[ADDRESS]`"
             )
         })?;
-        let object = self.symbols().object_at(addr);
+        let object = self.scope().object_at(addr);
         let object = object.filter(|object| object.addr == addr && (1..=8).contains(&object.size));
         let size = object.map_or(machine.isa().word, |object| object.size as u8);
         self.memory_location(addr, size)
@@ -269,11 +326,11 @@ impl Subject {
         let position = self.timeline.position();
         self.timeline.ask(interrupted, |recording| {
             let write = recording.last_write(location, position)?;
-            let step = match write {
+            let done = match write {
                 WrittenBy::Step(step) => self.step_at(step),
                 _ => None,
             };
-            Some(Writer { write, step })
+            Some(Writer { write, done })
         })
     }
 
@@ -306,11 +363,17 @@ impl Subject {
         let mut position = self.timeline.position();
         let mut calls = vec![];
         for frame in self.frames(position, interrupted)?.into_iter().rev() {
-            let symbols = self.symbols();
-            let function = symbols.function_at(frame.func);
+            // Each in the address space that it ran in.
+            let machine = self.timeline.recording().at(position)?;
+            let scope = self.symbols().scope(&machine);
+            // It was entered at another function if that one ended in a jump to
+            // this one.
+            let function = scope.function_at(machine.pc());
+            let function = function.or_else(|| scope.function_at(frame.func));
             calls.push(Call {
                 function: function.map_or(format!("{:#x}", frame.func), |f| f.name.clone()),
-                pc: self.timeline.recording().at(position)?.pc(),
+                pc: machine.pc(),
+                place: describe::place(machine.pc(), &scope),
                 position,
                 frame,
             });
@@ -415,8 +478,14 @@ impl Subject {
                 None => None,
             };
             let hops = hops.into_iter().map(|hop| {
-                let step = hop.step.and_then(|at| Some((at, trace.step(at)?)));
-                Origins { hop, step }
+                let done = hop.step.and_then(|position| {
+                    Some(Done {
+                        position,
+                        step: trace.step(position)?,
+                        machine: Rc::new(trace.machine(position)?),
+                    })
+                });
+                Origins { hop, done }
             });
             all.extend(hops);
             match next {
@@ -428,11 +497,29 @@ impl Subject {
 
     /// The steps before the present position, oldest first. `None` if
     /// interrupted.
-    pub fn recent(&self, count: u64, interrupted: &AtomicBool) -> Option<Vec<(u64, Step)>> {
+    pub fn recent(&self, count: u64, interrupted: &AtomicBool) -> Option<Vec<Done>> {
         let end = self.timeline.position();
         let trace = self.trace(end, count, interrupted)?;
-        let steps = trace.begin()..end;
-        Some(steps.filter_map(|at| Some((at, trace.step(at)?))).collect())
+        let mut all: Vec<Done> = vec![];
+        for position in trace.begin()..end {
+            let Some(step) = trace.step(position) else {
+                continue;
+            };
+            // Only such steps lead to another mode or address space.
+            let same = all
+                .last()
+                .filter(|before| before.step.trap.is_none() && before.step.controls.is_empty());
+            let machine = match same {
+                Some(before) => Rc::clone(&before.machine),
+                None => Rc::new(trace.machine(position)?),
+            };
+            all.push(Done {
+                position,
+                step,
+                machine,
+            });
+        }
+        Some(all)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -475,7 +562,9 @@ impl Subject {
                         )
                     }
                     Detail::Accessed(access) => {
-                        let access = describe::access(access);
+                        let machine = self.timeline.recording().at(hit.step);
+                        let scope = machine.as_ref().map(|m| self.symbols().scope(m));
+                        let access = describe::access(access, scope.as_ref());
                         format!("Stopped at {}: {text}: step {} {access}", hit.id, hit.step)
                     }
                 }
@@ -491,6 +580,44 @@ pub struct Session {
 }
 
 impl Session {
+    /// Adds the names of another file to a machine and to all that were forked
+    /// from it or from the same one. Says what is known now.
+    pub fn add_symbols(
+        &mut self,
+        index: usize,
+        file: &SymbolFile,
+        user: bool,
+    ) -> Result<String, String> {
+        let old = Arc::clone(&self.subjects[index].program);
+        let mut program = Program::clone(&old);
+        file.add_to(Arc::make_mut(&mut program.symbols), user)?;
+        let program = Arc::new(program);
+        for subject in &mut self.subjects {
+            if Arc::ptr_eq(&subject.program, &old) {
+                subject.program = Arc::clone(&program);
+            }
+        }
+        let subject = &self.subjects[index];
+        let name = file.name();
+        let programs = subject.symbols().programs();
+        let Some(added) = programs.iter().find(|p| user && p.name() == name) else {
+            let functions = subject.symbols().functions().count();
+            return Ok(format!(
+                "{} functions are known now.",
+                number::grouped(functions as u64)
+            ));
+        };
+        let functions = added.symbols().functions().count();
+        let here = if added.is_in(subject.machine()) {
+            "this process does"
+        } else {
+            "this place has something else, or nothing yet"
+        };
+        Ok(format!(
+            "{functions} functions of {name}. They count where a process holds its code; {here}."
+        ))
+    }
+
     pub fn find(&self, name: &str) -> Result<usize, String> {
         let found = self
             .subjects

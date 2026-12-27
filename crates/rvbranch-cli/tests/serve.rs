@@ -207,6 +207,27 @@ fn taking_back_what_has_been_answered_concerns_no_later_request() {
 }
 
 #[test]
+fn names_come_from_further_files() {
+    let mut client = Client::new();
+    client.load("bare.bin", &[0x0000_0013]); // nop
+    let monitor = concat!(env!("CARGO_MANIFEST_DIR"), "/../../studio/demo/monitor.elf");
+    let user = json!({"path": monitor, "user": true, "offset": "-0x7fff0000"});
+    let added = client.call("add_symbols", user);
+    assert!(added["added"].as_str().unwrap().contains("holds its code"));
+    let symbols = client.call("symbols", json!({"containing": "_start"}));
+    assert_eq!(symbols["functions"], json!({}));
+    let program = &symbols["user_programs"]["monitor.elf"];
+    assert_eq!(program["in_this_process"], false);
+    assert_eq!(program["functions"]["_start"][0], "0x10000");
+
+    client.call("add_symbols", json!({"path": monitor}));
+    let code = client.call("code", json!({"count": 1}));
+    assert_eq!(code["code"][0]["in"], "_start");
+    let error = client.fail("add_symbols", json!({"path": "nowhere"}));
+    assert!(error.contains("nowhere"), "{error}");
+}
+
+#[test]
 fn it_is_a_server_of_the_model_context_protocol() {
     let mut client = Client::new();
     // With the handshake.

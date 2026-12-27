@@ -431,7 +431,9 @@ mod tests {
             let position = machine.position();
             let before = at.checked_sub(1).map(|before| &all[before]);
             let hit = match &point.kind {
-                Kind::Code { addr, condition } => {
+                Kind::Code {
+                    addr, condition, ..
+                } => {
                     let holds = |c: &expr::Expr| c.eval(machine).unwrap() != 0;
                     machine.pc() == *addr && condition.as_ref().is_none_or(holds)
                 }
@@ -511,10 +513,12 @@ mod tests {
             Kind::Code {
                 addr: BASE + 4,
                 condition: None,
+                owner: None,
             },
             Kind::Code {
                 addr: BASE + 8,
                 condition: Some(parse("a0 % 5 == 2")),
+                owner: None,
             },
             Kind::When(parse("a0 & 4 != 0")),
             Kind::Change(parse("u16[0x80001004]")),
@@ -659,6 +663,7 @@ mod tests {
             Kind::Code {
                 addr: 4,
                 condition: None,
+                owner: None,
             },
         );
         let now = AtomicBool::new(true);

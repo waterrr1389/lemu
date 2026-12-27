@@ -18,6 +18,9 @@ may change the interface.
   disk belongs to the machine: every fork and every past state has its own
   (`--disk` on the command line, `disk=` in Python).
 - `rvbranch run`, `rvbranch nemu`, and `rvbranch debug`, which goes backwards too.
+- Names from further ELF files, such as `vmlinux`, and names of user programs
+  that count only in their own processes (`Symbols::add`, `Symbols::add_program`,
+  `--symbols` and `--user-symbols`).
 - A reference for differential testing that takes a design's device reads and
   interrupts as inputs (`crates/rvbranch-difftest`).
 - Studio operates live machines and branches off from any point of their past.

@@ -34,6 +34,14 @@ pub fn size(text: &str) -> Result<u64, String> {
     scaled(text, 1024)
 }
 
+/// What is added to addresses, perhaps negative: `0x2aaaaaa000`, `-0x1000`.
+pub fn offset(text: &str) -> Result<u64, String> {
+    match text.strip_prefix('-') {
+        Some(size) => scaled(size, 1024).map(u64::wrapping_neg),
+        None => scaled(text, 1024),
+    }
+}
+
 /// Digits in groups of three.
 pub fn grouped(number: u64) -> String {
     let digits = number.to_string();
@@ -57,6 +65,7 @@ mod tests {
         assert_eq!(count("2M"), Ok(2_000_000));
         assert_eq!(size("2m"), Ok(2 << 20));
         assert_eq!(size("0x1c"), Ok(0x1c));
+        assert_eq!(offset("-0x1000"), Ok(0xffff_ffff_ffff_f000));
         for wrong in ["", "M", "-1", "1.5M", "0x", "20000000T"] {
             assert!(count(wrong).is_err(), "{wrong}");
         }

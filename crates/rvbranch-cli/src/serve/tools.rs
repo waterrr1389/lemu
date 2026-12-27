@@ -228,6 +228,27 @@ pub const TOOLS: &[Tool] = &[
         run: code,
     },
     Tool {
+        name: "add_symbols",
+        about: "Take names from another ELF file: from a kernel that the program loads (`vmlinux`), \
+                or with `user` from a program or library that runs in processes. Names of the \
+                latter count only where the memory of the process holds the code of the file.",
+        parameters: || {
+            json!({
+                "machine": machine(),
+                "path": {"type": "string"},
+                "user": {"type": "boolean", "description": "Whether it runs in user mode, in processes"},
+                "offset": {
+                    "type": "string",
+                    "description": "What to add to the addresses in the file, such as `0x2aaaaaa000` \
+                                    or `-0x1000`; only if it runs elsewhere than it was linked for",
+                },
+            })
+        },
+        required: &["path"],
+        looks: false,
+        run: add_symbols,
+    },
+    Tool {
         name: "symbols",
         about: "Functions and objects of the program, with address and size.",
         parameters: || {
@@ -413,6 +434,8 @@ fn load_program(server: &mut Server, arguments: &Arguments) -> Outcome {
         machine: board,
         memory: arguments.text("memory")?.map(number::size).transpose()?,
         disk: arguments.text("disk")?.map(PathBuf::from),
+        symbols: vec![],
+        user_symbols: vec![],
         rv64: arguments.flag("rv64")?,
         args: arguments.text("args")?.map(Into::into),
     })?;
@@ -467,7 +490,7 @@ fn run(server: &mut Server, arguments: &Arguments) -> Outcome {
         }
         if hit.detail != Detail::Reached {
             let done = subject.step_at(hit.step);
-            let done = done.map(|done| present::step(subject, hit.step, &done));
+            let done = done.map(|done| present::step(subject, &done));
             result.insert("step".into(), done.into());
         }
     }
@@ -546,9 +569,7 @@ fn step(server: &mut Server, arguments: &Arguments) -> Outcome {
         let done = subject
             .recent(after - before, &interrupted)
             .ok_or("interrupted")?;
-        let done = done
-            .iter()
-            .map(|(at, done)| present::step(subject, *at, done));
+        let done = done.iter().map(|done| present::step(subject, done));
         result.insert("steps".into(), done.collect::<Vec<_>>().into());
     }
     present::output(&mut result, &printed);
@@ -588,7 +609,7 @@ fn evaluate(server: &mut Server, arguments: &Arguments) -> Outcome {
     for text in arguments.expressions("expressions")? {
         // One that fails does not hide the others.
         let value = match subject.eval(&text) {
-            Ok(value) => describe::value(value, subject.machine(), subject.symbols()).into(),
+            Ok(value) => describe::value(value, subject.machine(), &subject.scope()).into(),
             Err(error) => json!({"error": error}),
         };
         result.insert(text, value);
@@ -641,7 +662,7 @@ fn memory(server: &mut Server, arguments: &Arguments) -> Outcome {
         }
         other => return Err(format!("`as` is words, bytes or text, not `{other}`")),
     };
-    let label = subject.symbols().label(addr);
+    let label = subject.scope().label(addr);
     let mut result = json!({"address": hex(addr), "in": label, form: content});
     if form != "text" && (bytes.len() as u64) < size {
         result["memory_ends_after"] = bytes.len().into();
@@ -651,7 +672,7 @@ fn memory(server: &mut Server, arguments: &Arguments) -> Outcome {
 
 fn code(server: &mut Server, arguments: &Arguments) -> Outcome {
     let subject = server.choose(arguments)?;
-    let machine = subject.machine();
+    let (machine, symbols) = (subject.machine(), subject.scope());
     let mut addr = match arguments.expression("at")? {
         Some(place) => subject.eval(&place)?,
         None => machine.pc(),
@@ -659,12 +680,12 @@ fn code(server: &mut Server, arguments: &Arguments) -> Outcome {
     let count = arguments.count("count")?.unwrap_or(16).min(1000);
     let mut lines = vec![];
     for _ in 0..count {
-        let Some((_, len, text)) = describe::instruction(machine, addr, subject.symbols()) else {
+        let Some((_, len, text)) = describe::instruction(machine, addr, &symbols) else {
             break;
         };
         lines.push(json!({
             "address": hex(addr),
-            "in": subject.symbols().label(addr),
+            "in": symbols.label(addr),
             "instruction": text,
         }));
         addr = addr.wrapping_add(len.into());
@@ -673,6 +694,19 @@ fn code(server: &mut Server, arguments: &Arguments) -> Outcome {
         return Err(format!("there is no memory at {addr:#x}"));
     }
     Ok(Reply::Data(json!({"pc": hex(machine.pc()), "code": lines})))
+}
+
+fn add_symbols(server: &mut Server, arguments: &Arguments) -> Outcome {
+    let offset = arguments.text("offset")?.map(number::offset).transpose()?;
+    let file = load::SymbolFile {
+        path: PathBuf::from(arguments.text("path")?.unwrap_or_default()),
+        offset: offset.unwrap_or(0),
+    };
+    server.choose(arguments)?;
+    let added = server
+        .session
+        .add_symbols(server.current, &file, arguments.flag("user")?)?;
+    Ok(Reply::Data(json!({"added": added})))
 }
 
 fn symbols(server: &mut Server, arguments: &Arguments) -> Outcome {
@@ -697,6 +731,17 @@ fn symbols(server: &mut Server, arguments: &Arguments) -> Outcome {
         "functions": functions,
         "objects": objects,
     });
+    if !symbols.programs().is_empty() {
+        let programs = symbols.programs().iter().map(|program| {
+            let names = json!({
+                "in_this_process": program.is_in(subject.machine()),
+                "functions": list(&mut program.symbols().functions()),
+                "objects": list(&mut program.symbols().objects()),
+            });
+            (program.name().to_owned(), names)
+        });
+        result["user_programs"] = Value::Object(programs.collect());
+    }
     if left_out > 0 {
         result["left_out"] = left_out.into();
     }
@@ -729,9 +774,7 @@ fn trace(server: &mut Server, arguments: &Arguments) -> Outcome {
     let steps = arguments.count("steps")?.unwrap_or(10).min(LISTED);
     let subject = server.choose(arguments)?;
     let done = subject.recent(steps, &interrupted).ok_or("interrupted")?;
-    let done = done
-        .iter()
-        .map(|(at, done)| present::step(subject, *at, done));
+    let done = done.iter().map(|done| present::step(subject, done));
     Ok(Reply::Data(json!({"steps": done.collect::<Vec<_>>()})))
 }
 
@@ -757,14 +800,10 @@ fn origin(server: &mut Server, arguments: &Arguments) -> Outcome {
         .origin(location, &interrupted)
         .ok_or("interrupted")?;
     let origins = origins.iter().map(|origin| {
-        let (hop, machine) = (&origin.hop, subject.machine());
-        let mut result = json!({
-            "place": describe::location(hop.location, machine, subject.symbols()),
-            "value": hex(hop.value),
-            "how": describe::via(&hop.via, machine, subject.symbols()),
-        });
-        if let Some((position, step)) = &origin.step {
-            result["step"] = present::step(subject, *position, step);
+        let (place, how) = describe::origin(origin, subject);
+        let mut result = json!({"place": place, "value": hex(origin.hop.value), "how": how});
+        if let Some(done) = &origin.done {
+            result["step"] = present::step(subject, done);
         }
         result
     });

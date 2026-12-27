@@ -395,3 +395,39 @@ fn a_request_to_end_is_not_only_a_pause() {
         drop(stdin);
     }
 }
+
+#[test]
+fn a_user_program_has_names_in_its_own_process_only() {
+    let monitor = concat!(env!("CARGO_MANIFEST_DIR"), "/../../studio/demo/monitor.elf");
+    // The program runs a second time, in user mode at 0x10000. An mret goes
+    // there.
+    let user = format!("{monitor}@-0x7fff0000");
+    let (text, _) = debug_with(
+        &["--machine", "virt", "--user-symbols", &user],
+        Path::new(monitor),
+        "print monitor.elf:_start\nbreak monitor.elf:_start\n\
+         set u32[0x80300000] = 0x30200073\nset u32[0x80301000] = 0x200c0801\n\
+         set u32[0x80302040] = 0x200000df\nset pmpaddr0 = -1\nset pmpcfg0 = 31\n\
+         set satp = 1 << 31 | 0x80301\nset mstatus = 0\nset mepc = 0x10000\n\
+         set pc = 0x80300000\ncontinue\nstack\nprint monitor.elf:_start\nprint _start\n\
+         break _start\nstep\ntrace 1\nreverse\nback\nx/1i 0x80000000\nhelp add-user-symbols\n",
+    );
+    assert_order(
+        &text,
+        &[
+            "_start is in the program monitor.elf, which this process does not run",
+            "0x00010000 <_start> in processes of monitor.elf",
+            "Stopped at 1: monitor.elf:_start\n0x00010000 <_start> ",
+            "#0   _start               0x00010000 <_start>",
+            "> print monitor.elf:_start\n0x10000",
+            // The name alone is that of the system.
+            "> print _start\n0x80000000",
+            "2: break _start, 0x80000000 <_start>\n",
+            "0x00010000 <_start> ",
+            "Stopped at 1: monitor.elf:_start",
+            "0x80300000 ",
+            "0x80000000 <_start>",
+            "never gets a wrong name",
+        ],
+    );
+}

@@ -2,13 +2,13 @@
 
 use super::{
     Attached, Debugger, describe,
-    expr::{self, Expr},
+    expr::{self, Owner},
     memory,
     session::unattended,
     stops::{Kind, Point},
     timeline::Reason,
 };
-use crate::{number, picture};
+use crate::{load::SymbolFile, number, picture};
 use rvbranch::{
     Accesses, Computer, Input, Machine, Symbols, WrittenBy, history::Stepper, riscv::nemu::key_code,
 };
@@ -215,6 +215,18 @@ const GROUPS: &[(&str, &[Command])] = &[
                 symbols,
             ),
             command(
+                &["add-symbols", "symbol-file", "add-symbol-file"],
+                "FILE [OFFSET]",
+                "names from another ELF file, such as vmlinux",
+                add_symbols,
+            ),
+            command(
+                &["add-user-symbols"],
+                "FILE [OFFSET]",
+                "names of a program that runs in processes",
+                add_user_symbols,
+            ),
+            command(
                 &["info", "i"],
                 "r | b | w | csr | functions",
                 "as in GDB",
@@ -283,6 +295,23 @@ const GROUPS: &[(&str, &[Command])] = &[
     ),
 ];
 
+const SYMBOLS: &str = "\
+Names from a file given with `add-symbols` hold everywhere, except in the memory
+of processes. Those from `add-user-symbols` hold only in processes that have the
+code of the file: some of it is in memory at its addresses, and nothing else is.
+So another program at the same address never gets a wrong name. An address stays
+bare if its program is not in memory yet, changes its own code, or was loaded
+elsewhere than linked; then give the OFFSET, such as 0x2aaaaaa000. The names of
+frames, `last`, `trace` and `origin` are those of the time.
+
+`init:main` is `main` of the program init. `break init:main` can be set before
+init runs, and stops only in its processes. Other expressions need the program
+in the present process.
+
+Names of a kernel stay with its addresses. Linux uses the memory of its own init
+functions and variables for something else once it has started; there they are
+out of date.";
+
 const LANGUAGE: &str = "\
 Expressions have the operators of C. Values are unsigned. Names are registers
 (a0, x10, pc, mepc), symbols, which stand for their address, and `step`, the
@@ -349,7 +378,12 @@ fn help(_: &mut Debugger, name: &str) -> Result<String, String> {
         } else {
             format!("  also: {}\n", others.join(", "))
         };
-        return Ok(line(command) + &others);
+        let more = if command.names[0].ends_with("symbols") {
+            format!("\n{SYMBOLS}\n")
+        } else {
+            String::new()
+        };
+        return Ok(line(command) + &others + &more);
     }
     let mut text = String::new();
     for (title, commands) in GROUPS {
@@ -448,13 +482,25 @@ impl Debugger {
         )
     }
 
+    /// An address in code, with the name it has in processes of `owner`.
+    fn describe_place(&self, addr: u64, owner: Option<&Owner>) -> String {
+        let subject = self.subject();
+        let label = owner.and_then(|owner| owner.0.symbols().label(addr));
+        match (owner, label) {
+            (Some(owner), Some(label)) => {
+                format!("{addr:#010x} <{label}> in processes of {}", owner.0.name())
+            }
+            _ => describe::place(addr, &subject.scope()),
+        }
+    }
+
     fn describe_point(&self, point: &Point) -> String {
         match &point.kind {
-            Kind::Code { addr, .. } => {
+            Kind::Code { addr, owner, .. } => {
                 format!(
                     "break {}, {}",
                     point.text,
-                    describe::place(*addr, self.subject().symbols())
+                    self.describe_place(*addr, owner.as_ref())
                 )
             }
             Kind::When(_) => format!("when {}", point.text),
@@ -534,13 +580,7 @@ fn back_out(debugger: &mut Debugger, _: &str) -> Result<String, String> {
 fn until(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     let text = needed(text, "a place or a condition")?;
     // An address is a place; anything else is asked before every step.
-    let kind = match debugger.subject().parse(text)? {
-        Expr::Number(addr) => Kind::Code {
-            addr,
-            condition: None,
-        },
-        condition => Kind::When(condition),
-    };
+    let kind = debugger.subject().until_point(text)?;
     let mut points = debugger.points.clone();
     points.push(Point {
         id: 0,
@@ -602,8 +642,10 @@ fn breakpoint(debugger: &mut Debugger, text: &str) -> Result<String, String> {
 }
 
 fn when(debugger: &mut Debugger, text: &str) -> Result<String, String> {
-    let condition = debugger.subject().parse(needed(text, "a condition")?)?;
-    Ok(debugger.add_point(text, Kind::When(condition)))
+    let kind = debugger
+        .subject()
+        .when_point(needed(text, "a condition")?)?;
+    Ok(debugger.add_point(text, kind))
 }
 
 fn watch(debugger: &mut Debugger, text: &str) -> Result<String, String> {
@@ -687,7 +729,7 @@ fn controls(debugger: &mut Debugger, _: &str) -> Result<String, String> {
 fn print(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     let subject = debugger.subject();
     let value = subject.eval(needed(text, "an expression")?)?;
-    Ok(describe::value(value, subject.machine(), subject.symbols()))
+    Ok(describe::value(value, subject.machine(), &subject.scope()))
 }
 
 fn examine(debugger: &mut Debugger, text: &str) -> Result<String, String> {
@@ -778,10 +820,10 @@ fn string(debugger: &Debugger, addr: u64) -> Result<String, String> {
 
 fn instructions(debugger: &Debugger, mut addr: u64, count: u64) -> Result<String, String> {
     let subject = debugger.subject();
+    let symbols = subject.scope();
     let mut text = String::new();
     for _ in 0..count {
-        let Some((_, len, _)) = describe::instruction(subject.machine(), addr, subject.symbols())
-        else {
+        let Some((_, len, _)) = describe::instruction(subject.machine(), addr, &symbols) else {
             let _ = writeln!(text, "there is no memory at {addr:#x}");
             break;
         };
@@ -790,7 +832,7 @@ fn instructions(debugger: &Debugger, mut addr: u64, count: u64) -> Result<String
         } else {
             "  "
         };
-        let line = describe::line(subject.machine(), addr, subject.symbols());
+        let line = describe::line(subject.machine(), addr, &symbols);
         let _ = writeln!(text, "{marker} {line}");
         addr += u64::from(len);
     }
@@ -806,15 +848,13 @@ fn list(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     // Instructions may be two or four bytes long, so those before the pc are
     // only known when there is a place to count from.
     let pc = subject.machine().pc();
-    let start = subject
-        .symbols()
-        .function_at(pc)
-        .map_or(pc, |function| function.addr);
+    let symbols = subject.scope();
+    let start = symbols.function_at(pc).map_or(pc, |function| function.addr);
     let mut before = vec![];
     let mut at = start;
     while at < pc {
         before.push(at);
-        let found = describe::instruction(subject.machine(), at, subject.symbols());
+        let found = describe::instruction(subject.machine(), at, &symbols);
         at += found.map_or(4, |instruction| u64::from(instruction.1));
     }
     let from = before.iter().rev().nth(4).or(before.first()).copied();
@@ -826,9 +866,7 @@ fn trace(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     let subject = debugger.subject();
     let steps = subject.recent(count, &debugger.interrupted);
     let steps = steps.ok_or("interrupted")?.into_iter();
-    let lines = steps.map(|(position, step)| {
-        describe::step(position, &step, subject.machine(), subject.symbols()) + "\n"
-    });
+    let lines = steps.map(|done| describe::step(&done, subject.symbols()) + "\n");
     Ok(lines.collect())
 }
 
@@ -845,13 +883,13 @@ fn last(debugger: &mut Debugger, text: &str) -> Result<String, String> {
         }
         WrittenBy::Edit(position) => (position, format!("{text} was changed by hand")),
         WrittenBy::Step(position) => {
-            let step = writer.step.unwrap_or_default();
-            let machine = subject.timeline.recording().at(position);
-            let machine = machine.ok_or("the step is not in the recording")?;
-            let line = describe::line(&machine, step.pc, subject.symbols());
+            let done = writer.done.ok_or("the step is not in the recording")?;
+            let (machine, step) = (&*done.machine, &done.step);
+            let symbols = subject.symbols().scope(machine);
+            let line = describe::line(machine, step.pc, &symbols);
             (
                 position,
-                format!("{line}\n{}", describe::effects(&step, &machine)),
+                format!("{line}\n{}", describe::effects(step, machine, &symbols)),
             )
         }
     };
@@ -865,16 +903,12 @@ fn origin(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     let location = subject.location(needed(text, "a register or a place in memory")?)?;
     let origins = subject.origin(location, &debugger.interrupted);
     let origins = origins.ok_or("interrupted")?;
-    let machine = subject.machine();
     let mut out = String::new();
     for origin in &origins {
-        let hop = &origin.hop;
-        let place = describe::location(hop.location, machine, subject.symbols());
-        let via = describe::via(&hop.via, machine, subject.symbols());
-        let _ = writeln!(out, "{place} = {:#x}: {via}", hop.value);
-        if let Some((position, step)) = &origin.step {
-            let step = describe::step(*position, step, machine, subject.symbols());
-            let _ = writeln!(out, "{step}");
+        let (place, via) = describe::origin(origin, subject);
+        let _ = writeln!(out, "{place} = {:#x}: {via}", origin.hop.value);
+        if let Some(done) = &origin.done {
+            let _ = writeln!(out, "{}", describe::step(done, subject.symbols()));
         }
     }
     if out.is_empty() {
@@ -888,11 +922,11 @@ fn stack(debugger: &mut Debugger, _: &str) -> Result<String, String> {
     let calls = subject.call_stack(&debugger.interrupted);
     let mut out = String::new();
     for (depth, call) in calls.ok_or("interrupted")?.iter().enumerate() {
-        let place = describe::place(call.pc, subject.symbols());
         let _ = write!(
             out,
-            "#{depth:<3} {:<20} {place:<34} at {}",
+            "#{depth:<3} {:<20} {:<34} at {}",
             call.function,
+            call.place,
             number::grouped(call.position)
         );
         if call.frame.trap {
@@ -935,32 +969,68 @@ fn screen(debugger: &mut Debugger, path: &str) -> Result<String, String> {
     Ok(format!("Wrote {path}, frame {}.", screen.frames))
 }
 
+/// `FILE [OFFSET]`
+fn add_file(debugger: &mut Debugger, text: &str, user: bool) -> Result<String, String> {
+    let text = needed(text, "a file name")?;
+    let split = text.rsplit_once(char::is_whitespace);
+    let split = split.and_then(|(path, offset)| Some((path, number::offset(offset).ok()?)));
+    let (path, offset) = split.unwrap_or((text, 0));
+    let file = SymbolFile {
+        path: path.trim().into(),
+        offset,
+    };
+    debugger.session.add_symbols(debugger.current, &file, user)
+}
+
+fn add_symbols(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    add_file(debugger, text, false)
+}
+
+fn add_user_symbols(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    add_file(debugger, text, true)
+}
+
 fn symbols(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     const MOST: usize = 200;
-    let symbols = debugger.subject().symbols();
-    let all = symbols.functions().chain(symbols.objects());
-    let found: Vec<_> = all.filter(|symbol| symbol.name.contains(text)).collect();
-    if found.is_empty() {
+    let subject = debugger.subject();
+    let mut out = String::new();
+    let mut list = |symbols: &Symbols, title: String| {
+        let all = symbols.functions().chain(symbols.objects());
+        let found: Vec<_> = all.filter(|symbol| symbol.name.contains(text)).collect();
+        if !found.is_empty() {
+            out += &title;
+        }
+        for symbol in found.iter().take(MOST) {
+            let _ = writeln!(
+                out,
+                "{:#010x} {:>6}  {}",
+                symbol.addr, symbol.size, symbol.name
+            );
+        }
+        if found.len() > MOST {
+            let _ = writeln!(
+                out,
+                "and {} more; `symbols TEXT` narrows them down",
+                found.len() - MOST
+            );
+        }
+    };
+    list(subject.symbols(), String::new());
+    for program in subject.symbols().programs() {
+        let here = if program.is_in(subject.machine()) {
+            "which this process runs"
+        } else {
+            "which this process does not run"
+        };
+        let title = format!("In the program {}, {here}:\n", program.name());
+        list(program.symbols(), title);
+    }
+    if out.is_empty() {
         return Err(if text.is_empty() {
             "the program has no symbols; an ELF file has them, a flat image does not".into()
         } else {
             format!("no symbol contains `{text}`")
         });
-    }
-    let mut out = String::new();
-    for symbol in found.iter().take(MOST) {
-        let _ = writeln!(
-            out,
-            "{:#010x} {:>6}  {}",
-            symbol.addr, symbol.size, symbol.name
-        );
-    }
-    if found.len() > MOST {
-        let _ = writeln!(
-            out,
-            "and {} more; `symbols TEXT` narrows them down",
-            found.len() - MOST
-        );
     }
     Ok(out)
 }
@@ -996,7 +1066,7 @@ fn set(debugger: &mut Debugger, text: &str) -> Result<String, String> {
         Some(location) => subject.value(location).unwrap_or(value),
         None => subject.machine().pc(),
     };
-    let shown = describe::value(kept_value, subject.machine(), subject.symbols());
+    let shown = describe::value(kept_value, subject.machine(), &subject.scope());
     Ok(debugger.changed(kept, format!("{place} = {shown}")))
 }
 
