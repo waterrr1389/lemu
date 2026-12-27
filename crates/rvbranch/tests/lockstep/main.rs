@@ -578,11 +578,11 @@ impl Last {
     /// Whether QEMU went another way than we do for a reason we know. The
     /// program is over then, since the two cannot be compared any more.
     fn differs(&self) -> bool {
-        // Other devices are elsewhere, and QEMU has more of them.
-        let end = RAM_BASE + ((MEGABYTES as u64) << 20);
+        // Other devices are elsewhere, and QEMU has more of them. A fault in RAM
+        // is one of protection, which has to agree.
         let foreign = self.trap.is_some_and(|trap| {
             let absent = matches!(trap.cause, 1 | 5 | 7) && !trap.interrupt;
-            absent && !(end..0xffff_f000).contains(&trap.value)
+            absent && !(RAM_BASE..0xffff_f000).contains(&trap.value)
         });
         // A reserved vector mode loses its upper bit here. QEMU ignores the
         // whole write. The ISA manual allows both.
@@ -592,11 +592,47 @@ impl Last {
         // QEMU calls a misaligned store-conditional without a reservation a
         // load, against the manual, and lets one fail where there is no memory.
         let conditional = self.raw & 0xf800_007f == 0x1800_002f;
+        let end = RAM_BASE + ((MEGABYTES as u64) << 20);
         foreign
             || vector
             || outside
-            || conditional && self.trap.is_some_and(|trap| matches!(trap.cause, 6 | 7))
+            || conditional
+                && self
+                    .trap
+                    .is_some_and(|trap| trap.cause == 6 || trap.cause == 7 && trap.value >= end)
     }
+}
+
+impl Last {
+    /// Whether the marks in page tables may differ after this step. QEMU reads
+    /// for an atomic access before it writes. If it may not write, it has marked
+    /// the page as accessed already, or not yet as written. The manual allows it.
+    fn marks_differ(&self) -> bool {
+        let refused = |trap: Trap| matches!(trap.cause, 7 | 15) && !trap.interrupt;
+        self.raw & 0x7f == 0x2f && self.trap.is_some_and(refused)
+    }
+}
+
+/// Whether QEMU has found memory protected where the manual also allows what we
+/// did, or demands it. `elsewhere` is whether it goes on at another place.
+fn protected_there(last: &Last, elsewhere: bool, qemu: &mut Qemu) -> bool {
+    // A page fault for an atomic access to a page that may not be written comes
+    // before what is wrong with the memory. QEMU tries to read first.
+    let page_fault = last.marks_differ() && last.trap.is_some_and(|trap| trap.cause == 15);
+    // The parts of a misaligned access may be checked one by one. We do so if
+    // they are in two pages.
+    let data = matches!(last.raw & 0x7f, 0x03 | 0x07 | 0x23 | 0x27) || last.raw & 3 != 3;
+    let completed = last.trap.is_none() && data && elsewhere;
+    if !page_fault && !completed {
+        return false;
+    }
+    let (cause, value) = match qemu.privilege() {
+        3 => (0x342, 0x343),
+        _ => (0x142, 0x143),
+    };
+    let refused = matches!(qemu.csr(cause), Some(5 | 7));
+    let crossing = qemu.csr(value).is_some_and(|addr| addr % 4096 > 4088);
+    refused && (page_fault || crossing)
 }
 
 /// Runs one program. Returns how many steps were compared.
@@ -673,6 +709,9 @@ fn round(hart: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
             }
         }
         let theirs = qemu.registers();
+        if hart.supervisor && protected_there(&last, theirs[32] != machine.pc(), qemu) {
+            return Ok(steps - 1);
+        }
         for (i, &theirs) in theirs[..32].iter().enumerate() {
             let ours = machine.register(i as u8);
             if ours != theirs {
@@ -713,6 +752,9 @@ fn round(hart: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
             if ours != theirs {
                 different.push(format!("privilege: {ours}, QEMU {theirs}"));
             }
+        }
+        if different.is_empty() && last.marks_differ() {
+            return Ok(steps);
         }
     }
     // A step that QEMU did not make may have changed memory.
