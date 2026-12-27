@@ -11,7 +11,7 @@ use std::sync::{
 const SPACING: u64 = 1 << 22;
 /// Further steps for each byte a snapshot costs, so that copying memory stays
 /// a small part of the time however much a program writes.
-const STEPS_PER_BYTE: u64 = 8;
+const STEPS_PER_BYTE: u64 = 2;
 /// Snapshots kept at most.
 const SNAPSHOTS: usize = 512;
 /// Default for [`Recording::set_memory`].
