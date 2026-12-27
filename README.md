@@ -189,8 +189,8 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 ## What is not there yet
 
-- Floating point instructions, and with them the usual Linux distributions. A
-  small Linux that is
+- Floating point instructions, and with them Linux distributions for rv64gc. (Some
+  want more than that, such as vectors.) A small Linux that is
   [built without them](crates/rvbranch/tests/linux/README.md) boots to a shell.
 - More than one hart.
 - A second architecture. AArch64 is next.

@@ -16,7 +16,7 @@ pub mod nemu;
 mod paging;
 mod plic;
 mod pmp;
-pub mod semantics;
+mod semantics;
 mod uart;
 mod virt;
 mod virtio;

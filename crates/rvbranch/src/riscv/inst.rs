@@ -2,7 +2,7 @@
 //!
 //! A row is the only place that knows an encoding. The decoder, the
 //! disassembler and everything that acts on instructions work from it, and
-//! [`semantics`](super::semantics) gives an [`Op`] its meaning.
+//! The module `semantics` gives an [`Op`] its meaning.
 
 use std::sync::OnceLock;
 
