@@ -1,0 +1,5 @@
+*.elf binary
+*.bin binary
+*.gb binary
+*.ttf binary
+Cargo.lock linguist-generated
