@@ -184,7 +184,7 @@ impl Studio {
         let trace = &survey.trace;
         let stack = trace.call_stack(w.state().position());
         // Without a call there is nothing to tell that code does not show.
-        if stack.len() < 2 && !stack[0].partial {
+        if stack.len() < 2 {
             return None;
         }
         let shown = stack.iter().rev().take(CALLS).enumerate();

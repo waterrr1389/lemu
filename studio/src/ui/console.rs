@@ -40,8 +40,12 @@ impl ConsoleView {
         };
         self.printed = console.printed();
         let text = console.tail(SHOWN);
-        self.lines = Rc::new(lines(&text, columns).into_iter().map(Into::into).collect());
-        if at_end {
+        let lines = match text.is_empty() {
+            true => vec![],
+            false => lines(&text, columns),
+        };
+        self.lines = Rc::new(lines.into_iter().map(Into::into).collect());
+        if at_end && !self.lines.is_empty() {
             self.scroll
                 .scroll_to_item(self.lines.len() - 1, ScrollStrategy::Bottom);
         }
@@ -96,6 +100,10 @@ impl Studio {
         .track_scroll(&w.console.scroll)
         .flex_1();
         let empty = w.console.lines.is_empty();
+        let nothing = match w.console.printed {
+            0 => "Nothing printed yet",
+            _ => "What was printed by then is no longer kept",
+        };
         let columns = w.console.columns.clone();
         let studio = cx.weak_entity();
         let measure = canvas(
@@ -126,7 +134,7 @@ impl Studio {
                         .px_3()
                         .flex_1()
                         .items_start()
-                        .when(!asks, |s| s.child(text("Nothing printed yet", FAINT)))
+                        .when(!asks, |s| s.child(text(nothing, FAINT)))
                         .when(caret, |s| s.child(self::caret())),
                 )
             })

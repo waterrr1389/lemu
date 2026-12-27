@@ -24,6 +24,8 @@ const BAR: f32 = 14.;
 const CALL: f32 = 14.;
 /// Runs shown before the others have to be scrolled to.
 const ROWS: usize = 5;
+/// Pixels after a sample that it speaks for.
+const SPEAKS: f32 = 3.;
 /// Marks attract the playhead within this distance.
 const SNAP: f32 = 5.;
 
@@ -91,11 +93,11 @@ impl Studio {
                 if let Some(call) = self.call_under(w, at, position) {
                     return Some((x, position, call));
                 }
-                let samples = &w.run().samples;
-                let points = samples.points();
-                let after = points.partition_point(|(p, _)| *p <= position);
-                let near = after.checked_sub(1).map(|i| w.label(points[i].1));
-                Some((x, position, near.unwrap_or_default()))
+                // Between two samples, nobody knows without looking.
+                let points = w.run().samples.points();
+                let known = points.binary_search_by_key(&position, |point| point.0);
+                let place = known.map_or(String::new(), |i| w.label(points[i].1));
+                Some((x, position, place))
             });
         let scene = Scene {
             runs: shown,
@@ -233,6 +235,7 @@ impl Studio {
     fn press_time(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         self.stop_typing(cx);
+        self.message = None;
         let Some(w) = &mut self.workspace else { return };
         let y = f32::from(e.position.y - w.timeline_bounds.get().origin.y) - RULER;
         let x = f32::from(e.position.x - w.timeline_bounds.get().origin.x) - GUTTER;
@@ -517,8 +520,21 @@ impl Scene {
         }
         pen.rounded(from, top, end - from, BAR, 2., neutral_tint().fill);
 
-        // One bar for as long as samples stay in one function.
         let points = run.samples.points();
+        // How far a sample speaks for the steps after it: up to the next one,
+        // but only a little if nobody knows what was in between.
+        let reach = |i: usize| {
+            let Some(next) = points.get(i + 1) else {
+                return end.min(self.view.x(points[i].0 as f64, width) + SPEAKS);
+            };
+            let to = self.view.x(next.0 as f64, width);
+            if next.0 == points[i].0 + 1 {
+                to
+            } else {
+                to.min(self.view.x(points[i].0 as f64, width) + SPEAKS)
+            }
+        };
+        // One bar for as long as samples stay in one function.
         let mut i = points.partition_point(|(at, _)| (*at as f64) < self.view.start);
         i = i.saturating_sub(1);
         while i < points.len() && (points[i].0 as f64) < self.view.end() {
@@ -527,15 +543,15 @@ impl Scene {
             let mut next = i + 1;
             let x = self.view.x(points[i].0 as f64, width).max(from);
             // One pixel shows one function.
-            while next < points.len()
-                && (function(points[next].1) == this
-                    || self.view.x(points[next].0 as f64, width) < x + 1.)
-            {
+            while next < points.len() {
+                let there = self.view.x(points[next].0 as f64, width);
+                let goes_on = function(points[next].1) == this && there <= reach(next - 1) + 0.01;
+                if !goes_on && there >= x + 1. {
+                    break;
+                }
                 next += 1;
             }
-            let to = points
-                .get(next)
-                .map_or(end, |p| self.view.x(p.0 as f64, width));
+            let to = reach(next - 1);
             if let Some(tint) = this.and_then(|function| self.tints.get(&function)) {
                 let strength = if present { 1. } else { 0.5 };
                 pen.fill(
@@ -605,6 +621,14 @@ impl Scene {
     fn paint_calls(&self, trace: &Trace<Machine>, top: f32, pen: &mut Pen, width: f32) {
         let first = outermost(trace, self.view);
         let lanes = (self.calls / CALL) as usize;
+        let x = |at: u64| self.view.x(at as f64, width).clamp(0., width);
+        if x(trace.end()) - x(trace.begin()) < 24. {
+            if lanes > 0 {
+                let hint = "Zoom in on the playhead to see them";
+                pen.text(hint, 4., top, CALL, label(rgb(FAINT), 11.5, width));
+            }
+            return;
+        }
         let view = (self.view.start.max(0.) as u64, self.view.end() as u64);
         for lane in 0..lanes {
             let y = top + lane as f32 * CALL;
@@ -674,15 +698,22 @@ impl Scene {
         };
         pen.fill(*x, RULER, 1., height - RULER, shade(0xffffff, 0x2c));
         let text = format!("{}   {place}", count(*position));
+        let text = text.trim_end();
         let w = text.chars().count() as f32 * 6.6 + 14.;
-        let at = if x + w + 10. > width {
-            x - w - 8.
+        // Beside the flag of the playhead, not on it.
+        let flag = self.past.map(|past| self.view.x(past as f64, width));
+        let clear = match flag {
+            Some(flag) if (flag - x).abs() < 60. => 60.,
+            _ => 8.,
+        };
+        let at = if x + w + clear > width {
+            x - w - clear
         } else {
-            x + 8.
+            x + clear
         };
         pen.window.paint_layer(|_| ());
         pen.rounded(at, 2., w, 18., 4., rgb(RAISED));
-        pen.text(&text, at + 7., 2., 18., label(rgb(MUTED), 11., w));
+        pen.text(text, at + 7., 2., 18., label(rgb(MUTED), 11., w));
     }
 }
 
