@@ -7,8 +7,9 @@ use crate::{Computer, Stop};
 
 /// Follows execution. Every method has an empty default.
 ///
-/// Events belong to the step that is about to complete; a step that stops the
-/// machine reports none. The order is [`fetch`](Self::fetch) or
+/// Events belong to the step from the current position. A step that stops the
+/// machine does not complete and may still have reported a beginning, so they
+/// count once the position has advanced. The order is [`fetch`](Self::fetch) or
 /// [`trap`](Self::trap), then effects as they happen.
 pub trait Observer<C: ?Sized> {
     /// Asked before every step, and once more after the last. True stops the

@@ -5,6 +5,7 @@
 //! type offers more.
 
 use crate::Observer;
+use std::ops::Range;
 
 /// Why a machine is not running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +42,24 @@ pub struct Screen {
     pub frames: u64,
 }
 
+/// Names and conventions of an instruction set, for those who show a machine or
+/// explain what it did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Isa {
+    pub name: &'static str,
+    /// Bytes of an address.
+    pub word: u8,
+    /// Names of the registers, by number.
+    pub registers: &'static [&'static str],
+    /// Number of the register that calls and traps leave as they found it.
+    pub stack_pointer: u8,
+}
+
 /// A deterministic computer whose whole state is a value.
+///
+/// Two equal computers that are sent the same inputs at the same positions stay
+/// equal. The host's clock, threads and files cannot influence one. A step that
+/// does not complete leaves its computer equal to what it was.
 ///
 /// Two equal computers that are sent the same inputs at the same positions stay
 /// equal. The host's clock, threads and files cannot influence one.
@@ -51,6 +69,7 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     /// Names what went wrong. Its text is shown to people.
     type Trap: Copy + PartialEq + std::fmt::Debug + std::fmt::Display + Send + Sync + 'static;
 
+    fn isa(&self) -> &'static Isa;
     /// Completed steps since the machine was made. A step executes one
     /// instruction, or takes one interrupt.
     fn position(&self) -> u64;
@@ -59,6 +78,14 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     fn register(&self, index: u8) -> u64;
     /// Bits the register does not have are dropped.
     fn set_register(&mut self, index: u8, value: u64);
+    /// A register that controls the machine. `None` if there is none with this
+    /// number.
+    fn control(&self, index: u16) -> Option<u64>;
+    /// Changes a control register, which may keep only some of the bits. False
+    /// if there is none with this number.
+    fn set_control(&mut self, index: u16, value: u64) -> bool;
+    /// Numbers and names of the control registers.
+    fn controls(&self) -> Vec<(u16, String)>;
     /// Reads memory without side effects. False if any byte is not memory.
     fn read(&self, addr: u64, buf: &mut [u8]) -> bool;
     /// Changes memory. False, without any change, if any byte is not RAM.
@@ -67,6 +94,12 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     /// machine has nothing that could take it.
     #[must_use]
     fn send(&mut self, input: Self::Input) -> bool;
+    /// Whether an input is the value for a read that waits. The rest of the
+    /// inputs matter from the moment they arrive.
+    fn is_answer(input: &Self::Input) -> bool {
+        let _ = input;
+        false
+    }
     /// Runs at most `limit` steps.
     fn run_with<O: Observer<Self>>(&mut self, limit: u64, observer: &mut O) -> Stop<Self::Trap>;
     /// Takes what was printed since the last call.
@@ -77,6 +110,15 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     }
     /// Makes the following clones cheap by sharing memory with them.
     fn freeze(&mut self);
+    /// Addresses, in ascending ranges, outside of which the memory of both is
+    /// the same.
+    fn differing(&self, other: &Self) -> Vec<Range<u64>>;
+    /// About how many bytes keeping this computer costs next to `other`, an
+    /// older copy of it.
+    fn unshared(&self, other: &Self) -> u64 {
+        let _ = other;
+        size_of::<Self>() as u64
+    }
 }
 
 /// A machine set aside, to start any number of others from. It cannot run or

@@ -4,13 +4,18 @@
 
 mod computer;
 pub mod elf;
+pub mod history;
 mod memory;
 mod observe;
 mod program;
 pub mod riscv;
 mod symbols;
 
-pub use computer::{Computer, Screen, Snapshot, Stop, Wait};
+pub use computer::{Computer, Isa, Screen, Snapshot, Stop, Wait};
+pub use history::{
+    Accesses, Breakpoints, Edit, Event, Execution, Hit, Location, Lookout, Progress, Recording,
+    Watch, Write,
+};
 pub use observe::{Access, AccessKind, Observer, Step, Trap};
 pub use program::{Program, Segment};
 pub use riscv::{Config, Input, Machine};

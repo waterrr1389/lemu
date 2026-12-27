@@ -1,0 +1,324 @@
+//! Going back, trying something else from there, and finding who did it.
+
+use rvbranch::{
+    Accesses, Breakpoints, Computer, Config, Edit, Execution, Input, Location, Machine, Observer,
+    Program, Progress, Recording, Stop, Wait, Watch, Write,
+    riscv::{Ebreak, RAM_BASE},
+};
+use std::sync::Arc;
+
+const DATA: u64 = 0x8000_1000;
+const EBREAK: u32 = 0x0010_0073;
+
+fn execution(code: &[u32]) -> Execution<Machine> {
+    let image: Vec<u8> = code.iter().flat_map(|i| i.to_le_bytes()).collect();
+    let config = Config {
+        ebreak: Ebreak::Halt,
+        ..Config::default()
+    };
+    let program = Program::load("test", &image).unwrap();
+    Execution::new(program.machine_with(config).unwrap())
+}
+
+/// Two reads, printed; the second only if they differ.
+const ECHO: [u32; 7] = [
+    0x1000_02b7, // lui t0, 0x10000
+    0x0002_a503, // lw a0, 0(t0)
+    0x0002_a583, // lw a1, 0(t0)
+    0x00a2_8023, // sb a0, 0(t0)
+    0x00b5_0463, // beq a0, a1, +8
+    0x00b2_8023, // sb a1, 0(t0)
+    EBREAK,
+];
+
+fn echo(answers: &[u64]) -> Execution<Machine> {
+    let mut run = execution(&ECHO);
+    answers
+        .iter()
+        .for_each(|&a| assert!(run.provide(Input::Answer(a))));
+    run
+}
+
+#[test]
+fn a_changed_answer_leaves_the_others_as_they_were() {
+    let mut run = echo(&[65, 66]);
+    assert_eq!(run.run(100), Stop::Halted(65));
+    assert_eq!(run.recording().output(), b"AB");
+
+    let mut first = run.fork_at(1).unwrap();
+    assert!(first.replace_answer(Input::Answer(67)));
+    assert_eq!(first.run(100), Stop::Halted(67));
+    assert_eq!(first.recording().output(), b"CB");
+
+    let mut second = first.fork_at(2).unwrap();
+    assert!(second.replace_answer(Input::Answer(68)));
+    second.run(100);
+    assert_eq!(second.recording().output(), b"CD");
+
+    // Also those that are read again after the fork.
+    let mut earlier = second.fork_at(1).unwrap();
+    earlier.edit(Edit::Register(7, 1)).unwrap();
+    earlier.run(100);
+    assert_eq!(earlier.recording().output(), b"CD");
+    assert_eq!(run.recording().output(), b"AB");
+}
+
+#[test]
+fn answers_are_matched_by_read_wherever_it_happens() {
+    let code = [
+        0x1000_02b7, // lui t0, 0x10000
+        0xfff3_0313, // loop: addi t1, t1, -1
+        0xfe60_4ee3, // bgtz t1, loop
+        0x0002_a503, // lw a0, 0(t0)
+        0x0002_a583, // lw a1, 0(t0)
+        0x40b5_0533, // sub a0, a0, a1
+        EBREAK,
+    ];
+    let mut run = execution(&code);
+    for answer in [50, 8] {
+        let reads = run.run(100);
+        let wait = Wait::Answer {
+            addr: 0x1000_0000,
+            size: 4,
+        };
+        assert_eq!(reads, Stop::Waiting(wait));
+        assert!(run.send(Input::Answer(answer)));
+    }
+    assert_eq!(run.run(100), Stop::Halted(42));
+    // The reads come later, or earlier than in the original.
+    let mut later = run.fork_at(0).unwrap();
+    later.edit(Edit::Register(6, 20)).unwrap();
+    assert_eq!(later.run(100), Stop::Halted(42));
+    let mut sooner = later.fork_at(0).unwrap();
+    sooner.edit(Edit::Register(6, 1)).unwrap();
+    assert_eq!(sooner.run(100), Stop::Halted(42));
+    // Without them, somebody has to answer again.
+    let mut alone = run.fork_at(0).unwrap();
+    alone.forget_schedule();
+    assert!(matches!(alone.run(100), Stop::Waiting(_)));
+    assert_eq!(alone.position(), 3);
+}
+
+/// Sleeps for ever and counts its interrupts in `s1`.
+const SLEEPER: [u32; 10] = [
+    0x0000_0297, // auipc t0, 0
+    0x01c2_8293, // addi t0, t0, 28
+    0x3052_9073, // csrw mtvec, t0
+    0xfff0_0313, // li t1, -1
+    0x3043_1073, // csrw mie, t1
+    0x1050_0073, // loop: wfi
+    0xffdf_f06f, // j loop
+    0x0014_8493, // handler: addi s1, s1, 1
+    0x3400_1073, // csrw mscratch, zero
+    0x3020_0073, // mret
+];
+
+#[test]
+fn what_comes_next_wakes_a_program_that_sleeps() {
+    let mut run = execution(&SLEEPER);
+    run.edit(Edit::Control(0x300, 0x1888)).unwrap();
+    for at in [1_000_000, 2_000_000, 3_000_000] {
+        assert!(run.schedule(at, Input::Interrupt(11)));
+    }
+    // The program cannot reach these positions while it sleeps.
+    assert_eq!(run.run(1000), Stop::Waiting(Wait::Interrupt));
+    assert_eq!(run.machine().register(9), 3);
+    assert_eq!(run.scheduled().count(), 0);
+    let again = run.fork_at(0).unwrap();
+    assert_eq!(again.scheduled().count(), 3);
+}
+
+#[test]
+fn a_breakpoint_lets_the_run_go_on() {
+    let code = [
+        0x0010_0513, // li a0, 1
+        0x0015_0513, // loop: addi a0, a0, 1
+        0xffdf_f06f, // j loop
+    ];
+    let mut run = execution(&code);
+    let places = Breakpoints {
+        code: [RAM_BASE, RAM_BASE + 4].into(),
+        ..Breakpoints::default()
+    };
+    // The run is at the first one already.
+    let mut met = vec![];
+    for _ in 0..3 {
+        met.push(run.run_to(100, &places).unwrap().step);
+    }
+    assert_eq!(met, [1, 3, 5]);
+    assert_eq!(run.position(), 5);
+    assert_eq!(run.run_to(1, &places), Err(Stop::Limit));
+
+    let past = run.recording();
+    let mut back = vec![];
+    let mut at = past.end();
+    while let Some(hit) = past.last_hit(at, &places) {
+        at = hit.step;
+        back.push(at);
+    }
+    assert_eq!(back, [5, 3, 1, 0]);
+    assert_eq!(past.next_hit(1, &places).unwrap().step, 3);
+    assert_eq!(run.position(), 6);
+}
+
+#[test]
+fn a_lookout_lasts_for_a_run_in_parts() {
+    let mut run = execution(&[0x0010_0513, 0x0015_0513, 0xffdf_f06f]);
+    let places = Breakpoints {
+        code: [RAM_BASE + 4].into(),
+        ..Breakpoints::default()
+    };
+    run.run(1);
+    let mut lookout = places.lookout(run.machine());
+    let mut parts = 0;
+    while run.run_with(1, &mut lookout) != Stop::Met {
+        parts += 1;
+    }
+    assert_eq!((parts, run.position()), (1, 3));
+    assert_eq!(lookout.hit().unwrap().step, 3);
+}
+
+#[test]
+fn a_cancelled_search_answers_nothing() {
+    let mut run = execution(&[0x0000_006f]); // j .
+    run.run(3_000_000);
+    let progress = Arc::new(Progress::default());
+    let past = run.recording().with_progress(progress.clone());
+    let register = Location::Register(1);
+    assert_eq!(past.last_write(register, past.end()), Some(Write::Initial));
+    assert!(progress.position() > 1_000_000);
+    progress.cancel();
+    assert_eq!(past.last_write(register, past.end()), None);
+    assert_eq!(past.rfind(past.end(), |_| true), None);
+    assert!(past.at(5).is_none());
+    assert!(run.recording().at(5).is_some());
+}
+
+#[test]
+fn a_watch_stops_after_the_access_also_if_it_was_the_last() {
+    let code = [
+        0x8000_1437, // lui s0, 0x80001
+        0x0084_2023, // sw s0, 0(s0)
+        0x0014_4503, // lbu a0, 1(s0)
+        EBREAK,
+    ];
+    let mut run = execution(&code);
+    let mut places = Breakpoints::default();
+    places.watches.push(Watch {
+        addr: DATA + 1,
+        size: 1,
+        accesses: Accesses::Reads,
+    });
+    let hit = run.run_to(100, &places).unwrap();
+    assert_eq!((hit.step, run.position()), (2, 3));
+    assert_eq!(hit.access.unwrap().value, 0x10);
+    assert_eq!(run.run_to(100, &places), Err(Stop::Halted(0x10)));
+    places.watches[0].accesses = Accesses::Writes;
+    let end = run.recording().end();
+    assert_eq!(run.recording().last_hit(end, &places).unwrap().step, 1);
+}
+
+#[test]
+fn an_observer_is_asked_once_at_each_position() {
+    struct Asked(Vec<u64>);
+    impl Observer<Machine> for Asked {
+        fn stop(&mut self, machine: &Machine) -> bool {
+            self.0.push(machine.position());
+            false
+        }
+    }
+    let mut run = echo(&[65, 66]);
+    // Splits the run, once at a position where it also ends.
+    assert!(run.schedule(4, Input::Interrupt(3)));
+    assert!(run.schedule(7, Input::Interrupt(3)));
+    let mut asked = Asked(vec![]);
+    assert_eq!(run.run_with(100, &mut asked), Stop::Halted(65));
+    assert_eq!(asked.0, (0..=7).collect::<Vec<_>>());
+}
+
+#[test]
+fn the_culprit_is_found_and_the_run_repaired() {
+    let code = [
+        0x8000_1437, // lui s0, 0x80001
+        0x0084_2023, // sw s0, 0(s0)
+        0x0004_0023, // sb zero, 0(s0)
+        0x0004_01a3, // sb zero, 3(s0)
+        0x0004_2583, // lw a1, 0(s0)
+        0x0005_a503, // lw a0, 0(a1)
+        EBREAK,
+    ];
+    let mut run = execution(&code);
+    assert!(matches!(run.run(100), Stop::Fault(_)));
+    let pointer = Location::Memory {
+        addr: DATA,
+        size: 4,
+    };
+    let last = run.recording().last_write(pointer, run.position());
+    assert_eq!(last, Some(Write::Step(3)));
+    let before = run.recording().at(3).unwrap();
+    let mut value = [0; 4];
+    assert!(before.read(DATA, &mut value));
+    assert_eq!(value, [0, 0x10, 0, 0x80]);
+
+    let mut repaired = run.fork_at(3).unwrap();
+    repaired.edit(Edit::Pc(RAM_BASE + 16)).unwrap();
+    assert_eq!(repaired.run(100), Stop::Halted(0x8000_1000));
+    let bytes = vec![0; 4];
+    repaired.edit(Edit::Memory { addr: DATA, bytes }).unwrap();
+    let edited = repaired
+        .recording()
+        .last_write(pointer, repaired.position());
+    assert_eq!(edited, Some(Write::Edit(repaired.position())));
+}
+
+#[test]
+fn impossible_edits_change_nothing() {
+    let mut run = echo(&[]);
+    let before = run.machine().clone();
+    let memory = |addr, count| Edit::Memory {
+        addr,
+        bytes: vec![1; count],
+    };
+    for edit in [
+        Edit::Register(0, 1),
+        Edit::Register(32, 1),
+        Edit::Register(1, 1 << 32),
+        Edit::Control(0x7ff, 1),
+        Edit::Pc(1 << 32),
+        memory(0x1000_0000, 1),
+        memory(u64::MAX, 4),
+        memory(RAM_BASE + (128 << 20) - 1, 2),
+    ] {
+        assert!(run.edit(edit.clone()).is_err(), "{edit:?}");
+    }
+    assert!(*run.machine() == before);
+    assert!(run.recording().events().is_empty());
+}
+
+#[test]
+fn events_that_cannot_have_happened_are_refused() {
+    use rvbranch::Event;
+    let start = echo(&[]).machine().clone();
+    let repeat = |events: &[(u64, Event<Input>)], end| {
+        Execution::repeat(start.clone(), events.iter().cloned(), end).map(|run| run.position())
+    };
+    let answer = |at| (at, Event::Input(Input::Answer(65)));
+    assert_eq!(repeat(&[answer(1), answer(2)], 6), Ok(6));
+    assert!(repeat(&[answer(2), answer(1)], 6).is_err());
+    assert!(repeat(&[answer(1)], 6).unwrap_err().contains("ends at 2"));
+    assert!(repeat(&[answer(1), answer(2)], 7).is_err());
+    let edit = Event::Edit(Edit::Register(99, 0));
+    assert!(repeat(&[(0, edit)], 0).is_err());
+}
+
+#[test]
+fn a_copy_of_the_past_can_be_searched_on_another_thread() {
+    fn shareable<T: Clone + Send + Sync>(_: &T) {}
+    let mut run = echo(&[65, 66]);
+    run.run(4);
+    let past: Recording<Machine> = run.recording().clone();
+    shareable(&past);
+    let search = std::thread::spawn(move || (past.end(), past.rfind(4, |m| m.register(10) == 0)));
+    run.run(100);
+    assert_eq!(search.join().unwrap(), (4, Some(1)));
+}

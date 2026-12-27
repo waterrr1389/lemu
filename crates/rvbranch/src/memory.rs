@@ -174,6 +174,27 @@ impl Ram {
         }
     }
 
+    /// Bytes this RAM needs beyond what it shares with `other`.
+    pub fn unshared(&self, other: &Self) -> u64 {
+        let mut pages = self.dirty.len();
+        for (i, node) in self.image.0.iter().enumerate() {
+            let Some(node) = node else { continue };
+            let old = other.image.0.get(i).and_then(Option::as_ref);
+            if old.is_some_and(|old| Arc::ptr_eq(old, node)) {
+                continue;
+            }
+            // The node itself is as large as a page.
+            pages += 1;
+            pages += (0..FANOUT)
+                .filter(|&i| match (&node[i], old.and_then(|old| old[i].as_ref())) {
+                    (Some(page), Some(old)) => !Arc::ptr_eq(page, old),
+                    (page, _) => page.is_some(),
+                })
+                .count();
+        }
+        (pages * PAGE) as u64
+    }
+
     /// Addresses of the pages that differ, ascending. Shared parts are skipped
     /// without looking at their bytes.
     pub fn differing<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = u64> + 'a {
@@ -222,6 +243,24 @@ mod tests {
         b.set(9 * PAGE, [0u8]);
         assert!(a == b);
         assert!(b == a);
+    }
+
+    #[test]
+    fn only_what_a_copy_does_not_share_costs_memory() {
+        let mut a = Ram::new(0, 1 << 24);
+        a.write(0, &[1; 3 * PAGE]);
+        a.freeze();
+        let mut b = a.clone();
+        assert_eq!(b.unshared(&a), 0);
+        b.write(PAGE, &[2; PAGE]);
+        b.freeze();
+        // The page and the node above it.
+        assert_eq!(b.unshared(&a), 2 * PAGE as u64);
+        // Equal contents do not make a page shared.
+        b.write(PAGE, &[1; PAGE]);
+        b.freeze();
+        assert!(a == b);
+        assert_eq!(b.unshared(&a), 2 * PAGE as u64);
     }
 
     #[test]

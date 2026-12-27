@@ -1,11 +1,15 @@
 //! One RISC-V computer.
 
 use super::{
-    csr::{Csrs, INTERRUPTS, MACHINE, MEI, MIE, MPIE, MPP, MSI, MTI, USER},
+    assembly::REGISTERS,
+    csr::{Csrs, INTERRUPTS, MACHINE, MEI, MIE, MPIE, MPP, MSI, MTI, USER, csr_name},
     device::{Clint, Device, STEPS_PER_TICK},
     inst::{Inst, Xlen},
 };
-use crate::{Computer, Observer, Screen, Snapshot, Stop, Trap, memory::Ram};
+use crate::{
+    Computer, Isa, Observer, Screen, Snapshot, Stop, Trap,
+    memory::{PAGE, Ram},
+};
 use std::{
     collections::VecDeque,
     fmt,
@@ -405,6 +409,22 @@ impl Computer for Machine {
     type Input = Input;
     type Trap = Exception;
 
+    fn isa(&self) -> &'static Isa {
+        const fn isa(name: &'static str, word: u8) -> Isa {
+            Isa {
+                name,
+                word,
+                registers: &REGISTERS,
+                stack_pointer: 2,
+            }
+        }
+        static RV32: Isa = isa("RV32", 4);
+        static RV64: Isa = isa("RV64", 8);
+        match self.xlen {
+            Xlen::Rv32 => &RV32,
+            Xlen::Rv64 => &RV64,
+        }
+    }
     fn position(&self) -> u64 {
         self.steps
     }
@@ -425,6 +445,21 @@ impl Computer for Machine {
         if index != 0 {
             self.regs[usize::from(index)] = self.narrow(value);
         }
+    }
+    fn control(&self, index: u16) -> Option<u64> {
+        self.csr(index)
+    }
+    fn set_control(&mut self, index: u16, value: u64) -> bool {
+        self.set_csr(index, value)
+    }
+    fn controls(&self) -> Vec<(u16, String)> {
+        // The read-only ones show other registers or never change, and event
+        // counters count nothing.
+        let events = |csr| matches!(csr, 0x323..=0x33f | 0xb03..=0xb1f | 0xb83..=0xb9f);
+        (0..0xc00)
+            .filter(|&csr| self.csr(csr).is_some() && !events(csr))
+            .filter_map(|csr| Some((csr, csr_name(csr)?)))
+            .collect()
     }
     fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
         let found = self
@@ -476,6 +511,9 @@ impl Computer for Machine {
         self.changed();
         taken
     }
+    fn is_answer(input: &Input) -> bool {
+        matches!(input, Input::Answer(_))
+    }
     fn run_with<O: Observer<Self>>(&mut self, limit: u64, observer: &mut O) -> Stop<Exception> {
         match self.xlen {
             Xlen::Rv32 => self.interpret::<O, false>(limit, observer),
@@ -503,5 +541,31 @@ impl Computer for Machine {
     }
     fn freeze(&mut self) {
         self.ram.iter_mut().for_each(Ram::freeze);
+    }
+    fn differing(&self, other: &Self) -> Vec<Range<u64>> {
+        let mut found: Vec<Range<u64>> = if self.memory().eq(other.memory()) {
+            let ram = self.ram.iter().zip(&other.ram);
+            ram.flat_map(|(a, b)| {
+                let end = a.range().end;
+                let pages = a.differing(b);
+                pages.map(move |page| page..end.min(page + PAGE as u64))
+            })
+            .collect()
+        } else {
+            self.memory().chain(other.memory()).collect()
+        };
+        found.sort_by_key(|r| r.start);
+        found.dedup_by(|next, last| {
+            let joined = next.start <= last.end;
+            if joined {
+                last.end = last.end.max(next.end);
+            }
+            joined
+        });
+        found
+    }
+    fn unshared(&self, other: &Self) -> u64 {
+        let ram = self.ram.iter().zip(&other.ram);
+        size_of::<Self>() as u64 + ram.map(|(a, b)| a.unshared(b)).sum::<u64>()
     }
 }
