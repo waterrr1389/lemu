@@ -6,6 +6,7 @@ pub mod device;
 pub mod inst;
 mod interpreter;
 mod machine;
+pub mod nemu;
 pub mod semantics;
 
 pub use device::Device;

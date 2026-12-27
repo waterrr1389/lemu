@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 /// Steps for each tick of the 10 MHz clock: the machine behaves like one that
 /// executes 100 million instructions per second.
 pub const STEPS_PER_TICK: u64 = 10;
+const TICKS_PER_MICROSECOND: u64 = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Device {
@@ -19,6 +20,13 @@ pub enum Device {
     Clint(Clint),
     /// A 16550 serial line without interrupts.
     Uart(Uart),
+    /// Microseconds since the start, as a 64-bit number that can only be read.
+    Microseconds,
+    /// Key events, oldest first: AM's key code, with bit 15 set if the key went
+    /// down. Reading takes one away; zero means there is none.
+    Keyboard(VecDeque<u16>),
+    /// Size of the screen, and where programs report a complete picture.
+    Display(Display),
     /// Ends the run: 0x5555 is success, `code << 16 | 0x3333` a failure.
     Finisher,
 }
@@ -48,6 +56,42 @@ pub struct Uart {
     mcr: u8,
     scr: u8,
     divisor: u16,
+}
+
+/// A screen that shows a part of RAM, 32 bits for each pixel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Display {
+    pub width: u16,
+    pub height: u16,
+    /// Address of the top left pixel.
+    pub pixels: u64,
+    /// Pictures reported complete.
+    pub frames: u64,
+}
+
+impl Display {
+    pub fn new(width: u16, height: u16, pixels: u64) -> Self {
+        Self {
+            width,
+            height,
+            pixels,
+            frames: 0,
+        }
+    }
+
+    /// Size of the picture in memory.
+    pub fn bytes(&self) -> u64 {
+        4 * u64::from(self.width) * u64::from(self.height)
+    }
+}
+
+/// `size` bytes at `offset` of a 64-bit register, if they lie inside it.
+fn part(register: u64, offset: u64, size: u8) -> Loaded {
+    if offset + u64::from(size) > 8 {
+        return Loaded::Fault;
+    }
+    let mask = u64::MAX >> (64 - 8 * u32::from(size));
+    Loaded::Value(register >> (8 * offset) & mask)
 }
 
 pub(super) enum Loaded {
@@ -87,6 +131,15 @@ impl Device {
             Self::Uart(uart) if size == 1 => uart
                 .load(offset)
                 .map_or(Loaded::Fault, |value| Loaded::Value(value.into())),
+            Self::Microseconds => part(time / TICKS_PER_MICROSECOND, offset, size),
+            Self::Keyboard(events) if offset == 0 && size <= 4 => {
+                part(events.pop_front().unwrap_or(0).into(), 0, size)
+            }
+            // The second word reads as zero: no picture waits to be shown.
+            Self::Display(display) => {
+                let shape = u64::from(display.width) << 16 | u64::from(display.height);
+                part(shape, offset, size)
+            }
             _ => Loaded::Fault,
         }
     }
@@ -117,6 +170,13 @@ impl Device {
                 Stored::Done
             }
             Self::Uart(uart) if size == 1 => uart.store(offset, value as u8),
+            // The first word is the size, which cannot be changed.
+            Self::Display(display) if size <= 4 => {
+                if offset >= 4 && value != 0 {
+                    display.frames += 1;
+                }
+                Stored::Done
+            }
             Self::Finisher if offset == 0 && size >= 2 => match value & 0xffff {
                 0x5555 => Stored::Halt(0),
                 0x3333 => Stored::Halt(value >> 16 & 0xffff),

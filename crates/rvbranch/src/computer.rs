@@ -30,6 +30,17 @@ pub enum Wait {
     Interrupt,
 }
 
+/// The picture a computer shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Screen {
+    pub width: u32,
+    pub height: u32,
+    /// Rows from top to bottom, each pixel as `0x00rrggbb`.
+    pub pixels: Vec<u32>,
+    /// How many pictures the program has declared complete so far.
+    pub frames: u64,
+}
+
 /// A deterministic computer whose whole state is a value.
 ///
 /// Two equal computers that are sent the same inputs at the same positions stay
@@ -58,6 +69,10 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     fn run_with<O: Observer<Self>>(&mut self, limit: u64, observer: &mut O) -> Stop<Self::Trap>;
     /// Takes what was printed since the last call.
     fn take_output(&mut self) -> Vec<u8>;
+    /// What the screen shows now, if there is one.
+    fn screen(&self) -> Option<Screen> {
+        None
+    }
     /// Makes the following clones cheap by sharing memory with them.
     fn freeze(&mut self);
 }

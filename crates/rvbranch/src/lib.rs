@@ -7,6 +7,6 @@ mod memory;
 mod observe;
 pub mod riscv;
 
-pub use computer::{Computer, Snapshot, Stop, Wait};
+pub use computer::{Computer, Screen, Snapshot, Stop, Wait};
 pub use observe::{Access, AccessKind, Observer, Trap};
 pub use riscv::{Config, Input, Machine};

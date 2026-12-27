@@ -5,7 +5,7 @@ use super::{
     device::{Clint, Device, STEPS_PER_TICK},
     inst::{Inst, Xlen},
 };
-use crate::{Computer, Observer, Snapshot, Stop, Trap, memory::Ram};
+use crate::{Computer, Observer, Screen, Snapshot, Stop, Trap, memory::Ram};
 use std::{
     collections::VecDeque,
     fmt,
@@ -61,6 +61,9 @@ pub enum Input {
     Answer(u64),
     /// A character for the serial line.
     Serial(u8),
+    /// A key was pressed or released. The code is AM's, see
+    /// [`KEYS`](super::nemu::KEYS).
+    Key { code: u8, down: bool },
     /// Makes an interrupt pending until the hart takes it. The number is its
     /// cause, such as 7 for the machine timer.
     Interrupt(u8),
@@ -392,6 +395,16 @@ impl Computer for Machine {
                     }
                 }
             }
+            Input::Key { code, down } => {
+                let event = u16::from(code) | u16::from(down) << 15;
+                let mut devices = self.devices.iter_mut();
+                if let Some(events) = devices.find_map(|(_, device)| match device {
+                    Device::Keyboard(events) => Some(events),
+                    _ => None,
+                }) {
+                    events.push_back(event);
+                }
+            }
             Input::Interrupt(cause) => self.injected |= 1u64.checked_shl(cause.into()).unwrap_or(0),
         }
         self.reconsider_interrupts();
@@ -404,6 +417,22 @@ impl Computer for Machine {
     }
     fn take_output(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.output)
+    }
+    fn screen(&self) -> Option<Screen> {
+        let display = self.devices.iter().find_map(|(_, device)| match device {
+            Device::Display(display) => Some(display),
+            _ => None,
+        })?;
+        let mut bytes = vec![0; display.bytes() as usize];
+        self.read(display.pixels, &mut bytes).then(|| Screen {
+            width: display.width.into(),
+            height: display.height.into(),
+            pixels: bytes
+                .chunks_exact(4)
+                .map(|p| u32::from_le_bytes([p[0], p[1], p[2], 0]))
+                .collect(),
+            frames: display.frames,
+        })
     }
     fn freeze(&mut self) {
         self.ram.iter_mut().for_each(Ram::freeze);
