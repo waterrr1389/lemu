@@ -48,7 +48,7 @@ impl Default for Layout {
         Self {
             state: 492.,
             details: 300.,
-            registers: 338.,
+            registers: 357.,
             console: 190.,
             screen: 380.,
             calls: 56.,

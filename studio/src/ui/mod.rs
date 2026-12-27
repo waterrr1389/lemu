@@ -698,6 +698,7 @@ impl Studio {
         let vertical = matches!(split, Split::State | Split::Details);
         let handle = div()
             .id(("split", split as usize))
+            .debug_selector(|| format!("{split:?}"))
             .absolute()
             .occlude()
             .on_mouse_down(
@@ -712,6 +713,7 @@ impl Studio {
                         from: e.position,
                         size: this.layout.wanted(split),
                     });
+                    cx.notify();
                 }),
             );
         let active = self.drag.as_ref().is_some_and(|d| d.split == split);
@@ -833,6 +835,31 @@ impl Studio {
     }
 }
 
+/// Follows the pointer wherever it is, not only over what lets it through.
+fn follow_drag(cx: &mut Context<Studio>) -> impl IntoElement + use<> {
+    let studio = cx.weak_entity();
+    let listen = move |_, (), window: &mut Window, _: &mut App| {
+        window.on_mouse_event({
+            let studio = studio.clone();
+            move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    studio.update(cx, |this, cx| this.dragged(event, cx)).ok();
+                }
+            }
+        });
+        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture {
+                let end = |this: &mut Studio, cx: &mut Context<Studio>| {
+                    this.drag = None;
+                    cx.notify();
+                };
+                studio.update(cx, end).ok();
+            }
+        });
+    };
+    canvas(|_, _, _| (), listen).absolute()
+}
+
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match &self.workspace {
@@ -863,15 +890,6 @@ impl Render for Studio {
             .on_key_down(cx.listener(|this, event, _, cx| this.key(event, cx)))
             .on_key_up(cx.listener(|this, event, _, _| this.key_up(event)))
             .on_modifiers_changed(cx.listener(|this, event, _, _| this.modifiers(event)))
-            .on_mouse_move(cx.listener(|this, event, _, cx| this.dragged(event, cx)))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.drag.take().is_some() {
-                        cx.notify();
-                    }
-                }),
-            )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 if let Some(path) = paths.paths().first() {
                     this.open(path.clone(), cx);
@@ -881,6 +899,7 @@ impl Render for Studio {
             .children(time)
             .child(bench)
             .children(resize)
+            .children(self.drag.is_some().then(|| follow_drag(cx)))
             .child(
                 self.status_bar(cx)
                     .when(bottom, |s| s.rounded_b(frame::RADIUS)),

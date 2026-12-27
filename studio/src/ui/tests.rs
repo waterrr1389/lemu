@@ -230,3 +230,32 @@ fn asking_again_at_an_edit_goes_past_it(cx: &mut TestAppContext) {
         rig.with(|studio, _| assert_eq!(studio.workspace().state().position(), position));
     }
 }
+
+#[gpui::test]
+fn borders_between_panels_can_be_dragged(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "basic", 10);
+    for (split, name, by, wider) in [
+        (Split::Details, "Details", point(px(-60.), px(0.)), 60.),
+        (Split::State, "State", point(px(-40.), px(0.)), 40.),
+        (Split::Registers, "Registers", point(px(0.), px(30.)), 30.),
+        (Split::Console, "Console", point(px(0.), px(-50.)), 50.),
+    ] {
+        let before = rig.with(|studio, _| studio.layout.wanted(split));
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        window.run_until_parked();
+        let from = window.debug_bounds(name).unwrap().center();
+        let held = MouseButton::Left;
+        window.simulate_mouse_down(from, held, Modifiers::default());
+        window.simulate_mouse_move(
+            from + point(by.x / 2., by.y / 2.),
+            held,
+            Modifiers::default(),
+        );
+        window.simulate_mouse_move(from + by, held, Modifiers::default());
+        window.simulate_mouse_up(from + by, held, Modifiers::default());
+        // Nothing follows the pointer any more.
+        window.simulate_mouse_move(from, None, Modifiers::default());
+        let after = rig.with(|studio, _| studio.layout.wanted(split));
+        assert_eq!(after - before, wider, "{split:?}");
+    }
+}
