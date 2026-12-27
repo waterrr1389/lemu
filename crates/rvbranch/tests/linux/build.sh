@@ -10,8 +10,8 @@ out=$(cd "$2" && pwd)
 xlen=${XLEN:-64}
 firmware=${FIRMWARE:-/usr/share/qemu/opensbi-riscv$xlen-generic-fw_dynamic.bin}
 case $xlen in
-32) target="-march=rv32imac_zicsr -mabi=ilp32" emulation=elf32lriscv ;;
-64) target="-march=rv64imac_zicsr -mabi=lp64" emulation=elf64lriscv ;;
+32) target="-march=rv32imafdc_zicsr -mabi=ilp32d" emulation=elf32lriscv ;;
+64) target="-march=rv64imafdc_zicsr -mabi=lp64d" emulation=elf64lriscv ;;
 esac
 cross=${CROSS_COMPILE:-riscv64-linux-gnu-}
 kernel() {

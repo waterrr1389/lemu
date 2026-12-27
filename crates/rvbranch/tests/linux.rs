@@ -60,6 +60,47 @@ fn it_boots_and_uses_the_disk_and_every_future_is_its_own() {
     }
 }
 
+/// The address spaces that code of user mode ran in, one after the other.
+#[derive(Default)]
+struct Spaces(Vec<u64>);
+
+impl Observer<Machine> for Spaces {
+    fn stop(&mut self, machine: &Machine) -> bool {
+        if machine.privilege() == 0 {
+            let space = machine.control(0x180).unwrap();
+            if self.0.last() != Some(&space) {
+                self.0.push(space);
+            }
+        }
+        false
+    }
+}
+
+#[test]
+#[ignore = "needs a Linux that linux/build.sh has built"]
+fn processes_keep_their_floating_point_registers() {
+    let mut run = boot();
+    enter(&mut run, "");
+    let start = run.machine().clone();
+    let output = enter(&mut run, "compute 12\r");
+    assert!(
+        output.contains("12 of 12 processes computed right"),
+        "{output}"
+    );
+
+    // They did run at the same time.
+    let mut again = start;
+    for byte in b"compute 12\r" {
+        assert!(again.send(Input::Serial(*byte)));
+    }
+    let mut spaces = Spaces::default();
+    again.run_with(run.position() - again.position(), &mut spaces);
+    assert!(again == *run.machine());
+    let switches = spaces.0.len();
+    assert!(switches > 100, "only {switches} switches");
+    println!("{switches} switches between processes");
+}
+
 struct Nothing;
 impl Observer<Machine> for Nothing {}
 
@@ -69,11 +110,19 @@ fn copies_and_observed_machines_go_the_same_way() {
     let mut machine = boot().machine().clone();
     let mut other = machine.clone();
     let mut piece = 1;
-    for line in ["", "mount\r", "fork 20\r", "write x\r", "poweroff\r"] {
+    // Lines, and how long they take in parts of 200,000 steps.
+    for (line, parts) in [
+        ("", 100),
+        ("mount\r", 20),
+        ("fork 20\r", 20),
+        ("compute 5\r", 250),
+        ("write x\r", 20),
+        ("poweroff\r", 20),
+    ] {
         for byte in line.bytes() {
             assert!(machine.send(Input::Serial(byte)) && other.send(Input::Serial(byte)));
         }
-        for _ in 0..if line.is_empty() { 100 } else { 20 } {
+        for _ in 0..parts {
             machine.run(200_000);
             while other.position() < machine.position() {
                 piece = (piece * 48_271) % 0x7fff_ffff;

@@ -37,6 +37,60 @@ static void list(const char *path)
 	close(fd);
 }
 
+#define EACH(use) \
+	use(0) use(1) use(2) use(3) use(4) use(5) use(6) use(7) \
+	use(8) use(9) use(10) use(11) use(12) use(13) use(14) use(15) \
+	use(16) use(17) use(18) use(19) use(20) use(21) use(22) use(23) \
+	use(24) use(25) use(26) use(27) use(28) use(29) use(30) use(31)
+
+/*
+ * Loads all 32 registers, adds the last one STEPS times to the others in a
+ * rounding mode, and stores them. Meanwhile the numbers are in no other place.
+ * Gives the state register at the end.
+ */
+static unsigned long count(double numbers[32], long steps, unsigned long mode)
+{
+	unsigned long state;
+
+#define LOAD(r) "fld f" #r ", 8*" #r "(%[numbers])\n"
+#define STORE(r) "fsd f" #r ", 8*" #r "(%[numbers])\n"
+#define ADD(r) ".if " #r " < 31\n fadd.d f" #r ", f" #r ", f31\n .endif\n"
+	asm volatile("fscsr %[mode]\n" EACH(LOAD)
+		     "1:\n" EACH(ADD)
+		     "addi %[steps], %[steps], -1\n"
+		     "bnez %[steps], 1b\n" EACH(STORE)
+		     "frcsr %[state]\n"
+		     : [steps] "+r"(steps), [state] "=&r"(state)
+		     : [numbers] "r"(numbers), [mode] "r"(mode << 5)
+		     : "memory", "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7",
+		       "fs0", "fs1", "fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6",
+		       "fa7", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7", "fs8", "fs9",
+		       "fs10", "fs11", "ft8", "ft9", "ft10", "ft11");
+	return state;
+}
+
+/*
+ * Whether one long count, during which other processes run, equals the same in
+ * short pieces. Every process has other numbers and one of four modes, in which
+ * the sums differ.
+ */
+static int computes(int process)
+{
+	enum { PIECES = 1000, STEPS = 100 };
+	double whole[32], pieces[32];
+	unsigned long mode = process % 4, expected = mode << 5 | 1;
+
+	for (int i = 0; i < 31; i++)
+		whole[i] = pieces[i] = process * 1000 + i;
+	whole[31] = pieces[31] = 1.0 / 3;
+	if (count(whole, (long)PIECES * STEPS, mode) != expected)
+		return 0;
+	for (int i = 0; i < PIECES; i++)
+		if (count(pieces, STEPS, mode) != expected)
+			return 0;
+	return !memcmp(whole, pieces, sizeof(whole));
+}
+
 int main(void)
 {
 	char line[128];
@@ -53,7 +107,7 @@ int main(void)
 		for (int i = 0; i < 3 && tty >= 0; i++)
 			dup2(tty, i);
 	}
-	printf("\ncommands: ls DIR, cat FILE, fork N, poweroff\n");
+	printf("\ncommands: ls DIR, cat FILE, fork N, compute N, poweroff\n");
 	for (;;) {
 		int n;
 
@@ -82,6 +136,19 @@ int main(void)
 				sum += ended.si_status;
 			}
 			printf("%d children, sum of their exit codes %d\n", count, sum);
+		} else if (!strncmp(line, "compute ", 8)) {
+			int right = 0, count = atoi(line + 8);
+
+			for (int i = 0; i < count; i++)
+				if (!fork())
+					exit(computes(i));
+			for (int i = 0; i < count; i++) {
+				siginfo_t ended = {0};
+
+				syscall(__NR_waitid, P_ALL, 0, &ended, WEXITED, 0);
+				right += ended.si_status;
+			}
+			printf("%d of %d processes computed right\n", right, count);
 		} else if (!strcmp(line, "mount")) {
 			mkdir("/disk", 0755);
 			printf("mount: %d\n", mount("/dev/vda", "/disk", "ext4", 0, 0) ? errno : 0);
