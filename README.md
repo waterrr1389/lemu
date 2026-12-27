@@ -176,9 +176,9 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 ## What is not there yet
 
-- Block devices and an interrupt controller, and with them operating systems
-  such as xv6 and Linux.
-- Floating point.
+- Floating point, and with it the usual Linux distributions. xv6 boots, and so
+  does a Linux that is
+  [built without it](crates/rvbranch/tests/linux/README.md).
 - A second architecture. AArch64 is next.
 
 ## Studio

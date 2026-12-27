@@ -8,12 +8,13 @@ may change the interface.
 
 ### Added
 
-- A deterministic RISC-V machine as a value: RV32 and RV64 IMAC, machine and
-  user mode, traps, interrupts, and a clock that follows the step count.
+- A deterministic RISC-V machine as a value: RV32 and RV64 IMAC, machine,
+  supervisor and user mode, Sv32 and Sv39, physical memory protection, traps,
+  interrupts, and a clock that follows the step count.
 - Cheap snapshots and forks, and observers of everything an instruction does.
 - Ready machines for programs built for AM on NEMU and on NPC.
 - A machine for operating systems, `virt`, with the addresses of QEMU's: interrupt
-  controller, 16550 serial line, virtio disk and devicetree. It boots xv6. The
+  controller, 16550 serial line, virtio disk and devicetree. It boots xv6 and Linux. The
   disk belongs to the machine: every fork and every past state has its own
   (`--disk` on the command line, `disk=` in Python).
 - `rvbranch run`, `rvbranch nemu`, and `rvbranch debug`, which goes backwards too.

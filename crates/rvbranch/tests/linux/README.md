@@ -1,0 +1,19 @@
+# Linux
+
+`build.sh` makes a small Linux for the board `virt`: a kernel that is configured
+by `kernel.config`, with the shell in `init.c` as its first process, behind the
+OpenSBI that comes with QEMU. The kernel has no floating point, since the
+machine has none.
+
+It needs the source of Linux 6.12 from <https://kernel.org>, a GCC for
+`riscv64-linux-gnu`, `mkfs.ext4`, and `opensbi-riscv64-generic-fw_dynamic.bin`,
+which `FIRMWARE` can name if it is not in `/usr/share/qemu`. Nothing of these is
+in this repository.
+
+```sh
+crates/rvbranch/tests/linux/build.sh ~/linux-6.12 /tmp/linux
+# a prompt with ls, cat, mount, write, fork and poweroff
+rvbranch run /tmp/linux/linux.elf --disk /tmp/linux/disk.img
+# the same as a test
+RVBRANCH_LINUX=/tmp/linux cargo test --release -p rvbranch --test linux -- --ignored
+```
