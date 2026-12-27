@@ -3,7 +3,7 @@
 
 use super::{
     describe,
-    expr::{self, Expr, Names},
+    expr::{self, Expr, Names, Reads},
     memory,
     stops::{Detail, Kind, Point},
     timeline::{Reason, Timeline},
@@ -115,14 +115,23 @@ impl Subject {
 
     /// A value to follow.
     pub fn change_point(&self, text: &str) -> Result<Kind, String> {
-        match self.parse(text)? {
-            // The address of an object never changes. Its value is meant.
-            Expr::Number(addr) if self.symbols().object_at(addr).is_some() => Err(format!(
-                "`{text}` is an address, which never changes; `watch *{text}` follows the word there"
-            )),
-            Expr::Number(_) => Err(format!("`{text}` never changes")),
-            expression => Ok(Kind::Change(expression.placed(self.machine()))),
+        let expression = self.parse(text)?;
+        if expression.reads() != Reads::default() {
+            return Ok(Kind::Change(expression.placed(self.machine())));
         }
+        // The address of an object never changes. Its value is meant.
+        let addr = expression.eval(self.machine())?;
+        let object = self.symbols().object_at(addr);
+        let value = match object.map(|object| (object.addr == addr, object.size)) {
+            // The word there may have more than this variable.
+            Some((true, size @ (1 | 2 | 4 | 8))) => format!("u{}[{text}]", 8 * size),
+            Some(_) if matches!(expression, Expr::Number(_)) => format!("*{text}"),
+            Some(_) => format!("*({text})"),
+            None => return Err(format!("`{text}` never changes")),
+        };
+        Err(format!(
+            "`{text}` is an address, which never changes; `watch {value}` follows the value there"
+        ))
     }
 
     /// `ADDRESS [SIZE]`. Without a size, a named object counts as a whole, and

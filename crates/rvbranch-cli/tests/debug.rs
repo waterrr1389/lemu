@@ -115,6 +115,28 @@ fn a_saved_run_opens_where_it_was_left_with_its_past() {
 }
 
 #[test]
+fn a_variable_is_watched_in_its_own_size() {
+    let path = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../studio/demo/monitor.elf"
+    ));
+    let (text, _) = debug(
+        path,
+        "watch alarms\nwatch window\nwatch window + 4\nwatch *(window + 4)\nwatch 7\n",
+    );
+    assert_order(
+        &text,
+        &[
+            "`watch u32[alarms]` follows the value there",
+            "`watch *window` follows the value there",
+            "`watch *(window + 4)` follows the value there",
+            "1: watch *(window + 4)",
+            "`7` never changes",
+        ],
+    );
+}
+
+#[test]
 fn a_mistake_is_explained_and_makes_a_script_fail() {
     let path = program("mistakes.bin");
     let (text, output) = debug(
