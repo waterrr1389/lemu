@@ -133,7 +133,15 @@ impl Studio {
                 Via::Device => lines.child(small("Read from a device".into(), MUTED)),
                 Via::Constant => lines.child(small("A constant in the program".into(), MUTED)),
                 Via::Initial => lines.child(small("There from the start".into(), MUTED)),
-                Via::Machine => lines.child(small("Counted by the machine itself".into(), MUTED)),
+                Via::Machine => {
+                    let trapped = done.as_ref().is_some_and(|done| done.trap.is_some());
+                    let how = match step {
+                        _ if trapped => "Written on the way into the trap",
+                        Some(_) => "Changed by the machine itself",
+                        None => "Counted by the machine itself",
+                    };
+                    lines.child(small(how.into(), MUTED))
+                }
                 Via::Edited => {
                     let (location, position) = (hop.location, hop.position);
                     let here = position == w.state().position();
