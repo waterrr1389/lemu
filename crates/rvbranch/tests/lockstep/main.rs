@@ -635,6 +635,22 @@ fn protected_there(last: &Last, elsewhere: bool, qemu: &mut Qemu) -> bool {
     refused && (page_fault || crossing)
 }
 
+/// Whether we refused an access of 8 bytes that has an entry of 4 bytes in its
+/// middle. The manual says so, but QEMU looks only at both ends of an access.
+fn protected_inside(machine: &Machine, last: &Last) -> bool {
+    let Some(trap) = last.trap.filter(|trap| matches!(trap.cause, 5 | 7)) else {
+        return false;
+    };
+    // Pages keep the lower part of an address.
+    let from = trap.value & 0xfff;
+    let modes = machine.control(0x3a0).unwrap();
+    (0..4u16).any(|entry| {
+        let at = machine.control(0x3b0 + entry).unwrap() << 2 & 0xfff;
+        let four_bytes = modes >> (8 * entry + 3) & 3 == 2;
+        four_bytes && from < at && at + 4 < from + 8
+    })
+}
+
 /// Runs one program. Returns how many steps were compared.
 fn round(hart: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
     let mut random = Random(seed);
@@ -699,17 +715,12 @@ fn round(hart: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
             last.pc, last.raw, last.trap
         ));
         qemu.step();
-        // QEMU may take floating point for changed although fcsr is the same,
-        // since it tells more kinds of exceptions apart. The manual allows that.
-        let same = last.float.is_none() && !last.flags;
-        if hart.float && last.raw & 0x7f == 0x53 && same {
-            let state = |mstatus: Option<u64>| mstatus.unwrap() >> 13 & 3;
-            if state(machine.control(0x300)) != 3 && state(qemu.csr(0x300)) == 3 {
-                break;
-            }
-        }
         let theirs = qemu.registers();
-        if hart.supervisor && protected_there(&last, theirs[32] != machine.pc(), qemu) {
+        let elsewhere = theirs[32] != machine.pc();
+        if hart.supervisor
+            && (protected_there(&last, elsewhere, qemu)
+                || elsewhere && protected_inside(&machine, &last))
+        {
             return Ok(steps - 1);
         }
         for (i, &theirs) in theirs[..32].iter().enumerate() {
@@ -735,6 +746,15 @@ fn round(hart: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
         if machine.pc() != theirs[32] {
             let ours = machine.pc();
             different.push(format!("pc: {ours:#x}, QEMU {:#x}", theirs[32]));
+        }
+        // QEMU may take floating point for changed although fcsr is the same,
+        // since it tells more kinds of exceptions apart. The manual allows that.
+        let same = last.float.is_none() && !last.flags;
+        if hart.float && last.raw & 0x7f == 0x53 && same && different.is_empty() {
+            let state = |mstatus: Option<u64>| mstatus.unwrap() >> 13 & 3;
+            if state(machine.control(0x300)) != 3 && state(qemu.csr(0x300)) == 3 {
+                break;
+            }
         }
         let interesting = last.trap.is_some() || last.raw & 0x7f == 0x73;
         if steps >= setup && (interesting || steps == STEPS || !different.is_empty()) {
