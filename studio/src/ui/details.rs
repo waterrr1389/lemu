@@ -12,6 +12,8 @@ impl Studio {
         panel
             .child(self.value(w, cx))
             .children(self.interrupt_field())
+            .children(self.origin(w, cx))
+            .children(self.calls(w, cx))
             .when(w.frame.runs.len() > 1, |s| s.child(self.runs(w, cx)))
             .child(self.stops(w, cx))
             .child(self.about(w))
@@ -51,7 +53,10 @@ impl Studio {
                             )
                             .child(text(detail, FAINT).flex_shrink_0().text_size(px(11.5))),
                     )
-                    .children(w.value(location).map(|v| value_lines(w, v, location))),
+                    .children(w.value(location).map(|v| value_lines(w, v, location)))
+                    .children(w.value_to_come(location).map(|value| {
+                        text(format!("becomes {}", w.readable(value)), CHANGED).truncate()
+                    })),
             )
             .child(match editing {
                 Some(input) if w.is_past() => typed(
@@ -243,14 +248,6 @@ impl Studio {
         }
         section("Machine").child(lines)
     }
-}
-
-fn section(title: &'static str) -> Div {
-    column()
-        .mt_1()
-        .border_t_1()
-        .border_color(rgb(LINE))
-        .child(header(title))
 }
 
 fn stop_row(id: (&'static str, u64), label: String) -> Stateful<Div> {

@@ -8,6 +8,7 @@ mod details;
 mod frame;
 mod layout;
 mod memory;
+mod origin;
 mod palette;
 mod screen;
 mod state;
@@ -371,12 +372,12 @@ impl Studio {
             }
             LastWrite => {
                 if let Some(location) = w.selection {
-                    w.go_to_write(location, false);
+                    w.go_to_write(location, w.wanted(), false);
                 }
             }
             NextWrite => {
                 if let Some(location) = w.selection {
-                    w.go_to_write(location, true);
+                    w.go_to_write(location, w.wanted(), true);
                 }
             }
             OverBack => {
@@ -738,7 +739,7 @@ impl Studio {
         let change = match drag.split {
             Split::State | Split::Details => -f32::from(by.x),
             Split::Console => -f32::from(by.y),
-            Split::Registers | Split::Screen => f32::from(by.y),
+            Split::Registers | Split::Screen | Split::Calls => f32::from(by.y),
         };
         self.layout.resize(drag.split, drag.size + change);
         cx.notify();
@@ -839,6 +840,10 @@ impl Render for Studio {
         let bench = self.bench(window, cx);
         let time = self.layout.shows(Panel::Timeline) && !self.large_screen;
         let time = time.then(|| self.timeline(cx)).flatten();
+        let resize = (time.is_some() && self.has_calls()).then(|| {
+            let bottom = toolbar::HEIGHT + self.timeline_height();
+            self.split_handle(Split::Calls, cx).top(px(bottom - 4.))
+        });
         let content = widgets::column()
             .relative()
             .size_full()
@@ -868,6 +873,7 @@ impl Render for Studio {
             .child(self.toolbar(window, cx))
             .children(time)
             .child(bench)
+            .children(resize)
             .child(
                 self.status_bar()
                     .when(bottom, |s| s.rounded_b(frame::RADIUS)),

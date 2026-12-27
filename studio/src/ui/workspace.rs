@@ -5,7 +5,7 @@ use rvbranch::{Computer, Input, Isa, Snapshot, riscv::Board};
 use rvbranch_studio::engine::{
     listing::Listing,
     machine::{has_console, line},
-    past::{Answer, Moment, Past, Question},
+    past::{Answer, Moment, Past, Question, Survey},
     session::{Cause, Change, Command, Frame, Run, Session, Status},
 };
 use std::{
@@ -81,6 +81,10 @@ pub struct Workspace {
     moment: Option<Moment>,
     /// The question that has not been answered yet.
     asked: Option<Asked>,
+    /// What the steps around some place did, not always the one looked at.
+    survey: Option<Arc<Survey>>,
+    /// Life, position and number of events that a survey was ordered for last.
+    ordered: Option<(u64, u64, usize)>,
     pub view: Viewport,
     /// Whether the timeline keeps showing everything while it grows.
     pub shows_all: bool,
@@ -169,6 +173,8 @@ impl Workspace {
             past,
             moment: None,
             asked: None,
+            survey: None,
+            ordered: None,
             view: Viewport::all(0),
             shows_all: true,
             timeline_bounds: Rc::default(),
@@ -264,10 +270,9 @@ impl Workspace {
         });
     }
 
-    /// Goes to the step that writes a location, before or after this point.
-    pub fn go_to_write(&mut self, location: Location, forward: bool) {
+    /// Goes to the step that writes a location, before or after a position.
+    pub fn go_to_write(&mut self, location: Location, from: u64, forward: bool) {
         let name = self.name(location);
-        let from = self.wanted();
         if !forward {
             let otherwise = Otherwise::Say(format!("{name} is not written before this point."));
             return self.ask(Question::LastWrite(location, from), otherwise);
@@ -339,11 +344,55 @@ impl Workspace {
             self.follow_console();
             self.follow_pc();
         }
+        self.order_survey();
     }
 
     pub fn stop_searching(&mut self) {
         self.past.cancel();
         self.asked = None;
+    }
+
+    /// What is known about the steps around the state shown. Nothing while the
+    /// machine runs or the survey is still to come.
+    pub fn survey(&self) -> Option<&Survey> {
+        let survey = self.survey.as_deref()?;
+        let run = self.run();
+        let position = self.state().position();
+        let there = !self.is_running() && survey.covers(run.life, &run.recording, position);
+        there.then_some(survey)
+    }
+
+    /// The last survey of the present run, wherever it was made.
+    pub fn any_survey(&self) -> Option<&Arc<Survey>> {
+        let life = self.run().life;
+        self.survey.as_ref().filter(|survey| survey.life == life)
+    }
+
+    /// Has the steps around the state shown looked at.
+    fn order_survey(&mut self) {
+        if self.is_running() || self.asked.is_some() {
+            return;
+        }
+        let run = self.run();
+        let order = (
+            run.life,
+            self.state().position(),
+            run.recording.events().len(),
+        );
+        if self.survey().is_none() && self.ordered != Some(order) {
+            self.past.order(order.0, &run.recording, order.1);
+            self.ordered = Some(order);
+        }
+    }
+
+    /// The value that the next instruction gives a location, if that is known.
+    pub fn value_to_come(&self, location: Location) -> Option<u64> {
+        let next = self.moment.as_ref()?.next.as_ref()?;
+        if !writes(next, location) {
+            return None;
+        }
+        let after = self.state().position() + 1;
+        self.survey()?.trace.value(location, after)
     }
 
     /// Takes over an answer about the past. Gives back what to say.
@@ -394,9 +443,15 @@ impl Workspace {
     /// anything changed, and what to say. With `holds_time`, the timeline keeps
     /// its scale, because somebody is dragging on it.
     pub fn refresh(&mut self, holds_time: bool) -> (bool, Option<String>) {
-        let (heard, message) = self.hear();
+        let (mut heard, message) = self.hear();
+        let survey = self.past.survey();
+        if survey.as_ref().map(Arc::as_ptr) != self.survey.as_ref().map(Arc::as_ptr) {
+            self.survey = survey;
+            heard = true;
+        }
         let frame = self.session.frame();
         if Arc::ptr_eq(&frame, &self.frame) {
+            self.order_survey();
             return (heard, message);
         }
         if frame.run != self.frame.run {
@@ -421,6 +476,7 @@ impl Workspace {
                 self.follow_pc();
             }
         }
+        self.order_survey();
         (true, message)
     }
 

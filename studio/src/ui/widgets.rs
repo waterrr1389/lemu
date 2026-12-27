@@ -37,6 +37,26 @@ pub fn icon(name: &'static str, color: u32) -> Svg {
         .text_color(rgb(color))
 }
 
+/// A label that leads to another place in time.
+pub fn link(id: impl Into<ElementId>, content: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .rounded_sm()
+        .text_color(rgb(ACCENT))
+        .hover(|s| s.bg(rgb(ACCENT_BG)).text_color(rgb(TEXT)))
+        .child(content.into())
+}
+
+/// The heading of a part of a panel, set off from what is above.
+pub fn section(title: &'static str) -> Div {
+    column()
+        .mt_1()
+        .border_t_1()
+        .border_color(rgb(LINE))
+        .child(header(title))
+}
+
 pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     row()
         .id(id)

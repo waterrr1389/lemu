@@ -1,0 +1,238 @@
+//! Where a value came from, and the calls around the place looked at.
+
+use super::{widgets::*, *};
+use rvbranch::history::{Hop, Trace, Via, Write};
+
+/// Calls listed before the rest is only counted.
+const CALLS: usize = 12;
+
+impl Studio {
+    /// The chain of copies behind the selected value, newest first.
+    pub(super) fn origin(&self, w: &Workspace, cx: &mut Context<Self>) -> Option<Div> {
+        let location = w.selection?;
+        let survey = w.survey()?;
+        let trace = &survey.trace;
+        let here = w.state().position();
+        // On the way to an instruction that is about to write the value, that
+        // new value is the one somebody wants explained.
+        let to_come = w.value_to_come(location).is_some();
+        let hops = trace.origin(location, here + u64::from(to_come));
+        let last = hops.len().checked_sub(1)?;
+        let chain = hops
+            .iter()
+            .enumerate()
+            .map(|(i, hop)| self.hop(w, trace, (i, i == last), hop, cx));
+        Some(section("Where it came from").child(column().px_3().children(chain)))
+    }
+
+    fn hop(
+        &self,
+        w: &Workspace,
+        trace: &Trace<Machine>,
+        (i, last): (usize, bool),
+        hop: &Hop,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let small = |content: String, color| text(content, color).text_size(px(11.5)).truncate();
+        let dot = match hop.via {
+            Via::Input { .. } => INPUT,
+            Via::Edited => CHANGED,
+            Via::Computed { .. } => ACCENT,
+            _ => FAINT,
+        };
+        // Edits and what was there before have no instruction.
+        let step = match trace.last_write(hop.location, hop.position) {
+            Some(Write::Step(step)) => Some(step),
+            _ => None,
+        };
+        let there = match hop.via {
+            Via::Edited => Some(hop.position),
+            _ => step,
+        };
+        let title = row()
+            .gap_2()
+            .child(
+                mono(
+                    format!("{} = {}", w.name(hop.location), w.readable(hop.value)),
+                    TEXT,
+                )
+                .truncate(),
+            )
+            .child(div().flex_1())
+            .children(there.map(|position| {
+                if position == w.state().position() {
+                    return text("here", CHANGED).into_any_element();
+                }
+                self.place(("hop", i), count(position), hop.location, position, cx)
+                    .flex_shrink_0()
+                    .into_any_element()
+            }));
+        let mut lines = column().flex_1().min_w_0().pb_2().child(title);
+
+        if let Some(step) = step
+            && let Some(done) = trace.step(step)
+        {
+            if let Some(line) = w.line_at(done.pc) {
+                let code = format!("{} {}", line.asm.mnemonic, line.asm.operands);
+                lines = lines.child(mono(code, MUTED).text_size(px(11.5)).truncate());
+            }
+            lines = lines.child(small(format!("in {}", w.label(done.pc)), FAINT));
+            // A stray write is explained by its address, not by its value.
+            let stores = done.accesses.iter().any(|a| a.kind == AccessKind::Store);
+            if stores
+                && matches!(hop.location, Location::Memory { .. })
+                && let Some(&(from, value)) = trace.sources(step).first()
+            {
+                let label = format!("{} = {}", w.name(from), w.readable(value));
+                lines = lines.child(
+                    row()
+                        .gap_1()
+                        .child(small("address from".into(), FAINT).flex_shrink_0())
+                        .child(self.place(("address", i), label, from, step, cx)),
+                );
+            }
+        }
+        let lines = match &hop.via {
+            Via::Copy if last => {
+                let label = "Follow further back".to_owned();
+                lines.child(self.place(("further", i), label, hop.location, hop.position, cx))
+            }
+            Via::Copy => lines,
+            Via::Input { .. } => lines.child(small("Read from outside".into(), INPUT)),
+            Via::Device => lines.child(small("Read from a device".into(), MUTED)),
+            Via::Constant => lines.child(small("A constant in the program".into(), MUTED)),
+            Via::Initial => lines.child(small("There from the start".into(), MUTED)),
+            Via::Machine => lines.child(small("Counted by the machine itself".into(), MUTED)),
+            Via::Edited => lines.child(small("Set by you".into(), CHANGED)),
+            Via::Earlier => {
+                let (location, position) = (hop.location, hop.position);
+                lines.child(
+                    link(("earlier", i), "Written earlier. Search for it").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Some(w) = &mut this.workspace {
+                                w.selection = Some(location);
+                                w.go_to_write(location, position, false);
+                            }
+                            cx.notify();
+                        },
+                    )),
+                )
+            }
+            Via::Computed { at, sources } => {
+                let links = sources.iter().enumerate().map(|(k, &(from, value))| {
+                    let label = format!("{} = {}", w.name(from), w.readable(value));
+                    // An instruction reads at most a handful of values.
+                    self.place(("source", i * 16 + k), label, from, *at, cx)
+                });
+                lines.child(
+                    row()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(small("made from".into(), FAINT))
+                        .children(links),
+                )
+            }
+        };
+        // A rail joins the hops into one path.
+        div()
+            .flex()
+            .child(
+                column()
+                    .w(px(16.))
+                    .flex_shrink_0()
+                    .child(div().mt(px(6.)).size(px(7.)).rounded_full().bg(rgb(dot)))
+                    .when(!last, |s| {
+                        s.child(
+                            div()
+                                .ml(px(3.))
+                                .mt(px(2.))
+                                .w(px(1.))
+                                .flex_1()
+                                .bg(rgb(0x33363e)),
+                        )
+                    }),
+            )
+            .child(lines)
+    }
+
+    /// Leads to a position, with a location selected there.
+    fn place(
+        &self,
+        id: (&'static str, usize),
+        label: String,
+        location: Location,
+        position: u64,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        link(id, label)
+            .px_1()
+            .truncate()
+            .font_family(MONO)
+            .text_size(px(11.5))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(w) = &mut this.workspace {
+                    w.selection = Some(location);
+                    w.look_at(position);
+                }
+                cx.notify();
+            }))
+    }
+
+    /// The functions that are being executed, innermost first.
+    pub(super) fn calls(&self, w: &Workspace, cx: &mut Context<Self>) -> Option<Div> {
+        let survey = w.survey()?;
+        let trace = &survey.trace;
+        let stack = trace.call_stack(w.state().position());
+        // Without a call there is nothing to tell that code does not show.
+        if stack.len() < 2 && !stack[0].partial {
+            return None;
+        }
+        let shown = stack.iter().rev().take(CALLS).enumerate();
+        let rows = shown.map(|(i, frame)| {
+            let name = trace.function_name(frame.func);
+            let call = frame.start.checked_sub(1);
+            let call = call.filter(|_| !frame.partial && frame.start > trace.begin());
+            row()
+                .id(("call", i))
+                .h(px(20.))
+                .px_1()
+                .mx(px(-4.))
+                .gap_2()
+                .rounded_sm()
+                .child(
+                    mono(name, if i == 0 { TEXT } else { MUTED })
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
+                .when(frame.trap, |s| s.child(text("trap", INPUT)))
+                .children(call.map(|at| text(count(at), FAINT).text_size(px(11.5))))
+                .when_some(call, |s, at| {
+                    s.cursor_pointer()
+                        .hover(|s| s.bg(rgb(HOVER)))
+                        .tooltip(tip("Go to where it was entered", ""))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(w) = &mut this.workspace {
+                                w.look_at(at);
+                            }
+                            cx.notify();
+                        }))
+                })
+        });
+        let more = stack.len().saturating_sub(CALLS);
+        let rest = match (more, stack[0].partial) {
+            (0, false) => None,
+            (0, true) => Some("called earlier than Studio has looked".to_owned()),
+            (n, _) => Some(format!("and {} more", count(n as u64))),
+        };
+        Some(
+            section("Calls").child(
+                column()
+                    .px_3()
+                    .pb_2()
+                    .children(rows)
+                    .children(rest.map(|rest| text(rest, FAINT).text_size(px(11.5)))),
+            ),
+        )
+    }
+}

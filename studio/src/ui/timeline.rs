@@ -1,14 +1,18 @@
 //! Time runs left to right in steps. Each run is a bar from where it began to
 //! where it is now, coloured by the function it was in; what came from outside
-//! is marked on it.
+//! is marked on it. Below, the calls of the present run are laid out by depth,
+//! as far as they have been surveyed.
 
 use super::{
     viewport::{Viewport, tick},
     widgets::count,
     *,
 };
-use rvbranch::history::Event;
-use rvbranch_studio::engine::{session::Run, session::RunId};
+use rvbranch::history::{Event, Frame, Trace};
+use rvbranch_studio::engine::{
+    past::Survey,
+    session::{Run, RunId},
+};
 use std::collections::HashMap;
 
 const GUTTER: f32 = 132.;
@@ -16,6 +20,8 @@ const RIGHT: f32 = 14.;
 const RULER: f32 = 22.;
 const ROW: f32 = 26.;
 const BAR: f32 = 14.;
+/// Height of a call.
+const CALL: f32 = 14.;
 /// Runs shown before the others have to be scrolled to.
 const ROWS: usize = 5;
 /// Marks attract the playhead within this distance.
@@ -41,13 +47,32 @@ struct Scene {
     view: Viewport,
     tints: Rc<HashMap<u64, Tint>>,
     symbols: Arc<rvbranch::Symbols>,
+    /// Calls that are laid out, and the room for them.
+    survey: Option<Arc<Survey>>,
+    calls: f32,
+    /// Steps that write the selected location.
+    writes: Vec<u64>,
     hover: Option<(f32, u64, String)>,
 }
 
 impl Studio {
     pub(super) fn timeline_height(&self) -> f32 {
         let runs = self.workspace.as_ref().map_or(0, |w| w.frame.runs.len());
-        RULER + ROW * runs.clamp(1, ROWS) as f32 + 6.
+        RULER + ROW * runs.clamp(1, ROWS) as f32 + 6. + self.calls_height()
+    }
+
+    /// Programs without calls get no empty room for them.
+    pub(super) fn has_calls(&self) -> bool {
+        let survey = self.workspace.as_ref().and_then(Workspace::any_survey);
+        survey.is_some_and(|survey| survey.trace.max_depth() > 0)
+    }
+
+    fn calls_height(&self) -> f32 {
+        if self.has_calls() {
+            self.layout.wanted(Split::Calls)
+        } else {
+            0.
+        }
     }
 
     pub(super) fn timeline(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
@@ -63,6 +88,9 @@ impl Studio {
             .and_then(|at| {
                 let x = self.plot_x(w, at);
                 let position = self.position_at(w, x)?;
+                if let Some(call) = self.call_under(w, at, position) {
+                    return Some((x, position, call));
+                }
                 let samples = &w.run().samples;
                 let points = samples.points();
                 let after = points.partition_point(|(p, _)| *p <= position);
@@ -77,6 +105,12 @@ impl Studio {
             view: w.view,
             tints: w.tints.clone(),
             symbols: w.program.symbols.clone(),
+            writes: match (w.any_survey(), w.selection) {
+                (Some(survey), Some(location)) => survey.trace.writes(location),
+                _ => vec![],
+            },
+            survey: w.any_survey().cloned(),
+            calls: self.calls_height(),
             hover,
         };
         let bounds = w.timeline_bounds.clone();
@@ -142,6 +176,27 @@ impl Studio {
         )
     }
 
+    /// The call under the pointer, by name and length.
+    fn call_under(&self, w: &Workspace, at: Point<Pixels>, position: u64) -> Option<String> {
+        let trace = &w.any_survey()?.trace;
+        let rows = w.frame.runs.len().clamp(1, ROWS);
+        let top = f32::from(w.timeline_bounds.get().origin.y) + RULER + ROW * rows as f32;
+        let y = f32::from(at.y) - top;
+        if !(0. ..self.calls_height()).contains(&y)
+            || !(trace.begin()..trace.end()).contains(&position)
+        {
+            return None;
+        }
+        let depth = outermost(trace, w.view) + (y / CALL) as usize;
+        let stack = trace.call_stack(position);
+        let frame = stack.get(depth)?;
+        let steps = count(frame.end - frame.start);
+        Some(format!(
+            "{}, {steps} steps",
+            trace.function_name(frame.func)
+        ))
+    }
+
     fn plot_x(&self, w: &Workspace, at: Point<Pixels>) -> f32 {
         f32::from(at.x - w.timeline_bounds.get().origin.x) - GUTTER
     }
@@ -185,7 +240,8 @@ impl Studio {
             let runs = &w.frame.runs;
             let at = runs.iter().position(|r| r.id == w.frame.run).unwrap_or(0);
             let first = (at + 1).saturating_sub(ROWS);
-            let under = runs.get(first + (y / ROW) as usize).map(|r| r.id);
+            let row = (y / ROW) as usize;
+            let under = runs.iter().skip(first).take(ROWS).nth(row).map(|r| r.id);
             if let Some(id) = under.filter(|&id| id != w.frame.run) {
                 // One press chooses the run, the next one a place in it.
                 w.send(Command::Switch(id));
@@ -258,6 +314,21 @@ impl Studio {
         });
         cx.notify();
     }
+}
+
+/// The first depth worth showing. Calls that fill nearly the whole view say
+/// little about it.
+fn outermost(trace: &Trace<Machine>, view: Viewport) -> usize {
+    let clip = |at: f64| (at.max(0.) as u64).clamp(trace.begin(), trace.end());
+    let (from, to) = (clip(view.start), clip(view.end()));
+    let fills = |frame: &&Frame| {
+        let shared = frame.end.min(to).saturating_sub(frame.start.max(from));
+        shared * 20 >= (to - from) * 19
+    };
+    let around = trace.call_stack(from + (to - from) / 2);
+    let through = around.iter().take_while(fills).count();
+    // The innermost of them stays, to tell what all this is a part of.
+    through.saturating_sub(1)
 }
 
 /// Drawing in coordinates relative to a corner.
@@ -362,6 +433,10 @@ impl Scene {
         for (i, run) in self.runs.iter().enumerate() {
             self.paint_name(run, RULER + i as f32 * ROW, &mut pen);
         }
+        if self.calls >= CALL {
+            let y = RULER + self.runs.len() as f32 * ROW;
+            pen.text("Calls", 26. - GUTTER, y, CALL, label(rgb(FAINT), 11.5, 80.));
+        }
         let plot = ContentMask {
             bounds: pen.bounds(0., 0., width + RIGHT, height),
         };
@@ -375,6 +450,10 @@ impl Scene {
             };
             for (i, run) in self.runs.iter().enumerate() {
                 self.paint_run(run, RULER + i as f32 * ROW, &mut pen, width);
+            }
+            let top = RULER + self.runs.len() as f32 * ROW;
+            if let Some(survey) = &self.survey {
+                self.paint_calls(&survey.trace, top, &mut pen, width);
             }
         });
         self.paint_playhead(&mut pen, width, height);
@@ -502,6 +581,17 @@ impl Scene {
             pen.fill(x, top + BAR, 1.5, 4., rgb(color));
         }
 
+        if present {
+            let mut last = f32::MIN;
+            for &step in &self.writes {
+                let x = self.view.x(step as f64, width);
+                if x >= last + 1. && (-1. ..=width).contains(&x) {
+                    last = x;
+                    pen.fill(x, top - 4., 1.5, 4., rgb(ACCENT));
+                }
+            }
+        }
+
         let tone = match &run.status {
             Status::Halted(0) => Some(OK),
             Status::Halted(_) | Status::Fault(_) => Some(ERROR),
@@ -509,6 +599,43 @@ impl Scene {
         };
         if let Some(tone) = tone {
             pen.fill(end, top - 2., 2., BAR + 4., rgb(tone));
+        }
+    }
+
+    fn paint_calls(&self, trace: &Trace<Machine>, top: f32, pen: &mut Pen, width: f32) {
+        let first = outermost(trace, self.view);
+        let lanes = (self.calls / CALL) as usize;
+        let view = (self.view.start.max(0.) as u64, self.view.end() as u64);
+        for lane in 0..lanes {
+            let y = top + lane as f32 * CALL;
+            let mut drawn = f32::MIN;
+            for frame in trace.frames(first + lane) {
+                if frame.end <= view.0 {
+                    continue;
+                }
+                if frame.start > view.1 {
+                    break;
+                }
+                let from = self.view.x(frame.start as f64, width).max(-2.);
+                let to = self.view.x(frame.end as f64, width).min(width + RIGHT);
+                // Calls too short to tell apart are drawn as one.
+                if to < drawn + 1. {
+                    continue;
+                }
+                let from = from.max(drawn);
+                drawn = to.max(from + 1.);
+                let tint = self.tints.get(&frame.func).copied();
+                let tint = tint.unwrap_or_else(neutral_tint);
+                // The gap keeps successive calls of one function apart.
+                let extent = (drawn - from - 0.5).max(0.5);
+                pen.fill(from, y, extent, CALL - 1., tint.fill);
+                let room = to.min(width) - from.max(0.) - 8.;
+                if room > 30. {
+                    let style = label(tint.text, 10.5, room);
+                    let name = trace.function_name(frame.func);
+                    pen.text(&name, from.max(0.) + 4., y, CALL - 1., style);
+                }
+            }
         }
     }
 

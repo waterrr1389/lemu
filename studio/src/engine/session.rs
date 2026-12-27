@@ -107,6 +107,9 @@ pub enum Cause {
 #[derive(Clone)]
 pub struct Run {
     pub id: RunId,
+    /// Changes when the run starts anew, so that nothing learned about its past
+    /// is taken for true any longer.
+    pub life: u64,
     pub name: String,
     /// The run it was made from, and at which position.
     pub parent: Option<(RunId, u64)>,
@@ -185,6 +188,7 @@ impl Session {
         let life = Life {
             run: Run {
                 id: 0,
+                life: 0,
                 name: "Run 1".into(),
                 parent: None,
                 change: None,
@@ -221,6 +225,7 @@ impl Session {
             lives: vec![life],
             present: 0,
             made: 1,
+            born: 0,
             inbox,
             shared: shared.clone(),
             breakpoints: Breakpoints::default(),
@@ -283,6 +288,7 @@ struct Worker {
     present: usize,
     /// Runs made so far, for their names and numbers.
     made: usize,
+    born: u64,
     inbox: Receiver<Command>,
     shared: Arc<Shared>,
     pace: Pace,
@@ -380,7 +386,10 @@ impl Worker {
             Command::Reset => {
                 self.goal = None;
                 let execution = self.origin.clone();
+                self.born += 1;
+                let born = self.born;
                 let life = self.life();
+                life.run.life = born;
                 life.execution = execution;
                 life.console = Console::default();
                 life.samples = Samples::default();
@@ -499,11 +508,13 @@ impl Worker {
             return self.refuse(format!("No branch was made: {problem}."));
         }
         self.pause();
+        self.born += 1;
         let recording = execution.recording();
         let life = Life {
             console: Console::resume(recording.output(), recording.printed()),
             run: Run {
                 id: self.made,
+                life: self.born,
                 name: format!("Run {}", self.made + 1),
                 parent: Some((run, position)),
                 change,

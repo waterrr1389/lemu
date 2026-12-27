@@ -23,6 +23,8 @@ pub enum Split {
     Console,
     /// Bottom of the screen.
     Screen,
+    /// Bottom of the calls on the timeline.
+    Calls,
 }
 
 /// Room that code keeps whatever the other panels want.
@@ -37,6 +39,7 @@ pub struct Layout {
     registers: f32,
     console: f32,
     screen: f32,
+    calls: f32,
     hidden: [bool; 6],
 }
 
@@ -48,6 +51,7 @@ impl Default for Layout {
             registers: 338.,
             console: 190.,
             screen: 380.,
+            calls: 56.,
             hidden: [false; 6],
         }
     }
@@ -117,6 +121,7 @@ impl Layout {
             Split::Registers => self.registers,
             Split::Console => self.console,
             Split::Screen => self.screen,
+            Split::Calls => self.calls,
         }
     }
 
@@ -128,6 +133,7 @@ impl Layout {
             Split::Registers => (&mut self.registers, 60., 1200.),
             Split::Console => (&mut self.console, 60., 1200.),
             Split::Screen => (&mut self.screen, 120., 1600.),
+            Split::Calls => (&mut self.calls, 0., 420.),
         };
         *wanted = size.clamp(least, most);
     }

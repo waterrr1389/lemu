@@ -3,14 +3,17 @@
 //! Getting a past state back means executing again, which takes from
 //! milliseconds to minutes, so a thread of its own does it. It answers the
 //! latest question only: whoever drags through time is interested in where they
-//! are now.
+//! are now. In between it surveys the steps around the place looked at.
 
 use super::console::Console;
 use rvbranch::{
     Access, AccessKind, Computer, Location, Machine, Observer, Snapshot, Step, Symbols, Trap,
     history::{Breakpoints, Event, Progress, Recording, Stepper, Trace, Write},
 };
-use std::sync::{Arc, Condvar, Mutex};
+use std::{
+    ops::Range,
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Question {
@@ -52,6 +55,39 @@ pub enum Answer {
     Nothing,
 }
 
+/// Steps that a survey covers.
+const SURVEYED: u64 = 1 << 19;
+
+/// What the steps around some position did.
+pub struct Survey {
+    /// The [life](super::session::Run::life) that the steps belong to.
+    pub life: u64,
+    pub trace: Trace<Machine>,
+    /// Events of the recording when this was made. One at the end may add to
+    /// the last position.
+    events: usize,
+}
+
+impl Survey {
+    /// Whether this tells what happened before and after `position`.
+    pub fn covers(&self, life: u64, recording: &Recording<Machine>, position: u64) -> bool {
+        let (begin, end) = (self.trace.begin(), self.trace.end());
+        let reaches_back = begin == recording.start() || position >= begin + SURVEYED / 8;
+        let at_end = end == recording.end() && self.events == recording.events().len();
+        self.life == life
+            && reaches_back
+            && position >= begin
+            && (position < end || position == end && at_end)
+    }
+}
+
+/// A survey to be made.
+struct Order {
+    life: u64,
+    recording: Recording<Machine>,
+    position: u64,
+}
+
 struct Request {
     ticket: u64,
     question: Question,
@@ -65,6 +101,10 @@ struct Desk {
     /// What is being worked on.
     current: Option<(Arc<Progress>, bool)>,
     answer: Option<(u64, Answer)>,
+    order: Option<Order>,
+    /// Present while a survey is being made.
+    surveying: Option<Arc<Progress>>,
+    survey: Option<Arc<Survey>>,
     tickets: u64,
     closed: bool,
 }
@@ -112,6 +152,9 @@ impl Past {
         {
             current.cancel();
         }
+        if let Some(survey) = &desk.surveying {
+            survey.cancel();
+        }
         desk.next = Some(Request {
             ticket: desk.tickets,
             question,
@@ -132,6 +175,24 @@ impl Past {
         }
     }
 
+    /// Asks for a survey around a position, to be made when there is no
+    /// question to answer.
+    pub fn order(&self, life: u64, recording: &Recording<Machine>, position: u64) {
+        let mut desk = self.0.desk.lock().expect("no panics inside");
+        desk.order = Some(Order {
+            life,
+            recording: recording.clone(),
+            position,
+        });
+        self.0.arrived.notify_one();
+    }
+
+    /// The survey that was finished last.
+    pub fn survey(&self) -> Option<Arc<Survey>> {
+        let desk = self.0.desk.lock().expect("no panics inside");
+        desk.survey.clone()
+    }
+
     /// The answer that came last, if it has not been taken yet.
     pub fn answer(&self) -> Option<(u64, Answer)> {
         let mut desk = self.0.desk.lock().expect("no panics inside");
@@ -142,7 +203,12 @@ impl Past {
 impl Drop for Past {
     fn drop(&mut self) {
         self.cancel();
-        self.0.desk.lock().expect("no panics inside").closed = true;
+        let mut desk = self.0.desk.lock().expect("no panics inside");
+        desk.closed = true;
+        if let Some(survey) = &desk.surveying {
+            survey.cancel();
+        }
+        drop(desk);
         self.0.arrived.notify_one();
     }
 }
@@ -157,6 +223,10 @@ impl Shared {
                 }
                 if let Some(request) = desk.next.take() {
                     break request;
+                }
+                if let Some(order) = desk.order.take() {
+                    desk = self.explore(desk, order);
+                    continue;
                 }
                 desk = self.arrived.wait(desk).expect("no panics inside");
             };
@@ -174,6 +244,42 @@ impl Shared {
             }
         }
     }
+
+    /// Makes a survey. A question that comes up meanwhile goes first.
+    fn explore<'a>(&'a self, mut desk: MutexGuard<'a, Desk>, order: Order) -> MutexGuard<'a, Desk> {
+        let progress = Arc::new(Progress::default());
+        desk.surveying = Some(progress.clone());
+        drop(desk);
+        let recording = order.recording.with_progress(progress);
+        let steps = stretch(&recording, order.position);
+        let trace = Trace::new(&recording, steps, self.symbols.clone());
+        let survey = trace.map(|trace| Survey {
+            life: order.life,
+            trace,
+            events: recording.events().len(),
+        });
+
+        let mut desk = self.desk.lock().expect("no panics inside");
+        let cancelled = desk.surveying.take().is_some_and(|p| p.is_cancelled());
+        if cancelled {
+            desk.order.get_or_insert(order);
+        } else if let Some(survey) = survey {
+            desk.survey = Some(Arc::new(survey));
+            drop(desk);
+            (self.changed)();
+            desk = self.desk.lock().expect("no panics inside");
+        }
+        desk
+    }
+}
+
+/// The part to survey: mostly what came before, since that explains things.
+fn stretch(recording: &Recording<Machine>, position: u64) -> Range<u64> {
+    let (start, end) = (recording.start(), recording.end());
+    let to = end.min(position.saturating_add(SURVEYED / 4));
+    let from = to.saturating_sub(SURVEYED).max(start);
+    // Close to the start there is room for more of what follows.
+    from..end.min(from + SURVEYED)
 }
 
 fn answer(recording: &Recording<Machine>, question: &Question, symbols: &Arc<Symbols>) -> Answer {
@@ -529,6 +635,28 @@ mod tests {
         assert_eq!(at(Question::OutBack(call + 500)), call);
         // It never leaves the outermost function.
         assert_eq!(at(Question::Out(2 * call)), 5000);
+    }
+
+    #[test]
+    fn a_survey_is_made_around_a_position_and_gives_way_to_questions() {
+        let run = recorded(3_000_000);
+        let past = past();
+        let surveyed = |position| loop {
+            let survey = past.0.survey();
+            if let Some(survey) = survey.filter(|s| s.covers(1, run.recording(), position)) {
+                break survey;
+            }
+            past.1.recv_timeout(Duration::from_secs(20)).unwrap();
+        };
+        past.0.order(1, run.recording(), 3_000_000);
+        let end = surveyed(3_000_000);
+        assert!(!end.covers(2, run.recording(), 3_000_000));
+        assert!(!end.covers(1, run.recording(), 10));
+        assert_eq!(end.trace.end() - end.trace.begin(), SURVEYED);
+
+        past.0.order(1, run.recording(), 10);
+        assert_eq!(ask(&past, &run, Question::At(7)).state.position(), 7);
+        assert_eq!(surveyed(10).trace.begin(), 0);
     }
 
     #[test]
