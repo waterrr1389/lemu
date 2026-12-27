@@ -55,14 +55,16 @@ pub struct ConsoleOptions {
     /// Send this file to the serial line at the start, instead of standard input
     #[arg(short, long, value_name = "FILE")]
     input: Option<PathBuf>,
-    /// Show the machine's screen in the terminal and send it the keys
+    /// Show the machine's screen in the terminal and send it the keys; as with
+    /// --realtime, a key may end a sleep early
     #[arg(short, long)]
     screen: bool,
     /// Write the screen as a PNG file at the end
     #[arg(long, value_name = "FILE")]
     screenshot: Option<PathBuf>,
     /// Let the machine's clock run no faster than the real one; implied by --screen,
-    /// and on a terminal by a machine with a disk
+    /// and on a terminal by a machine with a disk. A key may end the sleep of a program
+    /// that waits for a timer, so that it is answered at once
     #[arg(long)]
     realtime: bool,
 }
