@@ -7,18 +7,24 @@ use rvbranch::Computer;
 
 /// The smallest range that is translated as a whole.
 const PAGE: u64 = 4096;
+/// The largest range that is looked at, page by page.
+const LARGEST: u64 = 1 << 32;
 
-/// The physical address of `size` bytes, if they lie together in memory.
+/// The physical address of `size` bytes, if they lie together in memory. `None`
+/// also for more than 4 GiB.
 pub fn physical<C: Computer>(computer: &C, addr: u64, size: u64) -> Option<u64> {
-    let start = computer.translate(addr)?;
-    let mut next = (addr / PAGE + 1) * PAGE;
-    while next < addr.checked_add(size)? {
-        if computer.translate(next)? != start + (next - addr) {
-            return None;
-        }
-        next += PAGE;
+    if size > LARGEST {
+        return None;
     }
-    Some(start)
+    let last = addr.checked_add(size.saturating_sub(1))?;
+    let start = computer.translate(addr)?;
+    let together = |page: u64| {
+        let next = page * PAGE;
+        computer.translate(next) == start.checked_add(next - addr)
+    };
+    (addr / PAGE + 1..=last / PAGE)
+        .all(together)
+        .then_some(start)
 }
 
 /// Fills `buf` with what the program would load from `addr`. False if any byte
@@ -97,5 +103,17 @@ mod tests {
         assert_eq!(physical(&machine, PAGE, 2 * PAGE), Some(place));
         assert_eq!(physical(&machine, PAGE, 2 * PAGE + 1), None);
         assert_eq!(physical(&machine, 3 * PAGE, PAGE + 1), None);
+        // Without translation every address stands for itself.
+        let plain = Machine::new(Config {
+            xlen: Xlen::Rv64,
+            ..Config::default()
+        })
+        .unwrap();
+        for (addr, size) in [(0, LARGEST), (u64::MAX - 7, 8), (u64::MAX, 1), (5, 0)] {
+            assert_eq!(physical(&plain, addr, size), Some(addr));
+        }
+        for (addr, size) in [(0, LARGEST + 1), (0, u64::MAX), (u64::MAX - 7, 9)] {
+            assert_eq!(physical(&plain, addr, size), None);
+        }
     }
 }
