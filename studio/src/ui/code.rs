@@ -181,12 +181,16 @@ pub fn describe(w: &Workspace, step: &Step) -> Option<String> {
         return Some(format!("{kind} {}", trap.cause));
     }
     if let Some(access) = step.accesses.last() {
-        let (place, value) = (w.label(access.addr), w.readable(access.value));
+        // The program knows only the address that it used.
+        let (place, value) = (w.label(access.virt), w.readable(access.value));
         return Some(match access.kind {
             AccessKind::Store | AccessKind::DeviceStore => format!("{place} = {value}"),
             AccessKind::Load | AccessKind::DeviceLoad => format!("reads {value} from {place}"),
-            AccessKind::Transfer => format!("a device writes {place} = {value}"),
-            AccessKind::PageTable => format!("marks {place} = {value}"),
+            // These two know nothing about the addresses of the program.
+            AccessKind::Transfer => {
+                format!("a device writes {} = {value}", w.label(access.addr))
+            }
+            AccessKind::PageTable => format!("marks {} = {value}", w.label(access.addr)),
             AccessKind::Input => format!("reads {value} from outside"),
             AccessKind::Output => format!("prints {:?}", char::from(access.value as u8)),
         });

@@ -47,18 +47,27 @@ pub fn board_with(addr: u64, this: &Board) -> Option<&'static Board> {
     })
 }
 
+/// Reads code as the program would fetch it from `addr` now. What it could not
+/// fetch, like a kernel while a user program runs, is taken from memory at the
+/// same address.
+fn read_code(machine: &Machine, addr: u64, buf: &mut [u8]) -> bool {
+    // An instruction may lie on two pages.
+    buf.chunks_mut(2).zip(0..).all(|(half, i)| {
+        let addr = addr + 2 * i;
+        machine.read(machine.translate(addr).unwrap_or(addr), half)
+    })
+}
+
 /// Length of the instruction at `addr`, if there is memory.
 pub fn instruction_len(machine: &Machine, addr: u64) -> Option<u8> {
     let mut first = [0; 2];
-    machine
-        .read(addr, &mut first)
-        .then(|| if first[0] & 3 == 3 { 4 } else { 2 })
+    read_code(machine, addr, &mut first).then(|| if first[0] & 3 == 3 { 4 } else { 2 })
 }
 
 pub fn line(machine: &Machine, addr: u64, symbols: &Symbols) -> Option<Line> {
     let len = instruction_len(machine, addr)?;
     let mut bytes = [0; 4];
-    if !machine.read(addr, &mut bytes[..usize::from(len)]) {
+    if !read_code(machine, addr, &mut bytes[..usize::from(len)]) {
         return None;
     }
     let raw = u32::from_le_bytes(bytes);
@@ -69,6 +78,7 @@ pub fn line(machine: &Machine, addr: u64, symbols: &Symbols) -> Option<Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rvbranch::{Config, Program};
 
     #[test]
     fn an_address_leads_to_the_machine_that_has_it() {
@@ -78,5 +88,32 @@ mod tests {
         assert_eq!(found(0xa100_0000, "basic"), Some("nemu"));
         assert_eq!(found(0x1000_0005, "nemu"), Some("basic"));
         assert_eq!(found(0x4000_0000, "basic"), None);
+    }
+
+    #[test]
+    fn code_is_shown_as_it_is_fetched() {
+        const TABLE: u64 = 0x8000_1000;
+        const MAPPED: u64 = 0x40_0000;
+        let config = Config {
+            supervisor: true,
+            ..Config::default()
+        };
+        // mret at the start, and an instruction for the mapped page.
+        let code = [0x3020_0073_u32, 0x0013_0313];
+        let bytes: Vec<u8> = code.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let program = Program::flat("test", &bytes, 0x8000_0000).unwrap();
+        let mut machine = program.machine_with(config).unwrap();
+        // 4 MiB from MAPPED on are the start of RAM, for supervisor mode.
+        assert!(machine.write(TABLE + 4, &0x2000_00cf_u32.to_le_bytes()));
+        for (control, value) in [(0x180, 0x8008_0001), (0x341, MAPPED + 4), (0x300, 0x800)] {
+            assert!(machine.set_control(control, value));
+        }
+        let shown = |machine: &Machine, addr| line(machine, addr, &Symbols::default());
+        assert_eq!(shown(&machine, MAPPED + 4), None);
+        let _ = machine.run(1);
+        assert_eq!(machine.pc(), MAPPED + 4);
+        assert_eq!(shown(&machine, MAPPED + 4).unwrap().raw, code[1]);
+        // Not mapped, but still worth seeing.
+        assert_eq!(shown(&machine, 0x8000_0004).unwrap().raw, code[1]);
     }
 }

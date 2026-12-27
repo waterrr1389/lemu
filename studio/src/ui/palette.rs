@@ -67,16 +67,21 @@ impl Studio {
             let symbols = &w.program.symbols;
             let hex = query.strip_prefix("0x").unwrap_or(&query);
             if let Ok(addr) = u64::from_str_radix(hex, 16)
-                && w.state().read(addr, &mut [0])
+                && let place = w.state().translate(addr).unwrap_or(addr)
+                && w.state().read(place, &mut [0])
             {
                 let detail = symbols.label(addr).unwrap_or_default();
+                let in_memory = match place == addr {
+                    true => detail.clone(),
+                    false => format!("really at 0x{}", w.hex(place)),
+                };
                 let shown = w.hex(addr);
                 found.push((
                     0,
                     Found {
                         label: format!("Memory at 0x{shown}"),
-                        detail: detail.clone(),
-                        go: Go::Memory(addr & !3, 4),
+                        detail: in_memory,
+                        go: Go::Memory(place & !3, 4),
                     },
                 ));
                 found.push((
