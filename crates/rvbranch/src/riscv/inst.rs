@@ -125,6 +125,8 @@ pub enum Format {
     Amo,
     Csr,
     CsrImm,
+    /// Which accesses come before and after.
+    Fence,
     /// `rs1, rs2`
     Sfence,
     None,
@@ -158,7 +160,8 @@ pub struct Inst {
     pub rs2: u8,
     /// Length in bytes: 2 for compressed instructions.
     pub len: u8,
-    /// Immediate, shift amount or CSR number.
+    /// Immediate, shift amount, CSR number, the sets of a fence, or the ordering
+    /// bits of an atomic.
     pub imm: i32,
     row: u16,
 }
@@ -234,7 +237,7 @@ pub static TABLE: &[Encoding] = {
         row("sra",       F7, 0x4000_5033, R, Reg(Sra, Full)),
         row("or",        F7, 0x0000_6033, R, Reg(Or, Full)),
         row("and",       F7, 0x0000_7033, R, Reg(And, Full)),
-        row("fence",     F3, 0x000f, None, System(self::System::Fence)),
+        row("fence",     F3, 0x000f, Format::Fence, System(self::System::Fence)),
         row("ecall",     ALL, 0x0000_0073, None, System(self::System::Ecall)),
         row("ebreak",    ALL, 0x0010_0073, None, System(self::System::Ebreak)),
 
@@ -361,7 +364,8 @@ impl Inst {
         let field = |shift: u32| (raw >> shift & 0x1f) as u8;
         let (rd, rs1, rs2) = (field(7), field(15), field(20));
         let (rd, rs1, rs2, imm) = match encoding.format {
-            Format::R | Format::Amo => (rd, rs1, rs2, 0),
+            Format::R => (rd, rs1, rs2, 0),
+            Format::Amo => (rd, rs1, rs2, (raw >> 25 & 3) as i32),
             Format::I | Format::Load => (rd, rs1, 0, imm_i(raw)),
             Format::Shift => (rd, rs1, 0, (raw >> 20 & 0x3f) as i32),
             Format::S => (0, rs1, rs2, imm_s(raw)),
@@ -369,6 +373,7 @@ impl Inst {
             Format::U => (rd, 0, 0, (raw & 0xffff_f000) as i32),
             Format::J => (rd, 0, 0, imm_j(raw)),
             Format::Csr | Format::CsrImm => (rd, rs1, 0, (raw >> 20) as i32),
+            Format::Fence => (0, 0, 0, (raw >> 20) as i32),
             Format::Sfence => (0, rs1, rs2, 0),
             Format::None => (0, 0, 0, 0),
         };

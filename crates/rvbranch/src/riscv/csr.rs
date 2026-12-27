@@ -144,3 +144,59 @@ impl Machine {
         true
     }
 }
+
+/// Names of the registers that are not part of a numbered family.
+#[rustfmt::skip]
+const NAMES: &[(u16, &str)] = &[
+    (0x001, "fflags"), (0x002, "frm"), (0x003, "fcsr"),
+    (0xc00, "cycle"), (0xc01, "time"), (0xc02, "instret"),
+    (0xc80, "cycleh"), (0xc81, "timeh"), (0xc82, "instreth"),
+    (0x100, "sstatus"), (0x104, "sie"), (0x105, "stvec"), (0x106, "scounteren"),
+    (0x10a, "senvcfg"), (0x120, "scountinhibit"), (0x140, "sscratch"), (0x141, "sepc"),
+    (0x142, "scause"), (0x143, "stval"), (0x144, "sip"), (0x14d, "stimecmp"),
+    (0x15d, "stimecmph"), (0x180, "satp"), (0x5a8, "scontext"), (0xda0, "scountovf"),
+    (0xf11, "mvendorid"), (0xf12, "marchid"), (0xf13, "mimpid"), (0xf14, "mhartid"),
+    (0xf15, "mconfigptr"),
+    (0x300, "mstatus"), (0x301, "misa"), (0x302, "medeleg"), (0x303, "mideleg"),
+    (0x304, "mie"), (0x305, "mtvec"), (0x306, "mcounteren"), (0x310, "mstatush"),
+    (0x312, "medelegh"), (0x320, "mcountinhibit"), (0x340, "mscratch"), (0x341, "mepc"),
+    (0x342, "mcause"), (0x343, "mtval"), (0x344, "mip"), (0x34a, "mtinst"), (0x34b, "mtval2"),
+    (0x30a, "menvcfg"), (0x31a, "menvcfgh"), (0x747, "mseccfg"), (0x757, "mseccfgh"),
+    (0xb00, "mcycle"), (0xb02, "minstret"), (0xb80, "mcycleh"), (0xb82, "minstreth"),
+    (0x7a0, "tselect"), (0x7a1, "tdata1"), (0x7a2, "tdata2"), (0x7a3, "tdata3"),
+    (0x7a4, "tinfo"), (0x7a5, "tcontrol"), (0x7a8, "mcontext"), (0x7aa, "mscontext"),
+    (0x7b0, "dcsr"), (0x7b1, "dpc"), (0x7b2, "dscratch0"), (0x7b3, "dscratch1"),
+];
+
+/// First register, first index, how many, and the text around the index.
+const FAMILIES: &[(u16, u16, u16, &str, &str)] = &[
+    (0x3a0, 0, 16, "pmpcfg", ""),
+    (0x3b0, 0, 64, "pmpaddr", ""),
+    (0xc03, 3, 29, "hpmcounter", ""),
+    (0xc83, 3, 29, "hpmcounter", "h"),
+    (0xb03, 3, 29, "mhpmcounter", ""),
+    (0xb83, 3, 29, "mhpmcounter", "h"),
+    (0x323, 3, 29, "mhpmevent", ""),
+    (0x723, 3, 29, "mhpmevent", "h"),
+];
+
+/// The name the ISA manual gives a CSR, whether or not a machine has it.
+pub fn csr_name(csr: u16) -> Option<String> {
+    if let Some((_, name)) = NAMES.iter().find(|(number, _)| *number == csr) {
+        return Some((*name).into());
+    }
+    let within = |f: &&(u16, u16, u16, _, _)| (f.0..f.0 + f.2).contains(&csr);
+    let (first, index, _, before, after) = FAMILIES.iter().find(within)?;
+    Some(format!("{before}{}{after}", csr - first + index))
+}
+
+/// The CSR with this name.
+pub fn csr_number(name: &str) -> Option<u16> {
+    let numbers = 0..0x1000;
+    let single = NAMES.iter().find(|(_, known)| *known == name);
+    single.map(|(number, _)| *number).or_else(|| {
+        numbers
+            .into_iter()
+            .find(|&n| csr_name(n).as_deref() == Some(name))
+    })
+}
