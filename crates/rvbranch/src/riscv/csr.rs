@@ -8,6 +8,12 @@ pub(super) const MPP: u64 = 3 << 11;
 const MPRV: u64 = 1 << 17;
 const TW: u64 = 1 << 21;
 
+/// Numbers of the registers that a trap writes.
+pub(super) const MSTATUS: u16 = 0x300;
+pub(super) const MEPC: u16 = 0x341;
+pub(super) const MCAUSE: u16 = 0x342;
+pub(super) const MTVAL: u16 = 0x343;
+
 /// Privilege levels.
 pub(super) const USER: u8 = 0;
 pub(super) const MACHINE: u8 = 3;

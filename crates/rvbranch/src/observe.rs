@@ -30,8 +30,9 @@ pub trait Observer<C: ?Sized> {
     fn access(&mut self, access: Access) {
         let _ = access;
     }
-    /// A control register was written; `value` is what was written, before the
-    /// register dropped the bits it does not have.
+    /// A control register was written, by an instruction or by entering a
+    /// [`trap`](Self::trap). `value` is what was written, before the register
+    /// dropped the bits it does not have.
     fn control(&mut self, index: u16, value: u64) {
         let _ = (index, value);
     }

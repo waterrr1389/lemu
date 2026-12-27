@@ -60,9 +60,6 @@ pub struct Isa {
 /// Two equal computers that are sent the same inputs at the same positions stay
 /// equal. The host's clock, threads and files cannot influence one. A step that
 /// does not complete leaves its computer equal to what it was.
-///
-/// Two equal computers that are sent the same inputs at the same positions stay
-/// equal. The host's clock, threads and files cannot influence one.
 pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     /// What can arrive from outside: key presses, characters, interrupts.
     type Input: Clone + PartialEq + std::fmt::Debug + Send + Sync + 'static;

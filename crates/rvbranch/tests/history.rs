@@ -262,6 +262,35 @@ fn an_input_that_is_scheduled_late_is_repeated_by_a_fork() {
 }
 
 #[test]
+fn traps_and_returns_write_control_registers() {
+    let code = [
+        0x0000_0297, // auipc t0, 0
+        0x0182_8293, // addi t0, t0, 24
+        0x3052_9073, // csrw mtvec, t0
+        0x3422_9073, // csrw mcause, t0
+        0x0000_0073, // 4: ecall
+        EBREAK,
+        0x3020_0073, // 5: handler: mret
+    ];
+    let mut run = execution(&code);
+    run.run(6);
+    let past = run.recording();
+    let last = |csr, at| past.last_write(Location::Control(csr), at).unwrap();
+    let (mstatus, mepc, mcause, mtval) = (0x300, 0x341, 0x342, 0x343);
+    assert_eq!(last(mcause, 4), Write::Step(3));
+    for csr in [mstatus, mepc, mcause, mtval] {
+        assert_eq!(last(csr, 5), Write::Step(4), "{csr:#x}");
+    }
+    assert_eq!(last(mstatus, 6), Write::Step(5));
+    assert_eq!(last(mepc, 6), Write::Step(4));
+
+    let mut machine = past.at(4).unwrap();
+    let step = rvbranch::Step::take(&mut machine).unwrap();
+    assert!(step.controls.contains(&(mcause, 11)));
+    assert!(step.controls.contains(&(mepc, RAM_BASE + 16)));
+}
+
+#[test]
 fn the_culprit_is_found_and_the_run_repaired() {
     let code = [
         0x8000_1437, // lui s0, 0x80001

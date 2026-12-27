@@ -2,7 +2,7 @@
 
 use super::{
     Exception, Machine,
-    csr::{MACHINE, MIE, MPIE, MPP, USER},
+    csr::{MACHINE, MCAUSE, MEPC, MIE, MPIE, MPP, MSTATUS, MTVAL, USER},
     device::{Loaded, Stored},
     inst::{Alu, CsrOp, Inst, System, Test, Width},
     machine::Ebreak,
@@ -87,7 +87,7 @@ impl Machine {
             };
             self.injected &= !(1 << cause);
             self.enter_trap(trap);
-            observer.trap(trap, self.pc);
+            self.report_trap(trap, observer);
             return Ok(());
         }
         let pc = self.pc;
@@ -133,7 +133,7 @@ impl Machine {
                 if !reported {
                     observer.fetch(pc, raw, inst.len);
                 }
-                observer.trap(trap, self.pc);
+                self.report_trap(trap, observer);
             }
             Err(Break::Wait(wait)) => return Err(Stop::Waiting(wait)),
             Err(Break::Halt(code)) => {
@@ -187,8 +187,24 @@ impl Machine {
         if !self.enter_trap(trap) {
             return Err(Stop::Fault(Exception(trap)));
         }
-        observer.trap(trap, self.pc);
+        self.report_trap(trap, observer);
         Ok(())
+    }
+
+    /// Reports a trap that was entered, and the registers that it wrote.
+    #[cold]
+    fn report_trap<O: Observer<Self>>(&self, trap: Trap, observer: &mut O) {
+        observer.trap(trap, self.pc);
+        let c = &self.csrs;
+        let written = [
+            (MSTATUS, c.mstatus),
+            (MEPC, c.mepc),
+            (MCAUSE, c.mcause),
+            (MTVAL, c.mtval),
+        ];
+        for (csr, value) in written {
+            observer.control(csr, value);
+        }
     }
 
     /// The instruction at `pc`; a compressed one has zeros above it.
@@ -544,7 +560,9 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
                 }
                 machine.privilege = if level == 0 { USER } else { MACHINE };
                 self.next = c.mepc;
+                let mstatus = c.mstatus;
                 machine.reconsider_interrupts();
+                self.report().control(MSTATUS, mstatus);
             }
             System::Wfi => {
                 if machine.privilege < MACHINE && machine.csrs.mstatus & 1 << 21 != 0 {

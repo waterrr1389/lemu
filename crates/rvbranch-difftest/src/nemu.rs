@@ -11,7 +11,10 @@
 
 use rvbranch::{
     Computer, Config, Input, Machine, Step, Stop,
-    riscv::{Ebreak, Exception, RAM_BASE, Xlen},
+    riscv::{
+        Ebreak, Exception, RAM_BASE, Xlen,
+        inst::{Inst, Op},
+    },
 };
 use std::{
     ffi::c_int,
@@ -61,13 +64,20 @@ fn keeps_mstatus() -> bool {
     })
 }
 
+/// Whether control registers changed because an instruction names them, and not
+/// by a trap or MRET.
+fn by_csr_instruction(step: &Step, xlen: Xlen) -> bool {
+    let inst = step.inst.and_then(|(raw, _)| Inst::decode(raw, xlen));
+    step.trap.is_none() && inst.is_some_and(|inst| matches!(inst.op, Op::Csr(_) | Op::CsrImm(_)))
+}
+
 /// Executes one step under the convention that was chosen.
 fn step(machine: &mut Machine) -> Result<Step, Stop<Exception>> {
     static HINT: Once = Once::new();
     let before = machine.csr(MSTATUS).unwrap_or(0);
     let step = Step::take(machine)?;
     let after = machine.csr(MSTATUS).unwrap_or(0);
-    if after != before && step.controls.is_empty() {
+    if after != before && !by_csr_instruction(&step, machine.xlen()) {
         if keeps_mstatus() {
             machine.set_csr(MSTATUS, before);
         } else {
