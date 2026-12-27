@@ -74,8 +74,10 @@ impl Listing {
     pub fn fits(&self, addr: u64, state: &Machine, symbols: &Symbols) -> bool {
         let (found, end) = Self::found(addr, state, symbols);
         let rows = &self.rows[self.between(addr, end)];
-        // They may end earlier, like the declared code.
-        found.rows.is_empty() || (!rows.is_empty() && found.rows.starts_with(rows))
+        // Only declared code may end earlier.
+        let declared = symbols.code().iter().any(|range| range.contains(&addr));
+        let complete = rows.len() == found.rows.len() || declared;
+        found.rows.is_empty() || (!rows.is_empty() && complete && found.rows.starts_with(rows))
     }
 
     /// Replaces the rows from `addr` on by the instructions that are there now.
@@ -198,6 +200,20 @@ mod tests {
         assert!(!listing.fits(BASE, &other, &symbols));
         listing.include(BASE, &other, &symbols);
         assert_eq!(addrs(&listing)[..4], [0, 2, 6, 8]);
+    }
+
+    #[test]
+    fn undeclared_code_goes_on_below_the_place_where_it_is() {
+        let state = state(&[0x0001; 200]);
+        let symbols = Symbols::default();
+        let mut listing = Listing::default();
+        listing.include(BASE, &state, &symbols);
+        let last = BASE + 2 * (FOUND as u64 - 1);
+        assert_eq!(listing.find(last), Some(FOUND - 1));
+        assert!(!listing.fits(last, &state, &symbols));
+        listing.include(last, &state, &symbols);
+        assert!(listing.fits(last, &state, &symbols));
+        assert!(listing.find(last + 2 * (FOUND as u64 - 1)).is_some());
     }
 
     #[test]
