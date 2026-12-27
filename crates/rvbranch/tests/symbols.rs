@@ -15,6 +15,7 @@ const OFFSET: u64 = START.wrapping_sub(RAM_BASE);
 
 const USER: u64 = 0xdf;
 const SYSTEM: u64 = 0xcf;
+const ACCESSED: u64 = 1 << 6;
 
 /// Page tables of Sv32 that map single pages.
 fn space(machine: &mut Machine, tables: u64, pages: &[(u64, u64, u64)]) -> u64 {
@@ -66,8 +67,11 @@ fn processes() -> Processes {
     };
     let with = space(&[system, first, second]);
     let partly = space(&[system, second]);
-    let other = space(&[system, first, (virt + PAGE, blank, USER)]);
-    let overlap = space(&[(RAM_BASE, blank, USER)]);
+    // The system may have taken the mark away that a page was used.
+    let other = space(&[system, first, (virt + PAGE, blank, USER & !ACCESSED)]);
+    let overlap = space(&[(RAM_BASE, blank, USER & !ACCESSED)]);
+    // The system sets the marks of pages itself.
+    assert!(machine.set_control(MENVCFGH, 0));
     let mut symbols = Symbols::clone(&program.symbols);
     symbols.add_program("monitor", MONITOR, OFFSET).unwrap();
     Processes {
@@ -81,6 +85,7 @@ fn processes() -> Processes {
 }
 
 const SATP: u16 = 0x180;
+const MENVCFGH: u16 = 0x31a;
 
 #[test]
 fn a_program_has_names_only_in_its_own_processes() {

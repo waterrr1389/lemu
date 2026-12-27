@@ -29,6 +29,9 @@ pub(super) struct Mode {
     pub sum: bool,
     /// Executable pages are readable.
     pub mxr: bool,
+    /// Whether a page has to be marked as used. Not for somebody who only looks
+    /// at what is there.
+    pub marks: bool,
 }
 
 /// How the bits of an address and of the tables are divided.
@@ -92,6 +95,7 @@ impl Machine {
             level,
             sum: paged && data && level == SUPERVISOR && mstatus & SUM != 0,
             mxr: paged && data && mstatus & MXR != 0,
+            marks: true,
         }
     }
 
@@ -163,7 +167,7 @@ impl Machine {
             if usage == Use::Store {
                 marked |= DIRTY;
             }
-            if marked != entry {
+            if mode.marks && marked != entry {
                 if !self.csrs.marks_pages() {
                     return fault;
                 }

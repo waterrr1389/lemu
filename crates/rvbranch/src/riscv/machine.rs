@@ -716,6 +716,7 @@ impl Computer for Machine {
                 level,
                 sum: false,
                 mxr: true,
+                marks: false,
             };
             let walk = self.walk(addr, Use::Load, mode).ok()?;
             Some(Page {
