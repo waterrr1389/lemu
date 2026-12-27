@@ -71,11 +71,10 @@ impl PartialEq for Ram {
 }
 
 impl Ram {
-    /// `size` is rounded up to whole pages.
     pub fn new(base: u64, size: u64) -> Self {
         Self {
             base,
-            size: size.next_multiple_of(PAGE as u64),
+            size,
             ..Self::default()
         }
     }
@@ -110,7 +109,7 @@ impl Ram {
     #[cold]
     fn take(&mut self, index: usize) {
         if self.own.is_empty() {
-            self.own.resize(self.size as usize / PAGE, None);
+            self.own.resize((self.size as usize).div_ceil(PAGE), None);
         }
         let page = self.image.page(index).map_or([0; PAGE], |page| **page);
         self.own[index] = Some(Box::new(page));
@@ -178,7 +177,7 @@ impl Ram {
     /// Addresses of the pages that differ, ascending. Shared parts are skipped
     /// without looking at their bytes.
     pub fn differing<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = u64> + 'a {
-        let pages = self.size.max(other.size) as usize / PAGE;
+        let pages = (self.size.max(other.size) as usize).div_ceil(PAGE);
         let owned = |ram: &Self, node: usize| {
             let pages = node * FANOUT..(node + 1) * FANOUT;
             ram.dirty.iter().any(|&i| pages.contains(&(i as usize)))

@@ -110,6 +110,12 @@ pub(super) enum Stored {
 }
 
 impl Device {
+    /// Whether atomic instructions work on it. The others would lose what a
+    /// load took from them when they refuse the store.
+    pub(super) fn has_atomics(&self) -> bool {
+        matches!(self, Self::External | Self::Clint(_))
+    }
+
     /// Reads `size` bytes at `offset`. `time` is the machine's clock.
     pub(super) fn load(&mut self, offset: u64, size: u8, time: u64) -> Loaded {
         match self {
@@ -156,7 +162,7 @@ impl Device {
                     _ => None,
                 };
                 match offset & !7 {
-                    0 => match merge(0) {
+                    0 => match merge(clint.software.into()) {
                         Some(value) => clint.software = value & 1 == 1,
                         None => return Stored::Fault,
                     },

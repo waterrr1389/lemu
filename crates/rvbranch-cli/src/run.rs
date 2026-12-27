@@ -258,12 +258,14 @@ impl Console {
                 for key in terminal::keys(&bytes) {
                     let code = key.code;
                     if key.down != Some(false) && self.held.iter().all(|held| held.1 != code) {
-                        machine.send(Input::Key { code, down: true });
+                        let _ = machine.send(Input::Key { code, down: true });
                     }
                     self.held.retain(|held| held.1 != code);
                     match key.down {
                         Some(true) => {}
-                        Some(false) => machine.send(Input::Key { code, down: false }),
+                        Some(false) => {
+                            let _ = machine.send(Input::Key { code, down: false });
+                        }
                         None => self.held.push((machine.position() + KEY_HELD, code)),
                     }
                 }
@@ -274,7 +276,7 @@ impl Console {
     fn release(&mut self, machine: &mut Machine) {
         let now = machine.position();
         for &(_, code) in self.held.iter().filter(|held| held.0 <= now) {
-            machine.send(Input::Key { code, down: false });
+            let _ = machine.send(Input::Key { code, down: false });
         }
         self.held.retain(|held| held.0 > now);
     }
@@ -291,7 +293,7 @@ impl Console {
 /// for one.
 fn receive(machine: &mut Machine, bytes: &[u8], number: &mut String) {
     for &byte in bytes {
-        machine.send(Input::Serial(byte));
+        let _ = machine.send(Input::Serial(byte));
         if byte.is_ascii_whitespace() {
             finish_number(machine, number);
         } else {
@@ -307,7 +309,7 @@ fn finish_number(machine: &mut Machine, number: &mut String) {
         None => text.parse(),
     };
     if let Ok(value) = value {
-        machine.send(Input::Answer(value as u64));
+        let _ = machine.send(Input::Answer(value as u64));
     }
 }
 

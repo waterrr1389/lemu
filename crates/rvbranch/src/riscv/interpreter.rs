@@ -3,7 +3,7 @@
 use super::{
     Exception, Machine,
     csr::{MACHINE, MIE, MPIE, MPP, USER},
-    device::{Loaded, STEPS_PER_TICK, Stored},
+    device::{Loaded, Stored},
     inst::{Alu, CsrOp, Inst, System, Test, Width},
     machine::Ebreak,
     semantics::{Hart, execute},
@@ -32,8 +32,12 @@ struct Active<'a, O, const RV64: bool> {
     machine: &'a mut Machine,
     observer: &'a mut O,
     raw: u32,
+    len: u8,
     /// Where to continue.
     next: u64,
+    /// Whether the observer has heard of this instruction. It does so before
+    /// the first effect: until then the step can still stop the machine.
+    reported: bool,
 }
 
 impl Machine {
@@ -74,7 +78,7 @@ impl Machine {
         observer: &mut O,
     ) -> Result<(), Stop<Exception>> {
         if self.steps >= *self.quiet_until
-            && let Some(cause) = self.due_interrupt()
+            && let Some(cause) = self.awake()?
         {
             let trap = Trap {
                 interrupt: true,
@@ -93,7 +97,8 @@ impl Machine {
             value,
         };
         let Some(raw) = self.fetch(pc) else {
-            return self.raise(fault(1, pc), observer);
+            let absent = self.first_absent(pc, 4);
+            return self.raise(fault(1, absent), observer);
         };
         // The slot follows from the address, which is known before the
         // encoding is; comparing the encoding keeps modified code correct. One
@@ -105,23 +110,56 @@ impl Machine {
             return self.raise(fault(2, raw.into()), observer);
         }
         let inst = &decoded[slot].1;
-        observer.fetch(pc, raw, inst.len);
         let next = pc.wrapping_add(inst.len.into());
         let mut hart = Active::<O, RV64> {
             machine: self,
             observer,
             raw,
+            len: inst.len,
+            reported: false,
             next: if RV64 { next } else { u64::from(next as u32) },
         };
         let result = execute(&mut hart, inst);
-        let next = hart.next;
         match result {
-            Ok(()) => self.pc = next,
-            Err(Break::Exception(trap)) => return self.raise(trap, observer),
+            Ok(()) => {
+                hart.report();
+                self.pc = hart.next;
+            }
+            Err(Break::Exception(trap)) => {
+                let reported = hart.reported;
+                if !self.enter_trap(trap) {
+                    return Err(Stop::Fault(Exception(trap)));
+                }
+                if !reported {
+                    observer.fetch(pc, raw, inst.len);
+                }
+                observer.trap(trap, self.pc);
+            }
             Err(Break::Wait(wait)) => return Err(Stop::Waiting(wait)),
-            Err(Break::Halt(code)) => self.halted = Some(code),
+            Err(Break::Halt(code)) => {
+                hart.report();
+                self.halted = Some(code);
+            }
         }
         Ok(())
+    }
+
+    /// The interrupt to take now, unless the hart sleeps.
+    #[cold]
+    fn awake(&mut self) -> Result<Option<u8>, Stop<Exception>> {
+        if self.asleep {
+            return Err(Stop::Waiting(Wait::Interrupt));
+        }
+        Ok(self.due_interrupt())
+    }
+
+    /// The first of the bytes from `addr` that is not in RAM, where an access
+    /// to them fails.
+    #[cold]
+    fn first_absent(&self, addr: u64, len: u8) -> u64 {
+        let absent = |at: &u64| !crate::Computer::read(self, *at, &mut [0]);
+        let bytes = (0..u64::from(len)).map(|i| addr.wrapping_add(i));
+        bytes.into_iter().find(absent).unwrap_or(addr)
     }
 
     /// Fills a slot. False if there is no such instruction.
@@ -192,6 +230,16 @@ fn low(value: u64, size: u8) -> u64 {
 }
 
 impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
+    /// The observer, which has heard of this instruction.
+    #[inline(always)]
+    fn report(&mut self) -> &mut O {
+        if !self.reported {
+            self.reported = true;
+            self.observer.fetch(self.machine.pc, self.raw, self.len);
+        }
+        self.observer
+    }
+
     #[inline(always)]
     fn canonical(value: u64) -> u64 {
         if RV64 { value } else { u64::from(value as u32) }
@@ -209,7 +257,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
             4 => u32::from_le_bytes(ram.get(offset)).into(),
             _ => u64::from_le_bytes(ram.get(offset)),
         };
-        self.observer.access(Access {
+        self.report().access(Access {
             addr,
             value,
             size,
@@ -223,7 +271,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         let mut bytes = [0; 8];
         if crate::Computer::read(self.machine, addr, &mut bytes[..size.into()]) {
             let value = u64::from_le_bytes(bytes);
-            self.observer.access(Access {
+            self.report().access(Access {
                 addr,
                 value,
                 size,
@@ -236,8 +284,10 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
             .machine
             .devices
             .iter_mut()
-            .find(|(range, _)| range.contains(&addr));
-        let (range, device) = found.ok_or(exception(5, addr))?;
+            .find(|(range, _)| range.contains(&addr) && u64::from(size) <= range.end - addr);
+        let Some((range, device)) = found else {
+            return Err(exception(5, self.machine.first_absent(addr, size)));
+        };
         let (value, kind) = match device.load(addr - range.start, size, time) {
             Loaded::Value(value) => (value, AccessKind::DeviceLoad),
             Loaded::Ask => match self.machine.answers.pop_front() {
@@ -247,7 +297,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
             Loaded::Fault => return Err(exception(5, addr)),
         };
         self.machine.reconsider_interrupts();
-        self.observer.access(Access {
+        self.report().access(Access {
             addr,
             value,
             size,
@@ -268,7 +318,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
             4 => ram.set(offset, (value as u32).to_le_bytes()),
             _ => ram.set(offset, value.to_le_bytes()),
         }
-        self.observer.access(Access {
+        self.report().access(Access {
             addr,
             value: low(value, size),
             size,
@@ -282,7 +332,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         let value = low(value, size);
         let bytes = value.to_le_bytes();
         if crate::Computer::write(self.machine, addr, &bytes[..size.into()]) {
-            self.observer.access(Access {
+            self.report().access(Access {
                 addr,
                 value,
                 size,
@@ -295,8 +345,10 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
             .machine
             .devices
             .iter_mut()
-            .find(|(range, _)| range.contains(&addr));
-        let (range, device) = found.ok_or(exception(7, addr))?;
+            .find(|(range, _)| range.contains(&addr) && u64::from(size) <= range.end - addr);
+        let Some((range, device)) = found else {
+            return Err(exception(7, self.machine.first_absent(addr, size)));
+        };
         let stored = device.store(addr - range.start, size, value, time);
         let mut kind = AccessKind::DeviceStore;
         match stored {
@@ -309,17 +361,20 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
                 let clock = self.machine.clock.wrapping_add(new.wrapping_sub(time));
                 self.machine.clock = clock;
             }
-            Stored::Halt(code) => return Err(Break::Halt(code)),
+            Stored::Halt(_) => {}
             Stored::Fault => return Err(exception(7, addr)),
         }
         self.machine.reconsider_interrupts();
-        self.observer.access(Access {
+        self.report().access(Access {
             addr,
             value,
             size,
             kind,
         });
-        Ok(())
+        match stored {
+            Stored::Halt(code) => Err(Break::Halt(code)),
+            _ => Ok(()),
+        }
     }
 
     /// Atomics must be aligned; `cause` is the exception if not.
@@ -352,7 +407,7 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
     fn set_register(&mut self, index: u8, value: u64) {
         if index != 0 {
             self.machine.regs[usize::from(index & 31)] = value;
-            self.observer.register(index, value);
+            self.report().register(index, value);
         }
     }
     #[inline(always)]
@@ -419,6 +474,10 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
     }
     fn amo(&mut self, f: Alu, addr: u64, size: u8, value: u64) -> Result<u64, Break> {
         Self::aligned(addr, size, 6)?;
+        let mut devices = self.machine.devices.iter();
+        if devices.any(|(range, device)| range.contains(&addr) && !device.has_atomics()) {
+            return Err(exception(7, addr));
+        }
         // An atomic access that fails is a failed store, also in its read.
         let old = self.read(addr, size).map_err(|stop| match stop {
             Break::Exception(trap) => exception(7, trap.value),
@@ -453,8 +512,10 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
                 CsrOp::Set => old | operand,
                 CsrOp::Clear => old & !operand,
             };
-            machine.set_csr(csr, new);
-            self.observer.control(csr, new);
+            // The next instruction reads what was written, so this one does not
+            // count.
+            machine.set_csr_at(machine.steps + 1, csr, new);
+            self.report().control(csr, new);
         }
         Ok(old)
     }
@@ -489,17 +550,7 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
                 if machine.privilege < MACHINE && machine.csrs.mstatus & 1 << 21 != 0 {
                     return self.illegal();
                 }
-                if machine.pending() & machine.csrs.mie == 0 {
-                    let timer = machine.csrs.mie & super::csr::MTI != 0;
-                    match machine.alarm().filter(|_| timer) {
-                        // Nothing happens until then, so the clock moves on.
-                        Some(at) if at > machine.steps => {
-                            machine.clock += (at - machine.steps).div_ceil(STEPS_PER_TICK);
-                        }
-                        _ => return Err(Break::Wait(Wait::Interrupt)),
-                    }
-                    machine.reconsider_interrupts();
-                }
+                machine.sleep();
             }
             System::Mret | System::Sret | System::SfenceVma => return self.illegal(),
         }

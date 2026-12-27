@@ -26,7 +26,7 @@ pub enum Wait {
     /// The next instruction reads a value that is not in the machine. It
     /// completes once an answer has been sent.
     Answer { addr: u64, size: u8 },
-    /// The program sleeps until an interrupt.
+    /// The program sleeps, and no timer will wake it.
     Interrupt,
 }
 
@@ -63,8 +63,10 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     fn read(&self, addr: u64, buf: &mut [u8]) -> bool;
     /// Changes memory. False, without any change, if any byte is not RAM.
     fn write(&mut self, addr: u64, bytes: &[u8]) -> bool;
-    /// Delivers something from outside.
-    fn send(&mut self, input: Self::Input);
+    /// Delivers something from outside. False, without any change, if this
+    /// machine has nothing that could take it.
+    #[must_use]
+    fn send(&mut self, input: Self::Input) -> bool;
     /// Runs at most `limit` steps.
     fn run_with<O: Observer<Self>>(&mut self, limit: u64, observer: &mut O) -> Stop<Self::Trap>;
     /// Takes what was printed since the last call.

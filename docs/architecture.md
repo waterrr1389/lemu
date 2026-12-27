@@ -56,7 +56,8 @@ an instruction means by default.
 ## Where the architecture leaves us free
 
 - The clock runs at 10 MHz, one tick for ten steps. `WFI` moves it on to the
-  next timer interrupt instead of spending steps.
+  next timer interrupt instead of spending steps. Without one it completes, and
+  the machine stops with `Waiting` until something arrives.
 - Misaligned loads and stores succeed in RAM.
 - An exception whose handler cannot be fetched stops the machine with `Fault`.
   The architecture would trap forever at that point.

@@ -3,7 +3,7 @@
 
 use rvbranch::{
     Access, Computer, Config, Machine, Observer,
-    riscv::{Ebreak, RAM_BASE, Xlen},
+    riscv::{RAM_BASE, Xlen},
 };
 use std::path::Path;
 
@@ -35,7 +35,6 @@ fn run(name: &str, image: &[u8], tohost: u64) -> Result<(), String> {
         } else {
             Xlen::Rv64
         },
-        ebreak: Ebreak::Trap,
         ..Config::default()
     };
     let mut machine = Machine::new(config).unwrap();

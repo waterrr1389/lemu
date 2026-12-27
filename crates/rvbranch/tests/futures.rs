@@ -1,6 +1,6 @@
 //! One past, several futures: the experiment this library exists for.
 
-use rvbranch::{Computer, Config, Input, Machine, Stop};
+use rvbranch::{Computer, Config, Input, Machine, Stop, riscv::Ebreak};
 
 /// Waits in a loop. The interrupt handler ends the run with its cause.
 const WAITING: [u32; 9] = [
@@ -18,7 +18,11 @@ const WAITING: [u32; 9] = [
 #[test]
 fn hundreds_of_forks_take_different_interrupts() {
     let image: Vec<u8> = WAITING.iter().flat_map(|i| i.to_le_bytes()).collect();
-    let mut machine = Machine::new(Config::default()).unwrap();
+    let mut machine = Machine::new(Config {
+        ebreak: Ebreak::Halt,
+        ..Config::default()
+    })
+    .unwrap();
     assert!(machine.write(0x8000_0000, &image));
     let stop = machine.run_until(100, |m| m.pc() == 0x8000_0018);
     assert_eq!(stop, Stop::Met);
@@ -32,7 +36,7 @@ fn hundreds_of_forks_take_different_interrupts() {
                     let mut vm = past.fork();
                     vm.run(i);
                     let cause = [3, 7, 11][i as usize % 3];
-                    vm.send(Input::Interrupt(cause));
+                    assert!(vm.send(Input::Interrupt(cause)));
                     (cause, vm.run(1000))
                 })
             })

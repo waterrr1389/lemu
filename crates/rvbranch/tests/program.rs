@@ -4,7 +4,7 @@
 use rvbranch::{
     Computer, Config, Program, Stop, Symbol,
     elf::{Elf, SymbolKind},
-    riscv::{RAM_BASE, Xlen},
+    riscv::{Ebreak, RAM_BASE, Xlen},
 };
 
 const CODE: [u32; 2] = [
@@ -138,12 +138,20 @@ impl File {
     }
 }
 
+/// A machine for programs that end with EBREAK.
+fn ending(program: &Program) -> Config {
+    Config {
+        ebreak: Ebreak::Halt,
+        ..program.config()
+    }
+}
+
 #[test]
 fn segments_load_at_their_physical_address() {
     for wide in [false, true] {
         let file = executable(wide);
         let program = Program::load("x", &file.bytes).unwrap();
-        let mut machine = program.machine().unwrap();
+        let mut machine = program.machine_with(ending(&program)).unwrap();
         // The entry is given as a linked address.
         assert_eq!(machine.pc(), LOADED + 4);
         let mut bytes = [0; 16];
@@ -309,7 +317,7 @@ fn damaged_files_never_panic() {
 #[test]
 fn other_files_are_flat_images() {
     let program = Program::load("x", &words(&CODE)).unwrap();
-    let mut machine = program.machine().unwrap();
+    let mut machine = program.machine_with(ending(&program)).unwrap();
     assert_eq!(machine.pc(), RAM_BASE);
     assert_eq!(machine.run(9), Stop::Halted(0));
     let elsewhere = Program::flat("x", &words(&CODE), RAM_BASE + 64).unwrap();

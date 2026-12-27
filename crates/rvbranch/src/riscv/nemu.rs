@@ -84,7 +84,7 @@ mod tests {
         let mut machine = Machine::new(Config::nemu()).unwrap();
         let image: Vec<u8> = program.iter().flat_map(|i| i.to_le_bytes()).collect();
         assert!(machine.write(RAM_BASE, &image));
-        inputs.iter().for_each(|&input| machine.send(input));
+        assert!(inputs.iter().all(|&input| machine.send(input)));
         let mut log = Log::default();
         assert_eq!(machine.run_with(1000, &mut log), Stop::Halted(0));
         (machine, log.0)

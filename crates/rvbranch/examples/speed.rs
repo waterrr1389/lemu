@@ -1,5 +1,8 @@
 //! Measures how fast a flat image runs: `speed image [rv64]`.
-use rvbranch::{Computer, Config, Machine, riscv::Xlen};
+use rvbranch::{
+    Computer, Config, Machine,
+    riscv::{Ebreak, Xlen},
+};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -11,6 +14,7 @@ fn main() {
     };
     let mut machine = Machine::new(Config {
         xlen,
+        ebreak: Ebreak::Halt,
         ..Config::default()
     })
     .unwrap();

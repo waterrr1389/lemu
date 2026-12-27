@@ -1,7 +1,7 @@
 //! One RISC-V computer.
 
 use super::{
-    csr::{Csrs, MACHINE, MEI, MIE, MPIE, MPP, MSI, MTI},
+    csr::{Csrs, INTERRUPTS, MACHINE, MEI, MIE, MPIE, MPP, MSI, MTI},
     device::{Clint, Device, STEPS_PER_TICK},
     inst::{Inst, Xlen},
 };
@@ -13,6 +13,8 @@ use std::{
 };
 
 pub const RAM_BASE: u64 = 0x8000_0000;
+/// Largest RAM. A machine keeps a table of the pages it owns, eight bytes each.
+const RAM_LIMIT: u64 = 1 << 36;
 
 /// What EBREAK does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +46,7 @@ impl Default for Config {
         Self {
             xlen: Xlen::Rv32,
             compressed: true,
-            ebreak: Ebreak::Halt,
+            ebreak: Ebreak::Trap,
             ram: vec![(RAM_BASE, 128 << 20)],
             devices: vec![
                 (0x0200_0000, 0x1_0000, Device::Clint(Clint::default())),
@@ -65,7 +67,8 @@ pub enum Input {
     /// [`KEYS`](super::nemu::KEYS).
     Key { code: u8, down: bool },
     /// Makes an interrupt pending until the hart takes it. The number is its
-    /// cause, such as 7 for the machine timer.
+    /// cause: 3, 7 or 11 for the software, timer or external interrupt of
+    /// machine mode.
     Interrupt(u8),
 }
 
@@ -142,6 +145,8 @@ pub struct Machine {
     /// The clock less what follows from the step count: sleeping moves it on.
     pub(super) clock: u64,
     pub(super) halted: Option<u64>,
+    /// `WFI` has completed, and only something from outside can wake the hart.
+    pub(super) asleep: bool,
     pub(super) output: Aside<Vec<u8>>,
     /// Step before which no interrupt can be taken unless something changes.
     pub(super) quiet_until: Aside<u64>,
@@ -155,11 +160,9 @@ impl Machine {
     pub fn new(config: Config) -> Result<Self, String> {
         let first = config.ram.first().ok_or("the machine has no RAM")?;
         let mut ranges = vec![];
-        let ram: Vec<_> = config
-            .ram
-            .iter()
-            .map(|&(base, size)| Ram::new(base, size))
-            .collect();
+        if config.ram.iter().any(|&(_, size)| size > RAM_LIMIT) {
+            return Err(format!("a RAM is larger than {} GiB", RAM_LIMIT >> 30));
+        }
         let mapped = config.ram.iter().map(|r| (r.0, r.1));
         for (base, size) in mapped.chain(config.devices.iter().map(|d| (d.0, d.1))) {
             let end = base.checked_add(size).filter(|_| size > 0);
@@ -173,6 +176,16 @@ impl Machine {
         if let Some(pair) = ranges.windows(2).find(|pair| pair[0].end > pair[1].start) {
             return Err(format!("two ranges overlap at {:#x}", pair[1].start));
         }
+        // Adjoining RAMs are one, so that an access may span them.
+        let mut ram = config.ram.clone();
+        ram.sort_unstable();
+        ram.dedup_by(|next, last| {
+            let adjoin = last.0 + last.1 == next.0;
+            last.1 += if adjoin { next.1 } else { 0 };
+            adjoin
+        });
+        let program = ram.iter().rposition(|r| r.0 <= first.0).expect("a RAM");
+        ram.swap(0, program);
         Ok(Self {
             xlen: config.xlen,
             compressed: config.compressed,
@@ -182,7 +195,10 @@ impl Machine {
             privilege: MACHINE,
             csrs: Csrs::default(),
             reservation: None,
-            ram,
+            ram: ram
+                .into_iter()
+                .map(|(base, size)| Ram::new(base, size))
+                .collect(),
             devices: config
                 .devices
                 .into_iter()
@@ -193,6 +209,7 @@ impl Machine {
             steps: 0,
             clock: 0,
             halted: None,
+            asleep: false,
             output: Aside::default(),
             quiet_until: Aside::default(),
             decoded: Aside::default(),
@@ -279,18 +296,43 @@ impl Machine {
         devices.fold(self.injected, |all, bits| all | bits)
     }
 
-    /// The step at which the timer goes off, if it is set.
+    /// Ticks until the first timer goes off that has not yet. The largest
+    /// number means that a timer is not set.
     pub(super) fn alarm(&self) -> Option<u64> {
-        let compare = self.devices.iter().find_map(|(_, device)| match device {
-            Device::Clint(clint) => Some(clint.compare),
+        let time = self.time();
+        let clints = self.devices.iter().filter_map(|(_, device)| match device {
+            Device::Clint(clint) if clint.compare != u64::MAX => clint.compare.checked_sub(time),
             _ => None,
-        })?;
-        compare.checked_sub(self.clock)?.checked_mul(STEPS_PER_TICK)
+        });
+        clints.filter(|&ticks| ticks > 0).min()
     }
 
     /// To be called when anything that decides about interrupts has changed.
     pub(super) fn reconsider_interrupts(&mut self) {
         *self.quiet_until = 0;
+    }
+
+    /// Leaves the hart asleep until an interrupt that it listens to is pending.
+    /// If a timer will bring one, the clock moves on to that moment at once.
+    pub(super) fn sleep(&mut self) {
+        self.asleep = self.pending() & self.csrs.mie == 0;
+        if self.asleep
+            && self.csrs.mie & MTI != 0
+            && let Some(ticks) = self.alarm()
+        {
+            self.clock = self.clock.wrapping_add(ticks);
+            self.asleep = false;
+        }
+        self.reconsider_interrupts();
+    }
+
+    /// To be called when something may have made an interrupt pending or
+    /// enabled one.
+    pub(super) fn changed(&mut self) {
+        if self.asleep {
+            self.sleep();
+        }
+        self.reconsider_interrupts();
     }
 
     /// The interrupt to take now. Otherwise notes when to look again.
@@ -305,7 +347,8 @@ impl Machine {
         if first.is_none() {
             *self.quiet_until = self
                 .alarm()
-                .filter(|&at| at > self.steps)
+                .and_then(|ticks| ticks.checked_add(self.steps / STEPS_PER_TICK))
+                .and_then(|tick| tick.checked_mul(STEPS_PER_TICK))
                 .unwrap_or(u64::MAX);
         }
         first.map(|bit| bit.trailing_zeros() as u8)
@@ -330,7 +373,7 @@ impl Machine {
         c.mstatus |= (u64::from(enabled) * MPIE) | (u64::from(self.privilege) << 11);
         c.instret = c.instret.wrapping_sub(1);
         self.privilege = MACHINE;
-        self.pc = base + if vectored { 4 * trap.cause } else { 0 };
+        self.pc = self.narrow(base.wrapping_add(if vectored { 4 * trap.cause } else { 0 }));
         self.reconsider_interrupts();
         true
     }
@@ -343,7 +386,7 @@ impl Machine {
         }
     }
 
-    fn narrow(&self, value: u64) -> u64 {
+    pub(super) fn narrow(&self, value: u64) -> u64 {
         value & u64::MAX >> (64 - self.bits())
     }
 }
@@ -360,8 +403,9 @@ impl Computer for Machine {
     }
     /// Execution continues at `pc`, also after the program had ended.
     fn set_pc(&mut self, pc: u64) {
-        self.pc = self.narrow(pc);
+        self.pc = self.narrow(pc) & !1;
         self.halted = None;
+        self.asleep = false;
     }
     fn register(&self, index: u8) -> u64 {
         self.regs[usize::from(index)]
@@ -389,30 +433,38 @@ impl Computer for Machine {
             .map(|(ram, offset)| ram.write(offset, bytes))
             .is_some()
     }
-    fn send(&mut self, input: Input) {
-        match input {
-            Input::Answer(value) => self.answers.push_back(value),
-            Input::Serial(byte) => {
-                for (_, device) in &mut self.devices {
-                    if let Device::Uart(uart) = device {
-                        uart.received.push_back(byte);
-                        break;
-                    }
+    fn send(&mut self, input: Input) -> bool {
+        let mut devices = self.devices.iter_mut().map(|(_, device)| device);
+        let taken = match input {
+            Input::Answer(value) => {
+                let asks = devices.any(|d| matches!(d, Device::External | Device::Port));
+                if asks {
+                    self.answers.push_back(value);
                 }
+                asks
             }
-            Input::Key { code, down } => {
-                let event = u16::from(code) | u16::from(down) << 15;
-                let mut devices = self.devices.iter_mut();
-                if let Some(events) = devices.find_map(|(_, device)| match device {
+            Input::Serial(byte) => devices
+                .find_map(|device| match device {
+                    Device::Uart(uart) => Some(uart),
+                    _ => None,
+                })
+                .map(|uart| uart.received.push_back(byte))
+                .is_some(),
+            Input::Key { code, down } => devices
+                .find_map(|device| match device {
                     Device::Keyboard(events) => Some(events),
                     _ => None,
-                }) {
-                    events.push_back(event);
-                }
+                })
+                .map(|events| events.push_back(u16::from(code) | u16::from(down) << 15))
+                .is_some(),
+            Input::Interrupt(cause) => {
+                let bit = 1u64.checked_shl(cause.into()).unwrap_or(0) & INTERRUPTS;
+                self.injected |= bit;
+                bit != 0
             }
-            Input::Interrupt(cause) => self.injected |= 1u64.checked_shl(cause.into()).unwrap_or(0),
-        }
-        self.reconsider_interrupts();
+        };
+        self.changed();
+        taken
     }
     fn run_with<O: Observer<Self>>(&mut self, limit: u64, observer: &mut O) -> Stop<Exception> {
         match self.xlen {

@@ -1,0 +1,233 @@
+//! Properties of the RISC-V machine that conformance programs do not reach.
+
+use rvbranch::{
+    Access, AccessKind, Computer, Config, Input, Machine, Observer, Stop, Trap, Wait,
+    riscv::{
+        Device, Ebreak, RAM_BASE, Xlen,
+        device::{Clint, STEPS_PER_TICK},
+    },
+};
+
+const EBREAK: u32 = 0x0010_0073;
+const WFI: u32 = 0x1050_0073;
+const NOP: u32 = 0x13;
+
+/// A machine with these instructions at the start of RAM, which end the run
+/// with EBREAK.
+fn machine(config: Config, program: &[u32]) -> Machine {
+    let mut machine = Machine::new(Config {
+        ebreak: Ebreak::Halt,
+        ..config
+    })
+    .unwrap();
+    let image: Vec<u8> = program.iter().flat_map(|i| i.to_le_bytes()).collect();
+    assert!(machine.write(RAM_BASE, &image));
+    machine
+}
+
+fn rv64() -> Config {
+    Config {
+        xlen: Xlen::Rv64,
+        ..Config::default()
+    }
+}
+
+#[derive(Default)]
+struct Log {
+    fetches: usize,
+    accesses: Vec<Access>,
+    traps: Vec<Trap>,
+}
+
+impl Observer<Machine> for Log {
+    fn fetch(&mut self, _: u64, _: u32, _: u8) {
+        self.fetches += 1;
+    }
+    fn access(&mut self, access: Access) {
+        self.accesses.push(access);
+    }
+    fn trap(&mut self, trap: Trap, _: u64) {
+        self.traps.push(trap);
+    }
+}
+
+#[test]
+fn a_step_that_waits_is_not_reported_and_changes_nothing() {
+    // lw a0, 0(t0); ebreak
+    let mut m = machine(Config::default(), &[0x0002_a503, EBREAK]);
+    m.set_register(5, 0x1000_0000);
+    let before = m.clone();
+    let mut log = Log::default();
+    let wait = Wait::Answer {
+        addr: 0x1000_0000,
+        size: 4,
+    };
+    assert_eq!(m.run_with(9, &mut log), Stop::Waiting(wait));
+    assert_eq!((log.fetches, log.accesses.len()), (0, 0));
+    assert!(m == before);
+    assert!(m.send(Input::Answer(7)));
+    assert_eq!(m.run_with(9, &mut log), Stop::Halted(7));
+    assert_eq!((log.fetches, m.position()), (2, 2));
+    assert_eq!(log.accesses[0].kind, AccessKind::Input);
+}
+
+#[test]
+fn input_that_nothing_takes_is_refused() {
+    let config = Config {
+        devices: vec![],
+        ..Config::default()
+    };
+    let mut m = machine(config, &[]);
+    let before = m.clone();
+    for input in [
+        Input::Answer(1),
+        Input::Serial(1),
+        Input::Key {
+            code: 1,
+            down: true,
+        },
+        Input::Interrupt(5),
+        Input::Interrupt(200),
+    ] {
+        assert!(!m.send(input), "{input:?}");
+    }
+    assert!(m == before);
+    assert!(m.send(Input::Interrupt(3)));
+}
+
+#[test]
+fn sleep_ends_with_a_timer_or_something_from_outside() {
+    let mut m = machine(Config::default(), &[WFI, NOP, EBREAK]);
+    assert!(m.set_csr(0x304, 1 << 11 | 1 << 7));
+    // The timer is not set. WFI completes, and nothing runs after it.
+    for _ in 0..2 {
+        assert_eq!(m.run(9), Stop::Waiting(Wait::Interrupt));
+        assert_eq!((m.position(), m.pc()), (1, RAM_BASE + 4));
+    }
+    let asleep = m.clone();
+    assert!(m.send(Input::Interrupt(3)));
+    assert_eq!(
+        m.run(9),
+        Stop::Waiting(Wait::Interrupt),
+        "it is not enabled"
+    );
+    assert!(m.send(Input::Interrupt(11)));
+    assert_eq!(m.run(9), Stop::Halted(0));
+    // Changing what the hart listens to can wake it too.
+    let mut m = asleep;
+    assert!(m.send(Input::Interrupt(3)) && m.set_csr(0x304, 1 << 3));
+    assert_eq!(m.run(9), Stop::Halted(0));
+}
+
+#[test]
+fn sleep_moves_the_clock_to_the_timer() {
+    let set = |compare| {
+        let clint = Clint {
+            compare,
+            ..Clint::default()
+        };
+        Config {
+            devices: vec![(0x0200_0000, 0x1_0000, Device::Clint(clint))],
+            ..rv64()
+        }
+    };
+    let mut m = machine(set(1000), &[WFI, EBREAK]);
+    assert!(m.set_csr(0x304, 1 << 7));
+    assert_eq!(m.run(1), Stop::Limit);
+    assert_eq!(m.time(), 1000);
+    assert_eq!(m.run(9), Stop::Halted(0));
+}
+
+#[test]
+fn a_timer_works_after_the_clock_was_set_back() {
+    // sd zero, 0(t0); sd a1, 0(t1); csrsi mstatus, 8; j .
+    let mut m = machine(
+        rv64(),
+        &[0x0002_b023, 0x00b3_3023, 0x3004_6073, 0x0000_006f],
+    );
+    m.set_pc(RAM_BASE + 12);
+    m.run(50 * STEPS_PER_TICK);
+    assert!(m.set_csr(0x304, 1 << 7) && m.set_csr(0x305, RAM_BASE));
+    m.set_pc(RAM_BASE);
+    m.set_register(5, 0x0200_bff8);
+    m.set_register(6, 0x0200_4000);
+    m.set_register(11, 5);
+    let mut log = Log::default();
+    m.run_with(6 * STEPS_PER_TICK, &mut log);
+    assert_eq!(log.traps.first().map(|trap| trap.cause), Some(7));
+}
+
+#[test]
+fn an_atomic_takes_nothing_from_a_device_that_refuses_it() {
+    // amoadd.w a0, a1, (t0)
+    let config = Config {
+        devices: vec![(0x1000_0000, 8, Device::Uart(Default::default()))],
+        ..Config::default()
+    };
+    let mut m = machine(config, &[0x00b2_a52f]);
+    m.set_register(5, 0x1000_0000);
+    assert!(m.send(Input::Serial(b'x')));
+    let before = m.clone();
+    assert!(matches!(m.run(1), Stop::Fault(e) if e.0.cause == 7));
+    assert!(m == before);
+}
+
+#[test]
+fn writing_the_upper_half_of_a_software_interrupt_keeps_the_lower() {
+    // sw a1, 0(t0); sw zero, 4(t0)
+    let mut m = machine(rv64(), &[0x00b2_a023, 0x0002_a223]);
+    m.set_register(5, 0x0200_0000);
+    m.set_register(11, 1);
+    m.run(2);
+    assert_eq!(m.csr(0x344), Some(1 << 3));
+}
+
+#[test]
+fn ram_ends_exactly_where_configured() {
+    let with = |ram| Config {
+        ram,
+        ..Config::default()
+    };
+    // lw a0, 0(t0); ebreak
+    let program = [0x0002_a503, EBREAK];
+    let mut m = machine(with(vec![(RAM_BASE, 0x1002)]), &program);
+    assert!(!m.write(RAM_BASE + 0x1002, &[1]));
+    m.set_register(5, RAM_BASE + 0x1000);
+    match m.run(1) {
+        Stop::Fault(e) => assert_eq!((e.0.cause, e.0.value), (5, RAM_BASE + 0x1002)),
+        stop => panic!("{stop:?}"),
+    }
+    // Adjoining RAMs are one.
+    let halves = vec![(RAM_BASE, 0x1000), (RAM_BASE + 0x1000, 0x1000)];
+    let mut m = machine(with(halves), &program);
+    assert!(m.write(RAM_BASE + 0xffe, &[4, 3, 2, 1]));
+    m.set_register(5, RAM_BASE + 0xffe);
+    assert_eq!(m.run(9), Stop::Halted(0x0102_0304));
+}
+
+#[test]
+fn ending_the_machine_is_an_access_like_others() {
+    // sw a1, 0(t0)
+    let config = Config {
+        devices: vec![(0x10_0000, 0x1000, Device::Finisher)],
+        ..Config::default()
+    };
+    let mut m = machine(config, &[0x00b2_a023]);
+    m.set_register(5, 0x10_0000);
+    m.set_register(11, 3 << 16 | 0x3333);
+    let mut log = Log::default();
+    assert_eq!(m.run_with(9, &mut log), Stop::Halted(3));
+    assert_eq!(log.accesses.len(), 1);
+}
+
+#[test]
+fn values_from_outside_fit_the_registers() {
+    let mut m = machine(Config::default(), &[NOP]);
+    m.set_pc(0x1_8000_0001);
+    assert_eq!(m.pc(), RAM_BASE);
+    assert!(m.set_csr(0x340, u64::MAX) && m.set_csr(0xb02, 5));
+    assert_eq!(m.csr(0x340), Some(0xffff_ffff));
+    assert_eq!(m.csr(0xb02), Some(5));
+    m.run(1);
+    assert_eq!(m.csr(0xb02), Some(6));
+}

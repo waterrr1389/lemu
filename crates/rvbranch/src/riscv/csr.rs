@@ -16,6 +16,8 @@ pub(super) const MACHINE: u8 = 3;
 pub(super) const MSI: u64 = 1 << 3;
 pub(super) const MTI: u64 = 1 << 7;
 pub(super) const MEI: u64 = 1 << 11;
+/// Every interrupt that the hart has.
+pub(super) const INTERRUPTS: u64 = MSI | MTI | MEI;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Csrs {
@@ -95,13 +97,20 @@ impl Machine {
     /// Writes a CSR; bits it does not have are dropped. False if this hart
     /// does not have it.
     pub fn set_csr(&mut self, csr: u16, value: u64) -> bool {
+        self.set_csr_at(self.steps, csr, value)
+    }
+
+    /// As [`set_csr`](Self::set_csr), for a counter to have the value at the
+    /// position `next`.
+    pub(super) fn set_csr_at(&mut self, next: u64, csr: u16, value: u64) -> bool {
         if self.csr(csr).is_none() {
             return false;
         }
+        let value = self.narrow(value);
         let rv32 = self.xlen == Xlen::Rv32;
         // A write takes the place of the count of the writing instruction, for
         // the half that is not written too.
-        let (now, next) = (self.steps, self.steps + 1);
+        let now = self.steps;
         let set_low = |offset: u64| {
             let new = if rv32 {
                 now.wrapping_add(offset) >> 32 << 32 | value & 0xffff_ffff
@@ -125,7 +134,7 @@ impl Machine {
                 }
                 c.mstatus = c.mstatus & !kept | value & kept;
             }
-            0x304 => c.mie = value & (MSI | MTI | MEI),
+            0x304 => c.mie = value & INTERRUPTS,
             // Direct or vectored; the other modes are reserved.
             0x305 => c.mtvec = value & !2,
             0x306 => c.mcounteren = value & 7,
@@ -139,7 +148,7 @@ impl Machine {
             0xb82 => c.instret = set_high(c.instret),
             _ => {}
         }
-        self.reconsider_interrupts();
+        self.changed();
         true
     }
 }

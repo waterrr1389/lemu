@@ -266,11 +266,8 @@ impl<C: Guest> Worker<C> {
             }
             Command::Stops(stops) => self.stops = stops,
             Command::Send(stimulus) => match self.machine.input(stimulus) {
-                Some(input) => {
-                    self.machine.send(input);
-                    self.wake();
-                }
-                None => self.refuse("This machine has nothing that could receive that."),
+                Some(input) if self.machine.send(input.clone()) => self.wake(),
+                _ => self.refuse("This machine has nothing that could receive that."),
             },
             Command::Edit(edit) => {
                 let done = match edit {

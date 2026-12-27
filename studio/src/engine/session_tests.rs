@@ -1,5 +1,8 @@
 use super::*;
-use rvbranch::{Computer, Config, Machine, riscv::RAM_BASE};
+use rvbranch::{
+    Computer, Config, Machine,
+    riscv::{Ebreak, RAM_BASE},
+};
 
 const PORT: u32 = 0x1000_02b7; // lui t0, 0x10000
 const LOOP: u32 = 0x0000_006f; // j .
@@ -11,6 +14,14 @@ const COUNT: [u32; 2] = [0x0013_0313, 0xffdf_f06f];
 const CHATTER: [u32; 4] = [PORT, 0x0780_0313, 0x0062_8023, 0xffdf_f06f];
 /// Reads a number and ends with it.
 const ASK: [u32; 3] = [PORT, 0x0002_a503, EBREAK];
+
+/// Programs end with EBREAK.
+fn config() -> Config {
+    Config {
+        ebreak: Ebreak::Halt,
+        ..Config::default()
+    }
+}
 
 struct Rig {
     session: Session,
@@ -57,7 +68,7 @@ impl Rig {
 
 #[test]
 fn nothing_runs_until_it_is_asked_to() {
-    let rig = rig(Config::default(), &COUNT);
+    let rig = rig(config(), &COUNT);
     std::thread::sleep(Duration::from_millis(30));
     let frame = rig.session.frame();
     assert_eq!(frame.status, Status::Paused(Cause::Start));
@@ -66,7 +77,7 @@ fn nothing_runs_until_it_is_asked_to() {
 
 #[test]
 fn an_endless_program_is_watched_and_paused_at_once() {
-    let rig = rig(Config::default(), &COUNT);
+    let rig = rig(config(), &COUNT);
     rig.send([Command::Run]);
     let first = rig.until(|f| f.state.position() > 1000);
     let later = rig.until(|f| f.state.position() > first.state.position() && f.rate > 0.);
@@ -86,7 +97,7 @@ fn an_endless_program_is_watched_and_paused_at_once() {
 
 #[test]
 fn endless_printing_keeps_only_the_end() {
-    let rig = rig(Config::default(), &CHATTER);
+    let rig = rig(config(), &CHATTER);
     rig.send([Command::Run]);
     let frame = rig.until(|f| f.console.is_cut());
     assert_eq!(frame.console.tail(4), "xxxx");
@@ -96,7 +107,7 @@ fn endless_printing_keeps_only_the_end() {
 
 #[test]
 fn a_waiting_program_goes_on_when_the_number_arrives() {
-    let rig = rig(Config::default(), &ASK);
+    let rig = rig(config(), &ASK);
     let wait = Wait::Answer {
         addr: 0x1000_0000,
         size: 4,
@@ -126,7 +137,7 @@ fn a_waiting_program_goes_on_when_the_number_arrives() {
 
 #[test]
 fn an_ended_program_is_run_again_only_after_a_reset() {
-    let rig = rig(Config::default(), &[EBREAK]);
+    let rig = rig(config(), &[EBREAK]);
     rig.send([Command::Run]);
     rig.status(Status::Halted(0));
     rig.send([Command::Run]);
@@ -138,7 +149,7 @@ fn an_ended_program_is_run_again_only_after_a_reset() {
 
 #[test]
 fn breakpoints_stop_every_time_and_are_left_again() {
-    let rig = rig(Config::default(), &COUNT);
+    let rig = rig(config(), &COUNT);
     let stops = Stops {
         breakpoints: [RAM_BASE].into(),
         ..Stops::default()
@@ -160,7 +171,7 @@ fn a_store_to_a_watched_address_stops_after_it() {
         0x0062_a223, // sw t1, 4(t0)
         LOOP,
     ];
-    let rig = rig(Config::default(), &program);
+    let rig = rig(config(), &program);
     let stops = Stops {
         watched: vec![0x8000_1000..0x8000_1004, 0x8000_1006..0x8000_1007],
         ..Stops::default()
@@ -176,7 +187,7 @@ fn a_store_to_a_watched_address_stops_after_it() {
 
 #[test]
 fn running_to_an_address_and_changing_the_present() {
-    let rig = rig(Config::default(), &[COUNT[0], LOOP]);
+    let rig = rig(config(), &[COUNT[0], LOOP]);
     rig.send([Command::RunTo(RAM_BASE + 4)]);
     let frame = rig.status(Status::Paused(Cause::Asked));
     assert_eq!(frame.state.pc(), RAM_BASE + 4);
@@ -196,7 +207,7 @@ fn running_to_an_address_and_changing_the_present() {
 
 #[test]
 fn a_slow_speed_is_kept_and_can_be_raised_midway() {
-    let rig = rig(Config::default(), &COUNT);
+    let rig = rig(config(), &COUNT);
     rig.send([Command::Speed(Speed::Steps(50.)), Command::Run]);
     std::thread::sleep(Duration::from_millis(200));
     let position = rig.session.frame().state.position();
@@ -219,7 +230,7 @@ fn a_machine_with_a_screen_starts_in_real_time() {
 #[test]
 fn dropping_a_session_ends_its_thread() {
     for running in [false, true] {
-        let rig = rig(Config::default(), &CHATTER);
+        let rig = rig(config(), &CHATTER);
         if running {
             rig.send([Command::Run]);
             rig.until(|f| f.state.position() > 1000);
