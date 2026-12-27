@@ -189,6 +189,8 @@ pub fn pretty(key: &str) -> String {
         "escape" => "Esc".into(),
         "enter" => "Enter".into(),
         "space" => "Space".into(),
+        "home" => "Home".into(),
+        "end" => "End".into(),
         single => single.to_uppercase(),
     };
     out

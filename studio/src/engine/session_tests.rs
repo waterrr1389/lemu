@@ -385,7 +385,7 @@ fn a_machine_whose_thread_died_does_not_look_alive() {
     .unwrap();
     session.send(Command::Run);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !matches!(session.frame().status, Status::Fault(_)) {
+    while !matches!(session.frame().status, Status::Fault { .. }) {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(1));
     }

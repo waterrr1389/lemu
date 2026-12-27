@@ -578,7 +578,7 @@ impl Workspace {
     }
 
     pub fn has_ended(&self) -> bool {
-        matches!(self.frame.status, Status::Halted(_) | Status::Fault(_))
+        matches!(self.frame.status, Status::Halted(_) | Status::Fault { .. })
     }
 
     /// Shows the next instruction.

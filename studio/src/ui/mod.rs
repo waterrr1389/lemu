@@ -34,7 +34,7 @@ use rvbranch::{
 };
 use rvbranch_studio::engine::{
     keys::{machine_key, terminal_bytes},
-    machine::has_keyboard,
+    machine::{board_with, has_keyboard},
     pace::Speed,
     past::Question,
     session::{Command, Status},
@@ -882,7 +882,7 @@ impl Render for Studio {
             .child(bench)
             .children(resize)
             .child(
-                self.status_bar()
+                self.status_bar(cx)
                     .when(bottom, |s| s.rounded_b(frame::RADIUS)),
             )
             .children(self.menu_overlay(cx))

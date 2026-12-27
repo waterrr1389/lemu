@@ -83,7 +83,7 @@ impl Studio {
         };
         let next = w.is_readable() && w.state().pc() == addr;
         let past = w.is_past();
-        let faulted = next && !past && matches!(w.frame.status, Status::Fault(_));
+        let faulted = next && !past && matches!(w.frame.status, Status::Fault { .. });
         let selected = w.cursor == Some(addr);
         let stops = w.frame.breakpoints.code.contains(&addr);
         // The colour of the past is the same everywhere.

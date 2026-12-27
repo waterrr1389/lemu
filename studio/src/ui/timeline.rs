@@ -503,7 +503,7 @@ impl Scene {
         let (tone, end) = match &run.status {
             Status::Halted(0) => (OK, "exit 0".to_string()),
             Status::Halted(code) => (ERROR, format!("exit {}", *code as i32)),
-            Status::Fault(_) => (ERROR, "fault".into()),
+            Status::Fault { .. } => (ERROR, "fault".into()),
             _ => return,
         };
         let x = 34. - GUTTER + used;
@@ -610,7 +610,7 @@ impl Scene {
 
         let tone = match &run.status {
             Status::Halted(0) => Some(OK),
-            Status::Halted(_) | Status::Fault(_) => Some(ERROR),
+            Status::Halted(_) | Status::Fault { .. } => Some(ERROR),
             _ => None,
         };
         if let Some(tone) = tone {

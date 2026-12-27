@@ -76,7 +76,7 @@ impl Studio {
             ),
             Status::Halted(0) => (OK, "Ended, exit 0".into()),
             Status::Halted(code) => (ERROR, format!("Ended, exit {}", *code as i32)),
-            Status::Fault(_) => (ERROR, "Cannot go on".into()),
+            Status::Fault { .. } => (ERROR, "Cannot go on".into()),
         }
     }
 
@@ -317,7 +317,7 @@ impl Studio {
         )
     }
 
-    pub(super) fn status_bar(&self) -> Div {
+    pub(super) fn status_bar(&self, cx: &mut Context<Self>) -> Div {
         let bar = row()
             .h(px(STATUS_HEIGHT))
             .flex_shrink_0()
@@ -339,7 +339,24 @@ impl Studio {
         let left = match (message, &w.frame.refusal, &w.frame.status) {
             (Some(message), ..) => text(message, CHANGED),
             (None, Some(refusal), _) => text(refusal.clone(), CHANGED),
-            (None, None, Status::Fault(reason)) if !w.is_past() => text(reason.clone(), ERROR),
+            (None, None, Status::Fault { reason, missing }) if !w.is_past() => {
+                let other = missing.and_then(|addr| board_with(addr, w.board));
+                row()
+                    .gap_2()
+                    .child(text(reason.clone(), ERROR))
+                    .children(other.map(|board| {
+                        link(
+                            "other-machine",
+                            format!("{} has it. Start there", board.name),
+                        )
+                        .px_1()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(w) = &this.workspace {
+                                this.open_source(w.source.clone(), Some(board), cx);
+                            }
+                        }))
+                    }))
+            }
             (None, None, Status::Running) if w.frame.rate > 0. && !w.is_past() => {
                 text(rate(w.frame.rate), MUTED)
             }

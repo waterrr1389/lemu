@@ -88,7 +88,11 @@ pub enum Status {
         resumes: bool,
     },
     Halted(u64),
-    Fault(String),
+    Fault {
+        reason: String,
+        /// Where a load or store found nothing.
+        missing: Option<u64>,
+    },
 }
 
 /// Why a machine is paused.
@@ -156,7 +160,10 @@ impl Shared {
     fn fail(&self) {
         let mut shown = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
         let mut frame = Frame::clone(&shown);
-        frame.status = Status::Fault("Studio failed while running this machine.".into());
+        frame.status = Status::Fault {
+            reason: "Studio failed while running this machine.".into(),
+            missing: None,
+        };
         *shown = Arc::new(frame);
         drop(shown);
         (self.changed)();
@@ -499,7 +506,7 @@ impl Worker {
             Status::Waiting { .. } => self.wake(),
             // An ended program goes on only from another place.
             Status::Halted(_) if !moved => {}
-            Status::Halted(_) | Status::Fault(_) => {
+            Status::Halted(_) | Status::Fault { .. } => {
                 self.life().run.status = Status::Paused(Cause::Asked);
             }
             _ => {}
@@ -624,7 +631,11 @@ impl Worker {
             Stop::Met if late => Status::Running,
             Stop::Met => Status::Paused(self.cause()),
             Stop::Halted(code) => Status::Halted(code),
-            Stop::Fault(trap) => Status::Fault(trap.to_string()),
+            Stop::Fault(trap) => Status::Fault {
+                reason: trap.to_string(),
+                // The access faults of loads and stores.
+                missing: matches!(trap.0.cause, 5 | 7).then_some(trap.0.value),
+            },
             Stop::Waiting(wait) => Status::Waiting {
                 wait,
                 // A step ends where it cannot be completed.
