@@ -5,7 +5,7 @@ use super::{
     csr::FCSR,
     float::Format,
     inst::{Alu, CsrOp, Fpu, Inst, Op, System, Test, Width, Xlen},
-    semantics::{Hart, execute},
+    semantics::{Hart, execute_any},
 };
 use crate::{Access, AccessKind, Derivation, Explanation, Flow, Location, Step};
 use std::convert::Infallible;
@@ -44,7 +44,7 @@ pub(super) fn explain(step: &Step, xlen: Xlen, maker: &dyn Fn(u8) -> Option<u32>
         maker,
         found: Explanation::default(),
     };
-    let Ok(()) = execute(&mut hart, &inst);
+    let Ok(_) = execute_any(&mut hart, &inst);
     hart.found
 }
 
@@ -197,11 +197,11 @@ impl Hart for Tracker<'_> {
         })
     }
 
-    fn branch(&mut self, _: Test, _: Value, _: Value, _: i64) -> Result<(), Infallible> {
-        Ok(())
+    fn branch(&mut self, _: Test, _: Value, _: Value, _: i64) -> Result<Option<Value>, Infallible> {
+        Ok(None)
     }
-    fn jump(&mut self, _: Value) -> Result<(), Infallible> {
-        Ok(())
+    fn jump(&mut self, target: Value) -> Result<Value, Infallible> {
+        Ok(target)
     }
 
     fn load(&mut self, _: Value, _: u8, _: bool) -> Result<Value, Infallible> {
@@ -266,8 +266,8 @@ impl Hart for Tracker<'_> {
         }
         Ok(old)
     }
-    fn system(&mut self, _: System) -> Result<(), Infallible> {
-        Ok(())
+    fn system(&mut self, _: System) -> Result<Option<Value>, Infallible> {
+        Ok(None)
     }
 
     fn need_floats(&mut self) -> Result<(), Infallible> {

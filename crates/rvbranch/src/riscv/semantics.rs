@@ -28,16 +28,17 @@ pub trait Hart {
     /// The result of `f` for the low bits of `a` and `b` that `width` names.
     fn compute(&mut self, f: Alu, width: Width, a: Self::Value, b: Self::Value) -> Self::Value;
 
-    /// Continues at `offset` from this instruction if the condition holds.
+    /// Where execution goes on: at `offset` from this instruction if the
+    /// condition holds, or behind it.
     fn branch(
         &mut self,
         test: Test,
         a: Self::Value,
         b: Self::Value,
         offset: i64,
-    ) -> Result<(), Self::Stop>;
-    /// Continues at `target`, ignoring its lowest bit.
-    fn jump(&mut self, target: Self::Value) -> Result<(), Self::Stop>;
+    ) -> Result<Option<Self::Value>, Self::Stop>;
+    /// `target` without its lowest bit, if execution can go on there.
+    fn jump(&mut self, target: Self::Value) -> Result<Self::Value, Self::Stop>;
 
     /// Loads `size` bytes, filled up with their sign or with zeros.
     fn load(
@@ -75,7 +76,7 @@ pub trait Hart {
     ) -> Result<Self::Value, Self::Stop>;
     /// Something about the hart itself. Without an error, it goes on with the
     /// next instruction unless this has said otherwise.
-    fn system(&mut self, system: System) -> Result<(), Self::Stop>;
+    fn system(&mut self, system: System) -> Result<Option<Self::Value>, Self::Stop>;
 
     /// Stops unless floating point is there and turned on.
     fn need_floats(&mut self) -> Result<(), Self::Stop>;
@@ -95,8 +96,9 @@ pub trait Hart {
 }
 
 /// Executes one instruction. When it stops, no register has been written.
+/// Otherwise it says where to go on, if that is not behind the instruction.
 #[inline(always)]
-pub fn execute<H: Hart>(hart: &mut H, inst: &Inst) -> Result<(), H::Stop> {
+pub fn execute<H: Hart>(hart: &mut H, inst: &Inst) -> Result<Option<H::Value>, H::Stop> {
     /// Compiles [`perform`] for each row, with its operation as a constant.
     macro_rules! rows {
         ($($row:literal)*) => {{
@@ -104,7 +106,7 @@ pub fn execute<H: Hart>(hart: &mut H, inst: &Inst) -> Result<(), H::Stop> {
             const { assert!(COUNT == ROWS.len()) };
             match inst.row {
                 $($row => perform(hart, inst, const { ROWS[$row].op }),)*
-                _ => perform(hart, inst, inst.op),
+                _ => unreachable!("decoding gives only rows of the table"),
             }
         }};
     }
@@ -113,10 +115,16 @@ pub fn execute<H: Hart>(hart: &mut H, inst: &Inst) -> Result<(), H::Stop> {
     )
 }
 
+/// The same for an instruction that is not worth a copy of its own.
+#[inline(never)]
+pub fn execute_any<H: Hart>(hart: &mut H, inst: &Inst) -> Result<Option<H::Value>, H::Stop> {
+    perform(hart, inst, inst.op)
+}
+
 // Without optimization every copy would have its own place on the stack, which
 // takes more than a megabyte.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: Op) -> Result<(), H::Stop> {
+fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: Op) -> Result<Option<H::Value>, H::Stop> {
     let imm = i64::from(inst.imm);
     let link = i64::from(inst.len);
     match op {
@@ -130,19 +138,21 @@ fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: Op) -> Result<(), H::Stop> {
         }
         Op::Jal => {
             let target = hart.relative(imm);
-            hart.jump(target)?;
+            let target = hart.jump(target)?;
             let link = hart.relative(link);
             hart.set_register(inst.rd, link);
+            return Ok(Some(target));
         }
         Op::Jalr => {
             let target = address(hart, inst);
-            hart.jump(target)?;
+            let target = hart.jump(target)?;
             let link = hart.relative(link);
             hart.set_register(inst.rd, link);
+            return Ok(Some(target));
         }
         Op::Branch(test) => {
             let (a, b) = (hart.register(inst.rs1), hart.register(inst.rs2));
-            hart.branch(test, a, b, imm)?;
+            return hart.branch(test, a, b, imm);
         }
         Op::Load { size, signed } => {
             let addr = address(hart, inst);
@@ -192,7 +202,7 @@ fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: Op) -> Result<(), H::Stop> {
             let old = hart.csr(inst.imm as u16, change)?;
             hart.set_register(inst.rd, old);
         }
-        Op::System(system) => hart.system(system)?,
+        Op::System(system) => return hart.system(system),
         Op::FloatLoad(format) => {
             hart.need_floats()?;
             let addr = address(hart, inst);
@@ -234,7 +244,7 @@ fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: Op) -> Result<(), H::Stop> {
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 #[inline(always)]

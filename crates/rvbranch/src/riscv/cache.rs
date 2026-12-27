@@ -7,7 +7,7 @@
 //! nothing to do.
 
 use super::{inst::Inst, paging::Mode};
-use crate::memory::{PAGE, Ram};
+use crate::memory::{NOT_OWN, PAGE, Ram};
 
 /// Entries of each table of translations.
 const TRANSLATIONS: usize = 512;
@@ -91,6 +91,9 @@ pub(super) struct Translation {
     pub phys: u64,
     /// The page of RAM, or for instructions the page of decoded ones.
     pub page: u32,
+    /// For data, where the page is among the machine's own, if it is known to be
+    /// there. A store must not have to tell anybody about it then.
+    pub own: u32,
 }
 
 impl Translation {
@@ -98,6 +101,7 @@ impl Translation {
         tag: u64::MAX,
         phys: 0,
         page: 0,
+        own: NOT_OWN,
     };
 }
 
@@ -115,6 +119,19 @@ pub(super) struct Code {
     pub decoded: [Decoded; PAGE / 2],
 }
 
+impl Code {
+    fn new(page: usize) -> Box<Self> {
+        let empty = Decoded {
+            inst: Inst::NONE,
+            raw: 0,
+        };
+        Box::new(Self {
+            page,
+            decoded: [empty; PAGE / 2],
+        })
+    }
+}
+
 /// What a guarded page of RAM is.
 const CODE: u8 = 1;
 const PAGE_TABLE: u8 = 2;
@@ -123,9 +140,11 @@ pub(super) struct Tables {
     pub fetch: [Translation; TRANSLATIONS],
     pub load: [Translation; TRANSLATIONS],
     pub store: [Translation; TRANSLATIONS],
-    /// The page in `code` that is being executed.
-    pub here: usize,
-    pub code: Vec<Box<Code>>,
+    /// The page that is being executed. It is outside of `code`, where another
+    /// box keeps its place, so that it is found without a look at the list.
+    pub current: Box<Code>,
+    here: Option<usize>,
+    code: Vec<Box<Code>>,
     /// By page of RAM: the page in `code` plus one, and what it is.
     decoded: Vec<u32>,
     roles: Vec<u8>,
@@ -139,7 +158,8 @@ impl Tables {
             fetch: [Translation::NONE; TRANSLATIONS],
             load: [Translation::NONE; TRANSLATIONS],
             store: [Translation::NONE; TRANSLATIONS],
-            here: 0,
+            current: Code::new(usize::MAX),
+            here: None,
             code: vec![],
             decoded: vec![0; pages],
             roles: vec![0; pages],
@@ -147,27 +167,44 @@ impl Tables {
         })
     }
 
+    /// Makes a page of decoded instructions the current one.
+    pub fn enter(&mut self, index: usize) {
+        if self.here != Some(index) {
+            self.leave();
+            std::mem::swap(&mut self.current, &mut self.code[index]);
+            self.here = Some(index);
+        }
+    }
+
+    fn leave(&mut self) {
+        if let Some(index) = self.here.take() {
+            std::mem::swap(&mut self.current, &mut self.code[index]);
+        }
+    }
+
+    pub fn code(&mut self, index: usize) -> &mut Code {
+        if self.here == Some(index) {
+            &mut self.current
+        } else {
+            &mut self.code[index]
+        }
+    }
+
     /// The page of decoded instructions for a page of RAM.
     pub fn code_page(&mut self, page: usize, ram: &mut Ram, caches: &mut Caches) -> usize {
         if self.decoded[page] == 0 {
             if self.code.len() == CODE_PAGES {
+                self.leave();
                 self.code.clear();
                 self.decoded.fill(0);
                 self.roles.iter_mut().for_each(|role| *role &= !CODE);
                 self.fetch.fill(Translation::NONE);
                 caches.here = 1;
             }
-            let empty = Decoded {
-                inst: Inst::NONE,
-                raw: 0,
-            };
-            self.code.push(Box::new(Code {
-                page,
-                decoded: [empty; PAGE / 2],
-            }));
+            self.code.push(Code::new(page));
             self.decoded[page] = self.code.len() as u32;
             self.roles[page] |= CODE;
-            ram.guard(page);
+            self.guard(page, ram);
         }
         self.decoded[page] as usize - 1
     }
@@ -178,7 +215,16 @@ impl Tables {
         if self.roles[page] & PAGE_TABLE == 0 {
             self.roles[page] |= PAGE_TABLE;
             self.walked.push(page as u32);
-            ram.guard(page);
+            self.guard(page, ram);
+        }
+    }
+
+    fn guard(&mut self, page: usize, ram: &mut Ram) {
+        ram.guard(page);
+        for entry in &mut self.store {
+            if entry.page == page as u32 {
+                entry.own = NOT_OWN;
+            }
         }
     }
 
@@ -189,7 +235,7 @@ impl Tables {
                 // An instruction may begin two bytes before the first of them.
                 let first = place.max(page * PAGE) % PAGE;
                 let last = (place + len - 1).min(page * PAGE + PAGE - 1) % PAGE;
-                let code = &mut self.code[self.decoded[page] as usize - 1];
+                let code = self.code(self.decoded[page] as usize - 1);
                 for slot in &mut code.decoded[first.saturating_sub(2) / 2..=last / 2] {
                     slot.inst.len = 0;
                 }
@@ -197,8 +243,9 @@ impl Tables {
         }
     }
 
-    /// Bytes in guarded pages have changed.
-    #[cold]
+    /// Bytes in guarded pages have changed. Where data and code share a page,
+    /// that is often.
+    #[inline]
     pub fn changed(&mut self, place: usize, len: usize, ram: &mut Ram, caches: &mut Caches) {
         self.forget_code(place, len);
         for page in place / PAGE..=(place + len - 1) / PAGE {
@@ -237,11 +284,18 @@ pub(super) fn remember(
     virt: u64,
     phys: u64,
     page: usize,
+    own: u32,
 ) {
     let number = virt / PAGE as u64;
     table[number as usize % TRANSLATIONS] = Translation {
         tag: tag | number,
         phys: phys & !(PAGE as u64 - 1),
         page: page as u32,
+        own,
     };
+}
+
+/// The entry in which a translation of this address would be.
+pub(super) fn slot(table: &mut [Translation; TRANSLATIONS], virt: u64) -> &mut Translation {
+    &mut table[(virt / PAGE as u64) as usize % TRANSLATIONS]
 }

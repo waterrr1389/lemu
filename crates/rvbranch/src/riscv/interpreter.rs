@@ -2,7 +2,7 @@
 
 use super::{
     Exception, Machine,
-    cache::{Decoded, Tables, Translation, find, remember},
+    cache::{Decoded, Tables, Translation, find, remember, slot},
     csr::{
         FCSR, FS, MACHINE, MCAUSE, MEPC, MIE, MIP, MPIE, MPP, MPRV, MSTATUS, MTVAL, SCAUSE, SEI,
         SEPC, SIE, SIP, SPIE, SPP, STVAL, SUPERVISOR, TSR, TVM, TW, USER,
@@ -12,7 +12,7 @@ use super::{
     inst::{Alu, CsrOp, Fpu, Inst, System, Test, Width},
     machine::{Ebreak, Misaligned, Reservation},
     pmp::Use,
-    semantics::{Hart, execute},
+    semantics::{Hart, execute, execute_any},
     virtio::QUEUE,
 };
 use crate::{Access, AccessKind, Observer, Stop, Trap, Wait, memory::PAGE};
@@ -30,6 +30,8 @@ pub(super) enum Break {
 
 /// Out of the way, so that the usual result fits in a register.
 type Stopped = Box<Break>;
+/// How a run ends.
+type Ended = Box<Stop<Exception>>;
 
 fn trap(cause: u64, value: u64) -> Trap {
     Trap {
@@ -44,6 +46,11 @@ fn exception(cause: u64, value: u64) -> Stopped {
     Box::new(Break::Exception(trap(cause, value)))
 }
 
+/// Makes the compiler keep a branch.
+#[cold]
+#[inline]
+fn rare() {}
+
 /// Where the bytes of an access are.
 #[derive(Clone, Copy)]
 struct Spot {
@@ -56,10 +63,8 @@ struct Active<'a, O, const RV64: bool> {
     machine: &'a mut Machine,
     tables: &'a mut Tables,
     observer: &'a mut O,
-    /// The encoding of the instruction.
+    /// The encoding of an instruction that is not remembered.
     raw: u32,
-    /// Where to continue.
-    next: u64,
     /// Page table entries that a step has changed: their place and contents
     /// before, and the position of the step. If it does not complete, they are
     /// restored.
@@ -85,11 +90,12 @@ impl Machine {
             tables: &mut tables,
             observer,
             raw: 0,
-            next: 0,
             updated: vec![],
             updated_at: 0,
             unreported: vec![],
         };
+        // The loop keeps it in a register of the host.
+        let mut pc = hart.machine.pc;
         let stop = loop {
             if hart.observer.stop(hart.machine) {
                 break Stop::Met;
@@ -99,15 +105,20 @@ impl Machine {
                     Ok(false) => {}
                     Ok(true) => {
                         hart.machine.steps += 1;
+                        pc = hart.machine.pc;
                         continue;
                     }
-                    Err(stop) => break stop,
+                    Err(stop) => break *stop,
                 }
             }
-            if let Err(stop) = hart.advance() {
-                hart.restore();
-                break stop;
+            match hart.advance(pc) {
+                Ok(next) => pc = next,
+                Err(stop) => {
+                    hart.restore();
+                    break *stop;
+                }
             }
+            hart.machine.pc = pc;
             hart.machine.steps += 1;
         };
         self.caches.tables = Some(tables);
@@ -136,16 +147,16 @@ fn low(value: u64, size: u8) -> u64 {
 impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
     /// Does what is not part of every step. True if an interrupt was taken.
     #[cold]
-    fn attend(&mut self, end: u64) -> Result<bool, Stop<Exception>> {
+    fn attend(&mut self, end: u64) -> Result<bool, Ended> {
         let machine = &mut *self.machine;
         if let Some(code) = machine.halted {
-            return Err(Stop::Halted(code));
+            return Err(Box::new(Stop::Halted(code)));
         }
         if machine.steps == end {
-            return Err(Stop::Limit);
+            return Err(Box::new(Stop::Limit));
         }
         if machine.asleep {
-            return Err(Stop::Waiting(Wait::Interrupt));
+            return Err(Box::new(Stop::Waiting(Wait::Interrupt)));
         }
         let Some(cause) = machine.due_interrupt() else {
             *machine.quiet_until = end.min(*machine.quiet_until);
@@ -162,40 +173,67 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         Ok(true)
     }
 
-    /// Everything a step does except counting it.
+    /// Executes the instruction at `pc`, and says where to go on.
     #[inline(always)]
-    fn advance(&mut self) -> Result<(), Stop<Exception>> {
-        let pc = self.machine.pc;
-        let mut decoded = None;
-        if pc & !(PAGE as u64 - 1) == self.machine.caches.here {
-            let code = &self.tables.code[self.tables.here];
-            decoded =
-                Some(code.decoded[pc as usize % PAGE / 2]).filter(|found| found.inst.len != 0);
+    fn advance(&mut self, pc: u64) -> Result<u64, Ended> {
+        if !self.is_decoded(pc)
+            && let Some(next) = self.prepare(pc)?
+        {
+            return Ok(next);
         }
-        let Decoded { inst, raw } = match decoded {
-            Some(decoded) => {
-                self.observer.fetch(pc, decoded.raw, decoded.inst.len);
-                decoded
-            }
-            None => match self.fetch(pc) {
-                Ok(decoded) => decoded,
-                Err(trap) => return self.raise(trap),
-            },
-        };
-        self.raw = raw;
-        self.next = Self::canonical(pc.wrapping_add(inst.len.into()));
+        let Decoded { inst, raw } = self.tables.current.decoded[pc as usize % PAGE / 2];
+        self.observer.fetch(pc, raw, inst.len);
         match execute(self, &inst) {
-            Ok(()) => {
-                self.machine.pc = self.next;
-                Ok(())
+            // Branches, which the host predicts, instead of a sum, for which the
+            // next step would have to wait.
+            Ok(None) if inst.len == 2 => Ok(Self::canonical(pc.wrapping_add(2))),
+            Ok(None) => {
+                rare();
+                Ok(Self::canonical(pc.wrapping_add(4)))
             }
+            Ok(Some(next)) => Ok(next),
             Err(stop) => self.end(*stop),
         }
     }
 
-    /// Ends an instruction that did not complete normally.
+    /// Whether the instruction at `pc` is in the current page of decoded ones.
+    #[inline(always)]
+    fn is_decoded(&self, pc: u64) -> bool {
+        let at = pc as usize % PAGE / 2;
+        pc & !(PAGE as u64 - 1) == self.machine.caches.here
+            && self.tables.current.decoded[at].inst.len != 0
+    }
+
+    /// Sees to it that the instruction at `pc` is decoded. If it cannot be
+    /// remembered it is executed at once. The result says where to go on then,
+    /// and also after a trap.
+    #[inline(never)]
+    fn prepare(&mut self, pc: u64) -> Result<Option<u64>, Ended> {
+        let tag = self.fetch_tag();
+        if let Some(&Translation { page, .. }) = find(&self.tables.fetch, tag, pc) {
+            self.tables.enter(page as usize);
+            self.machine.caches.here = pc & !(PAGE as u64 - 1);
+            if self.is_decoded(pc) {
+                return Ok(None);
+            }
+        }
+        let Decoded { inst, raw } = match self.fetch(pc) {
+            Ok(decoded) => decoded,
+            Err(trap) => return self.raise(trap).map(Some),
+        };
+        self.raw = raw;
+        let next = match execute_any(self, &inst) {
+            Ok(None) => Self::canonical(pc.wrapping_add(inst.len.into())),
+            Ok(Some(next)) => next,
+            Err(stop) => self.end(*stop)?,
+        };
+        Ok(Some(next))
+    }
+
+    /// Ends an instruction that did not complete normally, and says where to go
+    /// on.
     #[cold]
-    fn end(&mut self, stop: Break) -> Result<(), Stop<Exception>> {
+    fn end(&mut self, stop: Break) -> Result<u64, Ended> {
         match stop {
             Break::Exception(trap) => self.raise(trap),
             Break::BusError(trap) => {
@@ -205,22 +243,22 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
                 }
                 raised
             }
-            Break::Wait(wait) => Err(Stop::Waiting(wait)),
+            Break::Wait(wait) => Err(Box::new(Stop::Waiting(wait))),
             Break::Halt(code) => {
                 self.machine.halted = Some(code);
                 self.machine.reconsider_interrupts();
-                Ok(())
+                Ok(self.machine.pc)
             }
         }
     }
 
     #[cold]
-    fn raise(&mut self, trap: Trap) -> Result<(), Stop<Exception>> {
+    fn raise(&mut self, trap: Trap) -> Result<u64, Ended> {
         if !self.machine.enter_trap(trap) {
-            return Err(Stop::Fault(Exception(trap)));
+            return Err(Box::new(Stop::Fault(Exception(trap))));
         }
         self.report_trap(trap);
-        Ok(())
+        Ok(self.machine.pc)
     }
 
     /// Reports a trap that was entered, and the registers that it wrote.
@@ -265,26 +303,16 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         }
     }
 
-    /// Finds and decodes the instruction at `pc`, and reports it.
-    #[inline(never)]
+    /// Decodes the instruction at `pc`, and reports it.
     fn fetch(&mut self, pc: u64) -> Result<Decoded, Trap> {
         let tag = self.fetch_tag();
-        if let Some(&Translation { page, .. }) = find(&self.tables.fetch, tag, pc) {
-            self.tables.here = page as usize;
-            self.machine.caches.here = pc & !(PAGE as u64 - 1);
-            let decoded = self.tables.code[page as usize].decoded[pc as usize % PAGE / 2];
-            if decoded.inst.len != 0 {
-                self.observer.fetch(pc, decoded.raw, decoded.inst.len);
-                return Ok(decoded);
-            }
-        }
         // A part of an instruction that cannot be fetched is what the trap
         // tells about, so the two halves are looked up one by one.
         let half = |hart: &mut Self, at: u64| {
             let at = Self::canonical(at);
             let place = match find(&hart.tables.fetch, tag, at) {
                 Some(found) => {
-                    hart.tables.code[found.page as usize].page * PAGE + at as usize % PAGE
+                    hart.tables.code(found.page as usize).page * PAGE + at as usize % PAGE
                 }
                 None => {
                     let spot = hart.locate(at, 2, Use::Fetch)?;
@@ -307,7 +335,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         if at + usize::from(inst.len) <= PAGE
             && let Some(&Translation { page, .. }) = find(&self.tables.fetch, tag, pc)
         {
-            self.tables.code[page as usize].decoded[at / 2] = decoded;
+            self.tables.code(page as usize).decoded[at / 2] = decoded;
         }
         self.observer.fetch(pc, raw, inst.len);
         self.report_updates();
@@ -362,6 +390,10 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
             && csrs.pmp.is_uniform(start, PAGE as u64)
         {
             let tables = &mut *self.tables;
+            let own = match usage {
+                Use::Store => ram.free_place(page),
+                _ => ram.own_place(page),
+            };
             let (table, page) = match usage {
                 Use::Fetch => {
                     let page = tables.code_page(page, ram, caches);
@@ -370,7 +402,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
                 Use::Load => (&mut tables.load, page),
                 Use::Store => (&mut tables.store, page),
             };
-            remember(table, tag, virt, phys, page);
+            remember(table, tag, virt, phys, page, own);
         }
         Ok(Spot { phys, place })
     }
@@ -452,14 +484,43 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         }
     }
 
+    /// Reads from a page with a translation that was not the machine's own when
+    /// it was translated.
+    #[inline(never)]
+    fn get_shared(&mut self, virt: u64, size: u8) -> u64 {
+        let entry = slot(&mut self.tables.load, virt);
+        let page = entry.page as usize;
+        entry.own = self.machine.ram.own_place(page);
+        self.get(page * PAGE + virt as usize % PAGE, size)
+    }
+
+    /// The same for a store, or if the page is guarded.
+    #[inline(never)]
+    fn put_shared(&mut self, virt: u64, size: u8, value: u64) {
+        let page = slot(&mut self.tables.store, virt).page as usize;
+        self.put(page * PAGE + virt as usize % PAGE, size, value);
+        slot(&mut self.tables.store, virt).own = self.machine.ram.free_place(page);
+    }
+
     #[inline(always)]
     fn read(&mut self, virt: u64, size: u8) -> Result<u64, Stopped> {
         let tag = self.machine.caches.data;
         if virt & (u64::from(size) - 1) == 0
-            && let Some(&Translation { page, phys, .. }) = find(&self.tables.load, tag, virt)
+            && let Some(&Translation { phys, own, .. }) = find(&self.tables.load, tag, virt)
         {
             let at = virt as usize % PAGE;
-            let value = self.get(page as usize * PAGE + at, size);
+            let ram = &self.machine.ram;
+            let value = match size {
+                1 => ram.get_own::<1>(own, at).map(|bytes| bytes[0].into()),
+                2 => ram
+                    .get_own(own, at)
+                    .map(|bytes| u16::from_le_bytes(bytes).into()),
+                4 => ram
+                    .get_own(own, at)
+                    .map(|bytes| u32::from_le_bytes(bytes).into()),
+                _ => ram.get_own(own, at).map(u64::from_le_bytes),
+            };
+            let value = value.unwrap_or_else(|| self.get_shared(virt, size));
             self.observer.access(Access {
                 addr: phys + at as u64,
                 virt,
@@ -479,10 +540,10 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
             return Err(exception(4, virt));
         }
         let first = self.first_part(virt, size);
-        let spot = self.locate_data(virt, first, Use::Load)?;
+        let spot = self.resolve(virt, first, Use::Load)?;
         if first < size {
             let second = Self::canonical(virt.wrapping_add(first.into()));
-            let rest = self.locate_data(second, size - first, Use::Load)?;
+            let rest = self.resolve(second, size - first, Use::Load)?;
             let (Some(place), Some(rest_place)) = (spot.place, rest.place) else {
                 return Err(exception(5, virt));
             };
@@ -548,10 +609,19 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
     fn write(&mut self, virt: u64, size: u8, value: u64) -> Result<(), Stopped> {
         let tag = self.machine.caches.data;
         if virt & (u64::from(size) - 1) == 0
-            && let Some(&Translation { page, phys, .. }) = find(&self.tables.store, tag, virt)
+            && let Some(&Translation { phys, own, .. }) = find(&self.tables.store, tag, virt)
         {
             let at = virt as usize % PAGE;
-            self.put(page as usize * PAGE + at, size, value);
+            let ram = &mut self.machine.ram;
+            let done = match size {
+                1 => ram.set_own(own, at, [value as u8]),
+                2 => ram.set_own(own, at, (value as u16).to_le_bytes()),
+                4 => ram.set_own(own, at, (value as u32).to_le_bytes()),
+                _ => ram.set_own(own, at, value.to_le_bytes()),
+            };
+            if !done {
+                self.put_shared(virt, size, value);
+            }
             self.observer.access(Access {
                 addr: phys + at as u64,
                 virt,
@@ -571,11 +641,11 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
             return Err(exception(6, virt));
         }
         let first = self.first_part(virt, size);
-        let spot = self.locate_data(virt, first, Use::Store)?;
+        let spot = self.resolve(virt, first, Use::Store)?;
         if first < size {
             // Nothing is written unless both parts can be.
             let second = Self::canonical(virt.wrapping_add(first.into()));
-            let rest = self.locate_data(second, size - first, Use::Store)?;
+            let rest = self.resolve(second, size - first, Use::Store)?;
             let (Some(place), Some(rest_place)) = (spot.place, rest.place) else {
                 return Err(exception(7, virt));
             };
@@ -687,7 +757,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         }
     }
 
-    /// Where an aligned access goes.
+    /// Where an access within one page goes.
     #[inline(always)]
     fn resolve(&mut self, virt: u64, size: u8, usage: Use) -> Result<Spot, Stopped> {
         let table = match usage {
@@ -714,8 +784,15 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         }
     }
 
+    #[cold]
     fn illegal<T>(&self) -> Result<T, Stopped> {
-        Err(exception(2, self.raw.into()))
+        let pc = self.machine.pc;
+        let raw = if self.is_decoded(pc) {
+            self.tables.current.decoded[pc as usize % PAGE / 2].raw
+        } else {
+            self.raw
+        };
+        Err(exception(2, raw.into()))
     }
 }
 
@@ -754,22 +831,21 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
     }
 
     #[inline(always)]
-    fn branch(&mut self, test: Test, a: u64, b: u64, offset: i64) -> Result<(), Stopped> {
+    fn branch(&mut self, test: Test, a: u64, b: u64, offset: i64) -> Result<Option<u64>, Stopped> {
         let wide = |value| if RV64 { value } else { extend(value, 4) };
-        if test.holds(wide(a), wide(b)) {
-            let target = self.relative(offset);
-            self.jump(target)?;
+        if !test.holds(wide(a), wide(b)) {
+            return Ok(None);
         }
-        Ok(())
+        let target = self.relative(offset);
+        self.jump(target).map(Some)
     }
     #[inline(always)]
-    fn jump(&mut self, target: u64) -> Result<(), Stopped> {
+    fn jump(&mut self, target: u64) -> Result<u64, Stopped> {
         let target = target & !1;
         if target & 2 != 0 && !self.machine.compressed {
             return Err(exception(0, target));
         }
-        self.next = target;
-        Ok(())
+        Ok(target)
     }
 
     #[inline(always)]
@@ -943,7 +1019,7 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
         })
     }
 
-    fn system(&mut self, system: System) -> Result<(), Stopped> {
+    fn system(&mut self, system: System) -> Result<Option<u64>, Stopped> {
         let machine = &mut *self.machine;
         let level = machine.privilege;
         let forbids = |bit| machine.csrs.mstatus & bit != 0;
@@ -976,18 +1052,16 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
             }
             System::Mret | System::Sret => {
                 let c = &mut machine.csrs;
-                let to = if system == System::Mret {
+                let (next, to) = if system == System::Mret {
                     let to = (c.mstatus & MPP) >> 11;
                     let enabled = u64::from(c.mstatus & MPIE != 0);
                     c.mstatus = c.mstatus & !(MIE | MPP) | MPIE | (enabled * MIE);
-                    self.next = c.mepc;
-                    to as u8
+                    (c.mepc, to as u8)
                 } else {
                     let to = u8::from(c.mstatus & SPP != 0);
                     let enabled = u64::from(c.mstatus & SPIE != 0);
                     c.mstatus = c.mstatus & !(SIE | SPP) | SPIE | (enabled * SIE);
-                    self.next = c.sepc;
-                    to
+                    (c.sepc, to)
                 };
                 if to != MACHINE {
                     c.mstatus &= !MPRV;
@@ -997,9 +1071,10 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
                 machine.caches.forget_mode();
                 machine.reconsider_interrupts();
                 self.observer.control(MSTATUS, mstatus);
+                return Ok(Some(next));
             }
             System::Wfi => machine.sleep(),
         }
-        Ok(())
+        Ok(None)
     }
 }

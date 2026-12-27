@@ -979,7 +979,13 @@ fn every_step_is_the_same_for_a_fresh_copy() {
         assert!(machine.write(RAM_BASE, &image));
         let mut copies = machine.clone();
         let (mut log, mut copied) = (Log::default(), Log::default());
-        let stop = machine.run_with(1000, &mut log);
+        // A snapshot now and then moves the memory that it has found.
+        let mut stop = Stop::Limit;
+        while stop == Stop::Limit && machine.position() < 1000 {
+            let steps = (1 + machine.position() * 7 % 40).min(1000 - machine.position());
+            stop = machine.run_with(steps, &mut log);
+            machine.freeze();
+        }
         let mut last = Stop::Limit;
         while last == Stop::Limit && copies.position() < 1000 {
             let mut copy = copies.clone();

@@ -399,3 +399,28 @@ fn page_faults_ask_software_for_marks_unless_the_hart_makes_them() {
         }
     }
 }
+
+#[test]
+fn code_can_be_replaced_where_the_program_has_stored_before() {
+    let config = Config {
+        ebreak: Ebreak::Halt,
+        ..Config::default()
+    };
+    let program = [
+        0x00e5_2223, // sw a4, 4(a0)
+        0x00c5_2023, // sw a2, 0(a0)
+        0x00c5_2023, // sw a2, 0(a0)
+        0x0005_00e7, // jalr a0
+        0x00d5_2023, // sw a3, 0(a0)
+        0x0000_100f, // fence.i
+        0x0005_00e7, // jalr a0
+        0x0010_0073, // ebreak
+    ];
+    let mut m = machine(config, &program);
+    m.set_register(10, RAM_BASE + 0x1_0000);
+    m.set_register(12, 0x0017_8793); // addi a5, a5, 1
+    m.set_register(13, 0x0107_8793); // addi a5, a5, 16
+    m.set_register(14, 0x0000_8067); // ret
+    assert!(matches!(m.run(100), Stop::Halted(_)));
+    assert_eq!(m.register(15), 17);
+}

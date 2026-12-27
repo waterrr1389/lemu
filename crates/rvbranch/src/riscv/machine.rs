@@ -808,6 +808,8 @@ impl Computer for Machine {
     }
     fn freeze(&mut self) {
         self.ram.freeze();
+        // Translations know where the machine's own pages were.
+        self.caches.forget_rights();
         for (_, device) in &mut self.devices {
             if let Device::Disk(disk) = device {
                 disk.freeze();

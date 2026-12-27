@@ -36,6 +36,9 @@ impl Image {
 /// Marks a page in [`Ram::slots`] whose writers want to know about it.
 const GUARDED: u32 = 1 << 31;
 
+/// In place of a page that is not the machine's own.
+pub const NOT_OWN: u32 = u32::MAX;
+
 /// The RAM of a machine: one or several ranges of addresses.
 ///
 /// Bytes are found by their offset, a number that is the same in every copy.
@@ -168,17 +171,48 @@ impl Ram {
     #[must_use]
     pub fn set<const N: usize>(&mut self, offset: usize, bytes: [u8; N]) -> bool {
         let (index, at) = (offset / PAGE, offset % PAGE);
-        // Guarded places are beyond the end too.
-        let place = (self.slots[index] as usize).wrapping_sub(1);
-        if let Some(page) = self.own.get_mut(place) {
+        let slot = self.slots[index];
+        let place = (slot & !GUARDED).wrapping_sub(1);
+        if let Some(page) = self.own.get_mut(place as usize) {
             if at.is_multiple_of(N) {
                 page.as_chunks_mut().0[at / N] = bytes;
             } else {
                 page[at..at + N].copy_from_slice(&bytes);
             }
-            return false;
+            return slot & GUARDED != 0;
         }
         self.write(offset, &bytes)
+    }
+
+    /// Where among this machine's own pages a page is, or [`NOT_OWN`]. That
+    /// holds until [`freeze`](Self::freeze), or until the page becomes its own.
+    pub fn own_place(&self, page: usize) -> u32 {
+        (self.slots[page] & !GUARDED).wrapping_sub(1)
+    }
+
+    /// The same, but also [`NOT_OWN`] if the page is guarded. So it holds until
+    /// somebody guards the page, too.
+    pub fn free_place(&self, page: usize) -> u32 {
+        match self.slots[page] & GUARDED {
+            0 => self.own_place(page),
+            _ => NOT_OWN,
+        }
+    }
+
+    /// The `N` bytes at `at`, a multiple of `N`, in the page at `place`.
+    #[inline(always)]
+    pub fn get_own<const N: usize>(&self, place: u32, at: usize) -> Option<[u8; N]> {
+        let page = self.own.get(place as usize)?;
+        Some(page.as_chunks().0[at % PAGE / N])
+    }
+
+    /// Replaces them, unless the place is [`NOT_OWN`].
+    #[inline(always)]
+    #[must_use]
+    pub fn set_own<const N: usize>(&mut self, place: u32, at: usize, bytes: [u8; N]) -> bool {
+        let page = self.own.get_mut(place as usize);
+        page.map(|page| page.as_chunks_mut().0[at % PAGE / N] = bytes)
+            .is_some()
     }
 
     pub fn read(&self, mut offset: usize, mut buf: &mut [u8]) {
