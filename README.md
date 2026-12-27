@@ -5,7 +5,7 @@ what would have happened. It comes as a Rust library without dependencies, a
 small command line runner, and Studio, a desktop time-travel debugger for Linux
 and macOS.
 
-[docs/design.md](docs/design.md) explains the ideas behind it, what exists and
+[docs/trace-design.md](docs/trace-design.md) explains the ideas behind it, what exists and
 what is only planned.
 
 ## Studio

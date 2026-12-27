@@ -7,11 +7,11 @@ edition = "2024"
 anyhow = "1"
 gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
-rvbranch = { path = ".." }
+rvbranch = { path = "../legacy", package = "rvbranch-legacy" }
 
 [profile.dev]
 debug = 0
 
 # Recording and scrubbing execute guest code, so they stay fast in every build.
-[profile.dev.package.rvbranch]
+[profile.dev.package.rvbranch-legacy]
 opt-level = 3

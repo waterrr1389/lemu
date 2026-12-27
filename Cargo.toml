@@ -1,6 +1,12 @@
-[package]
-name = "rvbranch"
-version = "0.1.0"
-edition = "2024"
+[workspace]
+members = ["crates/*", "legacy"]
+exclude = ["studio"]
+resolver = "3"
 
-[dependencies]
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.90"
+
+[profile.release]
+debug = "line-tables-only"

@@ -8,7 +8,7 @@ use rvbranch::{Edit, Location, Program, Stop, Trace, Via, Write, compare};
 use std::{error::Error, sync::Arc};
 
 /// Source in `studio/demo/monitor.c`.
-const MONITOR: &[u8] = include_bytes!("../studio/demo/monitor.elf");
+const MONITOR: &[u8] = include_bytes!("../../studio/demo/monitor.elf");
 /// The alarm limit, then one frame: a sample count, eight samples and a
 /// timestamp. All later reads give 0, so the remaining rounds are empty and
 /// the sensor reports no alarms.

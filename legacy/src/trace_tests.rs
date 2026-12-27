@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 const BASE: u64 = crate::BASE as u64;
 /// A compiled program with calls, recursion, data and output: Studio's demo.
-const MONITOR: &[u8] = include_bytes!("../studio/demo/monitor.elf");
+const MONITOR: &[u8] = include_bytes!("../../studio/demo/monitor.elf");
 const DATA: u64 = 0x8000_1000;
 const EBREAK: u32 = 0x0010_0073;
 const JUMP_SELF: u32 = 0x0000_006f;
