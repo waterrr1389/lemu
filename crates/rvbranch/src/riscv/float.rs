@@ -1,8 +1,8 @@
 //! Arithmetic of IEEE 754 on the bits of numbers, in software.
 //!
 //! A run has to be the same everywhere, but the rounding modes, flags and NaNs
-//! of hosts differ. So the arithmetic of the host is used only where [`host`]
-//! can prove result and flags, which is most of what programs do. [`exact`] does
+//! of hosts differ. So the arithmetic of the host is used only where `host`
+//! can prove result and flags, which is most of what programs do. `exact` does
 //! the rest with integers.
 //!
 //! What IEEE 754 leaves open is decided as RISC-V does: a NaN result is always
