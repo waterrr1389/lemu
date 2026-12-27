@@ -185,9 +185,14 @@ impl Session {
         }
     }
 
-    /// Everything printed up to the position shown.
-    pub fn output(&self) -> &[u8] {
-        self.shown().recording().output()
+    /// What was printed up to the position shown, from its byte `from` on. Of
+    /// very much output only the end is kept.
+    pub fn output(&self, from: u64) -> &[u8] {
+        let recording = self.shown().recording();
+        let kept = recording.output();
+        let dropped = recording.printed() - kept.len() as u64;
+        let from = from.saturating_sub(dropped).min(kept.len() as u64);
+        &kept[from as usize..]
     }
 
     pub fn state(&self) -> String {
@@ -209,7 +214,7 @@ impl Session {
             .hex("pc", pc)
             .maybe("place", self.program.symbols.label(pc).as_deref())
             .raw("registers", array(registers))
-            .raw("printed", self.output().len())
+            .raw("printed", self.shown().recording().printed())
             .raw("frames", display.map_or(0, |d| d.frames))
             .hex("pixels", display.map_or(0, |d| d.pixels))
             .raw("stop", self.stop())
@@ -352,7 +357,7 @@ mod tests {
     }
 
     fn output(session: &Session) -> String {
-        String::from_utf8_lossy(session.output()).into_owned()
+        String::from_utf8_lossy(session.output(0)).into_owned()
     }
 
     #[test]

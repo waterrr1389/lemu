@@ -140,10 +140,8 @@ pub extern "C" fn rv_memory(addr: u64, size: usize) -> *const u8 {
 
 /// What was printed, from the byte `from` on.
 #[unsafe(no_mangle)]
-pub extern "C" fn rv_output(from: usize) -> *const u8 {
-    give(session(|s| {
-        s.output().get(from..).unwrap_or_default().to_vec()
-    }))
+pub extern "C" fn rv_output(from: u64) -> *const u8 {
+    give(session(|s| s.output(from).to_vec()))
 }
 
 /// The screen: width, height and number of pictures so far as 32-bit numbers,

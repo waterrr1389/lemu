@@ -98,7 +98,7 @@ export class Engine {
   }
 
   output(from) {
-    return this.bytes(this.wasm.rv_output(from));
+    return this.bytes(this.wasm.rv_output(BigInt(from)));
   }
 
   // Null if the machine has no screen.
