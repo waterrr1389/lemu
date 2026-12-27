@@ -3,6 +3,7 @@
 mod actions;
 pub mod assets;
 mod code;
+mod compare;
 mod console;
 mod details;
 mod frame;
@@ -141,6 +142,7 @@ impl Studio {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(w) = &mut self.workspace else { return };
         let (changed, message) = w.refresh(self.time_drag.is_some());
+        w.order_comparison(cx);
         if let Some(message) = message {
             self.message = Some(message.into());
         }
@@ -665,7 +667,7 @@ impl Studio {
         match field.purpose {
             Purpose::Change(location) => {
                 let value = parse_value(text, w.bits(location))?;
-                if w.value(location) == Some(value) {
+                if w.value_to_come(location).or(w.value(location)) == Some(value) {
                     return Err("That is the value it has.".into());
                 }
                 w.change(location, value, start);

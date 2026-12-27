@@ -5,10 +5,10 @@
 //! latest question only: whoever drags through time is interested in where they
 //! are now. In between it surveys the steps around the place looked at.
 
-use super::console::Console;
+use super::{console::Console, session::Change};
 use rvbranch::{
     Access, AccessKind, Computer, Location, Machine, Observer, Snapshot, Step, Symbols, Trap,
-    history::{Breakpoints, Event, Progress, Recording, Stepper, Trace, Write},
+    history::{Breakpoints, Edit, Event, Progress, Recording, Stepper, Trace, Write},
 };
 use std::{
     ops::Range,
@@ -47,6 +47,40 @@ pub struct Moment {
     pub last: Option<Step>,
     /// What the step from here did. The last position has none.
     pub next: Option<Step>,
+}
+
+impl Moment {
+    /// Where to change what, so that a location gets another value here. Where
+    /// the next instruction writes to it, this replaces what it writes.
+    pub fn change(&self, location: Location, value: u64, edit: Edit) -> (u64, Change) {
+        let position = self.state.position();
+        // What comes from outside is changed there, so that the log tells what
+        // the program was given.
+        let reads = |step: &Step| step.accesses.iter().any(|a| a.kind == AccessKind::Input);
+        let by = |step: &Option<Step>| {
+            let step = step.as_ref().filter(|step| writes(step, location))?;
+            Some(reads(step))
+        };
+        match (by(&self.next), by(&self.last)) {
+            // It would overwrite any value given to the location now.
+            (Some(true), _) => (position, Change::Answer(value)),
+            (Some(false), _) => (position + 1, Change::Edit(edit)),
+            (None, Some(true)) => (position - 1, Change::Answer(value)),
+            (None, _) => (position, Change::Edit(edit)),
+        }
+    }
+}
+
+/// Whether a step wrote to a location, perhaps the value it had.
+pub fn writes(step: &Step, location: Location) -> bool {
+    match location {
+        Location::Register(index) => step.registers.iter().any(|(r, _)| *r == index),
+        Location::Control(number) => step.controls.iter().any(|(c, _)| *c == number),
+        Location::Memory { addr, size } => step.accesses.iter().any(|access| {
+            let (end, access_end) = (addr + u64::from(size), access.addr + u64::from(access.size));
+            access.kind == AccessKind::Store && access.addr < end && addr < access_end
+        }),
+    }
 }
 
 pub enum Answer {
@@ -486,10 +520,7 @@ fn moment(recording: &Recording<Machine>, position: u64) -> Option<Moment> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rvbranch::{
-        Input, Program,
-        history::{Edit, Execution},
-    };
+    use rvbranch::{Input, Program, history::Execution};
     use std::{
         sync::mpsc::{Receiver, channel},
         time::Duration,
@@ -563,6 +594,25 @@ mod tests {
         let end = ask(&past, &run, Question::At(100));
         assert!(end.next.is_none());
         assert!(*end.state == *run.machine());
+    }
+
+    #[test]
+    fn a_change_is_made_where_it_lasts() {
+        let run = recorded(100);
+        let past = past();
+        let change = |position, register| {
+            let edit = Edit::Register(register, 7);
+            let moment = ask(&past, &run, Question::At(position));
+            moment.change(Location::Register(register), 7, edit)
+        };
+        let edited = |register| Change::Edit(Edit::Register(register, 7));
+        // The step from 1 reads a0, the one from 3 sets t1.
+        assert_eq!(change(1, 10), (1, Change::Answer(7)));
+        assert_eq!(change(2, 10), (1, Change::Answer(7)));
+        assert_eq!(change(3, 10), (3, edited(10)));
+        assert_eq!(change(3, 6), (4, edited(6)));
+        assert_eq!(change(6, 6), (7, edited(6)));
+        assert_eq!(change(5, 6), (5, edited(6)));
     }
 
     #[test]

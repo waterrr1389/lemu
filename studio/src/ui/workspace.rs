@@ -5,7 +5,7 @@ use rvbranch::{Computer, Input, Isa, Snapshot, riscv::Board};
 use rvbranch_studio::engine::{
     listing::Listing,
     machine::{has_console, line},
-    past::{Answer, Moment, Past, Question, Survey},
+    past::{Answer, Moment, Past, Question, Survey, writes},
     session::{Cause, Change, Command, Frame, Run, Session, Status},
 };
 use std::{
@@ -85,6 +85,7 @@ pub struct Workspace {
     survey: Option<Arc<Survey>>,
     /// Life, position and number of events that a survey was ordered for last.
     ordered: Option<(u64, u64, usize)>,
+    pub comparing: compare::Comparing,
     pub view: Viewport,
     /// Whether the timeline keeps showing everything while it grows.
     pub shows_all: bool,
@@ -175,6 +176,7 @@ impl Workspace {
             asked: None,
             survey: None,
             ordered: None,
+            comparing: Default::default(),
             view: Viewport::all(0),
             shows_all: true,
             timeline_bounds: Rc::default(),
@@ -626,7 +628,8 @@ impl Workspace {
     }
 
     /// Gives a location another value: in the present by changing the machine,
-    /// in the past by making a branch.
+    /// in the past by making a branch. Where the next instruction writes to it,
+    /// this replaces what it writes.
     pub fn change(&mut self, location: Location, value: u64, start: bool) {
         let edit = match location {
             Location::Register(index) => Edit::Register(index, value),
@@ -639,18 +642,7 @@ impl Workspace {
         let Some(moment) = &self.moment else {
             return self.send(Command::Edit(edit));
         };
-        let position = moment.state.position();
-        // Changing what was just read from outside changes the input itself, so
-        // that the log tells what the program was given.
-        let read = moment.last.as_ref().is_some_and(|step| {
-            let input = step.accesses.iter().any(|a| a.kind == AccessKind::Input);
-            input && writes(step, location)
-        });
-        let (position, change) = if read {
-            (position - 1, Change::Answer(value))
-        } else {
-            (position, Change::Edit(edit))
-        };
+        let (position, change) = moment.change(location, value, edit);
         self.branch(position, Some(change), start);
     }
 
@@ -758,18 +750,6 @@ impl Workspace {
         if !(self.memory_top..self.memory_top + page).contains(&addr) {
             self.scroll_memory((addr & !15).saturating_sub(32));
         }
-    }
-}
-
-/// Whether a step wrote to a location, perhaps the value it had.
-fn writes(step: &Step, location: Location) -> bool {
-    match location {
-        Location::Register(index) => step.registers.iter().any(|(r, _)| *r == index),
-        Location::Control(number) => step.controls.iter().any(|(c, _)| *c == number),
-        Location::Memory { addr, size } => step.accesses.iter().any(|access| {
-            let (end, access_end) = (addr + u64::from(size), access.addr + u64::from(access.size));
-            access.kind == AccessKind::Store && access.addr < end && addr < access_end
-        }),
     }
 }
 

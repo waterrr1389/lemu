@@ -15,6 +15,7 @@ impl Studio {
             .children(self.origin(w, cx))
             .children(self.calls(w, cx))
             .when(w.frame.runs.len() > 1, |s| s.child(self.runs(w, cx)))
+            .children(self.comparison(w, cx))
             .child(self.stops(w, cx))
             .child(self.about(w))
     }
@@ -59,6 +60,10 @@ impl Studio {
                     })),
             )
             .child(match editing {
+                Some(input) if w.value_to_come(location).is_some() => typed(
+                    input,
+                    "Enter runs a branch in which it becomes this, Shift Enter leaves it paused.",
+                ),
                 Some(input) if w.is_past() => typed(
                     input,
                     "Enter runs a branch from here with this value, Shift Enter leaves it paused.",
