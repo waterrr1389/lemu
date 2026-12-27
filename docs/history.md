@@ -126,10 +126,14 @@ AM's yield-os and of RT-Thread.
 
 A trace knows only the calls in its window. `Recording::call_stack` finds the
 callers of any position without an index, by listening to the whole run up to
-there. That takes about twice as long as running it did.
+there. That takes about twice as long as running it did. `calls_at` does the same
+in parts.
 
-A switch without a trap, by a function that stores one stack pointer and loads
-another, is not recognized. The frames of both threads then appear in one stack.
+Kernels such as xv6 and Linux switch without a trap, by a function that stores
+one stack pointer, loads another, and returns. So a return with another stack
+pointer than the call had leaves the thread, unless one of the open calls was
+made with it, which is a `longjmp`. In a frame, `call` is the step that entered
+it; `start` is later if the thread was left in between.
 
 ## Comparing
 

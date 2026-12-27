@@ -5,9 +5,13 @@
 //! returns with another stack pointer than it was entered with, it has switched
 //! threads: the interrupted stack is set aside under its stack pointer, and
 //! returning with that one brings it back.
+//!
+//! A kernel also switches threads without a trap: a function saves the return
+//! address and the stack pointer, loads those of another thread, and returns
+//! there. A return with another stack pointer than the call had tells.
 
 use super::address_map::AddressMap;
-use super::recording::Recording;
+use super::recording::{Recording, Replay};
 use crate::{Computer, Execution, Flow, Observer, Stop, Symbols, Trap};
 use std::sync::Arc;
 
@@ -19,12 +23,16 @@ use std::sync::Arc;
 /// one it jumped to, without a gap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame {
-    /// The first step in it. The call is the step before.
+    /// The first step in it, since the thread went on if it was switched away
+    /// from.
     pub start: u64,
     /// The first step after it.
     pub end: u64,
     /// Address the function was entered at.
     pub func: u64,
+    /// The step that entered it: a call, a jump, or one that trapped. `None` if
+    /// nothing in the window did.
+    pub call: Option<u64>,
     /// Tells the stacks of different threads apart.
     pub thread: u32,
     /// Entered by an exception or interrupt instead of a call.
@@ -38,8 +46,12 @@ struct Open {
     /// Where the visible part of the frame begins.
     start: u64,
     func: u64,
+    /// The step that entered it.
+    call: Option<u64>,
     /// `None` if the frame was entered by a jump and has no caller.
     returns_to: Option<u64>,
+    /// The stack pointer when it was called, `None` for other frames.
+    called_with: Option<u64>,
     /// The stack pointer when a trap entered it, `None` for other frames.
     trapped_at: Option<u64>,
     partial: bool,
@@ -51,6 +63,7 @@ impl Open {
             start: self.start,
             end,
             func: self.func,
+            call: self.call,
             thread,
             trap: self.trapped_at.is_some(),
             partial: self.partial,
@@ -89,6 +102,9 @@ pub(super) struct Calls {
     /// Stacks of other threads by the stack pointer they continue with.
     /// Each comes with the place where it was interrupted.
     suspended: AddressMap<Vec<(Stack, Option<u64>)>>,
+    /// Those that a function switched away from, also by stack pointer, with
+    /// the address at which that function returns to them.
+    switched: AddressMap<Vec<(Stack, u64)>>,
     threads: u32,
     /// Frames by depth, ascending at each. The last ones belong to the frames
     /// open now. `None` if only the present matters.
@@ -109,6 +125,7 @@ impl Calls {
             symbols,
             stack: Stack::default(),
             suspended: AddressMap::default(),
+            switched: AddressMap::default(),
             threads: 1,
             frames: keep.then(Vec::new),
             partial,
@@ -124,7 +141,9 @@ impl Calls {
         self.push(Open {
             start,
             func,
+            call: None,
             returns_to: None,
+            called_with: None,
             trapped_at: None,
             partial,
         });
@@ -210,7 +229,9 @@ impl Calls {
             let frame = Open {
                 start: end,
                 func: next,
+                call: Some(position),
                 returns_to: Some(jump.pc),
+                called_with: None,
                 trapped_at: Some(stack_pointer),
                 partial: false,
             };
@@ -223,7 +244,9 @@ impl Calls {
                 let frame = Open {
                     start: end,
                     func: next,
+                    call: Some(position),
                     returns_to: Some(jump.pc.wrapping_add(jump.len.into())),
+                    called_with: Some(stack_pointer),
                     trapped_at: None,
                     partial: false,
                 };
@@ -235,6 +258,9 @@ impl Calls {
         let from = symbols.function_at(jump.pc).map(|f| f.addr);
         let to = symbols.function_at(next).map(|f| f.addr);
         if jump.flow == Flow::Return {
+            if self.switch(end, next, stack_pointer) {
+                return;
+            }
             if let Some(depth) = innermost(&self.stack.by_return, next) {
                 return self.unwind(depth, end);
             }
@@ -262,7 +288,8 @@ impl Calls {
         }
         if to == Some(next) && from != to {
             let last = &self.stack.open[depth];
-            let (returns_to, partial) = (last.returns_to, last.partial);
+            let (returns_to, called_with) = (last.returns_to, last.called_with);
+            let partial = last.partial;
             // A complete outermost frame stays open: it stands for everything.
             // A handler stays too, since the return from its trap ends it.
             let replaced = partial || depth > 0 && last.trapped_at.is_none();
@@ -272,7 +299,9 @@ impl Calls {
             self.push(Open {
                 start: end,
                 func: next,
+                call: Some(position).filter(|_| !partial),
                 returns_to: returns_to.filter(|_| replaced),
+                called_with: called_with.filter(|_| replaced),
                 trapped_at: None,
                 partial,
             });
@@ -284,6 +313,39 @@ impl Calls {
         self.unwind(0, end);
         self.push_bottom(end, next, true);
         self.left |= self.stack.thread == 0;
+    }
+
+    /// Follows a return to `next` if it leads to another thread. False if it
+    /// stays in this one.
+    fn switch(&mut self, end: u64, next: u64, stack_pointer: u64) -> bool {
+        // Most that a function takes from the stack for its caller, which some
+        // compilers let save the registers.
+        const SAVED: u64 = 256;
+        let last = self.stack.open.last().expect("the bottom is always open");
+        let (Some(at), Some(key)) = (last.returns_to, last.called_with) else {
+            return false;
+        };
+        if key == stack_pointer {
+            return false;
+        }
+        let known = self.switched.get_mut(&stack_pointer).and_then(|waiting| {
+            let last = waiting.iter().rposition(|thread| thread.1 == next)?;
+            Some(waiting.remove(last).0)
+        });
+        let resumed = known.is_some();
+        // A longjmp goes back to where one of the open calls was made.
+        let open = self.stack.open.iter();
+        let is_ours = |frame: &Open| frame.called_with == Some(stack_pointer);
+        let saved = next == at && key.wrapping_sub(stack_pointer) <= SAVED;
+        if !resumed && (saved || open.rev().any(is_ours)) {
+            return false;
+        }
+        let old = self.go_on_with(known, end, next);
+        self.switched.entry(key).or_default().push((old, at));
+        if resumed && let Some(depth) = innermost(&self.stack.by_return, next) {
+            self.unwind(depth, end);
+        }
+        true
     }
 
     fn return_from_trap(&mut self, end: u64, next: u64, stack_pointer: u64) {
@@ -304,34 +366,38 @@ impl Calls {
         let key = self.stack.open[handler].trapped_at.expect("a trap");
         let resumes_at = self.stack.open[handler].returns_to;
         self.unwind(handler, end);
-        for depth in 0..self.stack.open.len() {
-            self.hide(depth, end);
-        }
         let waiting = self.suspended.entry(stack_pointer).or_default();
-        // Address spaces may use equal stack pointers. Then the place where the
-        // thread was interrupted decides, or the instruction after it.
+        // Address spaces may use equal stack pointers, so the place where the
+        // thread was interrupted has to fit, or the instruction after it. If none
+        // does, this one is new, as after an exec.
         let resumed = waiting
             .iter()
             .rposition(|(_, at)| at.is_some_and(|at| next.wrapping_sub(at) <= 4))
-            .or(waiting.len().checked_sub(1))
             .map(|i| waiting.remove(i).0);
-        let old = match resumed {
-            Some(stack) => {
-                let old = std::mem::replace(&mut self.stack, stack);
-                let mut open = std::mem::take(&mut self.stack.open);
-                for (depth, frame) in open.iter_mut().enumerate() {
-                    frame.start = end;
-                    self.show(depth, frame);
-                }
-                self.stack.open = open;
-                old
-            }
-            None => self.replace_stack(end, next),
-        };
+        let old = self.go_on_with(resumed, end, next);
         self.suspended
             .entry(key)
             .or_default()
             .push((old, resumes_at));
+    }
+
+    /// Goes on in a thread that was set aside, or in a new one, and gives the
+    /// stack that is left.
+    fn go_on_with(&mut self, resumed: Option<Stack>, end: u64, next: u64) -> Stack {
+        for depth in 0..self.stack.open.len() {
+            self.hide(depth, end);
+        }
+        let Some(stack) = resumed else {
+            return self.replace_stack(end, next);
+        };
+        let old = std::mem::replace(&mut self.stack, stack);
+        let mut open = std::mem::take(&mut self.stack.open);
+        for (depth, frame) in open.iter_mut().enumerate() {
+            frame.start = end;
+            self.show(depth, frame);
+        }
+        self.stack.open = open;
+        old
     }
 
     /// Goes on in a thread that is seen for the first time, for good.
@@ -534,20 +600,65 @@ impl<C: Computer> Recording<C> {
         if !(self.start()..=self.end()).contains(&position) {
             return None;
         }
-        let mut replay = self.replay_at(self.start())?;
-        let mut listener = Listener::new(&replay.computer, symbols, false);
-        // What an edit does to the machine is not the work of the step before
-        // it, so the listener looks at each such position before and after.
-        while let Some(&(at, _)) = replay.events.get(replay.next)
-            && at < position
-        {
-            replay.run(at, &mut listener);
+        let mut search = self.calls_at(position, symbols);
+        loop {
+            let stack = search.run(1 << 24);
             if self.is_cancelled() {
                 return None;
             }
+            if stack.is_some() {
+                return stack;
+            }
         }
-        replay.run(position, &mut listener);
-        (!self.is_cancelled()).then(|| listener.calls.open_frames(position))
+    }
+
+    /// Prepares to find the [`call_stack`](Self::call_stack) at `position` in
+    /// parts. A position after the end counts as the end.
+    pub fn calls_at(&self, position: u64, symbols: &Arc<Symbols>) -> CallSearch<C> {
+        let computer = self.replay_from(0).computer;
+        CallSearch {
+            listener: Listener::new(&computer, symbols, false),
+            state: Some((computer, 0)),
+            position: position.clamp(self.start(), self.end()),
+            recording: self.clone(),
+        }
+    }
+}
+
+/// The search for the calls that are open at some position, done in parts like
+/// a [`Search`](super::Search). [`Recording::calls_at`] makes one.
+pub struct CallSearch<C: Computer> {
+    recording: Recording<C>,
+    listener: Listener,
+    /// The machine on its way, and the index of the event that comes next.
+    state: Option<(C, usize)>,
+    position: u64,
+}
+
+impl<C: Computer> CallSearch<C> {
+    /// Executes at most `steps` steps, and gives the calls once it is there.
+    pub fn run(&mut self, steps: u64) -> Option<Vec<Frame>> {
+        let (computer, next) = self.state.take()?;
+        let events = self.recording.events();
+        let mut replay = Replay::new(computer, events, next, Some(&self.recording));
+        let until = replay.computer.position().saturating_add(steps);
+        // What an edit does to the machine is not the work of the step before
+        // it, so the listener looks at each such position before and after.
+        while let Some(&(at, _)) = replay.events.get(replay.next)
+            && at < self.position.min(until)
+        {
+            replay.run(at, &mut self.listener);
+        }
+        replay.run(self.position.min(until), &mut self.listener);
+        let done = replay.computer.position() >= self.position;
+        self.state = Some((replay.computer, replay.next));
+        done.then(|| self.listener.calls.open_frames(self.position))
+    }
+
+    /// How many steps are left.
+    pub fn left(&self) -> u64 {
+        let now = self.state.as_ref().map_or(0, |state| state.0.position());
+        self.position.saturating_sub(now)
     }
 }
 

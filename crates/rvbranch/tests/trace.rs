@@ -672,6 +672,88 @@ fn threads_have_stacks_of_their_own() {
     assert!(window.frames(0).all(|f| f.partial));
 }
 
+/// Two threads that call the same function, which switches between them as a
+/// kernel does: without a trap, by returning on another stack.
+#[test]
+fn a_return_to_another_stack_goes_on_in_its_thread() {
+    let code = [
+        0x8001_0137, // lui sp, 0x80010
+        0x8002_0437, // lui s0, 0x80020: stack of the other thread
+        0x0000_0497, // auipc s1, 0
+        0x0284_8493, // addi s1, s1, 40: where it starts
+        0x0080_00ef, // jal work
+        0xffdf_f06f, // j .-4
+        0xff01_0113, // work: addi sp, sp, -16
+        0x0011_2023, // sw ra, 0(sp)
+        0x0180_00ef, // jal swtch
+        0x0001_2083, // lw ra, 0(sp)
+        0x0101_0113, // addi sp, sp, 16
+        0x0000_8067, // ret
+        0xfe9f_f0ef, // second: jal work
+        0xffdf_f06f, // j second
+        0x0001_0293, // swtch: mv t0, sp
+        0x0004_0113, // mv sp, s0
+        0x0002_8413, // mv s0, t0
+        0x0000_8293, // mv t0, ra
+        0x0004_8093, // mv ra, s1
+        0x0002_8493, // mv s1, t0
+        0x0000_8067, // ret
+    ];
+    let names = [
+        ("first", RAM_BASE, 24),
+        ("work", RAM_BASE + 24, 24),
+        ("second", RAM_BASE + 48, 8),
+        ("swtch", RAM_BASE + 56, 28),
+    ];
+    let symbols = functions(&code, &names);
+    let mut run = load(&code);
+    finish(&mut run, &[], 400);
+    let trace = whole(&run, symbols.clone());
+    assert_eq!(trace.max_depth(), 2);
+    let past = run.recording();
+    let mut seen = [0; 2];
+    for position in 4..run.position() {
+        let machine = past.at(position).unwrap();
+        let stack = past.call_stack(position, &symbols).unwrap();
+        let name = |frame: &Frame| trace.function_name(frame.func);
+        assert_eq!(name(stack.last().unwrap()), {
+            let function = symbols.function_at(machine.pc()).unwrap();
+            function.name.clone()
+        });
+        for frame in &stack[1..] {
+            // The call itself, however often the thread was left since then.
+            let entered = past.at(frame.call.unwrap() + 1).unwrap();
+            assert_eq!(entered.pc(), frame.func);
+        }
+        if machine.pc() < RAM_BASE + 56 {
+            let thread = usize::from(machine.register(2) > 0x8001_0000);
+            seen[thread] += 1;
+            assert_eq!(name(&stack[0]), ["first", "second"][thread], "{position}");
+            assert_eq!(stack[0].thread, thread as u32);
+        }
+
+        // From the middle of a thread, too, a step over the switch ends in it.
+        if machine.pc() == RAM_BASE + 32 && position + 100 < run.position() {
+            let mut live = run.fork_at(position).unwrap();
+            assert_eq!(live.step_over(1000, &symbols), Stop::Met);
+            let now = live.machine();
+            assert_eq!(now.pc(), RAM_BASE + 36);
+            assert_eq!(now.register(2), machine.register(2));
+            // Longer than the switch itself: the other thread ran.
+            assert!(live.position() > position + 15);
+        }
+
+        let mut search = past.calls_at(position, &symbols);
+        let in_parts = loop {
+            if let Some(stack) = search.run(1 + position % 7) {
+                break stack;
+            }
+        };
+        assert_eq!(in_parts, stack);
+    }
+    assert!(seen.iter().all(|&count| count > 50), "{seen:?}");
+}
+
 #[test]
 fn an_interrupt_does_not_end_a_step() {
     let code = [
