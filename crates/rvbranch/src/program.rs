@@ -163,7 +163,10 @@ impl Program {
     /// [`adapt`](Self::adapt) unless that is the intention.
     pub fn machine_with(&self, config: Config) -> Result<Machine, String> {
         let compressed = config.compressed;
+        let has_tree = config.device_tree;
         let mut machine = Machine::new(config)?;
+        // It is passed on in the register for the second argument.
+        let tree = Some(machine.register(11)).filter(|_| has_tree);
         for Segment { addr, data, size } in &self.segments {
             let end = addr.saturating_add(*size);
             let fits = |ram: Range<u64>| ram.start <= *addr && end <= ram.end;
@@ -175,6 +178,15 @@ impl Program {
                 return Err(format!(
                     "{size} bytes of the program at {addr:#010x} are outside RAM, which spans {}",
                     ram.join(", ")
+                ));
+            }
+        }
+        if let Some(tree) = tree {
+            let covers = |s: &&Segment| s.addr <= tree && tree - s.addr < s.size;
+            if let Some(segment) = self.segments.iter().find(covers) {
+                return Err(format!(
+                    "the program at {:#010x} leaves no room for the devicetree at {tree:#010x}",
+                    segment.addr
                 ));
             }
         }

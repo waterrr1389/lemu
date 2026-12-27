@@ -35,6 +35,12 @@ impl Board {
             about: "for AM on NPC: serial line at 0x10000000, clock at 0x02000000",
             config: Config::npc,
         },
+        Self {
+            name: "virt",
+            about: "for operating systems, like QEMU's virt: serial line, disk, timer, \
+                    and supervisor mode",
+            config: Config::virt,
+        },
     ];
 
     /// The board with this name.

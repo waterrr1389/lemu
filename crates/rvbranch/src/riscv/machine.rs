@@ -8,7 +8,9 @@ use super::{
         USER, csr_name,
     },
     device::{Clint, Device, STEPS_PER_TICK},
+    device_tree::device_tree,
     inst::Xlen,
+    plic::SOURCES,
     pmp::Use,
 };
 use crate::{
@@ -62,6 +64,9 @@ pub struct Config {
     pub ram: Vec<(u64, u64)>,
     /// Address and size of each device.
     pub devices: Vec<(u64, u64, Device)>,
+    /// Whether a description of the machine for operating systems is at the
+    /// end of the first RAM, a devicetree, with its address in `a1`.
+    pub device_tree: bool,
 }
 
 impl Default for Config {
@@ -79,6 +84,7 @@ impl Default for Config {
                 (0x0200_0000, 0x1_0000, Device::Clint(Clint::default())),
                 (0x1000_0000, 8, Device::Port),
             ],
+            device_tree: false,
         }
     }
 }
@@ -226,6 +232,26 @@ impl Machine {
         if ![0, 16, 64].contains(&config.pmp) {
             return Err("a hart has 0, 16 or 64 PMP entries".into());
         }
+        let sources = 1..SOURCES as u8;
+        for (_, _, device) in &config.devices {
+            if let Device::Plic(plic) = device
+                && plic.wires.iter().any(|wire| !sources.contains(&wire.0))
+            {
+                return Err(format!("a PLIC has the sources {sources:?}"));
+            }
+        }
+        let tree = if config.device_tree {
+            let tree = device_tree(&config);
+            // Where the last 2 MiB begin, so that it is out of the way and
+            // can be mapped by one large page.
+            let place = (first.1.saturating_sub(tree.len() as u64)) & !0x1f_ffff;
+            if place == 0 {
+                return Err("the RAM is too small for a devicetree".into());
+            }
+            Some((first.0 + place, tree))
+        } else {
+            None
+        };
         // Adjoining RAMs are one, so that an access may span them.
         let mut ram = config.ram.clone();
         ram.sort_unstable();
@@ -236,7 +262,7 @@ impl Machine {
         });
         let program = ram.iter().rposition(|r| r.0 <= first.0).expect("a RAM");
         ram.swap(0, program);
-        Ok(Self {
+        let mut machine = Self {
             xlen: config.xlen,
             compressed: config.compressed,
             supervisor: config.supervisor,
@@ -262,7 +288,12 @@ impl Machine {
             output: Aside::default(),
             quiet_until: Aside::default(),
             caches: Aside::default(),
-        })
+        };
+        if let Some((addr, tree)) = tree {
+            machine.write(addr, &tree);
+            machine.regs[11] = addr;
+        }
+        Ok(machine)
     }
 
     pub fn xlen(&self) -> Xlen {
@@ -360,6 +391,7 @@ impl Machine {
                 let timer = if time >= clint.compare { MTI } else { 0 };
                 timer | if clint.software { MSI } else { 0 }
             }
+            Device::Plic(plic) => plic.interrupts(),
             _ => 0,
         });
         let software = match self.csrs.supervisor_timer() {
@@ -384,6 +416,26 @@ impl Machine {
             .filter(|&compare| compare > time && compare != u64::MAX)
             .map(|compare| compare - time)
             .min()
+    }
+
+    /// To be called when a device has changed: those that want an interrupt
+    /// tell the controller that they are connected to.
+    pub(super) fn devices_changed(&mut self) {
+        for index in 0..self.devices.len() {
+            let Device::Plic(plic) = &self.devices[index].1 else {
+                continue;
+            };
+            let asks = |addr: u64| {
+                let mut devices = self.devices.iter();
+                devices.any(|(range, device)| range.start == addr && device.interrupt())
+            };
+            let wires = plic.wires.iter().filter(|wire| asks(wire.1));
+            let asking = wires.fold(0, |all, (source, _)| all | 1 << source);
+            if let Device::Plic(plic) = &mut self.devices[index].1 {
+                plic.look(asking);
+            }
+        }
+        self.reconsider_interrupts();
     }
 
     /// To be called when anything that decides about interrupts has changed.
@@ -659,6 +711,7 @@ impl Computer for Machine {
                 bit != 0
             }
         };
+        self.devices_changed();
         self.changed();
         taken
     }
@@ -698,6 +751,11 @@ impl Computer for Machine {
     }
     fn freeze(&mut self) {
         self.ram.freeze();
+        for (_, device) in &mut self.devices {
+            if let Device::Disk(disk) = device {
+                disk.freeze();
+            }
+        }
     }
     fn differing(&self, other: &Self) -> Vec<Range<u64>> {
         let mut found: Vec<Range<u64>> = if self.memory().eq(other.memory()) {
@@ -716,6 +774,11 @@ impl Computer for Machine {
         found
     }
     fn unshared(&self, other: &Self) -> u64 {
-        size_of::<Self>() as u64 + self.ram.unshared(&other.ram)
+        let devices = self.devices.iter().zip(&other.devices);
+        let disks = devices.map(|devices| match (&devices.0.1, &devices.1.1) {
+            (Device::Disk(a), Device::Disk(b)) => a.unshared(b),
+            _ => 0,
+        });
+        size_of::<Self>() as u64 + self.ram.unshared(&other.ram) + disks.sum::<u64>()
     }
 }

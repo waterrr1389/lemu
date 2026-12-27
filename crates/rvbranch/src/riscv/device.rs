@@ -1,12 +1,14 @@
 //! Devices as plain state. Copying a machine copies them, and what they learn
 //! from outside comes through [`Input`](super::Input).
 
+pub use super::{plic::Plic, uart::Uart, virtio::Disk};
 use std::collections::VecDeque;
 
 /// Steps for each tick of the 10 MHz clock: the machine behaves like one that
 /// executes 100 million instructions per second.
 pub const STEPS_PER_TICK: u64 = 10;
 const TICKS_PER_MICROSECOND: u64 = 10;
+pub(super) const TICKS_PER_SECOND: u32 = 10_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Device {
@@ -18,8 +20,12 @@ pub enum Device {
     Port,
     /// Software interrupt, `mtimecmp` and `mtime`, laid out as by SiFive.
     Clint(Clint),
-    /// A 16550 serial line without interrupts.
+    /// A 16550 serial line.
     Uart(Uart),
+    /// Brings the interrupts of other devices to the hart.
+    Plic(Plic),
+    /// A virtio block device, connected by virtio-mmio.
+    Disk(Disk),
     /// Microseconds since the start, as a 64-bit number that can only be read.
     Microseconds,
     /// Key events, oldest first: AM's key code, with bit 15 set if the key went
@@ -44,18 +50,6 @@ impl Default for Clint {
             compare: u64::MAX,
         }
     }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Uart {
-    pub received: VecDeque<u8>,
-    /// Registers that only remember what was written: IER, LCR, MCR and SCR,
-    /// and the divisor.
-    ier: u8,
-    lcr: u8,
-    mcr: u8,
-    scr: u8,
-    divisor: u16,
 }
 
 /// A screen that shows a part of RAM, 32 bits for each pixel.
@@ -86,7 +80,7 @@ impl Display {
 }
 
 /// `size` bytes at `offset` of a 64-bit register, if they lie inside it.
-fn part(register: u64, offset: u64, size: u8) -> Loaded {
+pub(super) fn part(register: u64, offset: u64, size: u8) -> Loaded {
     if offset + u64::from(size) > 8 {
         return Loaded::Fault;
     }
@@ -106,6 +100,8 @@ pub(super) enum Stored {
     Print(u8),
     Halt(u64),
     SetTime(u64),
+    /// The device now reads and writes memory by itself, see [`Disk::serve`].
+    Notify,
     Fault,
 }
 
@@ -114,6 +110,15 @@ impl Device {
     /// load took from them when they refuse the store.
     pub(super) fn has_atomics(&self) -> bool {
         matches!(self, Self::External | Self::Clint(_))
+    }
+
+    /// Whether it asks for an interrupt that a [`Plic`] can bring.
+    pub(super) fn interrupt(&self) -> bool {
+        match self {
+            Self::Uart(uart) => uart.interrupt(),
+            Self::Disk(disk) => disk.interrupt(),
+            _ => false,
+        }
     }
 
     /// Reads `size` bytes at `offset`. `time` is the machine's clock.
@@ -137,6 +142,10 @@ impl Device {
             Self::Uart(uart) if size == 1 => uart
                 .load(offset)
                 .map_or(Loaded::Fault, |value| Loaded::Value(value.into())),
+            Self::Plic(plic) if (offset % 4, size) == (0, 4) => {
+                Loaded::Value(plic.load(offset).into())
+            }
+            Self::Disk(disk) => disk.load(offset, size),
             Self::Microseconds => part(time / TICKS_PER_MICROSECOND, offset, size),
             Self::Keyboard(events) if offset == 0 && size <= 4 => {
                 part(events.pop_front().unwrap_or(0).into(), 0, size)
@@ -176,6 +185,11 @@ impl Device {
                 Stored::Done
             }
             Self::Uart(uart) if size == 1 => uart.store(offset, value as u8),
+            Self::Plic(plic) if (offset % 4, size) == (0, 4) => {
+                plic.store(offset, value as u32);
+                Stored::Done
+            }
+            Self::Disk(disk) if size == 4 => disk.store(offset, value as u32),
             // The first word is the size, which cannot be changed.
             Self::Display(display) if size <= 4 => {
                 if offset >= 4 && value != 0 {
@@ -190,47 +204,5 @@ impl Device {
             },
             _ => Stored::Fault,
         }
-    }
-}
-
-impl Uart {
-    /// DLAB: the first two registers are the divisor.
-    fn divisor_shown(&self) -> bool {
-        self.lcr & 0x80 != 0
-    }
-
-    fn load(&mut self, offset: u64) -> Option<u8> {
-        Some(match offset {
-            0 if self.divisor_shown() => self.divisor as u8,
-            0 => self.received.pop_front().unwrap_or(0),
-            1 if self.divisor_shown() => (self.divisor >> 8) as u8,
-            1 => self.ier,
-            2 => 1,
-            3 => self.lcr,
-            4 => self.mcr,
-            // The transmitter is always empty.
-            5 => 0x60 | u8::from(!self.received.is_empty()),
-            6 => 0xb0,
-            7 => self.scr,
-            _ => return None,
-        })
-    }
-
-    fn store(&mut self, offset: u64, value: u8) -> Stored {
-        match offset {
-            0 if self.divisor_shown() => self.divisor = self.divisor & 0xff00 | u16::from(value),
-            0 => return Stored::Print(value),
-            1 if self.divisor_shown() => {
-                self.divisor = self.divisor & 0xff | u16::from(value) << 8;
-            }
-            1 => self.ier = value & 0xf,
-            3 => self.lcr = value,
-            4 => self.mcr = value,
-            7 => self.scr = value,
-            // FIFO control, and writes to the read-only status registers.
-            2 | 5 | 6 => {}
-            _ => return Stored::Fault,
-        }
-        Stored::Done
     }
 }

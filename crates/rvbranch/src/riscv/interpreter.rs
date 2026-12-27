@@ -537,7 +537,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
             },
             Loaded::Fault => return Err(exception(cause, virt)),
         };
-        self.machine.reconsider_interrupts();
+        self.machine.devices_changed();
         self.report(phys, virt, value, size, kind);
         Ok(value)
     }
@@ -614,7 +614,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         let stored = device.store(offset, size, value, time);
         let mut kind = AccessKind::DeviceStore;
         match stored {
-            Stored::Done | Stored::Halt(_) => {}
+            Stored::Done | Stored::Halt(_) | Stored::Notify => {}
             Stored::Print(byte) => {
                 self.machine.output.push(byte);
                 kind = AccessKind::Output;
@@ -625,11 +625,51 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
             }
             Stored::Fault => return Err(exception(7, virt)),
         }
-        self.machine.reconsider_interrupts();
         self.report(phys, virt, value, size, kind);
+        if matches!(stored, Stored::Notify) {
+            self.serve(phys);
+        }
+        self.machine.devices_changed();
         match stored {
             Stored::Halt(code) => Err(Box::new(Break::Halt(code))),
             _ => Ok(()),
+        }
+    }
+
+    /// Lets the disk at `phys` do everything it has been asked for.
+    fn serve(&mut self, phys: u64) {
+        loop {
+            let Machine {
+                ram,
+                caches,
+                devices,
+                ..
+            } = &mut *self.machine;
+            let writes = devices.iter_mut().find_map(|(range, device)| match device {
+                Device::Disk(disk) if range.contains(&phys) => disk.serve(ram),
+                _ => None,
+            });
+            let Some(writes) = writes else { break };
+            for (addr, bytes) in writes {
+                let place = ram.offset(addr, bytes.len()).expect("the disk checks this");
+                if ram.write(place, &bytes) {
+                    self.tables.changed(place, bytes.len(), ram, caches);
+                }
+                for (i, part) in (0..).zip(bytes.chunks(8)) {
+                    let mut value = [0; 8];
+                    value[..part.len()].copy_from_slice(part);
+                    let addr = addr + 8 * i;
+                    self.observer.access(Access {
+                        addr,
+                        virt: addr,
+                        value: u64::from_le_bytes(value),
+                        size: part.len() as u8,
+                        kind: AccessKind::Transfer,
+                    });
+                }
+            }
+            // It may have written what the hart has reserved.
+            self.machine.reservation = None;
         }
     }
 
