@@ -635,3 +635,21 @@ fn stops_and_steps_survive_what_arrives_between_slices() {
         assert_eq!((frame.state.pc(), frame.state.position()), (code, end + 3));
     }
 }
+
+#[test]
+fn input_reaches_a_machine_that_is_ahead_of_the_clock() {
+    let rig = rig(Config::nemu(), &COUNT);
+    // After its head start it would wait for hours.
+    rig.send([Command::Speed(Speed::Real(1e-7)), Command::Run]);
+    let mut stands = rig.until(|f| f.state.position() > 0).state.position();
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let now = rig.session.frame().state.position();
+        if now == stands {
+            break;
+        }
+        stands = now;
+    }
+    rig.send([Command::Send(Input::Serial(b'a'))]);
+    rig.until(|f| f.state.position() > stands);
+}

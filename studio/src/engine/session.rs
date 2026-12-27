@@ -524,6 +524,9 @@ impl Worker {
                 if self.life().execution.send(input) {
                     self.generation += 1;
                     self.wake();
+                    // One that sleeps has gone ahead to its next timer. It would
+                    // hear of this only when the clock has caught up.
+                    self.keep_pace(self.pace.speed());
                 } else {
                     self.refuse("This machine has nothing that could receive that.");
                 }
