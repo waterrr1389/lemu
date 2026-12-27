@@ -209,7 +209,14 @@ fn character(code: u32) -> Option<&'static str> {
 
 /// Shows a machine's screen in the terminal until it is dropped.
 pub struct Display {
-    shown: Option<(Screen, (usize, usize))>,
+    shown: Option<Shown>,
+}
+
+struct Shown {
+    /// Columns and rows of the terminal.
+    size: (usize, usize),
+    line: String,
+    screen: Screen,
 }
 
 impl Display {
@@ -228,25 +235,26 @@ impl Display {
         let size = size();
         let text = String::from_utf8_lossy(output);
         let line = text.lines().rfind(|line| !line.trim().is_empty());
+        let line = line.unwrap_or("").chars().filter(|c| !c.is_control());
+        let next = Shown {
+            size,
+            line: line.take(size.0).collect(),
+            screen,
+        };
+        let old = self.shown.as_ref();
+        let resized = old.is_none_or(|old| old.size != next.size);
         let mut out = io::stdout().lock();
-        if self
-            .shown
-            .as_ref()
-            .is_none_or(|old| *old != (screen.clone(), size))
-        {
-            if self.shown.as_ref().is_some_and(|old| old.1 != size) {
-                out.write_all(b"\x1b[2J")?;
-            }
-            out.write_all(blocks(&screen, size.0, size.1.saturating_sub(1)).as_bytes())?;
-            self.shown = Some((screen, size));
+        if resized {
+            out.write_all(b"\x1b[2J")?;
         }
-        let line: String = line
-            .unwrap_or("")
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(size.0)
-            .collect();
-        write!(out, "\x1b[{};1H{line}\x1b[K", size.1)?;
+        if resized || old.is_none_or(|old| old.screen != next.screen) {
+            let picture = blocks(&next.screen, size.0, size.1.saturating_sub(1));
+            out.write_all(picture.as_bytes())?;
+        }
+        if resized || old.is_none_or(|old| old.line != next.line) {
+            write!(out, "\x1b[{};1H{}\x1b[K", size.1, next.line)?;
+        }
+        self.shown = Some(next);
         out.flush()
     }
 }

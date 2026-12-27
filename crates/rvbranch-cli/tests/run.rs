@@ -104,3 +104,30 @@ fn a_file_that_cannot_run_is_explained() {
     assert_eq!(missing.status.code(), Some(1));
     assert!(text(&missing.stderr).starts_with("rvbranch: missing.elf: "));
 }
+
+#[test]
+fn nemu_scripts_get_what_they_expect() {
+    let path = program("quit-nemu.bin", &[], 7);
+    let log = path.with_extension("log");
+    let nemu = |code| {
+        let path = program("quit-nemu.bin", &[], code);
+        let log = format!("--log={}", log.display());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rvbranch"));
+        command
+            .args(["nemu", "-b", &log])
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    let good = nemu(0);
+    assert_eq!(good.status.code(), Some(0));
+    assert!(text(&good.stdout).contains("HIT GOOD TRAP"));
+    let bad = nemu(7);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(text(&bad.stdout).contains("HIT BAD TRAP"));
+    let log = std::fs::read_to_string(log).unwrap();
+    assert_eq!(
+        log,
+        "0x80000000: 00 70 05 13 li a0, 7\n0x80000004: 00 10 00 73 ebreak\n"
+    );
+}

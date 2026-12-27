@@ -7,7 +7,7 @@ use crate::{
     terminal::{self, Raw, Typed},
 };
 use clap::Args;
-use rvbranch::{Computer, Input, Machine, Stop, Wait};
+use rvbranch::{Computer, Input, Machine, Stop, Wait, riscv::Exception};
 use std::{
     fs,
     io::{self, Write},
@@ -29,9 +29,20 @@ use std::{
 pub struct Options {
     #[command(flatten)]
     load: load::Options,
+    #[command(flatten)]
+    console: ConsoleOptions,
+    /// Report how the run ended and how fast it was
+    #[arg(short, long)]
+    verbose: bool,
+}
+
+/// How a run is connected to the outside.
+#[derive(Args)]
+#[group(skip)]
+pub struct ConsoleOptions {
     /// Stop after this many steps, such as 5000 or 2G
-    #[arg(short, long, value_name = "STEPS", value_parser = number::count)]
-    limit: Option<u64>,
+    #[arg(long, value_name = "STEPS", value_parser = number::count)]
+    pub limit: Option<u64>,
     /// Send this file to the serial line at the start, instead of standard input
     #[arg(short, long, value_name = "FILE")]
     input: Option<PathBuf>,
@@ -44,9 +55,16 @@ pub struct Options {
     /// Let the machine's clock run no faster than the real one; implied by --screen
     #[arg(long)]
     realtime: bool,
-    /// Report how the run ended and how fast it was
-    #[arg(short, long)]
-    verbose: bool,
+}
+
+/// How a run ended.
+pub struct Ended {
+    /// The exit code of the program, if it had one.
+    pub halted: Option<u64>,
+    /// What this process should exit with.
+    pub status: u8,
+    pub reason: String,
+    pub elapsed: Duration,
 }
 
 /// Steps between looks at the terminal. The machine's clock advances by 2 ms.
@@ -56,72 +74,87 @@ const KEY_HELD: u64 = 8_000_000;
 
 pub fn run(options: &Options) -> Result<ExitCode, String> {
     let (_, mut machine) = load::load(&options.load)?;
-    if options.screenshot.is_some() && machine.screen().is_none() {
-        return Err("--screenshot: this machine has no screen; try --machine nemu".into());
+    let ended = follow(&mut machine, &options.console)?;
+    if ended.halted.is_none() || options.verbose {
+        let steps = grouped(machine.position());
+        let pc = machine.pc();
+        eprintln!(
+            "rvbranch: {}, after {steps} steps, at pc {pc:#010x}",
+            ended.reason
+        );
     }
-    let mut console = Console::new(options, &mut machine)?;
-    let started = Instant::now();
-    let stop = console.follow(&mut machine);
-    let elapsed = started.elapsed();
-    let output = console.close()?;
-    if options.screen {
-        io::stdout().write_all(&output).map_err(|e| e.to_string())?;
+    if options.verbose {
+        let seconds = ended.elapsed.as_secs_f64();
+        let speed = machine.position() as f64 / seconds.max(1e-9) / 1e6;
+        eprintln!("rvbranch: {seconds:.3} s, {speed:.0} million steps per second");
     }
+    Ok(ExitCode::from(ended.status))
+}
 
+/// Runs a machine with the terminal as its console until it ends.
+pub fn follow(machine: &mut Machine, options: &ConsoleOptions) -> Result<Ended, String> {
+    for (wanted, option) in [
+        (options.screen, "--screen"),
+        (options.screenshot.is_some(), "--screenshot"),
+    ] {
+        if wanted && machine.screen().is_none() {
+            return Err(format!(
+                "{option}: this machine has no screen; try --machine nemu"
+            ));
+        }
+    }
+    let mut console = Console::new(options, machine)?;
+    let started = Instant::now();
+    let stop = console.follow(machine);
+    let elapsed = started.elapsed();
+    // What the display covered is printed once the terminal is back.
+    let covered = console.close();
+    io::stdout()
+        .write_all(&covered)
+        .map_err(|e| format!("cannot print: {e}"))?;
     if let (Some(path), Some(screen)) = (&options.screenshot, machine.screen()) {
         fs::write(path, picture::png(&screen)).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    let at = format!(
-        "after {} steps, at pc {:#010x}",
-        grouped(machine.position()),
-        machine.pc()
-    );
-    let (code, message, failed) = match stop? {
+    let stop = stop?;
+    let (status, reason) = describe(stop);
+    Ok(Ended {
+        halted: match stop {
+            Some(Stop::Halted(code)) => Some(code),
+            _ => None,
+        },
+        status,
+        reason,
+        elapsed,
+    })
+}
+
+/// The exit status and the words for an end; `None` is Ctrl+C.
+fn describe(stop: Option<Stop<Exception>>) -> (u8, String) {
+    match stop {
         // The low bits are all a process can pass on; a failure must not
         // become a success.
         Some(Stop::Halted(code)) => {
             let low = code as u8;
             let status = if low == 0 && code != 0 { 1 } else { low };
-            (
-                status,
-                format!("the program ended with exit code {code}"),
-                false,
-            )
+            (status, format!("the program ended with exit code {code}"))
         }
-        Some(Stop::Limit) => (exit::LIMIT, "the step limit was reached".into(), true),
+        Some(Stop::Limit) => (exit::LIMIT, "the step limit was reached".into()),
         Some(Stop::Waiting(Wait::Interrupt)) => (
             exit::FAULT,
             "the program sleeps and nothing will wake it".into(),
-            true,
         ),
         Some(Stop::Waiting(Wait::Answer { addr, .. })) => (
             exit::FAULT,
             format!("the input ended, and the program reads from {addr:#x}"),
-            true,
         ),
         Some(Stop::Fault(trap)) => {
             let missing = [5, 7].contains(&trap.0.cause);
             let other = missing.then(|| load::board_with(trap.0.value)).flatten();
             let hint = other.map(|other| format!(" (--machine {other} has a device there)"));
-            (
-                exit::FAULT,
-                format!("{trap}{}", hint.unwrap_or_default()),
-                true,
-            )
+            (exit::FAULT, format!("{trap}{}", hint.unwrap_or_default()))
         }
-        Some(Stop::Met) | None => (exit::INTERRUPTED, "interrupted".into(), true),
-    };
-    if failed || options.verbose {
-        eprintln!("rvbranch: {message}, {at}");
+        Some(Stop::Met) | None => (exit::INTERRUPTED, "interrupted".into()),
     }
-    if options.verbose {
-        let speed = machine.position() as f64 / elapsed.as_secs_f64().max(1e-9) / 1e6;
-        eprintln!(
-            "rvbranch: {:.3} s, {speed:.0} million steps per second",
-            elapsed.as_secs_f64()
-        );
-    }
-    Ok(ExitCode::from(code))
 }
 
 /// Everything between the machine and the terminal.
@@ -142,7 +175,7 @@ struct Console {
 }
 
 impl Console {
-    fn new(options: &Options, machine: &mut Machine) -> Result<Self, String> {
+    fn new(options: &ConsoleOptions, machine: &mut Machine) -> Result<Self, String> {
         let mut open = options.input.is_none();
         let file = match &options.input {
             Some(path) => Some(fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?),
@@ -172,10 +205,7 @@ impl Console {
     }
 
     /// Runs the machine to its end; `None` if the user interrupted it.
-    fn follow(
-        &mut self,
-        machine: &mut Machine,
-    ) -> Result<Option<Stop<<Machine as Computer>::Trap>>, String> {
+    fn follow(&mut self, machine: &mut Machine) -> Result<Option<Stop<Exception>>, String> {
         let started = Instant::now();
         let mut drawn = None;
         loop {
@@ -233,9 +263,7 @@ impl Console {
     }
 
     fn draw(&mut self, machine: &Machine) -> Result<(), String> {
-        let screen = machine
-            .screen()
-            .ok_or("--screen: this machine has no screen; try --machine nemu")?;
+        let screen = machine.screen().expect("checked before the run");
         let tail = &self.output[self.output.len().saturating_sub(1000)..];
         let display = self.display.as_mut().expect("checked by the caller");
         display
@@ -282,10 +310,10 @@ impl Console {
     }
 
     /// Gives the terminal back. Returns the output it has not shown.
-    fn close(self) -> Result<Vec<u8>, String> {
+    fn close(self) -> Vec<u8> {
         drop(self.display);
         drop(self.raw);
-        Ok(self.output)
+        self.output
     }
 }
 
