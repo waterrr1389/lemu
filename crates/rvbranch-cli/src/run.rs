@@ -107,11 +107,15 @@ pub fn follow(machine: &mut Machine, options: &ConsoleOptions) -> Result<Ended, 
     let started = Instant::now();
     let stop = console.follow(machine);
     let elapsed = started.elapsed();
+    let in_vain = console.sender.in_vain();
     // What the display covered is printed once the terminal is back.
     let covered = console.close();
     io::stdout()
         .write_all(&covered)
         .map_err(|e| format!("cannot print: {e}"))?;
+    if in_vain {
+        eprintln!("rvbranch: the machine has nothing that reads the input it was sent");
+    }
     if let (Some(path), Some(screen)) = (&options.screenshot, machine.screen()) {
         fs::write(path, picture::png(&screen)).map_err(|e| format!("{}: {e}", path.display()))?;
     }
@@ -168,8 +172,7 @@ struct Console {
     limit: u64,
     /// Output so far, while the display covers the terminal.
     output: Vec<u8>,
-    /// Digits of a number that is being typed.
-    number: String,
+    sender: Sender,
     /// Keys to release, and when.
     held: Vec<(u64, u8)>,
 }
@@ -184,11 +187,11 @@ impl Console {
             None if stdin_is_file() => Some(read_stdin()?),
             None => None,
         };
-        let mut number = String::new();
+        let mut sender = Sender::default();
         if let Some(bytes) = file {
             open = false;
-            receive(machine, &bytes, &mut number);
-            finish_number(machine, &mut number);
+            sender.send(machine, &bytes);
+            sender.finish(machine);
         }
         let display = options.screen.then(terminal::Display::open).transpose()?;
         Ok(Self {
@@ -199,7 +202,7 @@ impl Console {
             realtime: options.realtime || options.screen,
             limit: options.limit.unwrap_or(u64::MAX),
             output: vec![],
-            number,
+            sender,
             held: vec![],
         })
     }
@@ -272,15 +275,18 @@ impl Console {
     }
 
     /// Passes on what was typed.
+    ///
+    /// Boards with a screen have a keyboard too. Elsewhere there is nothing a
+    /// refused key could change.
     fn listen(&mut self, machine: &mut Machine, patience: u32) {
         match terminal::typed(patience) {
             Typed::Nothing => {}
             Typed::Closed => {
                 self.open = false;
-                finish_number(machine, &mut self.number);
+                self.sender.finish(machine);
             }
             Typed::Bytes(bytes) if self.display.is_none() => {
-                receive(machine, &bytes, &mut self.number);
+                self.sender.send(machine, &bytes);
             }
             Typed::Bytes(bytes) => {
                 for key in terminal::keys(&bytes) {
@@ -319,25 +325,43 @@ impl Console {
 
 /// Sends bytes to the serial line, and the numbers in them to loads that wait
 /// for one.
-fn receive(machine: &mut Machine, bytes: &[u8], number: &mut String) {
-    for &byte in bytes {
-        let _ = machine.send(Input::Serial(byte));
-        if byte.is_ascii_whitespace() {
-            finish_number(machine, number);
-        } else {
-            number.push(byte.into());
-        }
-    }
+/// Characters on their way into the machine: to its serial line, and as numbers
+/// to loads that wait for one.
+#[derive(Default)]
+struct Sender {
+    /// Digits of a number that is not complete yet.
+    number: String,
+    refused: bool,
+    answered: bool,
 }
 
-fn finish_number(machine: &mut Machine, number: &mut String) {
-    let text = std::mem::take(number);
-    let value = match text.strip_prefix("0x") {
-        Some(hex) => i64::from_str_radix(hex, 16),
-        None => text.parse(),
-    };
-    if let Ok(value) = value {
-        let _ = machine.send(Input::Answer(value as u64));
+impl Sender {
+    fn send(&mut self, machine: &mut Machine, bytes: &[u8]) {
+        for &byte in bytes {
+            self.refused |= !machine.send(Input::Serial(byte));
+            if byte.is_ascii_whitespace() {
+                self.finish(machine);
+            } else {
+                self.number.push(byte.into());
+            }
+        }
+    }
+
+    /// To be called at the end of the input too, where no space follows.
+    fn finish(&mut self, machine: &mut Machine) {
+        let text = std::mem::take(&mut self.number);
+        let value = match text.strip_prefix("0x") {
+            Some(hex) => i64::from_str_radix(hex, 16),
+            None => text.parse(),
+        };
+        if let Ok(value) = value {
+            self.answered |= machine.send(Input::Answer(value as u64));
+        }
+    }
+
+    /// Whether the machine has nothing that could read what was sent.
+    fn in_vain(&self) -> bool {
+        self.refused && !self.answered
     }
 }
 
