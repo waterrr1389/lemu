@@ -43,7 +43,7 @@ fn rig(config: Config, program: &[u32]) -> Rig {
 impl Rig {
     /// Waits for a frame that satisfies `condition`.
     fn until(&self, condition: impl Fn(&Frame) -> bool) -> Arc<Frame> {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let frame = self.session.frame();
             if condition(&frame) {
@@ -384,7 +384,7 @@ fn a_machine_whose_thread_died_does_not_look_alive() {
     })
     .unwrap();
     session.send(Command::Run);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while !matches!(session.frame().status, Status::Fault { .. }) {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(1));

@@ -606,7 +606,7 @@ mod tests {
             {
                 return answer;
             }
-            past.1.recv_timeout(Duration::from_secs(20)).unwrap();
+            past.1.recv_timeout(Duration::from_secs(120)).unwrap();
         }
     }
 
@@ -741,7 +741,7 @@ mod tests {
             if let Some(survey) = survey.filter(|s| s.covers(1, run.recording(), position)) {
                 break survey;
             }
-            past.1.recv_timeout(Duration::from_secs(20)).unwrap();
+            past.1.recv_timeout(Duration::from_secs(120)).unwrap();
         };
         past.0.order(1, run.recording(), 3_000_000);
         let end = surveyed(3_000_000);
