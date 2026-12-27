@@ -54,6 +54,10 @@ impl Observer<Machine> for Listener<'_> {
         Observer::<Machine>::access(&mut self.lookout, access);
     }
     #[inline]
+    fn control(&mut self, index: u16, value: u64) {
+        Observer::<Machine>::control(&mut self.lookout, index, value);
+    }
+    #[inline]
     fn trap(&mut self, trap: Trap, to: u64) {
         if let Some(stepper) = &mut self.stepper {
             Observer::<Machine>::trap(stepper, trap, to);
@@ -380,7 +384,7 @@ fn refused(input: &Input) -> String {
 #[cfg(test)]
 mod tests {
     use super::{super::expr, super::stops::Kind, *};
-    use rvbranch::{Accesses, Config, Program, Step, Symbols, Watch};
+    use rvbranch::{Accesses, Config, Program, Step, Symbols, Watch, riscv::Xlen};
 
     const BASE: u64 = 0x8000_0000;
 
@@ -542,6 +546,66 @@ mod tests {
                 check(&timeline, &point, &hits, from);
             }
         }
+    }
+
+    /// A program that turns the translation of its loads on and off.
+    fn switching() -> Timeline {
+        let code = [
+            0x3004_1073_u32, // csrw mstatus, s0
+            0x0015_0513,     // addi a0, a0, 1
+            0x3000_1073,     // csrw mstatus, zero
+            0x0015_0513,     // addi a0, a0, 1
+            0xff1f_f06f,     // j the first
+        ];
+        let image: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let program = Program::load("switching", &image).unwrap();
+        let config = Config {
+            xlen: Xlen::Rv64,
+            supervisor: true,
+            pmp: 16,
+            ..Config::default()
+        };
+        let mut machine = program.machine_with(config).unwrap();
+        // The addresses from 0x80200000 on are those from 0x80400000 on.
+        let (root, table) = (BASE + 0x1_0000, BASE + 0x1_1000);
+        let pointer = table >> 2 | 1;
+        let page = (BASE + 0x40_0000) >> 2 | 0xc7;
+        assert!(machine.write(root + 2 * 8, &pointer.to_le_bytes()));
+        assert!(machine.write(table + 8, &page.to_le_bytes()));
+        assert!(machine.write(BASE + 0x20_0000, &[1]));
+        assert!(machine.write(BASE + 0x40_0000, &[2]));
+        for (csr, value) in [
+            (0x3b0, u64::MAX),
+            (0x3a0, 0x1f),
+            (0x180, 8 << 60 | root >> 12),
+        ] {
+            assert!(machine.set_csr(csr, value));
+        }
+        machine.set_register(8, 1 << 17 | 1 << 11);
+        Timeline::new(Execution::new(machine))
+    }
+
+    #[test]
+    fn values_are_followed_through_address_spaces() {
+        let mut timeline = switching();
+        timeline.forward(40, &[], &quiet(), |_| {});
+        let symbols = Symbols::default();
+        let names = expr::Names::new(timeline.machine(), &symbols);
+        let value = expr::parse("u8[0x80200000]", &names).unwrap();
+        let mapped = expr::parse("u8[0x80200000] == 2", &names).unwrap();
+        drop(names);
+        for kind in [Kind::When(mapped), Kind::Change(value.clone())] {
+            let point = point(1, kind);
+            let hits = expected(&timeline, &point);
+            assert!(hits.len() >= 7, "{point:?}: {hits:?}");
+            for from in 0..=40 {
+                check(&timeline, &point, &hits, from);
+            }
+        }
+        // What was meant when asked is one place, which never changes.
+        let place = point(1, Kind::Change(value.placed(timeline.machine())));
+        assert!(expected(&timeline, &place).is_empty());
+        check(&timeline, &place, &[], 0);
     }
 
     #[test]

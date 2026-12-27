@@ -1,9 +1,11 @@
 //! Expressions over the state of a computer, for conditions and for looking
-//! around: `a0 + 4`, `*counter`, `u8[sp + 3] == 0x7f && mcause == 7`.
+//! around: `a0 + 4`, `*counter`, `u8[sp + 3] == 0x7f && mcause == 7`,
+//! `p64[0x80001000]` for a physical address.
 //!
 //! Values are unsigned and as wide as a register. The name of a symbol is its
 //! address, as in assembly; `*` reads the word there.
 
+use super::memory;
 use rvbranch::{Computer, Symbols};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,8 +16,10 @@ pub enum Expr {
     Pc,
     /// The position, a step count.
     Step,
-    /// Memory at an address, and how many bytes.
+    /// Memory at an address of the program, and how many bytes.
     Load(Box<Expr>, u8),
+    /// The same at a physical address.
+    LoadPhysical(Box<Expr>, u8),
     Not(Box<Expr>),
     Invert(Box<Expr>),
     Negate(Box<Expr>),
@@ -71,6 +75,8 @@ pub struct Reads {
     /// A bit for each register.
     pub registers: u64,
     pub memory: bool,
+    /// Control registers that may decide what an address of the program means.
+    pub mapping: bool,
     /// Anything that may change without a report: control registers, the
     /// program counter, the step count.
     pub other: bool,
@@ -250,16 +256,22 @@ impl Parser<'_> {
             });
         }
         self.rest = rest.trim_start();
+        let physical = word.starts_with('p');
         let size = match word {
-            "u8" => 1,
-            "u16" => 2,
-            "u32" => 4,
-            "u64" => 8,
+            "u8" | "p8" => 1,
+            "u16" | "p16" => 2,
+            "u32" | "p32" => 4,
+            "u64" | "p64" => 8,
             _ => 0,
         };
         if size > 0 && self.take("[") {
             let addr = self.level(0)?;
-            return self.close("]", Expr::Load(addr.into(), size));
+            let load = if physical {
+                Expr::LoadPhysical
+            } else {
+                Expr::Load
+            };
+            return self.close("]", load(addr.into(), size));
         }
         if word.starts_with(|c: char| c.is_ascii_digit()) {
             return number(word).map(Expr::Number);
@@ -302,8 +314,16 @@ impl Expr {
             Self::Load(addr, size) => {
                 let addr = addr.eval(computer)?;
                 let mut bytes = [0; 8];
-                if !computer.read(addr, &mut bytes[..usize::from(*size)]) {
+                if !memory::read(computer, addr, &mut bytes[..usize::from(*size)]) {
                     return Err(format!("there is no memory at {addr:#x}"));
+                }
+                u64::from_le_bytes(bytes)
+            }
+            Self::LoadPhysical(addr, size) => {
+                let addr = addr.eval(computer)?;
+                let mut bytes = [0; 8];
+                if !computer.read(addr, &mut bytes[..usize::from(*size)]) {
+                    return Err(format!("there is no memory at physical {addr:#x}"));
                 }
                 u64::from_le_bytes(bytes)
             }
@@ -344,6 +364,29 @@ impl Expr {
         })
     }
 
+    /// The same with memory at a fixed address of the program as the place where
+    /// it is now, so that it stays the same place when the program runs in
+    /// another address space or mode.
+    pub fn placed<C: Computer>(self, computer: &C) -> Self {
+        let placed = |value: Box<Self>| Box::new(value.placed(computer));
+        match self {
+            Self::Load(addr, size) if addr.reads() == Reads::default() => {
+                let place = addr.eval(computer).ok();
+                match place.and_then(|at| memory::physical(computer, at, size.into())) {
+                    Some(place) => Self::LoadPhysical(Self::Number(place).into(), size),
+                    None => Self::Load(addr, size),
+                }
+            }
+            Self::Load(addr, size) => Self::Load(placed(addr), size),
+            Self::LoadPhysical(addr, size) => Self::LoadPhysical(placed(addr), size),
+            Self::Not(value) => Self::Not(placed(value)),
+            Self::Invert(value) => Self::Invert(placed(value)),
+            Self::Negate(value) => Self::Negate(placed(value)),
+            Self::Binary(op, left, right) => Self::Binary(op, placed(left), placed(right)),
+            Self::Number(_) | Self::Register(_) | Self::Control(_) | Self::Pc | Self::Step => self,
+        }
+    }
+
     pub fn reads(&self) -> Reads {
         let mut reads = Reads::default();
         self.collect(&mut reads);
@@ -356,6 +399,11 @@ impl Expr {
             Self::Register(index) => reads.registers |= 1 << (index & 63),
             Self::Control(_) | Self::Pc | Self::Step => reads.other = true,
             Self::Load(addr, _) => {
+                reads.memory = true;
+                reads.mapping = true;
+                addr.collect(reads);
+            }
+            Self::LoadPhysical(addr, _) => {
                 reads.memory = true;
                 addr.collect(reads);
             }

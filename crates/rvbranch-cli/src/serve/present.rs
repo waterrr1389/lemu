@@ -90,7 +90,12 @@ fn access(access: &Access) -> Value {
         AccessKind::Input => "input",
         AccessKind::Output => "printed",
     };
-    json!({what: hex(access.value), "address": hex(access.addr), "size": access.size})
+    let mut result =
+        json!({what: hex(access.value), "address": hex(access.virt), "size": access.size});
+    if access.virt != access.addr {
+        result["physical"] = hex(access.addr);
+    }
+    result
 }
 
 /// A step and everything it did.

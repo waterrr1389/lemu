@@ -3,6 +3,7 @@
 use super::{
     Attached, Debugger, describe,
     expr::{self, Expr},
+    memory,
     session::unattended,
     stops::{Kind, Point},
     timeline::Reason,
@@ -286,7 +287,8 @@ const LANGUAGE: &str = "\
 Expressions have the operators of C. Values are unsigned. Names are registers
 (a0, x10, pc, mepc), symbols, which stand for their address, and `step`, the
 position. `*counter` is the word at that address, and u8[...], u16[...],
-u32[...], u64[...] are other sizes. `$a0` is the register even if a symbol has
+u32[...], u64[...] are other sizes. If the program translates addresses, all of
+these are its own; p8[...] to p64[...] take physical ones. `$a0` is the register even if a symbol has
 that name.
 
 Going back never loses anything. A change in the past begins another future,
@@ -731,7 +733,7 @@ fn examine(debugger: &mut Debugger, text: &str) -> Result<String, String> {
         for item in 0..per_line.min(count - line * per_line) {
             let at = start.wrapping_add(item * size);
             let mut bytes = [0; 8];
-            if !subject.machine().read(at, &mut bytes[..size as usize]) {
+            if !memory::read(subject.machine(), at, &mut bytes[..size as usize]) {
                 let _ = write!(out, " no memory at {at:#x}");
                 return Ok(out);
             }
@@ -760,7 +762,7 @@ fn string(debugger: &Debugger, addr: u64) -> Result<String, String> {
     let mut text = vec![];
     let mut byte = [0];
     while text.len() < 4096 {
-        if !machine.read(addr.wrapping_add(text.len() as u64), &mut byte) {
+        if !memory::read(machine, addr.wrapping_add(text.len() as u64), &mut byte) {
             if text.is_empty() {
                 return Err(format!("there is no memory at {addr:#x}"));
             }

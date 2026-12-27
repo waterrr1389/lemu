@@ -4,6 +4,7 @@
 use super::{
     describe,
     expr::{self, Expr, Names},
+    memory,
     stops::{Detail, Kind, Point},
     timeline::{Reason, Timeline},
 };
@@ -120,7 +121,7 @@ impl Subject {
                 "`{text}` is an address, which never changes; `watch *{text}` follows the word there"
             )),
             Expr::Number(_) => Err(format!("`{text}` never changes")),
-            expression => Ok(Kind::Change(expression)),
+            expression => Ok(Kind::Change(expression.placed(self.machine()))),
         }
     }
 
@@ -137,6 +138,10 @@ impl Subject {
         } else {
             number::size(rest)?
         };
+        let physical = memory::physical(self.machine(), addr, size);
+        let addr = physical.ok_or_else(|| {
+            format!("{size} bytes at {addr:#x} do not lie together in memory; watch each page")
+        })?;
         Ok(Kind::Access(Watch {
             addr,
             size,
@@ -182,6 +187,9 @@ impl Subject {
             Expr::Register(index) => return Ok(Location::Register(*index)),
             Expr::Control(index) => return Ok(Location::Control(*index)),
             Expr::Load(addr, size) => {
+                return self.memory_location(addr.eval(machine)?, *size);
+            }
+            Expr::LoadPhysical(addr, size) => {
                 return Ok(Location::Memory {
                     addr: addr.eval(machine)?,
                     size: *size,
@@ -190,7 +198,7 @@ impl Subject {
             Expr::Pc | Expr::Step => None,
             address => Some(address.eval(machine)?),
         };
-        let addr = addr.filter(|addr| machine.read(*addr, &mut [0]));
+        let addr = addr.filter(|addr| memory::read(machine, *addr, &mut [0]));
         let addr = addr.ok_or_else(|| {
             format!(
                 "`{text}` does not name a place that holds a value; \
@@ -199,10 +207,17 @@ impl Subject {
         })?;
         let object = self.symbols().object_at(addr);
         let object = object.filter(|object| object.addr == addr && (1..=8).contains(&object.size));
-        Ok(Location::Memory {
-            addr,
-            size: object.map_or(machine.isa().word, |object| object.size as u8),
-        })
+        let size = object.map_or(machine.isa().word, |object| object.size as u8);
+        self.memory_location(addr, size)
+    }
+
+    fn memory_location(&self, addr: u64, size: u8) -> Result<Location, String> {
+        let physical = memory::physical(self.machine(), addr, size.into());
+        physical
+            .map(|addr| Location::Memory { addr, size })
+            .ok_or_else(|| {
+                format!("the program has no {size} bytes together in memory at {addr:#x}")
+            })
     }
 
     /// The value a location has here. `None` if there is no such place.

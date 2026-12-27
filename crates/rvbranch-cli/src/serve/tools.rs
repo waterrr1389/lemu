@@ -592,6 +592,7 @@ fn evaluate(server: &mut Server, arguments: &Arguments) -> Outcome {
 }
 
 fn memory(server: &mut Server, arguments: &Arguments) -> Outcome {
+    use crate::debug::memory::read;
     const MOST: u64 = 1 << 16;
     let subject = server.choose(arguments)?;
     let place = arguments.expression("address")?.unwrap_or_default();
@@ -609,12 +610,12 @@ fn memory(server: &mut Server, arguments: &Arguments) -> Outcome {
     let mut bytes = vec![];
     for at in 0..size {
         let mut byte = [0];
-        if !machine.read(addr.wrapping_add(at), &mut byte) || form == "text" && byte == [0] {
+        if !read(machine, addr.wrapping_add(at), &mut byte) || form == "text" && byte == [0] {
             break;
         }
         bytes.push(byte[0]);
     }
-    if bytes.is_empty() && !machine.read(addr, &mut [0]) {
+    if bytes.is_empty() && !read(machine, addr, &mut [0]) {
         return Err(format!("there is no memory at {addr:#x}"));
     }
     let content: Value = match form {

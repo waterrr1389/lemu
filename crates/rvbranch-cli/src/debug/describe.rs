@@ -1,6 +1,6 @@
 //! Machines and steps in words.
 
-use super::session::Subject;
+use super::{memory, session::Subject};
 use crate::{load, number::grouped};
 use rvbranch::{
     Access, AccessKind, Computer, Location, Machine, Step, Stop, Symbols, Wait,
@@ -20,11 +20,11 @@ pub fn place(addr: u64, symbols: &Symbols) -> String {
 /// there is no memory.
 pub fn instruction(machine: &Machine, addr: u64, symbols: &Symbols) -> Option<(u32, u8, String)> {
     let mut bytes = [0; 4];
-    if !machine.read(addr, &mut bytes[..2]) {
+    if !memory::read(machine, addr, &mut bytes[..2]) {
         return None;
     }
     let len = if bytes[0] & 3 == 3 { 4 } else { 2 };
-    if len == 4 && !machine.read(addr, &mut bytes) {
+    if len == 4 && !memory::read(machine, addr, &mut bytes) {
         return None;
     }
     let raw = u32::from_le_bytes(bytes);
@@ -40,21 +40,28 @@ pub fn line(machine: &Machine, addr: u64, symbols: &Symbols) -> String {
 }
 
 pub fn access(access: &Access) -> String {
-    let Access {
-        addr, value, size, ..
-    } = access;
-    match access.kind {
+    let Access { value, size, .. } = access;
+    let addr = access.virt;
+    let text = match access.kind {
         AccessKind::Load => format!("read {value:#x} from {addr:#x}"),
         AccessKind::Store => format!("wrote {value:#x} to {addr:#x} ({})", bytes((*size).into())),
         AccessKind::Transfer => format!(
             "a device wrote {value:#x} to {addr:#x} ({})",
             bytes((*size).into())
         ),
-        AccessKind::PageTable => format!("marked the page table entry at {addr:#x}: {value:#x}"),
+        AccessKind::PageTable => format!(
+            "marked the page table entry at {:#x}: {value:#x}",
+            access.addr
+        ),
         AccessKind::DeviceLoad => format!("read {value:#x} from the device at {addr:#x}"),
         AccessKind::DeviceStore => format!("wrote {value:#x} to the device at {addr:#x}"),
         AccessKind::Input => format!("got {value:#x} from outside at {addr:#x}"),
         AccessKind::Output => format!("printed {:?}", char::from(*value as u8)),
+    };
+    if access.virt == access.addr {
+        text
+    } else {
+        format!("{text}, physical {:#x}", access.addr)
     }
 }
 
@@ -109,7 +116,13 @@ pub fn location(location: Location, machine: &Machine, symbols: &Symbols) -> Str
             )
         }
         Location::Memory { addr, size } => {
-            format!("{} at {}", bytes(size.into()), place(addr, symbols))
+            let bytes = bytes(size.into());
+            // Names are for the addresses that the program uses.
+            if machine.translate(addr) == Some(addr) {
+                format!("{bytes} at {}", place(addr, symbols))
+            } else {
+                format!("{bytes} at physical {addr:#x}")
+            }
         }
     }
 }

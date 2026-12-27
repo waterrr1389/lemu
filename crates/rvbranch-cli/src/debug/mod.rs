@@ -4,6 +4,7 @@
 mod commands;
 pub mod describe;
 pub mod expr;
+pub mod memory;
 pub mod session;
 pub mod stops;
 pub mod timeline;

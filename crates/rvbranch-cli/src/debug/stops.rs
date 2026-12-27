@@ -85,11 +85,9 @@ fn hash(addr: u64) -> u64 {
 }
 
 fn matches(watch: &Watch, access: &Access) -> bool {
-    use rvbranch::AccessKind::{DeviceLoad, Input, Load};
-    let reads = matches!(access.kind, Load | DeviceLoad | Input);
     let wanted = match watch.accesses {
-        Accesses::Reads => reads,
-        Accesses::Writes => !reads,
+        Accesses::Reads => !access.kind.writes(),
+        Accesses::Writes => access.kind.writes(),
         Accesses::All => true,
     };
     let within = |addr: u64, start: u64, size: u64| addr.wrapping_sub(start) < size;
@@ -166,6 +164,7 @@ impl<'a> Lookout<'a> {
                 || edited
                 || reads.other
                 || reads.memory && done.memory
+                || reads.mapping && done.mapping
                 || reads.registers & done.registers != 0;
             if !concerned {
                 continue;
@@ -225,6 +224,10 @@ impl<C: Computer> Observer<C> for Lookout<'_> {
     #[inline]
     fn register(&mut self, index: u8, _: u64) {
         self.done.registers |= 1 << (index & 63);
+    }
+    #[inline]
+    fn control(&mut self, _: u16, _: u64) {
+        self.done.mapping = true;
     }
     #[inline]
     fn access(&mut self, access: Access) {
