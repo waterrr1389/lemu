@@ -73,10 +73,21 @@ pub struct Reference {
     pub machine: Machine,
 }
 
-/// Registers that count time or show interrupt lines. Their values come from
-/// outside the instruction stream, so a read of one is an input.
+/// Registers that count time, show interrupt lines, or identify the design.
+/// Their values do not follow from the instructions, so a read of one is an
+/// input.
 fn is_external(csr: u16) -> bool {
-    matches!(csr, 0x344 | 0xb00 | 0xb02 | 0xb80 | 0xb82 | 0xc00..=0xc02 | 0xc80..=0xc82)
+    matches!(csr, 0x301 | 0x344 | 0xf11..=0xf15 | 0xb00 | 0xb02 | 0xb80 | 0xb82 | 0xc00..=0xc02 | 0xc80..=0xc82)
+}
+
+/// Whether a design says that its store-conditional failed. If the instruction
+/// throws the result away, only the missing store tells.
+fn claims_failed_store(claim: &Claim) -> bool {
+    match claim.register {
+        Some(Some((_, failed))) => failed != 0,
+        Some(None) => claim.accesses.as_ref().is_some_and(Vec::is_empty),
+        None => false,
+    }
 }
 
 fn is_store(access: &Access) -> bool {
@@ -147,6 +158,10 @@ impl Reference {
     }
 
     fn execute(&mut self, claim: &Claim) -> Result<Step, (Vec<Field>, String)> {
+        // A design may let any store-conditional fail.
+        if claims_failed_store(claim) && self.next_is_store_conditional() {
+            self.machine.cancel_reservation();
+        }
         loop {
             match Step::take(&mut self.machine) {
                 Ok(step) => return Ok(step),
@@ -162,6 +177,13 @@ impl Reference {
                 Err(stop) => return Err((vec![], format!("the reference cannot go on: {stop:?}"))),
             }
         }
+    }
+
+    fn next_is_store_conditional(&self) -> bool {
+        let mut raw = [0; 4];
+        self.machine.read(self.machine.pc(), &mut raw)
+            && Inst::decode(u32::from_le_bytes(raw), self.machine.xlen())
+                .is_some_and(|inst| matches!(inst.op, Op::StoreConditional { .. }))
     }
 
     /// What the device gave the design.

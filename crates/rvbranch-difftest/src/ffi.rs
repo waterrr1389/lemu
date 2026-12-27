@@ -2,7 +2,7 @@
 
 use crate::{Cause, Claim, Field, Mismatch, Reference};
 use rvbranch::{
-    Access, AccessKind, Computer, Config, Step,
+    Access, AccessKind, Computer, Config, Machine, Step,
     riscv::{Device, Ebreak, Xlen},
 };
 use std::ffi::{CString, c_char};
@@ -271,6 +271,48 @@ pub unsafe extern "C" fn rvb_write(
     done
 }
 
+/// Hands over a range of memory in pieces, after making sure that all of it
+/// exists. A size that is a mistake costs nothing this way, however large.
+fn in_pieces(
+    machine: &Machine,
+    addr: u64,
+    size: usize,
+    mut take: impl FnMut(usize, &[u8]),
+) -> bool {
+    let mut buffer = [0; 4096];
+    for copying in [false, true] {
+        for at in (0..size).step_by(buffer.len()) {
+            let piece = &mut buffer[..(size - at).min(4096)];
+            let Some(from) = addr.checked_add(at as u64) else {
+                return false;
+            };
+            if !machine.read(from, piece) {
+                return false;
+            }
+            if copying {
+                take(at, piece);
+            }
+        }
+    }
+    true
+}
+
+/// Copies memory of a machine to a caller. False, with nothing written, if not
+/// all of it exists.
+///
+/// # Safety
+///
+/// `data` must point to `size` writable bytes.
+pub(crate) unsafe fn copy_out(machine: &Machine, addr: u64, data: *mut u8, size: usize) -> bool {
+    in_pieces(machine, addr, size, |at, piece| {
+        // SAFETY: the pieces lie within the bytes that the caller promises.
+        unsafe {
+            data.add(at)
+                .copy_from_nonoverlapping(piece.as_ptr(), piece.len())
+        };
+    })
+}
+
 /// # Safety
 ///
 /// `reference` must be valid, and `data` point to `size` writable bytes.
@@ -281,12 +323,9 @@ pub unsafe extern "C" fn rvb_read(
     data: *mut u8,
     size: usize,
 ) -> bool {
-    let mut bytes = vec![0; size];
-    let done = reference.reference.machine.read(addr, &mut bytes);
-    if done {
-        // SAFETY: promised by the caller.
-        unsafe { data.copy_from_nonoverlapping(bytes.as_ptr(), size) };
-    } else {
+    // SAFETY: promised by the caller.
+    let done = unsafe { copy_out(&reference.reference.machine, addr, data, size) };
+    if !done {
         reference.say(&format!("{size} bytes at {addr:#x} are not all in RAM"));
     }
     done
@@ -429,4 +468,28 @@ pub unsafe extern "C" fn rvb_check_registers(
 #[unsafe(no_mangle)]
 pub extern "C" fn rvb_message(reference: &RvbRef) -> *const c_char {
     reference.message.as_ptr()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvbranch::riscv::RAM_BASE;
+
+    #[test]
+    fn a_range_is_handed_over_whole_or_not_at_all() {
+        let config = Config {
+            ram: vec![(RAM_BASE, 1 << 16)],
+            ..Config::default()
+        };
+        let mut machine = Machine::new(config).unwrap();
+        let bytes: Vec<u8> = (0..10_000_u32).map(|i| i as u8).collect();
+        assert!(machine.write(RAM_BASE + 5, &bytes));
+        let mut got: Vec<u8> = vec![];
+        assert!(in_pieces(&machine, RAM_BASE + 5, 10_000, |_, piece| got.extend(piece)));
+        assert_eq!(got, bytes);
+        for size in [(1 << 16) + 1, usize::MAX] {
+            let nothing = |_, _: &[u8]| panic!("this range does not exist");
+            assert!(!in_pieces(&machine, RAM_BASE, size, nothing));
+        }
+    }
 }

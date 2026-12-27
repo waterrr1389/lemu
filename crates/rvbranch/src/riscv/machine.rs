@@ -233,6 +233,11 @@ impl Machine {
         self.privilege
     }
 
+    /// Lets the next store-conditional fail, which a hart may do at any time.
+    pub fn cancel_reservation(&mut self) {
+        self.reservation = None;
+    }
+
     /// False if the hart does not have this level.
     pub fn set_privilege(&mut self, level: u8) -> bool {
         if ![USER, MACHINE].contains(&level) {

@@ -9,8 +9,9 @@
 //! many projects. For those, set `RVBRANCH_DIFFTEST=keep-mstatus` in the
 //! environment: then only CSR instructions change it.
 
+use crate::ffi::copy_out;
 use rvbranch::{
-    Computer, Config, Input, Machine, Step, Stop,
+    Computer, Config, Input, Machine, Step, Stop, Wait,
     riscv::{
         Ebreak, Exception, RAM_BASE, Xlen,
         inst::{Inst, Op},
@@ -75,7 +76,14 @@ fn by_csr_instruction(step: &Step, xlen: Xlen) -> bool {
 fn step(machine: &mut Machine) -> Result<Step, Stop<Exception>> {
     static HINT: Once = Once::new();
     let before = machine.csr(MSTATUS).unwrap_or(0);
-    let step = Step::take(machine)?;
+    let step = match Step::take(machine) {
+        // WFI may end for any reason, and the harness counts it as one instruction.
+        Err(Stop::Waiting(Wait::Interrupt)) => {
+            machine.set_pc(machine.pc());
+            Step::take(machine)?
+        }
+        step => step?,
+    };
     let after = machine.csr(MSTATUS).unwrap_or(0);
     if after != before && !by_csr_instruction(&step, machine.xlen()) {
         if keeps_mstatus() {
@@ -196,13 +204,8 @@ pub unsafe extern "C" fn difftest_memcpy(
                 std::slice::from_raw_parts(buffer, size)
             })
         } else {
-            let mut bytes = vec![0; size];
-            let done = machine.read(addr.into(), &mut bytes);
-            if done {
-                // SAFETY: the caller provides `size` writable bytes.
-                unsafe { buffer.copy_from_nonoverlapping(bytes.as_ptr(), size) };
-            }
-            done
+            // SAFETY: the caller provides `size` writable bytes.
+            unsafe { copy_out(machine, addr.into(), buffer, size) }
         }
     });
     if !done {

@@ -121,7 +121,14 @@ bool rvb_set_privilege(rvb_ref *ref, uint32_t level);
  * not enabled, trapped where there is no handler, or did not say what it got
  * from a device.
  *
- * Reads of cycle, time and instret, and of mip, get their value from rd_value.
+ * Reads of cycle, time and instret, of mip, and of the registers that identify
+ * a design (misa, mvendorid, ...) get their value from rd_value. So does the
+ * failure of a store-conditional, which a design may choose.
+ *
+ * Two things a correct design may do are reported as mistakes: raising an
+ * exception for a misaligned load or store in RAM, which the reference always
+ * completes, and an access fault because a device answered with a bus error.
+ *
  * EBREAK is a breakpoint exception; a harness that ends there does not report
  * it. */
 uint32_t rvb_check(rvb_ref *ref, const rvb_commit *design, rvb_commit *expected);

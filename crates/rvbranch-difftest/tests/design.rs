@@ -288,3 +288,104 @@ fn an_access_that_the_design_did_not_make_is_reported() {
     let step = reference.check(&claim).unwrap();
     assert_eq!(step.accesses[0].kind, AccessKind::Input);
 }
+
+/// Makes a reference at the start of a program of its own.
+fn reference_for(program: &[u32]) -> Reference {
+    let mut reference = reference();
+    let image: Vec<u8> = program.iter().flat_map(|i| i.to_le_bytes()).collect();
+    assert!(reference.machine.write(RAM_BASE, &image));
+    reference
+}
+
+#[test]
+fn a_design_identifies_itself() {
+    let program = [
+        0x3010_2573, // csrr a0, misa
+        0xf110_2573, // csrr a0, mvendorid
+        0xf120_2573, // csrr a0, marchid
+        0xf140_2573, // csrr a0, mhartid
+    ];
+    let mut reference = reference_for(&program);
+    for value in [0x4000_0100, 0x7973_7978, 25_100_261, 3] {
+        let claim = Claim {
+            register: Some(Some((10, value))),
+            ..Claim::default()
+        };
+        reference.check(&claim).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(reference.machine.register(10), value);
+    }
+}
+
+#[test]
+fn a_store_conditional_may_fail_but_not_lie() {
+    const LR: u32 = 0x1007_252f; // lr.w a0, (a4)
+    const SC: u32 = 0x18f7_25af; // sc.w a1, a5, (a4)
+    const SC_QUIET: u32 = 0x18f7_202f; // sc.w x0, a5, (a4)
+    const TARGET: u64 = RAM_BASE + 0x100;
+    let after_lr = |sc| {
+        let mut reference = reference_for(&[LR, sc]);
+        reference.machine.set_register(14, TARGET);
+        reference.machine.set_register(15, 7);
+        reference.check(&Claim::default()).unwrap();
+        reference
+    };
+    let stored = |reference: &Reference| {
+        let mut word = [0; 4];
+        assert!(reference.machine.read(TARGET, &mut word));
+        u32::from_le_bytes(word)
+    };
+    let says = |register, accesses| Claim {
+        register: Some(register),
+        accesses: Some(accesses),
+        ..Claim::default()
+    };
+    let store = Access {
+        addr: TARGET,
+        value: 7,
+        size: 4,
+        kind: AccessKind::Store,
+    };
+
+    // It fails, and says so in a register or by not storing.
+    for (sc, register) in [(SC, Some((11, 1))), (SC_QUIET, None)] {
+        let mut reference = after_lr(sc);
+        let result = reference.check(&says(register, vec![]));
+        result.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(stored(&reference), 0);
+    }
+    // It succeeds.
+    for (sc, register) in [(SC, Some((11, 0))), (SC_QUIET, None)] {
+        let mut reference = after_lr(sc);
+        let result = reference.check(&says(register, vec![store]));
+        result.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(stored(&reference), 7);
+    }
+    // It says one thing and does another.
+    for (register, accesses) in [((11, 0), vec![]), ((11, 1), vec![store])] {
+        let error = after_lr(SC).check(&says(Some(register), accesses));
+        assert_eq!(error.unwrap_err().fields, [Field::Access]);
+    }
+}
+
+#[test]
+fn a_wait_for_an_interrupt_is_one_instruction_for_both() {
+    let _alone = nemu_reference();
+    let program = [0x1050_0073_u32, 0x0010_0513, 0x0010_0593]; // wfi; li a0, 1; li a1, 1
+    let mut image: Vec<u8> = program.iter().flat_map(|i| i.to_le_bytes()).collect();
+    let mut state = State::default();
+    // SAFETY: both buffers are as large as the call says or implies.
+    unsafe {
+        nemu::difftest_memcpy(RAM_BASE as u32, image.as_mut_ptr(), image.len(), 1);
+        nemu::difftest_regcpy(&mut state, 0);
+        state.pc = RAM_BASE as u32;
+        nemu::difftest_regcpy(&mut state, 1);
+    }
+    nemu::difftest_exec(1);
+    nemu::difftest_exec(2);
+    // SAFETY: the same.
+    unsafe { nemu::difftest_regcpy(&mut state, 0) };
+    assert_eq!(
+        (state.pc, state.gpr[10], state.gpr[11]),
+        (0x8000_000c, 1, 1)
+    );
+}
