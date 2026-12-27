@@ -99,21 +99,20 @@ impl Machine {
             return false;
         }
         let rv32 = self.xlen == Xlen::Rv32;
-        // During the writing instruction the count is one short of what the
-        // next instruction reads.
-        let next = self.steps + 1;
+        // A write takes the place of the count of the writing instruction, for
+        // the half that is not written too.
+        let (now, next) = (self.steps, self.steps + 1);
         let set_low = |offset: u64| {
-            let old = next.wrapping_add(offset);
             let new = if rv32 {
-                old >> 32 << 32 | value & 0xffff_ffff
+                now.wrapping_add(offset) >> 32 << 32 | value & 0xffff_ffff
             } else {
                 value
             };
             new.wrapping_sub(next)
         };
         let set_high = |offset: u64| {
-            let old = next.wrapping_add(offset);
-            (old & 0xffff_ffff | value << 32).wrapping_sub(next)
+            let low = now.wrapping_add(offset) & 0xffff_ffff;
+            (low | value << 32).wrapping_sub(next)
         };
         let instruction = if self.compressed { !1 } else { !3 };
         let c = &mut self.csrs;
