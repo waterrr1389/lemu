@@ -1,6 +1,7 @@
 //! The RISC-V machine.
 
 mod assembly;
+mod board;
 mod compressed;
 mod csr;
 pub mod device;
@@ -11,6 +12,7 @@ pub mod nemu;
 pub mod semantics;
 
 pub use assembly::{Asm, REGISTERS, disassemble};
+pub use board::Board;
 pub use csr::{csr_name, csr_number};
 pub use device::Device;
 pub use inst::Xlen;

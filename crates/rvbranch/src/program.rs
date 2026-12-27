@@ -120,10 +120,16 @@ impl Program {
         })
     }
 
-    /// The default machine, with the width and the instructions the program was
-    /// built for. A flat image does not tell, and gets the defaults.
+    /// The machine it [seems to be built for](Self::board), with the width and
+    /// the instructions the program needs. A flat image does not tell those, and
+    /// gets the defaults.
     pub fn config(&self) -> Config {
-        let mut config = Config::default();
+        self.adapt(self.board().config())
+    }
+
+    /// Changes the width and the instructions of a machine to those the program
+    /// was built for, if the file tells.
+    pub fn adapt(&self, mut config: Config) -> Config {
         if let Some((xlen, compressed)) = self.built_for {
             config.xlen = xlen;
             config.compressed = compressed;
@@ -131,7 +137,7 @@ impl Program {
         config
     }
 
-    /// A new [default machine](Self::config) about to execute the program.
+    /// A new [machine for it](Self::config) about to execute the program.
     pub fn machine(&self) -> Result<Machine, String> {
         self.machine_with(self.config())
     }
