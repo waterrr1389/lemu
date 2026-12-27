@@ -217,7 +217,8 @@ mod tests {
         assert!(a == b);
         // Whether a zero page was ever touched is not part of the state.
         b.set(9 * PAGE, [0u8]);
-        assert!(a == b && b == a);
+        assert!(a == b);
+        assert!(b == a);
     }
 
     #[test]
