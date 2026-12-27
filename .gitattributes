@@ -3,3 +3,4 @@
 *.gb binary
 *.ttf binary
 Cargo.lock linguist-generated
+crates/rvbranch/tests/riscv-tests/bin/*.bin binary
