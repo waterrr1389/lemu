@@ -217,6 +217,11 @@ impl Machine {
         self.halted
     }
 
+    /// Addresses of each RAM.
+    pub fn memory(&self) -> impl Iterator<Item = Range<u64>> {
+        self.ram.iter().map(Ram::range)
+    }
+
     pub fn devices(&self) -> impl Iterator<Item = (u64, &Device)> {
         self.devices
             .iter()
