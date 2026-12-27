@@ -22,11 +22,17 @@ pub enum Stop<T> {
     Fault(T),
 }
 
+/// What a machine waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait {
     /// The next instruction reads a value that is not in the machine. It
     /// completes once an answer has been sent.
-    Answer { addr: u64, size: u8 },
+    Answer {
+        /// Address it reads from.
+        addr: u64,
+        /// Bytes it reads. An answer is cut to them.
+        size: u8,
+    },
     /// The program sleeps, and no timer will wake it.
     Interrupt,
 }
@@ -34,7 +40,9 @@ pub enum Wait {
 /// The picture a computer shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Screen {
+    /// Pixels in a row.
     pub width: u32,
+    /// Number of rows.
     pub height: u32,
     /// Rows from top to bottom, each pixel as `0x00rrggbb`.
     pub pixels: Vec<u32>,
@@ -46,6 +54,7 @@ pub struct Screen {
 /// explain what it did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Isa {
+    /// What it is called, such as `RV32`.
     pub name: &'static str,
     /// Bytes of an address.
     pub word: u8,
@@ -58,9 +67,17 @@ pub struct Isa {
 /// A place in a machine that holds a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Location {
+    /// The register with this number.
     Register(u8),
+    /// The [control register](Computer::control) with this number.
     Control(u16),
-    Memory { addr: u64, size: u8 },
+    /// Bytes in memory, the lowest one first.
+    Memory {
+        /// Address of the first one.
+        addr: u64,
+        /// How many. Values are read from up to eight.
+        size: u8,
+    },
 }
 
 /// Where an instruction makes execution go on, by the conventions of its ABI.
@@ -71,9 +88,12 @@ pub enum Flow {
     /// Somewhere else, without a way back. `indirect` if the address is a
     /// value and not part of the instruction.
     Jump {
+        /// Whether the address was computed.
         indirect: bool,
     },
+    /// Into a function, which is expected to return.
     Call,
+    /// Out of a function, back to its caller.
     Return,
     /// To what an exception or interrupt interrupted.
     TrapReturn,
@@ -89,7 +109,12 @@ pub enum Derivation {
     Copy(Location),
     /// As a copy, but made by two instructions: the value is that of register
     /// `from` before the instruction that last wrote register `shifted`.
-    CopyBefore { shifted: u8, from: u8 },
+    CopyBefore {
+        /// The register that the first instruction wrote.
+        shifted: u8,
+        /// The register that instruction read the value from.
+        from: u8,
+    },
     /// Read from outside the machine.
     Input,
     /// Read from a device.
@@ -118,14 +143,21 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     /// Names what went wrong. Its text is shown to people.
     type Trap: Copy + PartialEq + std::fmt::Debug + std::fmt::Display + Send + Sync + 'static;
 
+    /// Names and conventions of its instruction set.
     fn isa(&self) -> &'static Isa;
     /// Completed steps since the machine was made. A step executes one
     /// instruction, or takes one interrupt.
     fn position(&self) -> u64;
+    /// Address of the instruction that executes next.
     fn pc(&self) -> u64;
+    /// Lets execution go on at another address, which is not checked before the
+    /// next step.
     fn set_pc(&mut self, pc: u64);
+    /// The value of a register, zero-extended. Panics if there is no such
+    /// register; [`Isa::registers`] has them all.
     fn register(&self, index: u8) -> u64;
-    /// Bits the register does not have are dropped.
+    /// Changes a register. Bits it does not have are dropped, and one that is
+    /// always zero stays so. Panics as [`register`](Self::register) does.
     fn set_register(&mut self, index: u8, value: u64);
     /// A register that controls the machine. `None` if there is none with this
     /// number.
@@ -185,6 +217,8 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
 pub struct Snapshot<C>(C);
 
 impl<C: Computer> Snapshot<C> {
+    /// Sets a copy aside. The computer itself stays as it is, and shares its
+    /// memory with the copy from now on.
     pub fn of(computer: &mut C) -> Self {
         computer.freeze();
         Self(computer.clone())

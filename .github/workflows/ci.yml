@@ -24,6 +24,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --workspace --locked
+      - name: Run the examples
+        shell: bash
+        run: |
+          for example in futures last_write device compare_runs count experiment; do
+            cargo run --locked -p rvbranch --example $example
+          done
 
   lint:
     runs-on: ubuntu-latest

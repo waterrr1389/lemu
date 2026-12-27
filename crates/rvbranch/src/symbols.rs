@@ -2,20 +2,27 @@
 
 use std::ops::Range;
 
+/// What a symbol names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SymbolKind {
+    /// Code that is called.
     Function,
+    /// A variable.
     Object,
     /// A place without a type, as labels in assembly are.
     Label,
 }
 
+/// A name for an address or a range of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Symbol {
+    /// As in the file, so C++ and Rust names are mangled.
     pub name: String,
+    /// First address.
     pub addr: u64,
-    /// 0 if unknown.
+    /// In bytes; 0 if unknown.
     pub size: u64,
+    /// What it names.
     pub kind: SymbolKind,
 }
 
@@ -145,10 +152,12 @@ impl Symbols {
         containing(&self.code, addr)
     }
 
+    /// The innermost function that contains `addr`.
     pub fn function_at(&self, addr: u64) -> Option<&Symbol> {
         self.functions.at(addr)
     }
 
+    /// The innermost object that contains `addr`.
     pub fn object_at(&self, addr: u64) -> Option<&Symbol> {
         self.objects.at(addr)
     }
