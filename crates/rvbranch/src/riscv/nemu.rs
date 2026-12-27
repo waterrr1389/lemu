@@ -3,7 +3,7 @@
 
 use super::{
     Config, Ebreak, RAM_BASE, Xlen,
-    device::{Device, Display},
+    device::{Clint, Device, Display},
 };
 
 const FRAME_BUFFER: u64 = 0xa100_0000;
@@ -30,7 +30,8 @@ pub fn key_code(name: &str) -> Option<u8> {
 
 impl Config {
     /// The machine NEMU provides to AM: 128 MiB of RAM, a serial line, a clock,
-    /// a keyboard, and a screen of 400 by 300 pixels.
+    /// a keyboard, and a screen of 400 by 300 pixels. The timer is an addition,
+    /// so that programs can sleep; NEMU has nothing at its address.
     ///
     /// The frame buffer is ordinary RAM, so that a pixel can be traced back to
     /// the instruction that drew it.
@@ -42,6 +43,7 @@ impl Config {
             ebreak: Ebreak::Halt,
             ram: vec![(RAM_BASE, 128 << 20), (FRAME_BUFFER, display.bytes())],
             devices: vec![
+                (0x0200_0000, 0x1_0000, Device::Clint(Clint::default())),
                 (0xa000_0048, 8, Device::Microseconds),
                 (0xa000_0060, 4, Device::Keyboard(Default::default())),
                 (0xa000_0100, 8, Device::Display(display)),
