@@ -51,15 +51,24 @@ struct Entry {
 /// The entries, first the one that decides first. Without any, all memory is
 /// free to use.
 #[derive(Clone, PartialEq, Eq, Default)]
-pub(super) struct Pmp(Vec<Entry>);
+pub(super) struct Pmp {
+    entries: Vec<Entry>,
+    /// What follows from them, since every walk through page tables asks
+    /// several times: the first and last address of each active entry, with its
+    /// configuration.
+    ranges: Vec<(u64, u64, u8)>,
+}
 
 impl Pmp {
     pub fn new(entries: u8) -> Self {
-        Self(vec![Entry::default(); entries.into()])
+        Self {
+            entries: vec![Entry::default(); entries.into()],
+            ranges: vec![],
+        }
     }
 
     pub fn count(&self) -> u8 {
-        self.0.len() as u8
+        self.entries.len() as u8
     }
 
     /// The entries that a configuration register holds. RV64 has only the even
@@ -74,17 +83,18 @@ impl Pmp {
 
     pub fn config(&self, register: u16, rv32: bool) -> Option<u64> {
         let range = Self::configured(register, rv32)?;
-        if self.0.is_empty() {
+        if self.entries.is_empty() {
             return None;
         }
         // Entries that could exist but do not are zero.
-        let entries = self.0.get(range).unwrap_or_default();
+        let entries = self.entries.get(range).unwrap_or_default();
         let bytes = entries.iter().rev();
         Some(bytes.fold(0, |all, entry| all << 8 | u64::from(entry.config)))
     }
 
     pub fn set_config(&mut self, register: u16, value: u64, rv32: bool) {
-        let entries = Self::configured(register, rv32).and_then(|range| self.0.get_mut(range));
+        let entries =
+            Self::configured(register, rv32).and_then(|range| self.entries.get_mut(range));
         for (entry, byte) in entries.into_iter().flatten().zip(value.to_le_bytes()) {
             if entry.config & LOCKED == 0 {
                 let mut config = byte & !0x60;
@@ -95,35 +105,37 @@ impl Pmp {
                 entry.config = config;
             }
         }
+        self.ranges = self.ranges().collect();
     }
 
     pub fn address(&self, index: u16) -> Option<u64> {
-        let entry = self.0.get(usize::from(index));
-        (!self.0.is_empty()).then(|| entry.map_or(0, |entry| entry.addr))
+        let entry = self.entries.get(usize::from(index));
+        (!self.entries.is_empty()).then(|| entry.map_or(0, |entry| entry.addr))
     }
 
     pub fn set_address(&mut self, index: u16, value: u64, rv32: bool) {
         let index = usize::from(index);
-        if index >= self.0.len() {
+        if index >= self.entries.len() {
             return;
         }
         // A locked range also locks where it begins.
         let begins = |next: &Entry| next.config & (LOCKED | MODE) == LOCKED | TOR;
-        let locked =
-            self.0[index].config & LOCKED != 0 || self.0.get(index + 1).is_some_and(begins);
+        let locked = self.entries[index].config & LOCKED != 0
+            || self.entries.get(index + 1).is_some_and(begins);
         if !locked {
             let bits = if rv32 { 32 } else { 54 };
-            self.0[index].addr = value & ((1 << bits) - 1);
+            self.entries[index].addr = value & ((1 << bits) - 1);
+            self.ranges = self.ranges().collect();
         }
     }
 
     /// First and last address that each active entry is about.
     fn ranges(&self) -> impl Iterator<Item = (u64, u64, u8)> {
-        self.0.iter().enumerate().filter_map(|(i, entry)| {
+        self.entries.iter().enumerate().filter_map(|(i, entry)| {
             let (first, last) = match entry.config & MODE {
                 0 => return None,
                 TOR => {
-                    let start = if i == 0 { 0 } else { self.0[i - 1].addr };
+                    let start = if i == 0 { 0 } else { self.entries[i - 1].addr };
                     if start >= entry.addr {
                         return None;
                     }
@@ -142,12 +154,12 @@ impl Pmp {
 
     /// Whether `level` may use all `size` bytes at `addr`.
     pub fn allows(&self, addr: u64, size: u64, usage: Use, level: u8) -> bool {
-        if self.0.is_empty() {
+        if self.entries.is_empty() {
             return true;
         }
         let end = addr + (size - 1);
         let decides = |&(first, last, _): &(u64, u64, u8)| addr <= last && first <= end;
-        let Some((first, last, config)) = self.ranges().find(decides) else {
+        let Some((first, last, config)) = self.ranges.iter().copied().find(decides) else {
             return level == MACHINE;
         };
         if addr < first || last < end {
@@ -164,7 +176,7 @@ impl Pmp {
     /// Whether the same entry decides about every byte from `addr`.
     pub fn is_uniform(&self, addr: u64, size: u64) -> bool {
         let end = addr + (size - 1);
-        let mut ranges = self.ranges();
+        let mut ranges = self.ranges.iter().copied();
         // An entry that covers everything hides those after it.
         let first = ranges.find(|&(first, last, _)| addr <= last && first <= end);
         first.is_none_or(|(first, last, _)| first <= addr && end <= last)
