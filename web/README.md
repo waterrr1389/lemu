@@ -1,0 +1,33 @@
+# RVBranch in a browser
+
+A page that runs RISC-V programs, goes back in their past, and shares an
+instant as a link. Nothing is sent to a server; the link holds the program and
+everything that was typed.
+
+```sh
+rustup target add wasm32-unknown-unknown      # once
+web/build.sh
+python3 -m http.server --directory web 8000   # or any other static server
+```
+
+Then open <http://localhost:8000>. Three programs are included; ELF files, flat
+images and saved executions can be opened or dropped on the page.
+
+- **Small system with a bug** has three tasks, a timer and a shell. Type
+  `rename 1 primefinder`: the kernel panics a little later. Enter `tasks+0x101c`
+  as the address in *Memory*, select the word there, which is the pointer to the
+  next task, and go to the instruction that wrote it.
+- **Snake** draws on the screen and is played with the arrow keys. Pause it and
+  click a pixel to find the instruction that drew it.
+- **Sensor monitor** waits for numbers. Its source is in `studio/demo`.
+
+| Key | |
+| --- | --- |
+| space | run or pause |
+| `←` `→` | one instruction back or forward |
+| `Home` `End` | start and end of the execution |
+
+While the console or the screen has the focus, keys go to the program.
+
+`node web/test.mjs` checks the page in a headless Chromium. The programs' sources
+and the Makefile that builds them are in `programs/`.

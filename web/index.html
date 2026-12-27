@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>RVBranch</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="main.js"></script>
+</head>
+<body>
+  <header>
+    <h1>RVBranch</h1>
+    <label class="program">
+      <span class="quiet">Program</span>
+      <select id="program"></select>
+    </label>
+    <button id="open" type="button">Open file</button>
+    <input id="file" type="file" hidden>
+    <span id="board" class="quiet"></span>
+    <span class="space"></span>
+    <span id="notice" class="quiet" role="status"></span>
+    <button id="link" type="button" title="A link that opens at this position">Copy link</button>
+    <button id="save" type="button" title="A file that opens at this position">Save file</button>
+  </header>
+
+  <section class="transport" aria-label="Execution">
+    <button id="first" type="button" title="To the start (Home)">Start</button>
+    <button id="back" type="button" title="One instruction back (left arrow)">Back</button>
+    <button id="run" type="button" class="primary" title="Run or pause (space)">Run</button>
+    <button id="step" type="button" title="One instruction forward (right arrow)">Step</button>
+    <button id="last" type="button" title="To the end (End)">End</button>
+    <input id="timeline" type="range" min="0" max="0" value="0" step="1" aria-label="Position">
+    <label class="position">
+      <input id="position" inputmode="numeric" spellcheck="false" aria-label="Position">
+      <span id="end" class="quiet"></span>
+    </label>
+  </section>
+
+  <p id="message" role="status"></p>
+  <form id="answer" hidden>
+    <label for="value">Number to read</label>
+    <input id="value" autocomplete="off" spellcheck="false">
+    <button type="submit" class="primary">Send</button>
+  </form>
+
+  <main>
+    <section class="code" aria-label="Instructions">
+      <h2>Instructions <span id="place" class="quiet"></span></h2>
+      <div id="listing" class="mono"></div>
+    </section>
+
+    <section class="screen" aria-label="Screen" hidden>
+      <h2>Screen <span id="hint" class="quiet"></span></h2>
+      <canvas id="screen" tabindex="0"></canvas>
+    </section>
+
+    <section class="console" aria-label="Console">
+      <h2>Console <span class="quiet">click it to type</span></h2>
+      <pre id="console" class="mono" tabindex="0"></pre>
+    </section>
+
+    <section class="registers" aria-label="Registers">
+      <h2>Registers</h2>
+      <div id="registers" class="mono"></div>
+    </section>
+
+    <section class="memory" aria-label="Memory">
+      <h2>Memory
+        <form id="goto"><input id="address" autocomplete="off" spellcheck="false"
+          aria-label="Address or symbol" placeholder="address or symbol"></form>
+      </h2>
+      <div id="memory" class="mono"></div>
+    </section>
+
+    <section class="cause" aria-label="Selection">
+      <h2 id="selected">Selection</h2>
+      <div id="cause"></div>
+      <form id="change" hidden>
+        <input id="new" autocomplete="off" spellcheck="false" aria-label="New value">
+        <button type="submit">Change it here</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

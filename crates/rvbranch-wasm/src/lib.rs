@@ -1,0 +1,226 @@
+//! RVBranch as a WebAssembly module with plain exports.
+//!
+//! A page instantiates the module once for each program it works with; one
+//! instance holds one [`Session`]. Numbers go in and out as they are. Bytes and
+//! texts go in through [`rv_buffer`], and come out as a pointer to a buffer
+//! that stays valid until the next call, whose length [`rv_length`] tells.
+//! `web/engine.js` hides all of this.
+
+mod json;
+mod session;
+
+pub use session::Session;
+
+use rvbranch::{Computer, Edit, Input, Location};
+use std::cell::RefCell;
+
+#[derive(Default)]
+struct Instance {
+    session: Option<Session>,
+    /// What the page passes in.
+    given: Vec<u8>,
+    /// What the last call returned.
+    result: Vec<u8>,
+}
+
+thread_local! {
+    static INSTANCE: RefCell<Instance> = RefCell::default();
+}
+
+fn with<T>(f: impl FnOnce(&mut Instance) -> T) -> T {
+    INSTANCE.with_borrow_mut(f)
+}
+
+/// Runs `f` if a program is open. Otherwise gives the default.
+fn session<T: Default>(f: impl FnOnce(&mut Session) -> T) -> T {
+    with(|instance| instance.session.as_mut().map(f).unwrap_or_default())
+}
+
+/// Returns bytes to the page.
+fn give(bytes: Vec<u8>) -> *const u8 {
+    with(|instance| {
+        instance.result = bytes;
+        instance.result.as_ptr()
+    })
+}
+
+/// Takes the bytes the page has written.
+fn take() -> Vec<u8> {
+    with(|instance| std::mem::take(&mut instance.given))
+}
+
+fn take_text() -> String {
+    String::from_utf8_lossy(&take()).into_owned()
+}
+
+/// Makes room for `size` bytes that the page writes before its next call.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_buffer(size: usize) -> *mut u8 {
+    with(|instance| {
+        instance.given = vec![0; size];
+        instance.given.as_mut_ptr()
+    })
+}
+
+/// Length of the result of the last call that returned a pointer.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_length() -> usize {
+    with(|instance| instance.result.len())
+}
+
+/// Opens the program in the buffer, which begins with a line that names the
+/// board, perhaps empty, and one that names the program. Returns an error, or nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_open() -> *const u8 {
+    let given = take();
+    let mut parts = given.splitn(3, |&byte| byte == b'\n');
+    let mut text = || String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned();
+    let (board, name) = (text(), text());
+    let file = parts.next().unwrap_or_default();
+    opened(Session::open(&name, file, &board))
+}
+
+/// Opens the saved execution in the buffer. Returns an error, or nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_open_saved() -> *const u8 {
+    opened(Session::open_saved(&take()))
+}
+
+fn opened(result: Result<Session, String>) -> *const u8 {
+    match result {
+        Ok(session) => {
+            with(|instance| instance.session = Some(session));
+            give(vec![])
+        }
+        Err(error) => give(error.into_bytes()),
+    }
+}
+
+/// See [`Session::save`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_save() -> *const u8 {
+    give(session(|s| s.save()))
+}
+
+/// See [`Session::state`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_state() -> *const u8 {
+    give(session(|s| s.state()).into_bytes())
+}
+
+/// See [`Session::advance`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_advance(limit: u64, time: u64) -> bool {
+    session(|s| s.advance(limit, time))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_go(position: u64) {
+    session(|s| s.go(position));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_toggle_breakpoint(pc: u64) {
+    session(|s| s.toggle_breakpoint(pc));
+}
+
+/// See [`Session::listing`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_listing(before: u64, count: usize) -> *const u8 {
+    give(session(|s| s.listing(before, count)).into_bytes())
+}
+
+/// `size` bytes of memory, or nothing if they are not all RAM.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_memory(addr: u64, size: usize) -> *const u8 {
+    let mut bytes = vec![0; size];
+    let found = session(|s| s.machine().read(addr, &mut bytes));
+    give(if found { bytes } else { vec![] })
+}
+
+/// What was printed, from the byte `from` on.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_output(from: usize) -> *const u8 {
+    give(session(|s| {
+        s.output().get(from..).unwrap_or_default().to_vec()
+    }))
+}
+
+/// The screen: width, height and number of pictures so far as 32-bit numbers,
+/// then the pixels as red, green, blue and opacity. Nothing without a screen.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_screen() -> *const u8 {
+    let screen = session(|s| s.machine().screen());
+    give(screen.map_or(vec![], |screen| {
+        let numbers = [screen.width, screen.height, screen.frames as u32];
+        let mut bytes: Vec<u8> = numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
+        for pixel in screen.pixels {
+            let [_, red, green, blue] = pixel.to_be_bytes();
+            bytes.extend([red, green, blue, 0xff]);
+        }
+        bytes
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_send_answer(value: u64) -> bool {
+    session(|s| s.send(Input::Answer(value)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_send_serial(byte: u8) -> bool {
+    session(|s| s.send(Input::Serial(byte)))
+}
+
+/// The key's name in the buffer is one of `riscv::nemu::KEYS`. False if there
+/// is no such key, or no keyboard.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_send_key(down: bool) -> bool {
+    let code = rvbranch::riscv::nemu::key_code(&take_text());
+    session(|s| code.map(|code| s.send(Input::Key { code, down })).is_some())
+}
+
+/// Changes a register. Returns an error, or nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_set_register(index: u8, value: u64) -> *const u8 {
+    let result = session(|s| s.edit(Edit::Register(index, value)).err());
+    give(result.unwrap_or_default().into_bytes())
+}
+
+/// Changes a word of memory. Returns an error, or nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_set_word(addr: u64, value: u32) -> *const u8 {
+    let bytes = value.to_le_bytes().to_vec();
+    let result = session(|s| s.edit(Edit::Memory { addr, bytes }).err());
+    give(result.unwrap_or_default().into_bytes())
+}
+
+/// See [`Session::last_write`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_last_register_write(index: u8) -> *const u8 {
+    give(session(|s| s.last_write(Location::Register(index))).into_bytes())
+}
+
+/// See [`Session::last_write`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_last_memory_write(addr: u64, size: u8) -> *const u8 {
+    give(session(|s| s.last_write(Location::Memory { addr, size })).into_bytes())
+}
+
+/// The address that the text in the buffer names, as a number in hexadecimal,
+/// or nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_find() -> *const u8 {
+    let text = take_text();
+    let addr = session(|s| s.find(&text));
+    give(
+        addr.map_or(String::new(), |addr| format!("{addr:x}"))
+            .into_bytes(),
+    )
+}
+
+/// The symbol at an address, or nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_label(addr: u64) -> *const u8 {
+    give(session(|s| s.label(addr)).unwrap_or_default().into_bytes())
+}

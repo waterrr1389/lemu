@@ -1,0 +1,280 @@
+// Uses the page in a headless Chromium as a person would.
+//
+//   node web/test.mjs [directory for screenshots]
+//
+// Needs `web/build.sh` to have run. CHROMIUM names the browser if it is not
+// `chromium`.
+
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { extname, join, normalize } from "node:path";
+
+const root = import.meta.dirname;
+const pictures = process.argv[2];
+const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
+
+const server = createServer(async (request, response) => {
+  const path = normalize(new URL(request.url, "http://page").pathname).replace(/\/$/, "/index.html");
+  try {
+    const file = await readFile(join(root, path));
+    // Like a server that knows nothing about WebAssembly.
+    response.setHeader("Content-Type", types[extname(path)] ?? "application/octet-stream");
+    response.end(file);
+  } catch {
+    response.writeHead(404).end();
+  }
+});
+await new Promise((listening) => server.listen(0, "127.0.0.1", listening));
+const page = `http://127.0.0.1:${server.address().port}/`;
+
+const profile = await mkdtemp(join(tmpdir(), "rvbranch-page-"));
+const browser = spawn(process.env.CHROMIUM ?? "chromium", [
+  "--headless=new", "--disable-gpu", "--no-first-run", "--remote-debugging-port=0",
+  `--user-data-dir=${profile}`, "--window-size=1360,860", "about:blank",
+], { stdio: ["ignore", "ignore", "pipe"] });
+
+const address = await new Promise((found, failed) => {
+  let log = "";
+  browser.stderr.on("data", (data) => {
+    log += data;
+    const match = log.match(/ws:\/\/[^\s]+/);
+    if (match) found(new URL(match[0]).host);
+  });
+  browser.on("exit", () => failed(new Error(`the browser ended:\n${log}`)));
+});
+
+const [target] = (await (await fetch(`http://${address}/json/list`)).json())
+  .filter(({ type }) => type === "page");
+const socket = new WebSocket(target.webSocketDebuggerUrl);
+await new Promise((open) => (socket.onopen = open));
+
+const waiting = new Map();
+const errors = [];
+let calls = 0;
+socket.onmessage = ({ data }) => {
+  const message = JSON.parse(data);
+  if (message.id) {
+    waiting.get(message.id)(message);
+    waiting.delete(message.id);
+  } else if (message.method === "Runtime.exceptionThrown") {
+    errors.push(message.params.exceptionDetails.exception?.description);
+  } else if (message.method === "Log.entryAdded" && message.params.entry.level === "error") {
+    errors.push(message.params.entry.text);
+  }
+};
+
+async function call(method, params = {}) {
+  const id = ++calls;
+  const answer = await new Promise((resolve) => {
+    waiting.set(id, resolve);
+    socket.send(JSON.stringify({ id, method, params }));
+  });
+  if (answer.error) throw new Error(`${method}: ${answer.error.message}`);
+  return answer.result;
+}
+
+async function evaluate(expression) {
+  const { result, exceptionDetails } = await call("Runtime.evaluate", {
+    expression, awaitPromise: true, returnByValue: true,
+  });
+  if (exceptionDetails) throw new Error(exceptionDetails.exception?.description);
+  return result.value;
+}
+
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+
+async function until(what, expression, limit = 10_000) {
+  for (const start = Date.now(); Date.now() - start < limit; await pause(50)) {
+    if (await evaluate(expression)) return;
+  }
+  await picture("failed");
+  throw new Error(`${what} did not happen. Message: ${await text("#message")}. Errors: ${errors}`);
+}
+
+const quoted = JSON.stringify;
+const text = (selector) => evaluate(`document.querySelector(${quoted(selector)}).textContent`);
+const click = (selector) => evaluate(`document.querySelector(${quoted(selector)}).click()`);
+const position = () => evaluate(
+  `Number(document.querySelector("#position").value.replaceAll(",", ""))`);
+const consoleShows = (part) =>
+  `document.querySelector("#console").textContent.includes(${quoted(part)})`;
+
+async function type(characters) {
+  await evaluate(`document.querySelector("#console").focus()`);
+  for (const c of characters) {
+    const named = c === "\r" ? { key: "Enter", code: "Enter", text: "\r" } : { key: c, text: c };
+    await call("Input.dispatchKeyEvent", { type: "keyDown", ...named });
+    await call("Input.dispatchKeyEvent", { type: "keyUp", ...named });
+  }
+}
+
+async function hold(code, ms) {
+  await call("Input.dispatchKeyEvent", { type: "keyDown", code, key: code });
+  await pause(ms);
+  await call("Input.dispatchKeyEvent", { type: "keyUp", code, key: code });
+}
+
+async function picture(name) {
+  if (!pictures) return;
+  const { data } = await call("Page.captureScreenshot");
+  await writeFile(join(pictures, `${name}.png`), Buffer.from(data, "base64"));
+}
+
+async function open(url) {
+  await call("Page.navigate", { url: "about:blank" });
+  await call("Page.navigate", { url });
+  await until("opening the page", `document.querySelector("#listing .now") !== null
+    || document.querySelector("#console")?.textContent.length > 0
+    || document.querySelector("#message")?.textContent.length > 0`);
+}
+
+async function pick(name) {
+  await evaluate(`{
+    const select = document.querySelector("#program");
+    select.value = ${quoted(name)};
+    select.dispatchEvent(new Event("change"));
+  }`);
+}
+
+const scenarios = {
+  async "a panic is traced back and avoided in another future"() {
+    await open(page);
+    await until("the prompt", consoleShows("\n> "));
+    await type("ps\r");
+    await until("the list of tasks", consoleShows("primes\n"));
+    await picture("system");
+    await type("rename 1 primefinder\r");
+    await until("the panic", consoleShows("kernel panic: exception 5"));
+    assert.match(await text("#message"), /exit code 1/);
+    const end = await position();
+
+    // The pointer to the next task, after the name of the task that was renamed.
+    await evaluate(`{
+      document.querySelector("#address").value = "tasks+0x101c";
+      document.querySelector("#goto").requestSubmit();
+    }`);
+    await evaluate(`[...document.querySelectorAll("#memory .word")]
+      .find((word) => word.textContent === "00726564").click()`);
+    assert.match(await text("#cause"), /Written by the step at position/);
+    await picture("cause");
+    await click("#cause button");
+    assert.match(await text("#place"), /^rename/);
+    assert.ok(await position() < end);
+    assert.equal(await evaluate(consoleShows("kernel panic")), false);
+    await picture("past");
+
+    // A step back and forward again is where it was.
+    const there = await position();
+    await click("#back");
+    assert.equal(await position(), there - 1);
+    await click("#step");
+    assert.equal(await position(), there);
+
+    // Repeating the past ends in the same panic.
+    await click("#run");
+    await until("the same panic", consoleShows("kernel panic: exception 5"));
+    assert.equal(await position(), end);
+  },
+
+  async "a link opens at the same position"() {
+    await click("#cause button");
+    const [there, shown] = [await position(), await text("#registers")];
+    await click("#link");
+    await until("the link", `location.hash.startsWith("#run=")`);
+    const link = await evaluate("location.href");
+    await open(link);
+    assert.equal(await position(), there);
+    assert.equal(await text("#registers"), shown);
+    assert.match(await text("#place"), /^rename/);
+    await picture("shared");
+    await open(`${link.slice(0, -40)}`);
+    assert.match(await text("#message"), /cannot be opened/);
+  },
+
+  async "a game listens to the keyboard"() {
+    await open(page);
+    await pick("snake.elf");
+    await until("the first picture", `(() => {
+      const canvas = document.querySelector("#screen");
+      return canvas.width === 400
+        && canvas.getContext("2d").getImageData(5, 5, 1, 1).data[0] === 0x2a;
+    })()`);
+    const head = `document.querySelector("#screen").getContext("2d")
+      .getImageData(115, 155, 1, 1).data[0]`;
+    assert.equal(await evaluate(head), 0xa8);
+    await evaluate(`document.querySelector("#screen").focus()`);
+    await hold("ArrowUp", 100);
+    await until("the snake to move", `${head} !== 0xa8`);
+    await click("#run");
+
+    // Which instruction drew the wall in the corner?
+    await evaluate(`{
+      const box = document.querySelector("#screen").getBoundingClientRect();
+      const at = { clientX: box.left + 2, clientY: box.top + 2 };
+      document.querySelector("#screen").dispatchEvent(new MouseEvent("click", at));
+    }`);
+    assert.match(await text("#cause"), /0x2a323a.*Written by the step/);
+    await click("#cause button");
+    assert.match(await text("#place"), /^restart/);
+    await picture("snake");
+  },
+
+  async "a program that asks gets an answer"() {
+    await pick("monitor.elf");
+    await until("the question", `!document.querySelector("#answer").hidden`);
+    await picture("question");
+    const asked = await position();
+    await evaluate(`{
+      document.querySelector("#value").value = "2";
+      document.querySelector("#answer").requestSubmit();
+    }`);
+    await until("the next question",
+      `Number(document.querySelector("#position").value.replaceAll(",", "")) > ${asked}
+        && !document.querySelector("#answer").hidden`);
+  },
+
+  async "a changed register starts another future"() {
+    await evaluate(`document.querySelector("#registers").children[10].click()`);
+    await evaluate(`{
+      document.querySelector("#new").value = "-1";
+      document.querySelector("#change").requestSubmit();
+    }`);
+    assert.equal(
+      await evaluate(`document.querySelector("#registers").children[10].lastChild.textContent`),
+      "ffffffff");
+    assert.match(await text("#cause"), /You changed it/);
+  },
+
+  async "it fits a narrow window"() {
+    await call("Emulation.setDeviceMetricsOverride",
+      { width: 420, height: 900, deviceScaleFactor: 1, mobile: false });
+    assert.ok(await evaluate("document.documentElement.scrollWidth <= 420"));
+    await picture("narrow");
+  },
+};
+
+let failed = false;
+try {
+  await call("Runtime.enable");
+  await call("Log.enable");
+  await call("Page.enable");
+  for (const [name, scenario] of Object.entries(scenarios)) {
+    await scenario();
+    assert.deepEqual(errors, [], name);
+    console.log(`ok    ${name}`);
+  }
+} catch (error) {
+  failed = true;
+  console.error(error);
+} finally {
+  browser.removeAllListeners("exit");
+  const gone = new Promise((exit) => browser.once("exit", exit));
+  browser.kill();
+  await gone;
+  server.close();
+  await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+}
+process.exit(failed ? 1 : 0);

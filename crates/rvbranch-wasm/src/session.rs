@@ -1,0 +1,441 @@
+//! What one page works with: a program, its execution, and the position that
+//! is on the screen.
+
+use crate::json::{Json, array, hex};
+use rvbranch::{
+    Computer, Edit, Event, Execution, Input, Location, Machine, Origin, Program, Recording, Saved,
+    Stop, Wait, Write,
+    riscv::{Device, disassemble},
+};
+
+/// Memory for going back quickly. A page has 4 GiB at most, often less.
+const SNAPSHOTS: u64 = 256 << 20;
+/// Longest execution that is opened: some ten seconds in a browser.
+const LONGEST: u64 = 1 << 30;
+
+pub struct Session {
+    origin: Origin,
+    program: Program,
+    /// The whole execution. Its machine is at the last position.
+    run: Execution<Machine>,
+    /// If the page looks at the past, an execution that has the same past up
+    /// to there and repeats what followed.
+    past: Option<Execution<Machine>>,
+    /// Why the machine shown cannot go on, or did not.
+    stop: Option<Stop<<Machine as Computer>::Trap>>,
+    breakpoints: Vec<u64>,
+}
+
+impl Session {
+    /// Opens a program on the board with this name, or without one on the board
+    /// that it seems to be built for.
+    pub fn open(name: &str, file: &[u8], board: &str) -> Result<Self, String> {
+        let board = match board {
+            "" => Program::load(name, file)?.board().name,
+            board => board,
+        };
+        let origin = Origin {
+            name: name.into(),
+            file: file.into(),
+            board: board.into(),
+            rv64: false,
+            memory: None,
+        };
+        let (program, machine) = origin.machine()?;
+        Ok(Self::new(origin, program, Execution::new(machine)))
+    }
+
+    /// Opens what [`save`](Self::save) returned, at the same position.
+    pub fn open_saved(bytes: &[u8]) -> Result<Self, String> {
+        let saved = Saved::from_bytes(bytes)?;
+        let (program, run) = saved.open(LONGEST)?;
+        let mut session = Self::new(saved.origin, program, run);
+        session.go(saved.position);
+        Ok(session)
+    }
+
+    fn new(origin: Origin, program: Program, mut run: Execution<Machine>) -> Self {
+        run.set_memory(SNAPSHOTS);
+        Self {
+            origin,
+            program,
+            run,
+            past: None,
+            stop: None,
+            breakpoints: vec![],
+        }
+    }
+
+    /// The whole execution and the position shown.
+    pub fn save(&self) -> Vec<u8> {
+        Saved::new(self.origin.clone(), &self.run, self.position()).to_bytes()
+    }
+
+    fn shown(&self) -> &Execution<Machine> {
+        self.past.as_ref().unwrap_or(&self.run)
+    }
+
+    pub fn machine(&self) -> &Machine {
+        self.shown().machine()
+    }
+
+    fn recording(&self) -> &Recording<Machine> {
+        self.run.recording()
+    }
+
+    pub fn position(&self) -> u64 {
+        self.shown().position()
+    }
+
+    /// Shows another position of the execution, the nearest there is.
+    pub fn go(&mut self, position: u64) {
+        let position = position.clamp(self.recording().start(), self.recording().end());
+        self.stop = None;
+        self.past = if position == self.recording().end() {
+            None
+        } else {
+            self.run.fork_at(position)
+        };
+    }
+
+    /// Runs at most `limit` steps, until the machine's clock shows `time`, or
+    /// to a breakpoint. In the past this repeats what happened, and continues
+    /// into the unknown from its end. True if it can go on.
+    pub fn advance(&mut self, limit: u64, time: u64) -> bool {
+        let from = self.position();
+        let end = from.saturating_add(limit);
+        self.stop = None;
+        loop {
+            let landmark = self.next_landmark();
+            let limit = end.min(landmark) - self.position();
+            let breakpoints = &self.breakpoints;
+            // The breakpoint that a run starts at does not stop it.
+            let at_breakpoint = |machine: &Machine| {
+                machine.position() != from && breakpoints.contains(&machine.pc())
+            };
+            let run = self.past.as_mut().unwrap_or(&mut self.run);
+            let stop = run.run_until(limit, |machine| {
+                machine.time() >= time || at_breakpoint(machine)
+            });
+            let hit = at_breakpoint(run.machine());
+            if self.past.is_some() && self.position() == landmark {
+                self.go(landmark);
+            }
+            match stop {
+                _ if hit => self.stop = Some(Stop::Met),
+                Stop::Met => return true,
+                Stop::Limit if self.position() == end => return true,
+                Stop::Limit => continue,
+                stop => self.stop = Some(stop),
+            }
+            return false;
+        }
+    }
+
+    /// Where a repeated past ends or was changed by an edit.
+    fn next_landmark(&self) -> u64 {
+        let Some(past) = &self.past else {
+            return u64::MAX;
+        };
+        let events = self.recording().events();
+        let later = events.partition_point(|event| event.0 <= past.position());
+        let edit = events[later..]
+            .iter()
+            .find(|event| matches!(event.1, Event::Edit(_)));
+        edit.map_or(self.recording().end(), |event| event.0)
+    }
+
+    /// Does something to what is shown, which thereby becomes the present: what
+    /// had followed is forgotten, unless nothing came of it.
+    fn change<E>(
+        &mut self,
+        change: impl FnOnce(&mut Execution<Machine>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match &self.past {
+            None => change(&mut self.run)?,
+            Some(past) => {
+                let mut other = past.clone();
+                other.forget_schedule();
+                change(&mut other)?;
+                self.run = other;
+                self.past = None;
+            }
+        }
+        self.stop = None;
+        Ok(())
+    }
+
+    /// False if the machine has nothing that takes this input.
+    pub fn send(&mut self, input: Input) -> bool {
+        let send = |run: &mut Execution<Machine>| run.send(input).then_some(()).ok_or(());
+        self.change(send).is_ok()
+    }
+
+    pub fn edit(&mut self, edit: Edit) -> Result<(), String> {
+        self.change(|run| run.edit(edit))
+    }
+
+    /// Adds or removes a breakpoint.
+    pub fn toggle_breakpoint(&mut self, pc: u64) {
+        match self.breakpoints.iter().position(|&b| b == pc) {
+            Some(index) => {
+                self.breakpoints.remove(index);
+            }
+            None => self.breakpoints.push(pc),
+        }
+    }
+
+    /// Everything printed up to the position shown.
+    pub fn output(&self) -> &[u8] {
+        self.shown().recording().output()
+    }
+
+    pub fn state(&self) -> String {
+        let machine = self.machine();
+        let registers = machine.registers().iter().map(|&value| hex(value));
+        let pc = machine.pc();
+        let display = machine.devices().find_map(|(_, device)| match device {
+            Device::Display(display) => Some(display),
+            _ => None,
+        });
+        Json::object()
+            .text("name", &self.origin.name)
+            .text("board", &self.origin.board)
+            .raw("position", self.position())
+            .raw("start", self.recording().start())
+            .raw("end", self.recording().end())
+            .raw("time", machine.time())
+            .raw("bits", machine.bits())
+            .hex("pc", pc)
+            .maybe("place", self.program.symbols.label(pc).as_deref())
+            .raw("registers", array(registers))
+            .raw("printed", self.output().len())
+            .raw("frames", display.map_or(0, |d| d.frames))
+            .hex("pixels", display.map_or(0, |d| d.pixels))
+            .raw("stop", self.stop())
+            .end()
+    }
+
+    fn stop(&self) -> String {
+        let (kind, text) = match self.stop {
+            None => return "null".into(),
+            Some(Stop::Limit | Stop::Met) => ("breakpoint", "At a breakpoint.".into()),
+            Some(Stop::Halted(0)) => ("end", "The program ended.".into()),
+            Some(Stop::Halted(code)) => {
+                ("end", format!("The program ended with exit code {code}."))
+            }
+            Some(Stop::Waiting(Wait::Interrupt)) => (
+                "sleep",
+                "The program sleeps until something arrives.".into(),
+            ),
+            Some(Stop::Waiting(Wait::Answer { addr, .. })) => (
+                "answer",
+                format!("The program reads a number from {addr:#x}."),
+            ),
+            Some(Stop::Fault(trap)) => ("fault", format!("Stopped: {trap}.")),
+        };
+        Json::object().text("kind", kind).text("text", &text).end()
+    }
+
+    /// Instructions around the next one: about `before` ahead of it, and
+    /// `count` in all.
+    pub fn listing(&self, before: u64, count: usize) -> String {
+        let machine = self.machine();
+        let pc = machine.pc();
+        let mut addr = self.first_listed(pc, before);
+        // What follows the code is not instructions.
+        let end = self.program.symbols.code_at(pc).map_or(u64::MAX, |r| r.end);
+        let mut lines = vec![];
+        while lines.len() < count && addr < end {
+            let Some((raw, len)) = self.instruction(addr) else {
+                break;
+            };
+            let symbols = &self.program.symbols;
+            let asm = disassemble(raw, addr, machine.xlen(), |to| symbols.label(to));
+            let function = symbols.function_at(addr).filter(|f| f.addr == addr);
+            lines.push(
+                Json::object()
+                    .hex("addr", addr)
+                    .raw("bytes", format_args!("\"{raw:0width$x}\"", width = 2 * len))
+                    .text("name", &asm.mnemonic)
+                    .text("operands", &asm.operands)
+                    .maybe("label", function.map(|f| &*f.name))
+                    .raw("breakpoint", self.breakpoints.contains(&addr))
+                    .end(),
+            );
+            addr += len as u64;
+        }
+        array(lines)
+    }
+
+    fn instruction(&self, addr: u64) -> Option<(u32, usize)> {
+        let mut bytes = [0; 4];
+        if !self.machine().read(addr, &mut bytes[..2]) {
+            return None;
+        }
+        if bytes[0] & 3 != 3 {
+            return Some((u32::from_le_bytes(bytes), 2));
+        }
+        let whole = self.machine().read(addr, &mut bytes);
+        whole.then_some((u32::from_le_bytes(bytes), 4))
+    }
+
+    /// An address from which decoding one instruction after the other arrives
+    /// at `pc`. Instructions of two lengths cannot be read backwards.
+    fn first_listed(&self, pc: u64, before: u64) -> u64 {
+        let earliest = pc.saturating_sub(4 * before);
+        if let Some(function) = self.program.symbols.function_at(pc)
+            && function.addr >= earliest
+        {
+            return function.addr;
+        }
+        (earliest..pc)
+            .step_by(2)
+            .find(|&start| {
+                let mut addr = start;
+                while addr < pc {
+                    match self.instruction(addr) {
+                        Some((_, len)) => addr += len as u64,
+                        None => return false,
+                    }
+                }
+                addr == pc
+            })
+            .unwrap_or(pc)
+    }
+
+    /// The step that gave a place its present value.
+    pub fn last_write(&self, location: Location) -> String {
+        let write = self.recording().last_write(location, self.position());
+        let (kind, position) = match write {
+            Some(Write::Step(position)) => ("step", position),
+            Some(Write::Edit(position)) => ("edit", position),
+            Some(Write::Initial) | None => ("start", self.recording().start()),
+        };
+        Json::object()
+            .text("kind", kind)
+            .raw("position", position)
+            .end()
+    }
+
+    /// The address that a text names: a symbol or a number in hexadecimal, or
+    /// one plus an offset, as in `table+0x10`.
+    pub fn find(&self, text: &str) -> Option<u64> {
+        let number = |text: &str| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok();
+        let place = |text: &str| match self.program.symbols.find(text) {
+            Some(symbol) => Some(symbol.addr),
+            None => number(text),
+        };
+        let text = text.trim();
+        place(text).or_else(|| {
+            let (base, offset) = text.rsplit_once('+')?;
+            place(base.trim())?.checked_add(number(offset.trim())?)
+        })
+    }
+
+    pub fn label(&self, addr: u64) -> Option<String> {
+        self.program.symbols.label(addr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SYSTEM: &[u8] = include_bytes!("../../../web/programs/system.elf");
+    const FOREVER: u64 = u64::MAX;
+
+    fn type_line(session: &mut Session, line: &str) {
+        for byte in line.bytes().chain(*b"\r") {
+            assert!(session.send(Input::Serial(byte)));
+        }
+    }
+
+    fn output(session: &Session) -> String {
+        String::from_utf8_lossy(session.output()).into_owned()
+    }
+
+    #[test]
+    fn the_panic_is_traced_back_to_the_write_that_caused_it() {
+        let mut session = Session::open("system.elf", SYSTEM, "nemu").unwrap();
+        session.advance(1 << 20, 200_000);
+        type_line(&mut session, "rename 1 primefinder");
+        assert!(!session.advance(1 << 24, FOREVER));
+        assert!(
+            session.state().contains("exit code 1"),
+            "{}",
+            session.state()
+        );
+        assert!(output(&session).contains("kernel panic: exception 5"));
+
+        let next = session.find("tasks+0x101c").unwrap();
+        let Some(Write::Step(position)) = session.recording().last_write(
+            Location::Memory {
+                addr: next,
+                size: 4,
+            },
+            session.position(),
+        ) else {
+            panic!("the pointer was written by a step");
+        };
+        session.go(position);
+        assert_eq!(session.position(), position);
+        assert!(session.state().contains(r#""place":"rename"#));
+    }
+
+    #[test]
+    fn the_past_repeats_until_something_else_arrives() {
+        let mut session = Session::open("system.elf", SYSTEM, "nemu").unwrap();
+        session.advance(1 << 20, 200_000);
+        let before = session.position();
+        type_line(&mut session, "echo one");
+        session.advance(1 << 20, 2_000_000);
+        let (end, first) = (session.position(), output(&session));
+        assert!(first.contains("one"));
+
+        session.go(before);
+        assert!(!output(&session).contains("one"));
+        session.advance(end - before, FOREVER);
+        assert_eq!((session.position(), output(&session)), (end, first));
+
+        session.go(before);
+        type_line(&mut session, "echo two");
+        session.advance(1 << 20, 2_000_000);
+        assert!(output(&session).contains("two") && !output(&session).contains("one"));
+    }
+
+    #[test]
+    fn what_cannot_happen_leaves_the_future_as_it_is() {
+        let mut session = Session::open("system.elf", SYSTEM, "nemu").unwrap();
+        session.advance(1 << 20, 200_000);
+        let end = session.position();
+        session.go(10);
+        assert!(session.edit(Edit::Register(40, 0)).is_err());
+        session.go(end);
+        assert_eq!(session.position(), end);
+    }
+
+    #[test]
+    fn a_breakpoint_stops_a_run_once() {
+        let mut session = Session::open("system.elf", SYSTEM, "nemu").unwrap();
+        let entry = session.find("trap_entry").unwrap();
+        session.toggle_breakpoint(entry);
+        assert!(!session.advance(1 << 20, FOREVER));
+        let first = session.position();
+        assert_eq!(session.machine().pc(), entry);
+        assert!(!session.advance(1 << 20, FOREVER));
+        assert!(session.position() > first && session.machine().pc() == entry);
+    }
+
+    #[test]
+    fn a_saved_session_opens_where_it_was() {
+        let mut session = Session::open("system.elf", SYSTEM, "nemu").unwrap();
+        session.advance(1 << 20, 200_000);
+        type_line(&mut session, "ps");
+        session.advance(1 << 20, 1_000_000);
+        session.go(session.position() / 2);
+        let opened = Session::open_saved(&session.save()).unwrap();
+        assert_eq!(opened.state(), session.state());
+        assert!(Session::open_saved(b"RVBRANCH").is_err());
+    }
+}
