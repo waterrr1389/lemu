@@ -19,4 +19,4 @@ serde_json = { version = "1.0.157", features = ["preserve_order"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["termios", "event", "stdio"] }
-signal-hook = { version = "0.3", default-features = false }
+signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }

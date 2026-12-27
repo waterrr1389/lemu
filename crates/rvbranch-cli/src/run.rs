@@ -250,7 +250,7 @@ impl Console {
         let system = system && open && io::stdin().is_terminal();
         let display = options.screen.then(terminal::Display::open).transpose()?;
         Ok(Self {
-            interrupted: terminal::interruption(),
+            interrupted: terminal::interruption_or_end(),
             raw: if open && (serial || options.screen) {
                 Raw::enter()
             } else {

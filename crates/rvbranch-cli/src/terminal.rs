@@ -3,56 +3,52 @@
 use rvbranch::{Screen, riscv::nemu::key_code};
 use std::{
     io::{self, IsTerminal, Write},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering::Relaxed},
-    },
+    sync::{Arc, atomic::AtomicBool},
 };
 
-/// Becomes true when the user presses Ctrl+C or the process is asked to end.
+const INTERRUPT: i32 = 2;
+const TERMINATE: i32 = 15;
+
+/// Becomes true when the user presses Ctrl+C.
 pub fn interruption() -> Arc<AtomicBool> {
+    noticed(&[INTERRUPT])
+}
+
+/// Becomes true when the user presses Ctrl+C or the process is asked to end.
+pub fn interruption_or_end() -> Arc<AtomicBool> {
+    noticed(&[INTERRUPT, TERMINATE])
+}
+
+fn noticed(signals: &[i32]) -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
-    for signal in [2, 15] {
+    for &signal in signals {
         // Without a handler the signal ends the process, as it always does.
         let _ = signal_hook::flag::register(signal, flag.clone());
     }
     flag
 }
 
-/// The exit code of a process that was asked to end.
-pub const ENDED: u8 = 128 + 15;
-
-/// A request to end the process, for a program that is not to stop at once
-/// everywhere: it would leave the terminal as the guest needs it.
-#[derive(Default)]
-pub struct Ending {
-    asked: Arc<AtomicBool>,
-    /// Whether the process may end at any moment.
-    waiting: Arc<AtomicBool>,
+/// Ends the process when it is asked to, whatever it is doing, and leaves the
+/// terminal as it is now.
+#[cfg(unix)]
+pub fn end_when_asked() {
+    use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
+    let before = tcgetattr(rustix::stdio::stdin()).ok();
+    let Ok(mut signals) = signal_hook::iterator::Signals::new([TERMINATE]) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        if signals.forever().next().is_some() {
+            if let Some(before) = before {
+                let _ = tcsetattr(rustix::stdio::stdin(), OptionalActions::Now, &before);
+            }
+            std::process::exit(128 + TERMINATE);
+        }
+    });
 }
 
-impl Ending {
-    pub fn new() -> Self {
-        let ending = Self::default();
-        let waiting = Arc::clone(&ending.waiting);
-        // Without handlers the signal ends the process, as it always does.
-        let _ = signal_hook::flag::register_conditional_shutdown(15, ENDED.into(), waiting);
-        let _ = signal_hook::flag::register(15, Arc::clone(&ending.asked));
-        ending
-    }
-
-    pub fn is_asked(&self) -> bool {
-        self.asked.load(Relaxed)
-    }
-
-    /// Waits for something, during which the process may end.
-    pub fn wait<T>(&self, wait: impl FnOnce() -> T) -> T {
-        self.waiting.store(true, Relaxed);
-        let result = wait();
-        self.waiting.store(false, Relaxed);
-        result
-    }
-}
+#[cfg(not(unix))]
+pub fn end_when_asked() {}
 
 /// While this exists, keys arrive as they are pressed and are not echoed:
 /// the program in the machine decides what to do with them.

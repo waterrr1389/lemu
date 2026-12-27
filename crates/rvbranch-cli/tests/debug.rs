@@ -1,10 +1,9 @@
 //! `rvbranch debug` with commands from a script.
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    time::Duration,
 };
 
 /// Doubles the number it reads twice, prints a character, and ends with it.
@@ -369,33 +368,6 @@ fn addresses_are_those_of_the_program() {
     );
 }
 
-#[cfg(unix)]
-#[test]
-fn a_request_to_end_is_not_only_a_pause() {
-    let path = file("endless.bin");
-    std::fs::write(&path, 0x0000_006f_u32.to_le_bytes()).unwrap(); // j .
-    // While it runs, and while it waits for a command.
-    for commands in ["print 1\ncontinue\n", "print 1\n"] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rvbranch"))
-            .arg("debug")
-            .arg(&path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(commands.as_bytes()).unwrap();
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        assert!(lines.any(|line| line.unwrap().contains("0x1 = 1")));
-        std::thread::sleep(Duration::from_millis(200));
-        let kill = Command::new("kill").arg(child.id().to_string()).status();
-        assert!(kill.unwrap().success());
-        let code = child.wait().unwrap().code();
-        assert_eq!(code, Some(143), "{commands:?}");
-        drop(stdin);
-    }
-}
-
 #[test]
 fn a_user_program_has_names_in_its_own_process_only() {
     let monitor = concat!(env!("CARGO_MANIFEST_DIR"), "/../../studio/demo/monitor.elf");
@@ -430,4 +402,44 @@ fn a_user_program_has_names_in_its_own_process_only() {
             "never gets a wrong name",
         ],
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_request_to_end_is_followed_at_the_prompt_and_in_a_run() {
+    use std::{io::BufRead, io::BufReader, os::unix::process::ExitStatusExt};
+    let path = file("debug-loop.bin");
+    std::fs::write(&path, 0x0000_006f_u32.to_le_bytes()).unwrap(); // j .
+    let path = path.to_str().unwrap();
+    let load = format!(
+        "{}\n",
+        serde_json::json!({"id": 1, "method": "load", "params": {"path": path}})
+    );
+    let run = r#"{"id": 2, "method": "run", "params": {"steps": "1000G"}}"#;
+    for (arguments, input) in [
+        (vec!["debug", path], String::new()),
+        (vec!["debug", path], "continue\n".into()),
+        (vec!["serve"], load.clone()),
+        (vec!["serve"], format!("{load}{run}\n")),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rvbranch"))
+            .args(&arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Its input stays open, so that this does not end it.
+        let mut requests = child.stdin.take().unwrap();
+        requests.write_all(input.as_bytes()).unwrap();
+        // The first line says that it has begun.
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        lines.next().unwrap().unwrap();
+        let id = child.id().to_string();
+        assert!(Command::new("kill").arg(id).status().unwrap().success());
+        let status = child.wait().unwrap();
+        assert!(
+            status.code() == Some(143) || status.signal() == Some(15),
+            "{arguments:?} {input}: {status}"
+        );
+    }
 }
