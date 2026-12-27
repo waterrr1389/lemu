@@ -28,11 +28,11 @@ pub fn instruction(
     symbols: &Scope<Machine>,
 ) -> Option<(u32, u8, String)> {
     let mut bytes = [0; 4];
-    if !memory::read(machine, addr, &mut bytes[..2]) {
+    if !memory::read_code(machine, addr, &mut bytes[..2]) {
         return None;
     }
     let len = if bytes[0] & 3 == 3 { 4 } else { 2 };
-    if len == 4 && !memory::read(machine, addr, &mut bytes) {
+    if len == 4 && !memory::read_code(machine, addr, &mut bytes) {
         return None;
     }
     let raw = u32::from_le_bytes(bytes);

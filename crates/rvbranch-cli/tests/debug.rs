@@ -328,6 +328,39 @@ fn options_that_the_debugger_would_ignore_are_refused() {
 }
 
 #[test]
+fn code_is_what_is_fetched_even_if_loads_go_elsewhere() {
+    let path = file("firmware.bin");
+    let image: Vec<u8> = [0x0000_0013_u32, 0x0010_0513, 0x0000_006f]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    std::fs::write(&path, image).unwrap();
+    // Loads are those of supervisor mode, which has other memory at the start of
+    // RAM. Its page tables follow the program.
+    let (text, _) = debug_with(
+        &["--machine", "virt"],
+        &path,
+        "set *0x80001010 = 0x20000801\nset *0x80002000 = 0x201000c7\n\
+         set *0x80400004 = 0x00200513\nset pmpaddr0 = -1\nset pmpcfg0 = 31\n\
+         set satp = 8 << 60 | 0x80001\nset mstatus = 1 << 17 | 1 << 11\n\
+         step\nx/i pc\nx/w pc\nstep\n",
+    );
+    assert_order(
+        &text,
+        &[
+            "> step\n",
+            "li a0, 1",
+            "> x/i pc\n",
+            "li a0, 1",
+            "> x/w pc\n",
+            "00200513",
+            "> step\n",
+            "a0 = 0x1",
+        ],
+    );
+}
+
+#[test]
 fn addresses_are_those_of_the_program() {
     let path = file("paged.bin");
     let image: Vec<u8> = [

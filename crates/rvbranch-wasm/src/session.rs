@@ -907,14 +907,20 @@ fn read(machine: &Machine, addr: u64, bytes: &mut [u8]) -> bool {
 
 /// The bytes of the instruction at an address, and how many there are.
 fn instruction_in(machine: &Machine, addr: u64) -> Option<(u32, usize)> {
+    // Not as a load would see it, which may go elsewhere. The halves may be in
+    // different pages.
+    let half = |addr: u64, bytes: &mut [u8]| {
+        let page = machine.page(addr);
+        page.is_some_and(|page| machine.read(page.addr, bytes))
+    };
     let mut bytes = [0; 4];
-    if !read(machine, addr, &mut bytes[..2]) {
+    if !half(addr, &mut bytes[..2]) {
         return None;
     }
     if bytes[0] & 3 != 3 {
         return Some((u32::from_le_bytes(bytes), 2));
     }
-    let whole = read(machine, addr, &mut bytes);
+    let whole = half(addr.wrapping_add(2), &mut bytes[2..]);
     whole.then_some((u32::from_le_bytes(bytes), 4))
 }
 
@@ -1105,6 +1111,41 @@ mod tests {
             size: 4,
         };
         assert!(last_write(&mut session, place).contains("edit"));
+    }
+
+    #[test]
+    fn code_is_what_is_fetched_even_if_loads_go_elsewhere() {
+        let program = [
+            0x0010_0513u32, // li a0, 1
+            0x0000_006f,    // j .
+        ];
+        let file: Vec<u8> = program.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let mut session = Session::open("firmware", &file, "virt", None).unwrap();
+        // For supervisor mode, other memory is at the start of RAM.
+        for (addr, value) in [
+            (0x8000_1010, 0x2000_0801u32),
+            (0x8000_2000, 0x2010_00c7),
+            (0x8040_0000, 0x0020_0513), // li a0, 2
+        ] {
+            let bytes = value.to_le_bytes().into();
+            session.edit(Edit::Memory { addr, bytes }).unwrap();
+        }
+        for (name, value) in [
+            ("satp", 8 << 60 | 0x8_0001),
+            ("pmpaddr0", u64::MAX >> 10),
+            ("pmpcfg0", 0x1f),
+            ("mstatus", 1 << 17 | 1 << 11), // MPRV, for supervisor mode
+        ] {
+            let csr = rvbranch::riscv::csr_number(name).unwrap();
+            session.edit(Edit::Control(csr, value)).unwrap();
+        }
+        let loaded = 0x0020_0513u32.to_le_bytes().to_vec();
+        assert_eq!(session.memory(0x8000_0000, 4), Some(loaded));
+        let listing = session.listing(0x8000_0000, 0, 1);
+        assert!(listing.contains("\"a0, 1\""), "{listing}");
+        session.advance(1, u64::MAX);
+        let written = last_write(&mut session, Location::Register(10));
+        assert!(written.contains("li a0, 1"), "{written}");
     }
 
     #[test]

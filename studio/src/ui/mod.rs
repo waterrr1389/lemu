@@ -32,7 +32,7 @@ use names::{NameFile, Names, SMALL, View};
 use rvbranch::{
     AccessKind, Computer, Location, Machine, Program, Step, Symbols, Wait,
     history::{Accesses, Breakpoints, Edit, Execution, Progress, Watch},
-    riscv::{Board, float},
+    riscv::Board,
 };
 use rvbranch_studio::engine::{
     keys::{machine_key, terminal_bytes},
@@ -48,7 +48,7 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
-use text_input::{TextInput, parse_float, parse_value};
+use text_input::{TextInput, float_text, parse_float, parse_value};
 use theme::*;
 pub use workspace::Files;
 use workspace::{Otherwise, Prepared, Source, Workspace};
@@ -519,12 +519,7 @@ impl Studio {
                     self.field = Some(Field {
                         purpose: Purpose::Change(location),
                         input: TextInput::selected(match w.is_float(location) {
-                            true if f64::from_bits(value).is_finite() => float::text(value),
-                            // Among those that are not are singles.
-                            true => match float::text(value) {
-                                single if single.ends_with('f') => single,
-                                _ => format!("{value:#x}"),
-                            },
+                            true => float_text(value),
                             false => format!("{value:#x}"),
                         }),
                         problem: None,

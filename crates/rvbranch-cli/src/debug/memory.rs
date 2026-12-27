@@ -30,15 +30,27 @@ pub fn physical<C: Computer>(computer: &C, addr: u64, size: u64) -> Option<u64> 
 /// Fills `buf` with what the program would load from `addr`. False if any byte
 /// is not memory for it.
 pub fn read<C: Computer>(computer: &C, addr: u64, buf: &mut [u8]) -> bool {
+    read_from(computer, addr, buf, |at| computer.translate(at))
+}
+
+/// The same for instructions. Loads may go elsewhere, as those of firmware that
+/// looks into the memory of its caller.
+pub fn read_code<C: Computer>(computer: &C, addr: u64, buf: &mut [u8]) -> bool {
+    read_from(computer, addr, buf, |at| Some(computer.page(at)?.addr))
+}
+
+fn read_from<C: Computer>(
+    computer: &C,
+    addr: u64,
+    buf: &mut [u8],
+    place: impl Fn(u64) -> Option<u64>,
+) -> bool {
     let mut done = 0;
     while done < buf.len() {
         let at = addr.wrapping_add(done as u64);
         let size = ((PAGE - at % PAGE) as usize).min(buf.len() - done);
         let piece = &mut buf[done..done + size];
-        if !computer
-            .translate(at)
-            .is_some_and(|from| computer.read(from, piece))
-        {
+        if !place(at).is_some_and(|from| computer.read(from, piece)) {
             return false;
         }
         done += size;

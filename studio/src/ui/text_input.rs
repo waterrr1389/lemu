@@ -2,6 +2,7 @@
 //! enough for numbers and names; the platform's input methods are not used.
 
 use gpui::{App, KeyDownEvent};
+use rvbranch::riscv::float;
 
 #[derive(Default)]
 pub struct TextInput {
@@ -90,6 +91,16 @@ pub fn parse_value(text: &str, bits: u32) -> Result<u64, String> {
     })
 }
 
+/// What [`parse_float`] understands as this value.
+pub fn float_text(value: u64) -> String {
+    // Infinities look the same in both widths, and there are many NaNs.
+    let text = float::text(value);
+    match parse_float(&text) {
+        Ok(same) if same == value => text,
+        _ => format!("{value:#x}"),
+    }
+}
+
 /// The contents of a floating point register: a decimal number for a double,
 /// with the suffix `f` for a single, or the bits in hexadecimal.
 pub fn parse_float(text: &str) -> Result<u64, String> {
@@ -110,7 +121,7 @@ pub fn parse_float(text: &str) -> Result<u64, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_float, parse_value};
+    use super::{float_text, parse_float, parse_value};
 
     #[test]
     fn values_are_checked_against_the_location_width() {
@@ -122,6 +133,28 @@ mod tests {
         for (text, bits) in [("", 32), ("0x", 32), ("ten", 32), ("256", 8), ("-129", 8)] {
             assert!(parse_value(text, bits).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn a_floating_point_value_is_offered_so_that_it_stays_the_same() {
+        let single = |number: f32| u64::from(number.to_bits()) | 0xffff_ffff << 32;
+        for value in [
+            0,
+            1.5_f64.to_bits(),
+            f64::NEG_INFINITY.to_bits(),
+            f64::NAN.to_bits(),
+            0x7ff0_0000_0000_0001,
+            single(-0.1),
+            single(f32::MIN_POSITIVE / 2.),
+            single(f32::INFINITY),
+            single(f32::NEG_INFINITY),
+            single(f32::NAN),
+            u64::MAX,
+        ] {
+            let text = float_text(value);
+            assert_eq!(parse_float(&text), Ok(value), "{text}");
+        }
+        assert_eq!(float_text(single(1.5)), "1.5f");
     }
 
     #[test]

@@ -61,14 +61,15 @@ pub fn board_with(addr: u64, this: &Board) -> Option<&'static Board> {
     })
 }
 
-/// Reads code as the program would fetch it from `addr` now. What it could not
-/// fetch, like a kernel while a user program runs, is taken from memory at the
-/// same address.
+/// Reads code as the present address space has it at `addr`. What is not in it
+/// is taken from memory at the same address.
 fn read_code(machine: &Machine, addr: u64, buf: &mut [u8]) -> bool {
     // An instruction may lie on two pages.
     buf.chunks_mut(2).zip(0..).all(|(half, i)| {
-        let addr = addr + 2 * i;
-        machine.read(machine.translate(addr).unwrap_or(addr), half)
+        let addr = addr.wrapping_add(2 * i);
+        // Not as a load would see it, which may go elsewhere.
+        let place = machine.page(addr).map_or(addr, |page| page.addr);
+        machine.read(place, half)
     })
 }
 
@@ -128,6 +129,16 @@ mod tests {
         let _ = machine.run(1);
         assert_eq!(machine.pc(), MAPPED + 4);
         assert_eq!(shown(&machine, MAPPED + 4).unwrap().raw, code[1]);
+        // A page from which nothing can be loaded.
+        assert!(machine.write(TABLE + 4, &0x2000_00c9_u32.to_le_bytes()));
+        assert_eq!(shown(&machine, MAPPED + 4).unwrap().raw, code[1]);
+        // Firmware may load as its caller would, but its own code stays.
+        assert!(machine.write(TABLE + 4, &0x2000_00cf_u32.to_le_bytes()));
+        machine.set_privilege(3);
+        machine.set_pc(MAPPED);
+        assert!(machine.set_control(0x300, 1 << 17 | 1 << 11));
+        assert_eq!(shown(&machine, MAPPED), None);
+        machine.set_privilege(1);
         // Not mapped, but still worth seeing.
         assert_eq!(shown(&machine, 0x8000_0004).unwrap().raw, code[1]);
     }
