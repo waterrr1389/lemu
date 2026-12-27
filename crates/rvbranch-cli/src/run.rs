@@ -185,9 +185,8 @@ fn describe(stop: Option<Stop<Exception>>) -> (u8, String) {
             format!("the input ended, and the program reads from {addr:#x}"),
         ),
         Some(Stop::Fault(trap)) => {
-            let missing = [5, 7].contains(&trap.0.cause);
-            let other = missing.then(|| load::board_with(trap.0.value)).flatten();
-            let hint = other.map(|other| format!(" (--machine {other} has a device there)"));
+            let hint = load::board_for(&trap)
+                .map(|other| format!(" (--machine {other} has a device there)"));
             (exit::FAULT, format!("{trap}{}", hint.unwrap_or_default()))
         }
         Some(Stop::Met) | None => (exit::INTERRUPTED, "interrupted".into()),

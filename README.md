@@ -89,6 +89,26 @@ program has ended, and `rvbranch run --save FILE` keeps the run for it. Without
 `--batch`, `rvbranch nemu` opens it too, and it knows the commands of NEMU's
 debugger.
 
+## Let a program or an agent do it
+
+`rvbranch serve` offers the same things to programs: load, run, stop, inspect,
+change, go back, fork, compare. It reads requests as lines of JSON and answers
+each with one line:
+
+```text
+{"id": 1, "method": "load", "params": {"path": "program.elf"}}
+{"id": 2, "method": "run", "params": {"stops": ["watch *counter"]}}
+{"id": 3, "method": "origin", "params": {"location": "a0"}}
+```
+
+The method `help` describes all others. It is also a server of the
+[Model Context Protocol](https://modelcontextprotocol.io), so an agent gets the
+tools when its configuration names the command:
+
+```json
+{"mcpServers": {"rvbranch": {"command": "rvbranch", "args": ["serve"]}}}
+```
+
 ## Use it from Python
 
 ```sh

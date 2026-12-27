@@ -1,7 +1,7 @@
 //! Machines and steps in words.
 
 use super::session::Subject;
-use crate::number::grouped;
+use crate::{load, number::grouped};
 use rvbranch::{
     Access, AccessKind, Computer, Location, Machine, Step, Stop, Symbols, Wait,
     history::{Comparison, Via},
@@ -147,9 +147,8 @@ pub fn comparison(result: &Comparison, (a, b): (&Subject, &Subject)) -> String {
         None => say("They differ from the start.".into()),
     }
     let step_of = |subject: &Subject, position: u64| {
-        let mut machine = subject.timeline.recording().at(position)?;
-        let step = Step::take(&mut machine).ok()?;
-        let line = self::step(position, &step, &machine, subject.symbols());
+        let step = subject.step_at(position)?;
+        let line = self::step(position, &step, subject.machine(), subject.symbols());
         Some(format!("  {:<10} {line}", subject.name))
     };
     for (position, what) in [
@@ -211,7 +210,14 @@ pub fn stop(stop: &Stop<Exception>) -> String {
         Stop::Waiting(Wait::Answer { addr, size }) => {
             format!("the program reads a number of {size} bytes from {addr:#x} and waits for it")
         }
-        Stop::Fault(trap) => format!("{trap}, and there is no handler"),
+        Stop::Fault(trap) => {
+            let board = load::board_for(trap);
+            let hint = board.map(|board| format!("; the machine `{board}` has a device there"));
+            format!(
+                "{trap}, and there is no handler{}",
+                hint.unwrap_or_default()
+            )
+        }
     }
 }
 

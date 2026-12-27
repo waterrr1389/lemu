@@ -7,9 +7,10 @@ use super::{
     stops::{Detail, Kind, Point},
     timeline::{Reason, Timeline},
 };
-use crate::load::Loaded;
+use crate::{load::Loaded, number};
 use rvbranch::{
-    Edit, Execution, Location, Machine, Origin, Program, Step, Stop, Symbols, Write,
+    Accesses, Edit, Execution, Location, Machine, Origin, Program, Step, Stop, Symbols, Watch,
+    Write,
     history::{Frame, Hop, Trace, Via},
 };
 use std::{
@@ -110,6 +111,66 @@ impl Subject {
         })
     }
 
+    /// A value to follow.
+    pub fn change_point(&self, text: &str) -> Result<Kind, String> {
+        match self.parse(text)? {
+            // The address of an object never changes. Its value is meant.
+            Expr::Number(addr) if self.symbols().object_at(addr).is_some() => Err(format!(
+                "`{text}` is an address, which never changes; `watch *{text}` follows the word there"
+            )),
+            Expr::Number(_) => Err(format!("`{text}` never changes")),
+            expression => Ok(Kind::Change(expression)),
+        }
+    }
+
+    /// `ADDRESS [SIZE]`. Without a size, a named object counts as a whole, and
+    /// anything else as a word.
+    pub fn access_point(&self, text: &str, accesses: Accesses) -> Result<Kind, String> {
+        let names = self.names();
+        let (addr, rest) = expr::parse_prefix(text, &names)?;
+        let addr = addr.eval(self.machine())?;
+        let size = if rest.is_empty() {
+            let object = self.symbols().object_at(addr);
+            let object = object.filter(|object| object.addr == addr && object.size > 0);
+            object.map_or(names.word.into(), |object| object.size)
+        } else {
+            number::size(rest)?
+        };
+        Ok(Kind::Access(Watch {
+            addr,
+            size,
+            accesses,
+        }))
+    }
+
+    /// A stop as the debugger's commands name it: `break main if a0 == 1`.
+    pub fn point(&self, id: u32, text: &str) -> Result<Point, String> {
+        let (command, rest) = text.trim().split_once(' ').unwrap_or((text.trim(), ""));
+        let rest = rest.trim();
+        let kind = match command {
+            _ if rest.is_empty() => Err(format!("`{text}` does not say what to stop for")),
+            "break" => self.code_point(rest),
+            "when" => self.parse(rest).map(Kind::When),
+            "watch" => self.change_point(rest),
+            "access" => self.access_point(rest, Accesses::All),
+            "rwatch" => self.access_point(rest, Accesses::Reads),
+            _ => Err(format!(
+                "`{text}` is no stop; write `break PLACE [if CONDITION]`, `when CONDITION`, \
+                 `watch EXPRESSION`, or `access ADDRESS [SIZE]`"
+            )),
+        }?;
+        Ok(Point {
+            id,
+            text: text.into(),
+            kind,
+        })
+    }
+
+    /// What the step from a position in the recording did.
+    pub fn step_at(&self, position: u64) -> Option<Step> {
+        Step::take(&mut self.timeline.recording().at(position)?).ok()
+    }
+
     /// A register, control register or place in memory: `a0`, `mepc`,
     /// `*counter`, `u8[sp + 3]`, or the name of an object.
     pub fn location(&self, text: &str) -> Result<Location, String> {
@@ -167,10 +228,7 @@ impl Subject {
         self.timeline.ask(interrupted, |recording| {
             let write = recording.last_write(location, position)?;
             let step = match write {
-                Write::Step(step) => {
-                    let mut machine = recording.at(step)?;
-                    Step::take(&mut machine).ok()
-                }
+                Write::Step(step) => self.step_at(step),
                 _ => None,
             };
             Some(Writer { write, step })

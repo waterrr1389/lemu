@@ -2,7 +2,10 @@
 
 use crate::number;
 use clap::Args;
-use rvbranch::{Edit, Execution, Machine, Origin, Program, Saved, elf, riscv::Board};
+use rvbranch::{
+    Edit, Execution, Machine, Origin, Program, Saved, elf,
+    riscv::{Board, Exception},
+};
 use std::path::PathBuf;
 
 #[derive(Args)]
@@ -40,8 +43,12 @@ pub fn boards() -> String {
     format!("Machines:\n{}", lines.collect::<String>())
 }
 
-/// Names a board that has a device at an address, for an error message.
-pub fn board_with(addr: u64) -> Option<&'static str> {
+/// Names a board that has a device where an access failed.
+pub fn board_for(trap: &Exception) -> Option<&'static str> {
+    if ![5, 7].contains(&trap.0.cause) {
+        return None;
+    }
+    let addr = trap.0.value;
     let has = |board: &&Board| {
         let devices = board.config().devices;
         devices

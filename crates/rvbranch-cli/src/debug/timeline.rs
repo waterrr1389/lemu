@@ -321,8 +321,22 @@ impl Timeline {
     /// That future does not get what had been sent to the old one later on:
     /// whoever sends something now decides what comes.
     pub fn send(&mut self, inputs: Vec<Input>) -> Result<Option<Self>, String> {
+        self.change_all(vec![], inputs)
+    }
+
+    /// Changes the machine and sends something, both here.
+    pub fn change_all(
+        &mut self,
+        edits: Vec<Edit>,
+        inputs: Vec<Input>,
+    ) -> Result<Option<Self>, String> {
         self.change(|run| {
-            run.forget_schedule();
+            for edit in edits {
+                run.edit(edit)?;
+            }
+            if !inputs.is_empty() {
+                run.forget_schedule();
+            }
             for input in inputs {
                 if !run.send(input) {
                     return Err(refused(&input));

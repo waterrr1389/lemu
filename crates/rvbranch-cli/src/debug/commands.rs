@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{number, picture};
 use rvbranch::{
-    Accesses, Computer, Input, Machine, Symbols, Watch, Write,
+    Accesses, Computer, Input, Machine, Symbols, Write,
     history::{Stepper, Via},
     riscv::nemu::key_code,
 };
@@ -607,40 +607,17 @@ fn when(debugger: &mut Debugger, text: &str) -> Result<String, String> {
 }
 
 fn watch(debugger: &mut Debugger, text: &str) -> Result<String, String> {
-    let expression = debugger.subject().parse(needed(text, "an expression")?)?;
-    // The address of an object never changes. Its value is meant.
-    if let Expr::Number(addr) = expression {
-        let object = debugger.subject().symbols().object_at(addr);
-        return Err(match object {
-            Some(_) => format!(
-                "`{text}` is an address, which never changes; `watch *{text}` follows the word there"
-            ),
-            None => format!("`{text}` never changes"),
-        });
-    }
-    Ok(debugger.add_point(text, Kind::Change(expression)))
+    let kind = debugger
+        .subject()
+        .change_point(needed(text, "an expression")?)?;
+    Ok(debugger.add_point(text, kind))
 }
 
 fn add_access(debugger: &mut Debugger, text: &str, accesses: Accesses) -> Result<String, String> {
-    let names = debugger.subject().names();
-    let (addr, rest) = expr::parse_prefix(needed(text, "an address")?, &names)?;
-    let addr = addr.eval(debugger.subject().machine())?;
-    let object = debugger.subject().symbols().object_at(addr);
-    let size = if rest.is_empty() {
-        let word = u64::from(names.word);
-        object
-            .filter(|object| object.addr == addr)
-            .map_or(word, |object| object.size)
-    } else {
-        number::size(rest)?
-    };
-    drop(names);
-    let watch = Watch {
-        addr,
-        size,
-        accesses,
-    };
-    Ok(debugger.add_point(text, Kind::Access(watch)))
+    let kind = debugger
+        .subject()
+        .access_point(needed(text, "an address")?, accesses)?;
+    Ok(debugger.add_point(text, kind))
 }
 
 fn access(debugger: &mut Debugger, text: &str) -> Result<String, String> {

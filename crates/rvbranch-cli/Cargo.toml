@@ -15,6 +15,7 @@ rvbranch = { path = "../rvbranch" }
 clap = { version = "4", features = ["derive"] }
 png = "0.18"
 rustyline = { version = "19.0.0", default-features = false, features = ["derive", "with-file-history"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["termios", "event", "stdio"] }

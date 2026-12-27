@@ -7,6 +7,7 @@ mod nemu;
 mod number;
 mod picture;
 mod run;
+mod serve;
 mod terminal;
 
 use clap::{Parser, Subcommand};
@@ -33,6 +34,7 @@ struct Cli {
 enum Command {
     Run(run::Options),
     Debug(debug::Options),
+    Serve(serve::Options),
     Nemu(nemu::Options),
 }
 
@@ -40,6 +42,7 @@ fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Run(options) => run::run(&options),
         Command::Debug(options) => debug::run(&options),
+        Command::Serve(options) => serve::run(&options),
         Command::Nemu(options) => nemu::run(&options),
     };
     result.unwrap_or_else(|error| {
