@@ -29,8 +29,13 @@ fn program(name: &str) -> PathBuf {
 }
 
 fn debug(path: &Path, commands: &str) -> (String, Output) {
+    debug_with(&[], path, commands)
+}
+
+fn debug_with(options: &[&str], path: &Path, commands: &str) -> (String, Output) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_rvbranch"))
         .arg("debug")
+        .args(options)
         .arg(path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -298,4 +303,45 @@ fn options_that_the_debugger_would_ignore_are_refused() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("need --batch"));
+}
+
+#[test]
+fn addresses_are_those_of_the_program() {
+    let path = file("paged.bin");
+    let image: Vec<u8> = [
+        0x4000_1537_u32, // lui a0, 0x40001
+        0x0050_0593,     // li a1, 5
+        0x08b5_3023,     // sd a1, 128(a0)
+        0x0000_006f,     // j .
+    ]
+    .iter()
+    .flat_map(|word| word.to_le_bytes())
+    .collect();
+    std::fs::write(&path, image).unwrap();
+    // Loads and stores as in supervisor mode, where the second gigabyte is RAM.
+    // Instructions are still fetched without translation.
+    let (text, _) = debug_with(
+        &["--machine", "virt"],
+        &path,
+        "set pmpaddr0 = -1\nset pmpcfg0 = 31\nset *0x80001008 = 0x200000c7\n\
+         set satp = 8 << 60 | 0x80001\nset mstatus = 1 << 17 | 1 << 11\n\
+         print *0x40001008\nprint p64[0x80001008]\nprint *0x7fffffff8\n\
+         watch *0x40001080\ncontinue\nlast p64[0x80001080]\norigin 0x40001080\n\
+         delete\nreverse\naccess 0x40001080\ncontinue\nset *0x40001080 = 6\nprint p8[0x80001080]\n",
+    );
+    assert_order(
+        &text,
+        &[
+            "> print *0x40001008\n0x200000c7",
+            "> print p64[0x80001008]\n0x200000c7",
+            "there is no memory at 0x7fffffff8",
+            "*0x40001080 went from 0x0 to 0x5",
+            "sd a1, 128(a0)",
+            "wrote 0x5 to 0x40001080 (8 bytes), physical 0x80001080",
+            "a constant in the program",
+            "wrote 0x5 to 0x40001080",
+            "> set *0x40001080 = 6",
+            "> print p8[0x80001080]\n0x6",
+        ],
+    );
 }
