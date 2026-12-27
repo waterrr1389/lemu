@@ -251,7 +251,7 @@ impl Difference {
         type Values = Vec<(String, u64)>;
         let registers = |machine: &rvbranch::Machine| -> Values {
             let names = machine.isa().registers.iter().map(|&name| name.into());
-            let named = names.zip(machine.registers().iter().copied());
+            let named = names.zip((0..).map(|index| machine.register(index)));
             named.chain([("pc".into(), machine.pc())]).collect()
         };
         let controls = |machine: &rvbranch::Machine| -> Values {
