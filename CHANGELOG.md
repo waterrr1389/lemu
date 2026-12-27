@@ -33,6 +33,11 @@ may change the interface.
 - `Recording::search`, `Repeat` and `Saved::opening` do in parts what takes long,
   for callers with a single thread. The web page shows their progress and lets
   the person cancel.
+- Observers and `Step` tell what moves between a disk and memory, and
+  `Sought::Disk` finds the step that wrote to a place on the disk.
+- The web page shows the disk and what wrote it, goes back to before a line was
+  typed, keeps the future that a change in the past leaves, and finds the last
+  and the next run of a function.
 
 ### Changed
 

@@ -7,7 +7,7 @@ const decoder = new TextDecoder();
 const WORK = 200_000n;
 
 function withSource(found) {
-  if (found?.source?.addr) found.source.addr = BigInt(`0x${found.source.addr}`);
+  if (found?.source?.addr !== undefined) found.source.addr = BigInt(`0x${found.source.addr}`);
   return found;
 }
 
@@ -101,9 +101,10 @@ export class Engine {
 
   // Once a question is answered. What wrote a value is { kind, position, place,
   // text, device, source }: `device` tells whether a device did it for the
-  // instruction, `source` is the { register } or { addr } it came from, if that
-  // is one place. A failure is { position, source }, with what held the
-  // address, or null.
+  // instruction, `source` is the { register }, { addr } or { disk } it came
+  // from, if that is one place. A failure is { position, source }, with what
+  // held the address, and the execution of an instruction { position }. Both
+  // are null if there was none.
   answer() {
     return withSource(JSON.parse(this.text(this.wasm.rv_result())));
   }
@@ -114,6 +115,15 @@ export class Engine {
 
   askMemoryWrite(addr, size) {
     this.wasm.rv_ask_memory_write(addr, size);
+  }
+
+  askDiskWrite(offset, size) {
+    this.wasm.rv_ask_disk_write(BigInt(offset), size);
+  }
+
+  // When the instruction at an address was executed last.
+  askExecution(addr) {
+    this.wasm.rv_ask_execution(addr);
   }
 
   // The last instruction that failed.
@@ -150,8 +160,8 @@ export class Engine {
     this.wasm.rv_toggle_breakpoint(pc);
   }
 
-  listing(before, count) {
-    const lines = JSON.parse(this.text(this.wasm.rv_listing(BigInt(before), count)));
+  listing(pc, before, count) {
+    const lines = JSON.parse(this.text(this.wasm.rv_listing(pc, BigInt(before), count)));
     for (const line of lines) line.addr = BigInt(`0x${line.addr}`);
     return lines;
   }
@@ -160,6 +170,23 @@ export class Engine {
   memory(addr, size) {
     const bytes = this.bytes(this.wasm.rv_memory(addr, size));
     return bytes.length === size ? bytes : null;
+  }
+
+  // Null if not all of it is on the disk.
+  disk(offset, size) {
+    const bytes = this.bytes(this.wasm.rv_disk(BigInt(offset), size));
+    return bytes.length === size ? bytes : null;
+  }
+
+  // The lines typed in the whole execution: { position, text }.
+  typed() {
+    return JSON.parse(this.text(this.wasm.rv_typed()));
+  }
+
+  // Shows the future that was left by changing its past. This one is kept
+  // instead.
+  swapFuture() {
+    return this.wasm.rv_swap_future() !== 0;
   }
 
   output(from) {

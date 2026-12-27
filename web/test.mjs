@@ -279,6 +279,87 @@ const scenarios = {
     assert.ok(await evaluate(`!document.querySelector("main").inert`));
   },
 
+  async "another command is typed before one that was typed"() {
+    await open(page);
+    await pick("kernel");
+    await until("the shell", consoleShows("init: starting sh\n$ "), 60_000);
+    await type("echo hello world > note\r");
+    await until("the prompt", consoleShows("> note\n$ "));
+    await type("cat note\r");
+    await until("the file", consoleShows("hello world\n$ "));
+    const typed = `[...document.querySelectorAll("#typed button")].map((line) => line.textContent).join()`;
+    assert.equal(await evaluate(typed), "echo hello world > note,cat note");
+
+    await click("#typed button:nth-child(2)");
+    assert.equal(await evaluate(consoleShows("cat note")), false);
+    assert.equal(await evaluate(`document.querySelector("#typed .later").textContent`), "cat note");
+    await type("echo other > note\r");
+    await until("the prompt", consoleShows("echo other > note\n$ "));
+    await type("cat note\r");
+    await until("the other text", consoleShows("other\n$ "));
+    await picture("futures");
+    await click("#other");
+    assert.ok(await evaluate(consoleShows("hello world\n$ ")));
+    assert.equal(await evaluate(typed), "echo hello world > note,cat note");
+  },
+
+  async "a system call is found, before and after"() {
+    const goTo = (name) => evaluate(`{
+      document.querySelector("#code").value = ${quoted(name)};
+      document.querySelector("#function").requestSubmit();
+    }`);
+    const end = await position();
+    await goTo("sys_open");
+    assert.equal(await text("#place"), "sys_open");
+    assert.equal(await position(), end);
+    await picture("function");
+    await click("#ran");
+    await until("its last run", `document.querySelector("#listing .now") !== null
+      && document.querySelector("#elsewhere").hidden`);
+    assert.equal(await text("#place"), "sys_open");
+    assert.ok(await position() < end);
+    assert.ok(await evaluate(consoleShows("$ cat note")));
+
+    await click("#last");
+    await goTo("sys_mkdir");
+    await click("#ran");
+    await until("that it never ran", `document.querySelector("#notice").textContent.includes("not run")`);
+    await click("#stop");
+    await type("mkdir new\r");
+    await until("the breakpoint",
+      `document.querySelector("#message").textContent.includes("breakpoint")`);
+    assert.equal(await text("#place"), "sys_mkdir");
+    await click("#listing .now .mark");
+    await click("#run");
+    await until("the prompt", consoleShows("mkdir new\n$ "));
+    await click("#run");
+  },
+
+  async "a text on the disk is followed to where it came from"() {
+    await click("#disk");
+    await selectWord('"hello world"');
+    await until("the button", `document.querySelector("#cause").textContent.includes("Follow")`);
+    assert.match(await text("#memory .row .text"), /^hello world/);
+    await explains(/asked in virtio_disk_rw/);
+    await picture("disk");
+    await follow();
+    assert.match(await text("#selected"), /^bcache/);
+    assert.match(await text("#memory .row .text"), /hello wo/);
+    await explains(/in memmove/);
+
+    // What was read from the disk leads there.
+    await click("#first");
+    await evaluate(`{
+      const position = document.querySelector("#position");
+      position.value = "70000000";
+      position.dispatchEvent(new Event("change"));
+    }`);
+    await selectWord("bcache+0x70");
+    await follow();
+    assert.match(await text("#selected"), /^Disk at/);
+    await explains(/not changed since the start/);
+  },
+
   async "a game listens to the keyboard"() {
     await open(page);
     await pick("snake-nemu.elf");

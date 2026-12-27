@@ -9,7 +9,7 @@
 mod json;
 mod session;
 
-pub use session::{Reopening, Session};
+pub use session::{Place, Reopening, Session};
 
 use rvbranch::{Computer, Edit, Input, Location};
 use std::cell::RefCell;
@@ -192,14 +192,32 @@ pub extern "C" fn rv_toggle_breakpoint(pc: u64) {
 
 /// See [`Session::listing`].
 #[unsafe(no_mangle)]
-pub extern "C" fn rv_listing(before: u64, count: usize) -> *const u8 {
-    give(session(|s| s.listing(before, count)).into_bytes())
+pub extern "C" fn rv_listing(pc: u64, before: u64, count: usize) -> *const u8 {
+    give(session(|s| s.listing(pc, before, count)).into_bytes())
 }
 
 /// `size` bytes of memory, or nothing if they are not all RAM.
 #[unsafe(no_mangle)]
 pub extern "C" fn rv_memory(addr: u64, size: usize) -> *const u8 {
     give(session(|s| s.memory(addr, size)).unwrap_or_default())
+}
+
+/// `size` bytes of the disk, or nothing if they are not all on it.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_disk(offset: u64, size: usize) -> *const u8 {
+    give(session(|s| s.disk(offset, size)).unwrap_or_default())
+}
+
+/// See [`Session::typed`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_typed() -> *const u8 {
+    give(session(|s| s.typed()).into_bytes())
+}
+
+/// See [`Session::swap_future`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_swap_future() -> bool {
+    session(|s| s.swap_future())
 }
 
 /// What was printed, from the byte `from` on.
@@ -259,13 +277,25 @@ pub extern "C" fn rv_set_word(addr: u64, value: u32) -> *const u8 {
 /// See [`Session::ask_write`]. [`rv_work`] finds the answer.
 #[unsafe(no_mangle)]
 pub extern "C" fn rv_ask_register_write(index: u8) {
-    session(|s| s.ask_write(Location::Register(index)));
+    session(|s| s.ask_write(Place::Machine(Location::Register(index))));
 }
 
 /// See [`Session::ask_write`]. [`rv_work`] finds the answer.
 #[unsafe(no_mangle)]
 pub extern "C" fn rv_ask_memory_write(addr: u64, size: u8) {
-    session(|s| s.ask_write(Location::Memory { addr, size }));
+    session(|s| s.ask_write(Place::Machine(Location::Memory { addr, size })));
+}
+
+/// See [`Session::ask_write`]. [`rv_work`] finds the answer.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_ask_disk_write(offset: u64, size: u8) {
+    session(|s| s.ask_write(Place::Disk { offset, size }));
+}
+
+/// See [`Session::ask_execution`]. [`rv_work`] finds the answer.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_ask_execution(addr: u64) {
+    session(|s| s.ask_execution(addr));
 }
 
 /// See [`Session::ask_failure`]. [`rv_work`] finds the answer.

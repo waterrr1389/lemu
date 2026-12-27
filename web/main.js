@@ -26,6 +26,7 @@ const CLOCK = 10_000_000;       // ticks of the machine's clock per second
 const FRAME = 12;               // milliseconds of work per picture of the page
 const LONGEST_CONSOLE = 1 << 16; // bytes shown
 const ROWS = 32;                // of memory, 16 bytes each
+const DISK_ROWS = 64;
 
 const $ = (id) => document.getElementById(id);
 let engine = await Engine.load("rvbranch.wasm");
@@ -33,8 +34,11 @@ let engine = await Engine.load("rvbranch.wasm");
 let state = null;
 let before = null;        // the state shown previously, to mark what changed
 let running = false;
-let selection = null;     // { register } or { addr }
+let selection = null;     // { register }, { addr } or { disk }
 let memoryStart = 0x80000000n;
+let diskStart = 0;
+let showsDisk = false;    // instead of the memory
+let codeAt = null;        // address of the code that is shown instead of the next instruction
 let printed = 0;          // bytes of output that the console shows
 let picture = -1;         // frame that the canvas shows
 let speed = 200_000;      // steps that take about a millisecond, times FRAME
@@ -121,7 +125,11 @@ function opened() {
   for (const area of document.querySelectorAll("[inert]")) area.inert = false;
   $("link").disabled = $("save").disabled = false;
   memoryStart = state.pc & ~0xfn;
-  $("address").value = "";
+  diskStart = 0;
+  codeAt = null;
+  $("code").value = "";
+  $("disk").hidden = !state.disk;
+  showStorage(false);
   $("notice").textContent = "";
   $("message").className = "";
   showScreenArea(false);
@@ -275,6 +283,7 @@ function setRunning(value) {
   if (running === value) return;
   running = value;
   if (running) {
+    codeAt = null;
     stopSearch();
     last = { at: performance.now(), time: state.time };
     requestAnimationFrame(frame);
@@ -311,12 +320,14 @@ function frame() {
 
 function go(position) {
   running = false;
+  codeAt = null;
   engine.go(Math.max(0, Math.round(position)));
   refresh(true);
 }
 
 function step() {
   if (running) return setRunning(false);
+  codeAt = null;
   engine.advance(1);
   refresh();
 }
@@ -327,6 +338,7 @@ function refresh(jumped = false) {
   before = state;
   state = engine.state();
   showTransport();
+  showTyped();
   showMessage();
   showConsole(jumped);
   showScreen(jumped);
@@ -351,13 +363,43 @@ function showTransport() {
   $("end").textContent = `of ${grouped(state.end)}`;
 }
 
+let typed = "";           // what the row of typed lines shows
+
+// What was typed, to go to right before it.
+function showTyped() {
+  const box = $("typed");
+  const lines = engine.typed();
+  const content = JSON.stringify(lines);
+  // Buttons that are replaced all the time cannot be clicked.
+  if (content !== typed) {
+    typed = content;
+    box.parentElement.hidden = lines.length === 0;
+    const old = box.childElementCount;
+    box.replaceChildren(...lines.map(({ position, text }) => {
+      const line = element("button", "", text || "Enter");
+      line.dataset.position = position;
+      line.title = `Go back to before “${text || "Enter"}” was typed`;
+      line.onclick = () => go(position);
+      return line;
+    }));
+    if (lines.length !== old) box.scrollLeft = box.scrollWidth;
+  }
+  for (const line of box.children) {
+    line.classList.toggle("later", Number(line.dataset.position) >= state.position);
+  }
+}
+
 function showMessage() {
   const stop = state.stop;
   const past = state.position < state.end;
   let text = stop?.text ?? "";
   if (!stop && !running && past) {
-    text = "This is the past. Run repeats what happened; typing or changing something starts another future.";
+    text = "This is the past. Run repeats what happened; typing or changing something starts another future"
+      + (state.other ? ", in place of the one kept aside." : ".");
+  } else if (!stop && state.other) {
+    text = "You changed the past. Both futures are kept.";
   }
+  $("other").hidden = !state.other;
   $("message").textContent = text;
   $("message").className = stop?.kind === "fault" ? "bad" : stop ? "end" : "";
   $("why").hidden = running || !(stop?.kind === "fault" || stop?.failed);
@@ -437,8 +479,10 @@ function showRegisters() {
 }
 
 function showListing() {
-  $("place").textContent = state.place ?? "";
-  const lines = engine.listing(8, 48);
+  const at = codeAt ?? state.pc;
+  $("place").textContent = (codeAt === null ? state.place : engine.label(codeAt)) ?? "";
+  $("elsewhere").hidden = codeAt === null;
+  const lines = engine.listing(at, 8, 48);
   const rows = lines.flatMap((line) => {
     const row = element("div", line.addr === state.pc ? "instruction now" : "instruction");
     const mark = element("button", "mark", line.breakpoint ? "●" : "");
@@ -448,50 +492,144 @@ function showListing() {
       engine.toggleBreakpoint(line.addr);
       showListing();
     };
-    row.append(mark, element("span", "addr", hex(line.addr, digits())),
+    row.dataset.addr = line.addr;
+    row.append(mark, element("span", "addr", hex(line.addr, 8)),
       element("span", "bytes", line.bytes), element("span", "name", line.name),
       element("span", "operands", line.operands));
     return line.label ? [element("div", "label", line.label), row] : [row];
   });
   $("listing").replaceChildren(...rows);
-  const now = $("listing").querySelector(".now");
+  const now = $("listing").querySelector(`[data-addr="${at}"]`);
   if (now) {
     const box = $("listing");
-    const at = now.offsetTop - box.offsetTop;
-    if (at < box.scrollTop || at + 54 > box.scrollTop + box.clientHeight) {
-      box.scrollTop = at - box.clientHeight / 3;
+    const top = now.offsetTop - box.offsetTop;
+    if (top < box.scrollTop || top + 54 > box.scrollTop + box.clientHeight) {
+      box.scrollTop = top - box.clientHeight / 3;
     }
   }
 }
 
 function showMemory() {
   const rows = [];
-  for (let row = 0; row < ROWS; row++) {
-    const addr = memoryStart + BigInt(16 * row);
-    const bytes = engine.memory(addr, 16);
+  for (let row = 0; row < (showsDisk ? DISK_ROWS : ROWS); row++) {
+    const at = showsDisk ? diskStart + 16 * row : memoryStart + BigInt(16 * row);
+    const bytes = showsDisk ? engine.disk(at, 16) : engine.memory(at, 16);
     if (!bytes) break;
     const line = element("div", "row");
-    line.append(element("span", "addr", hex(addr, digits())));
+    line.append(element("span", "addr", hex(at, 8)));
     const view = new DataView(bytes.buffer);
-    for (let at = 0; at < 16; at += 4) {
-      const wordAt = addr + BigInt(at);
-      const word = element("button", "word", hex(view.getUint32(at, true), 8));
-      word.onclick = () => select({ addr: wordAt });
-      if (selection?.addr === wordAt) word.classList.add("chosen");
+    for (let offset = 0; offset < 16; offset += 4) {
+      const place = showsDisk ? { disk: at + offset } : { addr: at + BigInt(offset) };
+      const word = element("button", "word", hex(view.getUint32(offset, true), 8));
+      word.onclick = () => select(place);
+      if (isSame(selection, place)) word.classList.add("chosen");
       line.append(word);
     }
     const text = Array.from(bytes, (b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : "."));
     line.append(element("span", "text", text.join("")));
     rows.push(line);
   }
-  if (rows.length === 0) rows.push(element("div", "quiet", "There is no memory at this address."));
+  if (rows.length === 0) {
+    const missing = showsDisk ? "The disk ends before this." : "There is no memory at this address.";
+    rows.push(element("div", "quiet", missing));
+  }
   $("memory").replaceChildren(...rows);
 }
 
+const isSame = (a, b) =>
+  a?.register === b?.register && a?.addr === b?.addr && a?.disk === b?.disk;
+
+// Shows the disk or the memory.
+function showStorage(disk) {
+  if (disk !== showsDisk) $("address").value = "";
+  showsDisk = disk;
+  $("ram").setAttribute("aria-pressed", !disk);
+  $("disk").setAttribute("aria-pressed", disk);
+  $("address").placeholder = disk ? 'byte, 33*1024 or "text"' : "address or symbol";
+}
+
 function showMemoryAt(addr) {
+  showStorage(false);
   memoryStart = addr & ~0xfn;
   $("memory").scrollTop = 0;
   showMemory();
+}
+
+function showDiskAt(offset) {
+  showStorage(true);
+  diskStart = offset - offset % 16;
+  $("memory").scrollTop = 0;
+  showMemory();
+}
+
+// The place of a text in quotes after the one shown, or from the start again.
+function findOnDisk(text) {
+  const sought = [...new TextEncoder().encode(text)];
+  const bytes = engine.disk(0, state.disk);
+  const from = selection?.disk === undefined ? 0 : selection.disk + 4;
+  const isAt = (at) => sought.every((byte, i) => bytes[at + i] === byte);
+  for (let i = 0; i < bytes.length; i++) {
+    const at = (from + i) % bytes.length;
+    if (bytes[at] === sought[0] && isAt(at)) return at;
+  }
+  return null;
+}
+
+// A number, or a product of numbers.
+function parsePlace(text) {
+  const parts = text.split("*").map(parseNumber);
+  if (parts.includes(null)) return null;
+  const place = parts.reduce((product, part) => product * part, 1n);
+  return place >= 0n && place < BigInt(state.disk) ? Number(place) : null;
+}
+
+function goToStorage(event) {
+  event.preventDefault();
+  const text = $("address").value;
+  if (showsDisk) {
+    const quoted = text.match(/^\s*"(.+?)"?\s*$/)?.[1];
+    const offset = quoted ? findOnDisk(quoted) : parsePlace(text);
+    if (offset === null) {
+      return notify(quoted ? "That is not on the disk now"
+        : `The disk has the bytes 0 to ${grouped(state.disk - 1)}`);
+    }
+    showDiskAt(offset);
+    if (!running) select({ disk: offset - offset % 4 });
+    return;
+  }
+  const addr = engine.find(text);
+  if (addr === null) return notify("There is no such symbol or address");
+  showMemoryAt(addr);
+  // Whoever watches a running program goes on watching.
+  if (!running) select({ addr: addr & ~3n });
+}
+
+// Code that does not run now
+
+function goToCode(event) {
+  event.preventDefault();
+  const addr = engine.find($("code").value);
+  if (addr === null) return notify("There is no such function or address");
+  if (running) setRunning(false);
+  codeAt = addr;
+  $("listing").scrollTop = 0;
+  showListing();
+}
+
+async function goToLastRun() {
+  engine.askExecution(codeAt);
+  const text = "Looking for its last run";
+  if (!(await finish("search", engine, { text, show: showWork, cancelled: stopSearch }))) return;
+  const found = engine.answer();
+  if (found) go(found.position);
+  else notify("It has not run before this position");
+}
+
+function runUntilIt() {
+  const line = engine.listing(codeAt, 0, 1)[0];
+  if (!line) return notify("There is no instruction");
+  if (!line.breakpoint) engine.toggleBreakpoint(line.addr);
+  setRunning(true);
 }
 
 // The selected value and where it came from
@@ -504,14 +642,22 @@ function select(place) {
   showCause();
 }
 
-const placeName = ({ register, addr }) =>
-  register ? REGISTERS[register] : engine.label(addr) || `the word at ${hex(addr, digits())}`;
+function placeName({ register, addr, disk }) {
+  if (register) return REGISTERS[register];
+  if (disk !== undefined) return `the disk at ${hex(disk, 8)}`;
+  return engine.label(addr) || `the word at ${hex(addr, 8)}`;
+}
 
 // Shows a place as it was at another position, where a value came from it.
 function follow(position, place) {
   if (place?.addr !== undefined) {
     place = { addr: place.addr & ~3n };
+    showStorage(false);
     memoryStart = place.addr & ~0xfn;
+  } else if (place?.disk !== undefined) {
+    place = { disk: place.disk - place.disk % 4 };
+    showStorage(true);
+    diskStart = place.disk - place.disk % 16;
   }
   selection = place;
   go(position);
@@ -528,27 +674,28 @@ async function findCause() {
 
 function selectedValue() {
   if (selection.register) return state.registers[selection.register];
-  const bytes = engine.memory(selection.addr, 4);
+  const { addr, disk } = selection;
+  const bytes = disk === undefined ? engine.memory(addr, 4) : engine.disk(disk, 4);
   return bytes ? BigInt(new DataView(bytes.buffer).getUint32(0, true)) : 0n;
 }
 
-let explained = null;     // the register or address that the panel is about
+let explained = null;     // the place that the panel is about
 
 async function showCause() {
   const box = $("cause");
   stopSearch();
-  $("change").hidden = selection === null;
+  $("change").hidden = selection === null || selection.disk !== undefined;
   if (selection === null) {
     explained = null;
     $("selected").textContent = "Selection";
     box.replaceChildren(element("p", "quiet",
-      "Select a register or a word of memory to see which instruction wrote it."));
+      `Select a register or a word of memory${state.disk ? " or of the disk" : ""} to see which instruction wrote it.`));
     return;
   }
-  const { register, addr } = selection;
+  const { register, addr, disk } = selection;
   const value = selectedValue();
-  const label = addr === undefined ? "" : engine.label(addr);
-  $("selected").textContent = register || label ? placeName(selection) : `Word at ${hex(addr, digits())}`;
+  const name = placeName(selection);
+  $("selected").textContent = register ? name : name.replace(/^the \w/, (start) => start.at(-1).toUpperCase());
   const signed = BigInt.asIntN(register ? state.bits : 32, value);
   const described = element("p", "mono", `0x${hex(value, 1)}  ${signed}`);
   const meaning = engine.label(value);
@@ -558,11 +705,12 @@ async function showCause() {
 
   // The value is known at once. Going step by step, the last explanation stays
   // until there is a new one, or the panel would flicker.
-  if (explained === (register ?? addr)) box.firstChild.replaceWith(described);
+  if (isSame(explained, selection)) box.firstChild.replaceWith(described);
   else box.replaceChildren(described);
-  explained = register ?? addr;
+  explained = selection;
 
   if (register) engine.askRegisterWrite(register);
+  else if (disk !== undefined) engine.askDiskWrite(disk, 4);
   else engine.askMemoryWrite(addr, 4);
   const done = await finish("search", engine, {
     text: "Looking for what wrote it",
@@ -586,7 +734,7 @@ async function showCause() {
     } else {
       const where = write.place ? ` in ${write.place}` : "";
       parts.push(element("p", "", write.device
-        ? `Written by a device at position ${at}, asked${where} by:`
+        ? `Written ${disk === undefined ? "by a device " : ""}at position ${at}, asked${where} by:`
         : `Written at position ${at}${where}:`));
       if (write.text) parts.push(element("p", "mono", write.text));
     }
@@ -723,13 +871,27 @@ $("screen").onblur = () => {
 };
 $("answer").onsubmit = answer;
 $("change").onsubmit = change;
-$("goto").onsubmit = (event) => {
-  event.preventDefault();
-  const addr = engine.find($("address").value);
-  if (addr === null) return notify("There is no such symbol or address");
-  showMemoryAt(addr);
-  // Whoever watches a running program goes on watching.
-  if (!running) select({ addr: addr & ~3n });
+$("goto").onsubmit = goToStorage;
+$("ram").onclick = () => {
+  showStorage(false);
+  showMemory();
+};
+$("disk").onclick = () => {
+  showStorage(true);
+  showMemory();
+};
+$("function").onsubmit = goToCode;
+$("ran").onclick = goToLastRun;
+$("stop").onclick = runUntilIt;
+$("here").onclick = () => {
+  codeAt = null;
+  showListing();
+};
+$("other").onclick = () => {
+  running = false;
+  codeAt = null;
+  engine.swapFuture();
+  refresh(true);
 };
 
 document.onkeydown = (event) => {

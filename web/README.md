@@ -21,7 +21,8 @@ a second file together are a program and what its disk contains.
   overwrote the pointer.
 - **xv6** is the teaching Unix of MIT, with a shell and a disk. Try `ls`, or
   `echo hello > note` and `cat note`. The disk belongs to the machine: go back to
-  before the file was written, and it is not there.
+  before the file was written, and it is not there. Under *Disk*, enter `"hello"`
+  to find the text there, and follow it back to where it came from.
 - **Snake** draws on the screen and is played with the arrow keys. Pause it and
   click a pixel to find the instruction that drew it.
 - **Sensor monitor** waits for numbers. Its source is in `studio/demo`.
@@ -35,6 +36,11 @@ a second file together are a program and what its disk contains.
 Selecting a register or a word of memory, or going to an address, shows what
 wrote it. In a run of billions of instructions that can take a while; the rest
 of the page can be used meanwhile, and *Cancel* gives up.
+
+Each line that was typed can be clicked, to go back to right before it. What is
+typed or changed there starts another future; the one that was left is kept, and
+*Go to the other future* switches between the two. Enter a function above the
+instructions, such as `sys_open`, to go to its last run or to stop at its next.
 
 While the console or the screen has the focus, keys go to the program.
 

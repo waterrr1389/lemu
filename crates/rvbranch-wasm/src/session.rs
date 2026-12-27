@@ -3,10 +3,12 @@
 
 use crate::json::{Json, array, hex};
 use rvbranch::{
-    AccessKind, Computer, Edit, Event, Execution, Input, Location, Machine, Opening, Program,
-    Recording, Saved, Search, Sought, Source, Step, Stop, Trap, Wait, WrittenBy,
+    Access, AccessKind, Computer, DiskTransfer, Edit, Event, Execution, Input, Location, Machine,
+    Opening, Program, Recording, Saved, Search, Sought, Source, Step, Stop, Trap, Wait, WrittenBy,
     riscv::{
-        Device, disassemble,
+        Device,
+        device::Disk,
+        disassemble,
         inst::{Inst, Op},
     },
 };
@@ -27,6 +29,8 @@ pub struct Session {
     /// If the page looks at the past, an execution that has the same past up
     /// to there and repeats what followed.
     past: Option<Execution<Machine>>,
+    /// The execution that was left when something was changed in its past.
+    other: Option<Execution<Machine>>,
     /// Why the machine shown cannot go on, or did not.
     stop: Option<Stop<<Machine as Computer>::Trap>>,
     breakpoints: Vec<u64>,
@@ -41,22 +45,34 @@ struct Question {
 }
 
 enum About {
-    /// What gave a location its value at a position. If the search finds
-    /// nothing, it was `otherwise`.
+    /// What gave a place its value at a position. If the search finds nothing,
+    /// it was `otherwise`.
     Write {
-        location: Location,
+        place: Place,
         position: u64,
         otherwise: WrittenBy,
     },
     Failure,
+    Execution,
 }
 
-/// The last write to a location that was found. There is no other one up to
+/// Something with a value that a step can write.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Machine(Location),
+    /// Bytes on the disk.
+    Disk {
+        offset: u64,
+        size: u8,
+    },
+}
+
+/// The last write to a place that was found. There is no other one up to
 /// the position `until`. Whoever goes through the past step by step asks for the
 /// same one each time.
 #[derive(Clone, Copy)]
 struct Known {
-    location: Location,
+    place: Place,
     write: WrittenBy,
     until: u64,
 }
@@ -99,6 +115,7 @@ impl Session {
             program,
             run,
             past: None,
+            other: None,
             stop: None,
             breakpoints: vec![],
             question: None,
@@ -185,8 +202,8 @@ impl Session {
         edit.map_or(self.recording().end(), |event| event.0)
     }
 
-    /// Does something to what is shown, which thereby becomes the present: what
-    /// had followed is forgotten, unless nothing came of it.
+    /// Does something to what is shown, which thereby becomes the present. What
+    /// had followed is kept as the other future, unless nothing came of it.
     fn change<E>(
         &mut self,
         change: impl FnOnce(&mut Execution<Machine>) -> Result<(), E>,
@@ -197,14 +214,30 @@ impl Session {
                 let mut other = past.clone();
                 other.forget_schedule();
                 change(&mut other)?;
-                self.run = other;
+                self.other = Some(std::mem::replace(&mut self.run, other));
                 self.past = None;
             }
         }
+        self.forget_answers();
+        Ok(())
+    }
+
+    fn forget_answers(&mut self) {
         self.stop = None;
         self.question = None;
         self.known = None;
-        Ok(())
+    }
+
+    /// Shows the end of the future that was left when something was changed in
+    /// the past, and keeps this one instead. False if there is none.
+    pub fn swap_future(&mut self) -> bool {
+        let Some(other) = self.other.take() else {
+            return false;
+        };
+        self.other = Some(std::mem::replace(&mut self.run, other));
+        self.past = None;
+        self.forget_answers();
+        true
     }
 
     /// False if the machine has nothing that takes this input.
@@ -222,6 +255,13 @@ impl Session {
     pub fn memory(&self, addr: u64, size: usize) -> Option<Vec<u8>> {
         let mut bytes = vec![0; size];
         read(self.machine(), addr, &mut bytes).then_some(bytes)
+    }
+
+    /// What is on the disk from `offset` on, or nothing if that is not all on it.
+    pub fn disk(&self, offset: u64, size: usize) -> Option<Vec<u8>> {
+        let mut bytes = vec![0; size];
+        let disk = disk(self.machine())?;
+        disk.read(offset, &mut bytes).then_some(bytes)
     }
 
     /// Writes a word at an address of the program.
@@ -270,6 +310,9 @@ impl Session {
             .hex("pc", pc)
             .maybe("place", self.program.symbols.label(pc).as_deref())
             .raw("registers", array(registers))
+            .raw("disk", disk(machine).and_then(Disk::size).unwrap_or(0))
+            .raw("events", self.recording().events().len())
+            .raw("other", self.other.is_some())
             .raw("printed", self.shown().recording().printed())
             .raw("frames", display.map_or(0, |d| d.frames))
             .hex("pixels", display.map_or(0, |d| d.pixels))
@@ -303,11 +346,43 @@ impl Session {
             .end()
     }
 
-    /// Instructions around the next one: about `before` ahead of it, and
+    /// What was typed or answered in the whole execution, line by line, each
+    /// with the position at which it began.
+    pub fn typed(&self) -> String {
+        let mut lines: Vec<(u64, String)> = vec![];
+        let mut ended = true;
+        for (position, event) in self.recording().events() {
+            let text = match event {
+                Event::Input(Input::Serial(byte)) => char::from(*byte),
+                Event::Input(Input::Answer(value)) => {
+                    lines.push((*position, value.to_string()));
+                    ended = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            if std::mem::take(&mut ended) {
+                lines.push((*position, String::new()));
+            }
+            let (_, line) = lines.last_mut().expect("one was begun");
+            match text {
+                '\r' | '\n' => ended = true,
+                '\x08' | '\x7f' => drop(line.pop()),
+                text => line.push(text),
+            }
+        }
+        array(lines.iter().map(|(position, text)| {
+            Json::object()
+                .raw("position", position)
+                .text("text", text)
+                .end()
+        }))
+    }
+
+    /// Instructions around the one at `pc`: about `before` ahead of it, and
     /// `count` in all.
-    pub fn listing(&self, before: u64, count: usize) -> String {
+    pub fn listing(&self, pc: u64, before: u64, count: usize) -> String {
         let machine = self.machine();
-        let pc = machine.pc();
         let mut addr = self.first_listed(pc, before);
         // What follows the code is not instructions.
         let end = self.program.symbols.code_at(pc).map_or(u64::MAX, |r| r.end);
@@ -363,23 +438,32 @@ impl Session {
     }
 
     /// Asks what gave a place its present value. Memory is named by the
-    /// program's address. This and [`ask_failure`](Self::ask_failure) replace
-    /// the question before; [`search`](Self::search) finds the answer.
-    pub fn ask_write(&mut self, location: Location) {
-        let location = match location {
-            Location::Memory { addr, size } => Location::Memory {
+    /// program's address. Each question replaces the one before, and
+    /// [`search`](Self::search) finds the answer.
+    pub fn ask_write(&mut self, place: Place) {
+        let place = match place {
+            Place::Machine(Location::Memory { addr, size }) => Place::Machine(Location::Memory {
                 addr: self.machine().translate(addr).unwrap_or(addr),
                 size,
-            },
+            }),
             other => other,
         };
         let position = self.position();
         let recording = self.recording();
-        let edit = recording.last_edit(location, position);
+        let (sought, edit) = match place {
+            Place::Machine(location) => (
+                Sought::Write(location),
+                recording.last_edit(location, position),
+            ),
+            Place::Disk { offset, size } => {
+                let len = size.into();
+                (Sought::Disk { offset, len }, None)
+            }
+        };
         let mut otherwise = edit.map_or(WrittenBy::Initial, WrittenBy::Edit);
         let mut since = edit.unwrap_or(recording.start());
         if let Some(known) = self.known
-            && known.location == location
+            && known.place == place
             && valid_from(known.write).max(since) <= position
         {
             if valid_from(known.write) >= since {
@@ -387,13 +471,22 @@ impl Session {
             }
             since = since.max(position.min(known.until));
         }
-        let search = recording.search(Sought::Write(location), since..position);
+        let search = recording.search(sought, since..position);
         let about = About::Write {
-            location,
+            place,
             position,
             otherwise,
         };
         self.question = Some(Question { about, search });
+    }
+
+    /// Asks when the instruction at `addr` was executed last before here.
+    pub fn ask_execution(&mut self, addr: u64) {
+        let range = self.recording().start()..self.position();
+        self.question = Some(Question {
+            about: About::Execution,
+            search: self.recording().search(Sought::Fetch(addr), range),
+        });
     }
 
     /// Asks for the last instruction up to here that raised an exception other
@@ -424,24 +517,27 @@ impl Session {
         match self.question.take()?.about {
             About::Failure if fault => Some(self.failure(self.position())),
             About::Failure => Some(found.map_or("null".into(), |step| self.failure(step))),
+            About::Execution => Some(found.map_or("null".into(), |step| {
+                Json::object().raw("position", step).end()
+            })),
             About::Write {
-                location,
+                place,
                 position,
                 otherwise,
             } => {
                 let write = found.map_or(otherwise, WrittenBy::Step);
                 let until = match self.known {
-                    Some(known) if (known.location, known.write) == (location, write) => {
+                    Some(known) if (known.place, known.write) == (place, write) => {
                         known.until.max(position)
                     }
                     _ => position,
                 };
                 self.known = Some(Known {
-                    location,
+                    place,
                     write,
                     until,
                 });
-                Some(self.written(location, write))
+                Some(self.written(place, write))
             }
         }
     }
@@ -456,9 +552,9 @@ impl Session {
         self.question = None;
     }
 
-    /// What wrote a location, and if one other place decided about the value,
+    /// What wrote a place, and if one other place decided about the value,
     /// which.
-    fn written(&self, location: Location, write: WrittenBy) -> String {
+    fn written(&self, place: Place, write: WrittenBy) -> String {
         let (kind, position) = match write {
             WrittenBy::Step(position) => ("step", position),
             WrittenBy::Edit(position) => ("edit", position),
@@ -471,29 +567,51 @@ impl Session {
         let Some((step, inst)) = step else {
             return json.end();
         };
-        let place = self.label(step.pc);
-        let json = json.maybe("place", place.as_deref());
+        let within = self.label(step.pc);
+        let json = json.maybe("place", within.as_deref());
         let Some(inst) = inst else {
             return json.end();
         };
         let json = json.text("text", &self.text(&inst, step.pc));
         // The step may have made the machine write there, not the instruction.
-        let writer = match location {
-            Location::Memory { addr, size } => step.accesses.iter().rev().find(|a| {
-                let apart = a.addr + u64::from(a.size) <= addr || addr + u64::from(size) <= a.addr;
-                a.kind.writes() && !apart
-            }),
+        let writer = match place {
+            Place::Machine(Location::Memory { addr, size }) => {
+                let hits = |a: &&Access| {
+                    let apart =
+                        a.addr + u64::from(a.size) <= addr || addr + u64::from(size) <= a.addr;
+                    a.kind.writes() && !apart
+                };
+                step.accesses.iter().rev().find(hits).map(|a| a.kind)
+            }
+            Place::Disk { .. } => Some(AccessKind::Transfer),
             _ => None,
         };
-        let writer = writer.map(|access| access.kind);
         let json = json.raw("device", writer == Some(AccessKind::Transfer));
-        let source = match (location, inst.op) {
-            (Location::Register(_), Op::Load { .. }) => {
+        let source = match (place, inst.op) {
+            (Place::Disk { offset, .. }, _) => {
+                let moved = step.disk.iter().rev();
+                let mut moved = moved.filter(|m| m.to_disk);
+                let from = moved.find_map(|m| Some(m.addr + within_transfer(m.offset, m, offset)?));
+                // Devices know nothing of the addresses that programs use.
+                let named = from.filter(|&at| self.machine().translate(at) == Some(at));
+                named.map(|at| Json::object().hex("addr", at).end())
+            }
+            (Place::Machine(Location::Memory { addr, .. }), _)
+                if writer == Some(AccessKind::Transfer) =>
+            {
+                let moved = step.disk.iter().rev();
+                let mut moved = moved.filter(|m| !m.to_disk);
+                let from = moved.find_map(|m| Some(m.offset + within_transfer(m.addr, m, addr)?));
+                from.map(|at| Json::object().raw("disk", at).end())
+            }
+            (Place::Machine(Location::Register(_)), Op::Load { .. }) => {
                 let load = step.accesses.iter().find(|a| a.kind == AccessKind::Load);
                 load.map(|load| Json::object().hex("addr", load.virt).end())
             }
-            (Location::Register(_), Op::Imm(..)) => register(inst.rs1),
-            (Location::Memory { .. }, Op::Store { .. }) if writer == Some(AccessKind::Store) => {
+            (Place::Machine(Location::Register(_)), Op::Imm(..)) => register(inst.rs1),
+            (Place::Machine(Location::Memory { .. }), Op::Store { .. })
+                if writer == Some(AccessKind::Store) =>
+            {
                 register(inst.rs2)
             }
             _ => None,
@@ -550,6 +668,19 @@ impl Session {
     pub fn label(&self, addr: u64) -> Option<String> {
         self.program.symbols.label(addr)
     }
+}
+
+fn disk(machine: &Machine) -> Option<&Disk> {
+    machine.devices().find_map(|(_, device)| match device {
+        Device::Disk(disk) => Some(disk),
+        _ => None,
+    })
+}
+
+/// How far into a transfer `at` is, if it is in it, given where one side of
+/// the transfer begins.
+fn within_transfer(start: u64, moved: &DiskTransfer, at: u64) -> Option<u64> {
+    at.checked_sub(start).filter(|&into| into < moved.len)
 }
 
 /// The first position at which a write shows.
@@ -640,7 +771,7 @@ mod tests {
     }
 
     fn last_write(session: &mut Session, location: Location) -> String {
-        session.ask_write(location);
+        session.ask_write(Place::Machine(location));
         answer(session)
     }
 
@@ -708,12 +839,24 @@ mod tests {
         session.go(before);
         assert!(!output(&session).contains("one"));
         session.advance(end - before, FOREVER);
-        assert_eq!((session.position(), output(&session)), (end, first));
+        assert_eq!((session.position(), output(&session)), (end, first.clone()));
 
         session.go(before);
         type_line(&mut session, "echo two");
         session.advance(1 << 20, 2_000_000);
         assert!(output(&session).contains("two") && !output(&session).contains("one"));
+        assert_eq!(
+            session.typed(),
+            format!(r#"[{{"position":{before},"text":"echo two"}}]"#)
+        );
+
+        // The first future is still there, and so is the second.
+        let second = session.state();
+        assert!(session.swap_future());
+        assert_eq!((session.position(), output(&session)), (end, first));
+        assert!(session.typed().contains("echo one"));
+        assert!(session.swap_future());
+        assert_eq!(session.state(), second);
     }
 
     #[test]
@@ -771,9 +914,9 @@ mod tests {
         session.advance(2, u64::MAX);
         assert_eq!(session.machine().pc(), 8);
         assert!(
-            session.listing(1, 2).contains("ld"),
+            session.listing(8, 1, 2).contains("ld"),
             "{}",
-            session.listing(1, 2)
+            session.listing(8, 1, 2)
         );
         assert_eq!(session.memory(4, 4), Some(file[4..8].to_vec()));
         assert_eq!(session.memory(0x4000_0000, 1), None);
@@ -826,7 +969,10 @@ mod tests {
                 session.go(position);
                 let found = last_write(&mut session, location);
                 let expected = session.recording().last_write(location, position);
-                assert_eq!(found, session.written(location, expected.unwrap()));
+                assert_eq!(
+                    found,
+                    session.written(Place::Machine(location), expected.unwrap())
+                );
             }
         }
     }
@@ -835,14 +981,117 @@ mod tests {
     fn a_question_ends_with_what_it_was_about() {
         let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
         session.advance(1 << 20, 200_000);
-        session.ask_write(Location::Register(3));
+        session.ask_write(Place::Machine(Location::Register(3)));
         assert_eq!(session.search(1), None);
         assert!(session.search_left() > 0);
         type_line(&mut session, "ps");
         assert_eq!(session.search_left(), 0);
         assert_eq!(session.search(1).as_deref(), Some("null"));
-        session.ask_write(Location::Register(3));
+        session.ask_write(Place::Machine(Location::Register(3)));
         session.cancel_search();
         assert_eq!(session.search(1).as_deref(), Some("null"));
+    }
+
+    #[test]
+    fn typed_lines_are_as_the_program_keeps_them() {
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
+        session.advance(1 << 20, 200_000);
+        let first = session.position();
+        type_line(&mut session, "pz\x08s");
+        session.advance(100_000, FOREVER);
+        let second = session.position();
+        assert!(session.send(Input::Serial(b'e')));
+        assert_eq!(
+            session.typed(),
+            format!(r#"[{{"position":{first},"text":"ps"}},{{"position":{second},"text":"e"}}]"#)
+        );
+    }
+
+    #[test]
+    fn the_last_run_of_a_function_is_found() {
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
+        session.advance(1 << 20, 200_000);
+        let entry = session.find("trap_entry").unwrap();
+        session.ask_execution(entry);
+        let found = answer(&mut session);
+        let last = session
+            .recording()
+            .rfind(session.position(), |m| m.pc() == entry);
+        assert_eq!(found, format!(r#"{{"position":{}}}"#, last.unwrap()));
+        session.go(0);
+        session.ask_execution(entry);
+        assert_eq!(answer(&mut session), "null");
+    }
+
+    #[test]
+    fn data_is_followed_to_the_disk_and_from_there() {
+        const TABLE: u64 = 0x8000_1000;
+        const HEADER: u64 = 0x8000_4000;
+        const DATA: u64 = 0x8000_5000;
+        const STATUS: u64 = 0x8000_6000;
+        // sw a1, 0(a0)
+        let program = 0x00b5_2023u32.to_le_bytes();
+        let mut session = Session::open("disk", &program, "virt", Some(&[3; 1024])).unwrap();
+        let write = |session: &mut Session, addr, bytes: Vec<u8>| {
+            session.edit(Edit::Memory { addr, bytes }).unwrap();
+        };
+        let store = |session: &mut Session, offset: u64, value| {
+            session.edit(Edit::Pc(0x8000_0000)).unwrap();
+            let device = Edit::Register(10, 0x1000_1000 + offset);
+            session.edit(device).unwrap();
+            session.edit(Edit::Register(11, value)).unwrap();
+            assert!(session.advance(1, FOREVER));
+        };
+        for (offset, value) in [
+            (0x70, 11),
+            (0x38, 8),
+            (0x80, TABLE),
+            (0x90, 0x8000_2000),
+            (0xa0, 0x8000_3000),
+            (0x44, 1),
+            (0x70, 15),
+        ] {
+            store(&mut session, offset, value & 0xffff_ffff);
+        }
+        // Reads the second sector, and writes it to the first.
+        for (count, kind, sector) in [(1u16, 0u64, 1u64), (2, 1, 0)] {
+            let header = [kind, sector].map(u64::to_le_bytes).concat();
+            write(&mut session, HEADER, header);
+            let flags = if kind == 0 { 3 } else { 1 };
+            let parts = [(HEADER, 16u32, 1u16), (DATA, 512, flags), (STATUS, 1, 2)];
+            for (i, (addr, len, flags)) in (0..).zip(parts) {
+                let entry = [
+                    &addr.to_le_bytes()[..],
+                    &len.to_le_bytes(),
+                    &flags.to_le_bytes(),
+                    &(i as u16 + 1).to_le_bytes(),
+                ];
+                write(&mut session, TABLE + 16 * i, entry.concat());
+            }
+            write(&mut session, 0x8000_2002, count.to_le_bytes().into());
+            store(&mut session, 0x50, 0);
+        }
+        let end = session.position();
+        assert_eq!(session.disk(4, 4), Some(vec![3; 4]));
+        assert_eq!(session.disk(1022, 4), None);
+        session.ask_write(Place::Disk { offset: 8, size: 4 });
+        let written = answer(&mut session);
+        assert!(written.contains(&format!(r#""position":{}"#, end - 1)));
+        assert!(
+            written.contains(r#""source":{"addr":"80005008"}"#),
+            "{written}"
+        );
+        let word = Location::Memory {
+            addr: DATA + 8,
+            size: 4,
+        };
+        let read = last_write(&mut session, word);
+        assert!(read.contains(&format!(r#""position":{}"#, end - 2)));
+        assert!(read.contains(r#""source":{"disk":520}"#), "{read}");
+        session.ask_write(Place::Disk {
+            offset: 520,
+            size: 4,
+        });
+        assert!(answer(&mut session).contains("start"));
     }
 }
