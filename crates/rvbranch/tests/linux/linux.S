@@ -17,4 +17,8 @@ _start:
 	.balign	8
 info:	# struct fw_dynamic_info of OpenSBI: magic number, version, the kernel's
 	# address and level, options, hart
-	.dword	0x4942534f, 2, 0x80200000, 1, 0, 0
+#if __riscv_xlen == 32
+	.word	0x4942534f, 2, 0x80400000, 1, 0, 0
+#else
+	.dword	0x4942534f, 2, 0x80400000, 1, 0, 0
+#endif

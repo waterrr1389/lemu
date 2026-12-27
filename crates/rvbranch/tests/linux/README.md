@@ -8,7 +8,7 @@ machine has none.
 It needs the source of Linux 6.12 from <https://kernel.org>, a GCC for
 `riscv64-linux-gnu`, `mkfs.ext4`, and `opensbi-riscv64-generic-fw_dynamic.bin`,
 which `FIRMWARE` can name if it is not in `/usr/share/qemu`. Nothing of these is
-in this repository.
+in this repository. With `XLEN=32` in its environment the script builds for RV32.
 
 ```sh
 crates/rvbranch/tests/linux/build.sh ~/linux-6.12 /tmp/linux

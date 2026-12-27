@@ -1,5 +1,7 @@
 /* The first process: a shell that needs nothing but the kernel. */
+#include <asm/siginfo.h>
 #include <linux/reboot.h>
+#include <linux/wait.h>
 
 static void show(const char *path)
 {
@@ -70,12 +72,14 @@ int main(void)
 			int sum = 0, count = atoi(line + 5);
 
 			for (int i = 1; i <= count; i++) {
-				int status, pid = fork();
+				siginfo_t ended = {0};
+				int pid = fork();
 
 				if (!pid)
 					exit(i & 7);
-				waitpid(pid, &status, 0);
-				sum += status >> 8 & 0xff;
+				/* RV32 has no other call of this kind. */
+				syscall(__NR_waitid, P_PID, pid, &ended, WEXITED, 0);
+				sum += ended.si_status;
 			}
 			printf("%d children, sum of their exit codes %d\n", count, sum);
 		} else if (!strcmp(line, "mount")) {
