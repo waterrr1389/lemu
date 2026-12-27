@@ -195,7 +195,7 @@ impl Studio {
         let stack = trace.call_stack(position);
         let frame = stack.get(depth)?;
         let steps = count(frame.end - frame.start);
-        let name = w.names.function(w.run().life, frame.start, frame.func);
+        let name = w.names.function(w.run().life, frame.entered(), frame.func);
         let name = name.unwrap_or_else(|| trace.function_name(frame.func));
         Some(format!("{name}, {steps} steps"))
     }
@@ -660,7 +660,9 @@ impl Scene {
                 let room = to.min(width) - from.max(0.) - 8.;
                 if room > 30. {
                     let style = label(tint.text, 10.5, room);
-                    let known = self.names.function(survey.life, frame.start, frame.func);
+                    let known = self
+                        .names
+                        .function(survey.life, frame.entered(), frame.func);
                     let name = known.unwrap_or_else(|| trace.function_name(frame.func));
                     pen.text(&name, from.max(0.) + 4., y, CALL - 1., style);
                 }

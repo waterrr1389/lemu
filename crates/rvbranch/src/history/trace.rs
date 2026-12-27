@@ -288,8 +288,7 @@ impl Index {
             flow,
             trap: trap.is_some(),
         };
-        let stack_pointer = computer.register(self.stack_pointer);
-        self.calls.follow(position, &jump, stack_pointer);
+        self.calls.follow(position, &jump, computer);
         if (jump.trap || flow != Flow::Next) && self.symbols.function_at(next).is_none() {
             let frame = self.calls.containing(self.calls.depth(), position + 1);
             self.name(frame.func);

@@ -207,6 +207,12 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     fn page(&self, addr: u64) -> Option<Page> {
         Some(Page { addr, user: false })
     }
+    /// Tells the address spaces of processes apart. What handles a trap from a
+    /// process is still in that of the process at first. `None` if there is only
+    /// one, as without translation.
+    fn address_space(&self) -> Option<u64> {
+        None
+    }
     /// Changes memory. False, without any change, if any byte is not RAM.
     fn write(&mut self, addr: u64, bytes: &[u8]) -> bool;
     /// Delivers something from outside. False, without any change, if this

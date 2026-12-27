@@ -237,10 +237,9 @@ impl Studio {
         }
         let shown = stack.iter().rev().take(CALLS).enumerate();
         let rows = shown.map(|(i, frame)| {
-            let known = w.names.function(w.run().life, frame.start, frame.func);
+            let known = w.names.function(w.run().life, frame.entered(), frame.func);
             let name = known.unwrap_or_else(|| trace.function_name(frame.func));
-            let call = frame.start.checked_sub(1);
-            let call = call.filter(|_| !frame.partial && frame.start > trace.begin());
+            let call = frame.call.filter(|&call| call >= trace.begin());
             row()
                 .id(("call", i))
                 .h(px(20.))

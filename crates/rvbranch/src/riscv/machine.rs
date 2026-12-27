@@ -724,6 +724,10 @@ impl Computer for Machine {
             })
         })
     }
+    fn address_space(&self) -> Option<u64> {
+        // Also in machine mode, which does not use it.
+        Some(self.mode(SUPERVISOR, false).satp).filter(|&satp| satp != 0)
+    }
     fn write(&mut self, addr: u64, bytes: &[u8]) -> bool {
         let Some(place) = self.ram.offset(addr, bytes.len()) else {
             return false;

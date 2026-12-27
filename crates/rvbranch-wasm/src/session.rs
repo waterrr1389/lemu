@@ -673,8 +673,7 @@ impl Session {
         for frame in calls.iter().rev() {
             let entered = |machine: &Machine| {
                 let user = machine.page(frame.func).is_none_or(|page| page.user);
-                let step = frame.call.map_or(frame.start, |call| call + 1);
-                user.then(|| self.recording().at(step)).flatten()
+                user.then(|| self.recording().at(frame.entered())).flatten()
             };
             let own = before.as_ref().and_then(entered);
             let machine = own.as_ref().or(before.as_ref()).unwrap_or(self.machine());

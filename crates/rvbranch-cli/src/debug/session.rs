@@ -410,8 +410,10 @@ impl Subject {
                 position,
                 frame,
             });
-            // The step before the frame began is the call.
-            position = frame.start.saturating_sub(1);
+            match frame.call {
+                Some(call) => position = call,
+                None => break,
+            }
         }
         Some(calls)
     }
@@ -455,16 +457,8 @@ impl Subject {
         } else {
             frames(position - 1)?.get(here.len()).copied()
         };
-        let call = entered.map_or(0, |frame| frame.start.saturating_sub(1));
-        let caller = if out { here.len() - 1 } else { here.len() };
-        // A frame also begins where its thread goes on after another one.
-        if frames(call)?.len() == caller {
-            Ok(call)
-        } else {
-            Err("another thread ran in between, so the call was not found; \
-                 go there with `break` and `reverse`"
-                .into())
-        }
+        let call = entered.and_then(|frame| frame.call);
+        call.ok_or_else(|| "nothing here called this function".into())
     }
 
     /// Where the value in a location came from: every place it was copied from,

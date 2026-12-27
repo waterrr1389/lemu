@@ -42,6 +42,14 @@ pub struct Frame {
     pub partial: bool,
 }
 
+impl Frame {
+    /// The position in which it was entered, also if other threads ran since.
+    /// If that is not known, the first one in it.
+    pub fn entered(&self) -> u64 {
+        self.call.map_or(self.start, |call| call + 1)
+    }
+}
+
 struct Open {
     /// Where the visible part of the frame begins.
     start: u64,
@@ -52,8 +60,9 @@ struct Open {
     returns_to: Option<u64>,
     /// The stack pointer when it was called, `None` for other frames.
     called_with: Option<u64>,
-    /// The stack pointer when a trap entered it, `None` for other frames.
-    trapped_at: Option<u64>,
+    /// The stack pointer when a trap entered it, and the address space that was
+    /// in use. `None` for other frames.
+    trapped_at: Option<(u64, Option<u64>)>,
     partial: bool,
 }
 
@@ -69,6 +78,25 @@ impl Open {
             partial: self.partial,
         }
     }
+}
+
+/// A thread that is set aside.
+struct Waiting {
+    stack: Stack,
+    /// Where it goes on.
+    at: Option<u64>,
+    /// The address space that was in use when it was left.
+    space: Option<u64>,
+}
+
+/// Processes use equal addresses, also for their stacks. So where execution goes
+/// on in one, this is its address space, which tells it apart. `None` in a
+/// kernel, whose threads may run in the address space of any process. A kernel is
+/// always in memory; a process may have to wait for the page it goes on in.
+fn process<C: Computer>(computer: &C) -> Option<u64> {
+    let page = computer.page(computer.pc());
+    let in_kernel = page.is_some_and(|page| !page.user);
+    computer.address_space().filter(|_| !in_kernel)
 }
 
 /// Open frames of one thread, indexed so that an unwind of any distance is
@@ -99,12 +127,12 @@ pub(super) struct Jump {
 pub(super) struct Calls {
     symbols: Arc<Symbols>,
     stack: Stack,
-    /// Stacks of other threads by the stack pointer they continue with.
-    /// Each comes with the place where it was interrupted.
-    suspended: AddressMap<Vec<(Stack, Option<u64>)>>,
-    /// Those that a function switched away from, also by stack pointer, with
-    /// the address at which that function returns to them.
-    switched: AddressMap<Vec<(Stack, u64)>>,
+    /// Other threads that were interrupted, by the stack pointer they continue
+    /// with.
+    suspended: AddressMap<Vec<Waiting>>,
+    /// Those that a function switched away from, also by stack pointer. They go
+    /// on where that function returns to.
+    switched: AddressMap<Vec<Waiting>>,
     threads: u32,
     /// Frames by depth, ascending at each. The last ones belong to the frames
     /// open now. `None` if only the present matters.
@@ -220,9 +248,13 @@ impl Calls {
         }
     }
 
-    /// Follows a completed step from `position`. `stack_pointer` is its value
+    /// Follows a completed step from `position`, with the computer as it is
     /// after the step.
-    pub fn follow(&mut self, position: u64, jump: &Jump, stack_pointer: u64) {
+    pub fn follow<C: Computer>(&mut self, position: u64, jump: &Jump, computer: &C) {
+        if !jump.trap && jump.flow == Flow::Next {
+            return;
+        }
+        let stack_pointer = computer.register(computer.isa().stack_pointer);
         let end = position + 1;
         let next = jump.next;
         if jump.trap {
@@ -232,14 +264,14 @@ impl Calls {
                 call: Some(position),
                 returns_to: Some(jump.pc),
                 called_with: None,
-                trapped_at: Some(stack_pointer),
+                trapped_at: Some((stack_pointer, computer.address_space())),
                 partial: false,
             };
             return self.push(frame);
         }
         match jump.flow {
             Flow::Next => return,
-            Flow::TrapReturn => return self.return_from_trap(end, next, stack_pointer),
+            Flow::TrapReturn => return self.return_from_trap(end, next, computer),
             Flow::Call => {
                 let frame = Open {
                     start: end,
@@ -258,7 +290,7 @@ impl Calls {
         let from = symbols.function_at(jump.pc).map(|f| f.addr);
         let to = symbols.function_at(next).map(|f| f.addr);
         if jump.flow == Flow::Return {
-            if self.switch(end, next, stack_pointer) {
+            if self.switch(end, next, computer) {
                 return;
             }
             if let Some(depth) = innermost(&self.stack.by_return, next) {
@@ -317,7 +349,7 @@ impl Calls {
 
     /// Follows a return to `next` if it leads to another thread. False if it
     /// stays in this one.
-    fn switch(&mut self, end: u64, next: u64, stack_pointer: u64) -> bool {
+    fn switch<C: Computer>(&mut self, end: u64, next: u64, computer: &C) -> bool {
         // Most that a function takes from the stack for its caller, which some
         // compilers let save the registers.
         const SAVED: u64 = 256;
@@ -325,12 +357,17 @@ impl Calls {
         let (Some(at), Some(key)) = (last.returns_to, last.called_with) else {
             return false;
         };
+        let stack_pointer = computer.register(computer.isa().stack_pointer);
         if key == stack_pointer {
             return false;
         }
         let known = self.switched.get_mut(&stack_pointer).and_then(|waiting| {
-            let last = waiting.iter().rposition(|thread| thread.1 == next)?;
-            Some(waiting.remove(last).0)
+            let process = process(computer);
+            let fits = |thread: &Waiting| {
+                thread.at == Some(next) && (process.is_none() || thread.space == process)
+            };
+            let last = waiting.iter().rposition(fits)?;
+            Some(waiting.remove(last).stack)
         });
         let resumed = known.is_some();
         // A longjmp goes back to where one of the open calls was made.
@@ -340,17 +377,27 @@ impl Calls {
         if !resumed && (saved || open.rev().any(is_ours)) {
             return false;
         }
-        let old = self.go_on_with(known, end, next);
-        self.switched.entry(key).or_default().push((old, at));
+        let stack = self.go_on_with(known, end, next);
+        self.switched.entry(key).or_default().push(Waiting {
+            stack,
+            at: Some(at),
+            space: computer.address_space(),
+        });
         if resumed && let Some(depth) = innermost(&self.stack.by_return, next) {
             self.unwind(depth, end);
         }
         true
     }
 
-    fn return_from_trap(&mut self, end: u64, next: u64, stack_pointer: u64) {
+    fn return_from_trap<C: Computer>(&mut self, end: u64, next: u64, computer: &C) {
+        let stack_pointer = computer.register(computer.isa().stack_pointer);
+        let process = process(computer);
+        let is_here = |space| process.is_none() || space == process;
         let open = &self.stack.open;
-        let entered_with = |&&depth: &&usize| open[depth].trapped_at == Some(stack_pointer);
+        let entered_with = |&&depth: &&usize| {
+            let trapped = open[depth].trapped_at;
+            trapped.is_some_and(|(with, space)| with == stack_pointer && is_here(space))
+        };
         if let Some(&depth) = self.stack.traps.iter().rev().find(entered_with) {
             return self.unwind(depth, end);
         }
@@ -363,22 +410,25 @@ impl Calls {
                 self.start_thread(end, next)
             };
         };
-        let key = self.stack.open[handler].trapped_at.expect("a trap");
+        let (key, space) = self.stack.open[handler].trapped_at.expect("a trap");
         let resumes_at = self.stack.open[handler].returns_to;
         self.unwind(handler, end);
         let waiting = self.suspended.entry(stack_pointer).or_default();
-        // Address spaces may use equal stack pointers, so the place where the
-        // thread was interrupted has to fit, or the instruction after it. If none
-        // does, this one is new, as after an exec.
+        // The place where the thread was interrupted has to fit, or the
+        // instruction after it. If none does, this one is new, as after an exec.
         let resumed = waiting
             .iter()
-            .rposition(|(_, at)| at.is_some_and(|at| next.wrapping_sub(at) <= 4))
-            .map(|i| waiting.remove(i).0);
-        let old = self.go_on_with(resumed, end, next);
-        self.suspended
-            .entry(key)
-            .or_default()
-            .push((old, resumes_at));
+            .rposition(|thread| {
+                let near = |at| next.wrapping_sub(at) <= 4;
+                thread.at.is_some_and(near) && is_here(thread.space)
+            })
+            .map(|i| waiting.remove(i).stack);
+        let stack = self.go_on_with(resumed, end, next);
+        self.suspended.entry(key).or_default().push(Waiting {
+            stack,
+            at: resumes_at,
+            space,
+        });
     }
 
     /// Goes on in a thread that was set aside, or in a new one, and gives the
@@ -509,8 +559,7 @@ impl Listener {
             trap,
         };
         if trap || jump.flow != Flow::Next {
-            let stack_pointer = computer.register(computer.isa().stack_pointer);
-            self.calls.follow(self.position, &jump, stack_pointer);
+            self.calls.follow(self.position, &jump, computer);
         }
         self.position = computer.position();
         self.pc = next;

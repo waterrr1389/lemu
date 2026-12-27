@@ -754,6 +754,150 @@ fn a_return_to_another_stack_goes_on_in_its_thread() {
     assert!(seen.iter().all(|&count| count > 50), "{seen:?}");
 }
 
+/// Where the processes of [`three_processes`] begin.
+const USER: u64 = 0x1_0000;
+const SATP: u16 = 0x180;
+
+/// Three processes with the same code at the same addresses and the same stack
+/// pointer, which take turns with every trap, and their address spaces. They go
+/// on `skip` bytes after what trapped. Without their `code`, it is that they
+/// have no memory yet.
+fn three_processes(skip: u32, code: bool) -> (Machine, [u64; 3]) {
+    const PAGE: u64 = 4096;
+    const RING: u64 = RAM_BASE + 0x100;
+    let entry = if code { 0xdb } else { 0 };
+    let handler = [
+        0x3400_22f3,              // handler: csrr t0, mscratch
+        0x0012_a023,              // sw ra, 0(t0)
+        0x0022_a223,              // sw sp, 4(t0)
+        0x3410_2373,              // csrr t1, mepc
+        0x0003_0313 | skip << 20, // addi t1, t1, skip
+        0x0062_a423,              // sw t1, 8(t0)
+        0x0102_a283,              // lw t0, 16(t0)
+        0x3402_9073,              // csrw mscratch, t0
+        0x0002_a083,              // lw ra, 0(t0)
+        0x0042_a103,              // lw sp, 4(t0)
+        0x0082_a303,              // lw t1, 8(t0)
+        0x3413_1073,              // csrw mepc, t1
+        0x00c2_a303,              // lw t1, 12(t0)
+        0x1803_1073,              // csrw satp, t1
+        0x1200_0073,              // sfence.vma
+        0x3020_0073,              // mret
+    ];
+    let program = [
+        0x0001_3137, // main: lui sp, 0x13
+        0x0080_00ef, // jal work
+        0xffdf_f06f, // j .-4
+        0x0000_8913, // work: mv s2, ra
+        0x00c0_00ef, // jal yield
+        0x0009_0093, // mv ra, s2
+        0x0000_8067, // ret
+        0x0000_0073, // yield: ecall
+        0x0000_8067, // ret
+    ];
+    let mut machine = Machine::new(Config {
+        xlen: Xlen::Rv32,
+        supervisor: true,
+        ..config()
+    })
+    .unwrap();
+    let mut put = |addr: u64, words: &[u32]| {
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        assert!(machine.write(addr, &bytes));
+    };
+    let code = RAM_BASE + PAGE;
+    put(RAM_BASE, &handler);
+    put(code, &program);
+    let spaces = [1, 2, 3].map(|i| {
+        let (root, table) = (RAM_BASE + i * 0x1_0000, RAM_BASE + i * 0x1_0000 + PAGE);
+        put(root, &[(table >> 12 << 10) as u32 | 1]);
+        put(
+            table + (USER >> 12) * 4,
+            &[(code >> 12 << 10) as u32 | entry],
+        );
+        let satp = (1 << 31 | root >> 12) as u32;
+        let next = RING + i % 3 * 20;
+        put(RING + (i - 1) * 20, &[0, 0, USER as u32, satp, next as u32]);
+        u64::from(satp)
+    });
+    for (control, value) in [(0x305, RAM_BASE), (0x340, RING), (SATP, spaces[0])] {
+        assert!(machine.set_control(control, value));
+    }
+    machine.set_privilege(0);
+    machine.set_pc(USER);
+    (machine, spaces)
+}
+
+#[test]
+fn processes_have_stacks_of_their_own() {
+    let (machine, spaces) = three_processes(4, true);
+    let mut run = Execution::new(machine);
+    assert_eq!(run.run(400), Stop::Limit);
+    let trace = whole(&run, Arc::default());
+    let past = run.recording();
+    let space = |position| past.at(position).unwrap().control(SATP).unwrap();
+    let mut seen = [0; 3];
+    for position in 0..run.position() {
+        let stack = past.call_stack(position, &Arc::default()).unwrap();
+        assert_eq!(trace.call_stack(position).len(), stack.len());
+        let machine = past.at(position).unwrap();
+        if machine.pc() >= RAM_BASE {
+            continue;
+        }
+        let here = space(position);
+        let process = spaces.iter().position(|&satp| satp == here).unwrap();
+        seen[process] += 1;
+        let depth = match (machine.pc() - USER) / 4 {
+            0..3 => 1,
+            3..7 => 2,
+            _ => 3,
+        };
+        assert_eq!(stack.len(), depth, "{position}");
+        for frame in &stack {
+            assert_eq!(frame.thread, process as u32);
+            assert!(!frame.trap);
+            // Its own call, however often others ran since then.
+            assert_eq!(space(frame.entered()), here);
+            if frame.call.is_some() {
+                assert_eq!(past.at(frame.entered()).unwrap().pc(), frame.func);
+            }
+        }
+        // A step over the system call ends in the process that made it.
+        if machine.pc() == USER + 28 && position + 100 < run.position() {
+            let back = trace.step_over(position, true);
+            assert_eq!(space(back), here);
+            let mut live = run.fork_at(position).unwrap();
+            assert_eq!(live.step_over(1000, &Arc::default()), Stop::Met);
+            assert_eq!((live.position(), live.machine().pc()), (back, USER + 32));
+        }
+    }
+    assert!(seen.iter().all(|&count| count > 30), "{seen:?}");
+}
+
+/// Systems bring in the memory of a process when it is used, so a trap can
+/// return to where there is none yet.
+#[test]
+fn processes_are_told_apart_before_they_have_memory() {
+    let (machine, spaces) = three_processes(0, false);
+    let mut run = Execution::new(machine);
+    assert_eq!(run.run(400), Stop::Limit);
+    let past = run.recording();
+    let mut seen = [0; 3];
+    for position in 0..run.position() {
+        let machine = past.at(position).unwrap();
+        if machine.pc() != USER {
+            continue;
+        }
+        let here = machine.control(SATP).unwrap();
+        let process = spaces.iter().position(|&satp| satp == here).unwrap();
+        seen[process] += 1;
+        let stack = past.call_stack(position, &Arc::default()).unwrap();
+        assert_eq!(stack.len(), 1);
+        assert_eq!(stack[0].thread, process as u32, "{position}");
+    }
+    assert!(seen.iter().all(|&count| count > 5), "{seen:?}");
+}
+
 #[test]
 fn an_interrupt_does_not_end_a_step() {
     let code = [
