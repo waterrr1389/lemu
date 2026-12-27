@@ -36,6 +36,31 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  oldest-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.95 1.90 --profile minimal
+      - run: cargo +1.95 test --workspace --locked
+      - run: cargo +1.90 test -p rvbranch --locked
+
+  qemu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y qemu-system-misc
+      - run: cargo test --release --test lockstep --locked -- --ignored
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: pip install './bindings/python[test]'
+      - run: pytest bindings/python
+
   web:
     runs-on: ubuntu-latest
     steps:
