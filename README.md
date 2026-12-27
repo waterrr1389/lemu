@@ -12,15 +12,14 @@ what became of them.
 - **Exact repetition.** Execution depends only on the state and on the inputs
   sent to it, never on the host's clock or files. The same inputs give the same
   run, down to the last bit.
+- **A usable past.** An execution can keep its history at little cost. Go back
+  to any instruction, ask who last wrote a value, and continue from there
+  differently.
 - **The specification first.** Conventions of other emulators are available as
   ready machines that you choose, not as deviations you discover.
 
 RISC-V is the first architecture: RV32 and RV64, IMAC with Zicsr and Zifencei,
 machine and user mode, traps and interrupts.
-
-- **A usable past.** An execution can keep its history at little cost. Go back
-  to any instruction, ask who last wrote a value, and continue from there
-  differently.
 
 > **Status.** The library, the command line and the web page work today, and
 > the interfaces still change. See [what is not there yet](#what-is-not-there-yet).
