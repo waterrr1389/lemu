@@ -8,7 +8,7 @@
 use super::{console::Console, session::Change};
 use rvbranch::{
     Access, AccessKind, Computer, Location, Machine, Observer, Snapshot, Step, Symbols, Trap,
-    history::{Breakpoints, Edit, Event, Progress, Recording, Stepper, Trace, Write},
+    history::{Breakpoints, Edit, Event, Progress, Recording, Stepper, Trace, WrittenBy},
 };
 use std::{
     ops::Range,
@@ -357,11 +357,11 @@ fn answer(recording: &Recording<Machine>, question: &Question, symbols: &Arc<Sym
 
 fn last_write(recording: &Recording<Machine>, location: Location, position: u64) -> Option<u64> {
     match recording.last_write(location, position)? {
-        Write::Step(step) => Some(step),
+        WrittenBy::Step(step) => Some(step),
         // The edit is part of the state at its position. Before it there is
         // nothing to see.
-        Write::Edit(position) => Some(position),
-        Write::Initial | Write::Earlier => None,
+        WrittenBy::Edit(position) => Some(position),
+        WrittenBy::Initial | WrittenBy::Earlier => None,
     }
 }
 

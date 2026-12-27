@@ -5,7 +5,7 @@ use super::{
     calls::{Calls, Flows, Frame, Jump},
     memory_index::{MemoryIndex, Time, seen},
     recording::{Edit, Event, Recording, Replay},
-    search::{Write, overlap},
+    search::{WrittenBy, overlap},
 };
 use crate::{
     Access, AccessKind, Computer, Derivation, Explanation, Flow, Location, Observer, Step, Symbols,
@@ -26,37 +26,48 @@ pub struct Hop {
     /// Position at which the value arrived: just after the writing step, or the
     /// start of the window if it was there already.
     pub position: u64,
+    /// The step that wrote it there, whose position is the one before. `None`
+    /// if an edit did, if it was there already, or if it changes by itself.
+    pub step: Option<u64>,
+    /// Where it was.
     pub location: Location,
+    /// The value there.
     pub value: u64,
+    /// How it got there.
     pub via: Via,
 }
 
+/// How a value got to a place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Via {
     /// Copied from the location of the next hop, perhaps extended or cut to its
     /// low bytes. As the last hop, it means that the walk was cut short.
     Copy,
-    /// Read from outside the machine, as the read with this index in
-    /// [`Trace::inputs`].
+    /// Read from outside the machine.
     Input {
+        /// Index in [`Trace::inputs`].
         index: usize,
     },
     /// Read from a device.
     Device,
+    /// Made by an instruction from nothing but itself.
     Constant,
     /// Computed from the sources, or for memory, put together from separately
-    /// written parts or being an upper part of a stored register. The sources
-    /// held these values at position `at`.
+    /// written parts or being an upper part of a stored register.
     Computed {
+        /// The position at which the sources held their values.
         at: u64,
+        /// Locations with the values they held.
         sources: Vec<(Location, u64)>,
     },
     /// There when the recording started.
     Initial,
     /// There when the window started. [`Recording::last_write`] finds out more.
     Earlier,
+    /// Put there by an [`Edit`].
     Edited,
-    /// The machine changed it by itself, like a counter.
+    /// No instruction gave it this value: a trap wrote it, or it changes by
+    /// itself, like a counter.
     Machine,
 }
 
@@ -569,6 +580,7 @@ impl<C: Computer> Trace<C> {
         self.index.end()
     }
 
+    /// The names it was given.
     pub fn symbols(&self) -> &Arc<Symbols> {
         &self.symbols
     }
@@ -677,17 +689,18 @@ impl<C: Computer> Trace<C> {
     /// What gave `location` the value it has at `position`; for memory, any
     /// byte of it. `None` if that is not in the window.
     ///
-    /// [`Write::Earlier`] means that it was not written in the window. The
+    /// [`WrittenBy::Earlier`] means that it was not written in the window. The
     /// [recording](Recording::last_write) can tell more then.
-    pub fn last_write(&self, location: Location, position: u64) -> Option<Write> {
+    pub fn last_write(&self, location: Location, position: u64) -> Option<WrittenBy> {
         let time = self.last_time(location, self.at(position)?);
         Some(match time {
             Some(time) => {
-                let edit = Write::Edit(self.position(time.at()));
-                time.step().map_or(edit, |i| Write::Step(self.position(i)))
+                let edit = WrittenBy::Edit(self.position(time.at()));
+                time.step()
+                    .map_or(edit, |i| WrittenBy::Step(self.position(i)))
             }
-            None if self.from_start => Write::Initial,
-            None => Write::Earlier,
+            None if self.from_start => WrittenBy::Initial,
+            None => WrittenBy::Earlier,
         })
     }
 
@@ -737,9 +750,10 @@ impl<C: Computer> Trace<C> {
             && hops.len() < MAX_HOPS
             && let Some(value) = self.value(location, self.position(at))
         {
-            let (arrived, via, source) = self.arrival(location, at, value);
+            let (arrived, step, via, source) = self.arrival(location, at, value);
             hops.push(Hop {
                 position: self.position(arrived),
+                step: step.map(|step| self.position(step)),
                 location,
                 value,
                 via,
@@ -749,20 +763,21 @@ impl<C: Computer> Trace<C> {
         hops
     }
 
-    /// When and how the value held at `at` got there, and for a copy, where and
-    /// when to find the original.
+    /// When, by which step and how the value held at `at` got there, and for a
+    /// copy, where and when to find the original.
     fn arrival(
         &self,
         location: Location,
         at: usize,
         value: u64,
-    ) -> (usize, Via, Option<(Location, usize)>) {
+    ) -> (usize, Option<usize>, Via, Option<(Location, usize)>) {
         let time = self.last_time(location, at);
         if let Location::Memory { addr, size } = location
             && let Some(parts) = self.separate_writers(addr, size, at)
         {
             let at = time.map_or(0, Time::at);
-            return (at, self.computed(at, &parts), None);
+            let step = time.and_then(Time::step);
+            return (at, step, self.computed(at, &parts), None);
         }
         if let Location::Control(control) = location {
             let written = time.and_then(|time| {
@@ -770,7 +785,7 @@ impl<C: Computer> Trace<C> {
                 Some(values[seen(values, time).checked_sub(1)?].1)
             });
             if written.or(self.start().control(control)) != Some(value) {
-                return (at, Via::Machine, None);
+                return (at, None, Via::Machine, None);
             }
         }
         let Some(time) = time else {
@@ -779,13 +794,13 @@ impl<C: Computer> Trace<C> {
             } else {
                 Via::Earlier
             };
-            return (0, via, None);
+            return (0, None, via, None);
         };
         let Some(i) = time.step() else {
-            return (time.at(), Via::Edited, None);
+            return (time.at(), None, Via::Edited, None);
         };
         let (via, source) = self.effect(location, i);
-        (time.at(), via, source)
+        (time.at(), Some(i), via, source)
     }
 
     fn computed(&self, at: usize, from: &[Location]) -> Via {
@@ -906,6 +921,7 @@ impl<C: Computer> Trace<C> {
         traps.map(|&(step, trap)| (self.position(step as usize), trap))
     }
 
+    /// The deepest nesting of calls in the window. See [`frames`](Self::frames).
     pub fn max_depth(&self) -> usize {
         self.index.calls.max_depth(self.end())
     }

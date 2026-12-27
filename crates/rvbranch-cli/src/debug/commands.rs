@@ -9,9 +9,7 @@ use super::{
 };
 use crate::{number, picture};
 use rvbranch::{
-    Accesses, Computer, Input, Machine, Symbols, Write,
-    history::{Stepper, Via},
-    riscv::nemu::key_code,
+    Accesses, Computer, Input, Machine, Symbols, WrittenBy, history::Stepper, riscv::nemu::key_code,
 };
 use std::{fmt::Write as _, path::Path, sync::Arc};
 
@@ -838,13 +836,13 @@ fn last(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     let writer = subject.last_write(location, &debugger.interrupted);
     let writer = writer.ok_or("interrupted")?;
     let (position, line) = match writer.write {
-        Write::Initial | Write::Earlier => {
+        WrittenBy::Initial | WrittenBy::Earlier => {
             return Ok(format!(
                 "{text} has had its value since the start of the recording."
             ));
         }
-        Write::Edit(position) => (position, format!("{text} was changed by hand")),
-        Write::Step(position) => {
+        WrittenBy::Edit(position) => (position, format!("{text} was changed by hand")),
+        WrittenBy::Step(position) => {
             let step = writer.step.unwrap_or_default();
             let machine = subject.timeline.recording().at(position);
             let machine = machine.ok_or("the step is not in the recording")?;
@@ -872,9 +870,8 @@ fn origin(debugger: &mut Debugger, text: &str) -> Result<String, String> {
         let place = describe::location(hop.location, machine, subject.symbols());
         let via = describe::via(&hop.via, machine, subject.symbols());
         let _ = writeln!(out, "{place} = {:#x}: {via}", hop.value);
-        let stepped = !matches!(hop.via, Via::Initial | Via::Edited | Via::Earlier);
-        if let Some(step) = origin.step.as_ref().filter(|_| stepped) {
-            let step = describe::step(hop.position - 1, step, machine, subject.symbols());
+        if let Some((position, step)) = &origin.step {
+            let step = describe::step(*position, step, machine, subject.symbols());
             let _ = writeln!(out, "{step}");
         }
     }

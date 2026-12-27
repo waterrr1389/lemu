@@ -391,9 +391,9 @@ impl Machine {
         let recording = self.run.recording();
         let found = py.detach(|| recording.last_write(location, before));
         let (kind, position) = match found {
-            Some(rvbranch::Write::Step(position)) => ("step", position),
-            Some(rvbranch::Write::Edit(position)) => ("edit", position),
-            Some(rvbranch::Write::Initial | rvbranch::Write::Earlier) | None => {
+            Some(rvbranch::WrittenBy::Step(position)) => ("step", position),
+            Some(rvbranch::WrittenBy::Edit(position)) => ("edit", position),
+            Some(rvbranch::WrittenBy::Initial | rvbranch::WrittenBy::Earlier) | None => {
                 ("start", recording.start())
             }
         };

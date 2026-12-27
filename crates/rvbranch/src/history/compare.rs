@@ -14,9 +14,13 @@ pub struct Difference {
     /// The machines are equal in everything, also in what is not listed here,
     /// such as devices and inputs that were not read yet.
     pub equal: bool,
+    /// The positions, if they differ.
     pub position: Option<(u64, u64)>,
+    /// The program counters, if they differ.
     pub pc: Option<(u64, u64)>,
+    /// Numbers of registers with different values, and both values.
     pub registers: Vec<(u8, u64, u64)>,
+    /// The same for control registers.
     pub controls: Vec<(u16, u64, u64)>,
     /// Addresses of the words with different contents, in ascending ranges.
     pub memory: Vec<Range<u64>>,

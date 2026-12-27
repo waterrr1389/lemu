@@ -1,7 +1,7 @@
 //! Where a value came from, and the calls around the place looked at.
 
 use super::{widgets::*, *};
-use rvbranch::history::{Hop, Trace, Via, Write};
+use rvbranch::history::{Hop, Trace, Via};
 
 /// Calls listed before the rest is only counted.
 const CALLS: usize = 12;
@@ -40,11 +40,7 @@ impl Studio {
             Via::Computed { .. } => ACCENT,
             _ => FAINT,
         };
-        // Edits and what was there before have no instruction.
-        let step = match trace.last_write(hop.location, hop.position) {
-            Some(Write::Step(step)) => Some(step),
-            _ => None,
-        };
+        let step = hop.step;
         let there = match hop.via {
             Via::Edited => Some(hop.position),
             _ => step,

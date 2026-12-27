@@ -73,8 +73,7 @@ pub use computer::{
 };
 pub use history::{
     Accesses, Breakpoints, Comparison, Difference, Edit, Event, Execution, Frame, Hit, Hop,
-    Lookout, Progress, Recording, State, Stepper, Trace, Via, Watch, Write, compare,
-    compare_machines,
+    Lookout, Progress, Recording, Stepper, Trace, Via, Watch, WrittenBy, compare, compare_machines,
 };
 pub use observe::{Access, AccessKind, Observer, Step, Trap};
 pub use program::{Program, Segment};

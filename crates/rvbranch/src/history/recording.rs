@@ -25,12 +25,17 @@ const SLICE: u64 = 1 << 20;
 /// A change made to a machine from outside the rules of its architecture.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Edit {
+    /// Gives a register a value. One that it cannot hold is refused.
     Register(u8, u64),
+    /// Writes a control register, which may keep only some of the bits.
     Control(u16, u64),
     /// Continues elsewhere, also after the program had ended.
     Pc(u64),
+    /// Writes memory. All of it has to be RAM.
     Memory {
+        /// Where the first byte goes.
         addr: u64,
+        /// What to write.
         bytes: Vec<u8>,
     },
 }
@@ -78,7 +83,9 @@ impl Edit {
 /// [`Computer::Input`] is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event<I> {
+    /// Something arrived from outside.
     Input(I),
+    /// Somebody changed the machine.
     Edit(Edit),
 }
 
@@ -96,6 +103,8 @@ impl Progress {
         self.cancelled.store(true, Relaxed);
     }
 
+    /// Whether [`cancel`](Self::cancel) was called. That lasts: a further search
+    /// needs a new one of these.
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Relaxed)
     }
@@ -232,7 +241,9 @@ impl<C: Computer> Recording<C> {
         &kept[kept.len().saturating_sub(OUTPUT)..]
     }
 
-    /// What had been printed at `position`, as far as it is still kept.
+    /// What had been printed at `position`, as far as it is still kept. `None`
+    /// if that is not in the recording, or if this was
+    /// [cancelled](Self::with_progress).
     pub fn output_at(&self, position: u64) -> Option<&[u8]> {
         if position == self.end {
             return Some(self.output());
@@ -242,7 +253,11 @@ impl<C: Computer> Recording<C> {
     }
 
     /// The same recording, whose questions can be followed and cancelled from
-    /// another thread. A cancelled one answers `None`.
+    /// another thread.
+    ///
+    /// A cancelled one answers `None`, which otherwise means that there is no
+    /// such position or nothing was found. [`Progress::is_cancelled`] tells the
+    /// two apart.
     pub fn with_progress(&self, progress: Arc<Progress>) -> Self {
         Self {
             progress: Some(progress),
@@ -262,14 +277,16 @@ impl<C: Computer> Recording<C> {
     }
 
     /// The machine as it was at `position`, ready to run on by itself. `None`
-    /// if that is not in the recording.
+    /// if that is not in the recording, or if this was
+    /// [cancelled](Self::with_progress).
     pub fn at(&self, position: u64) -> Option<C> {
         Some(self.replay_at(position)?.finish())
     }
 
     /// Executes the steps from position `from` to `to` again for `observer`,
     /// and returns the machine as it was at the end, or where the observer
-    /// stopped it. `None` if they are not all in the recording.
+    /// stopped it. `None` if they are not all in the recording, or if this was
+    /// [cancelled](Self::with_progress).
     pub fn replay<O: Observer<C>>(&self, from: u64, to: u64, observer: &mut O) -> Option<C> {
         if from > to || to > self.end {
             return None;

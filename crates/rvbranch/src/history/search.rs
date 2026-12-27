@@ -7,7 +7,7 @@ use std::ops::Range;
 
 /// What gave a location the value it has at some position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Write {
+pub enum WrittenBy {
     /// Nothing did; the value was there when the recording started.
     Initial,
     /// Nothing in the window of a [`Trace`](super::Trace) did.
@@ -202,6 +202,7 @@ impl<C: Computer> Recording<C> {
 
     /// The last position before `before` where `condition` holds. This looks at
     /// every state on the way back, so it can take as long as the whole run.
+    /// `None` if there is none, or if this was [cancelled](Self::with_progress).
     pub fn rfind(&self, before: u64, mut condition: impl FnMut(&C) -> bool) -> Option<u64> {
         // The condition may count, so it sees one stretch after the other.
         self.stretches(0..before).find_map(|stretch| {
@@ -217,7 +218,9 @@ impl<C: Computer> Recording<C> {
         })
     }
 
-    /// The first position from `from` on where `condition` holds.
+    /// The first position from `from` on where `condition` holds. `None` if there
+    /// is none, if `from` is not in the recording, or if this was
+    /// [cancelled](Self::with_progress).
     pub fn find(&self, from: u64, condition: impl FnMut(&C) -> bool) -> Option<u64> {
         let end = self.end();
         let mut first = First { end, condition };
@@ -230,8 +233,9 @@ impl<C: Computer> Recording<C> {
     /// What gave `location` the value it has at `position`; for memory, any
     /// byte of it. A write of the value already there counts. Devices that
     /// change memory by themselves are not steps of this kind and are missed.
-    /// `None` if the position is not in the recording.
-    pub fn last_write(&self, location: Location, position: u64) -> Option<Write> {
+    /// `None` if the position is not in the recording, or if this was
+    /// [cancelled](Self::with_progress).
+    pub fn last_write(&self, location: Location, position: u64) -> Option<WrittenBy> {
         if !(self.start()..=self.end()).contains(&position) {
             return None;
         }
@@ -254,14 +258,15 @@ impl<C: Computer> Recording<C> {
             return None;
         }
         Some(match (step, edited) {
-            (Some(step), _) => Write::Step(step),
-            (None, Some(edit)) => Write::Edit(edit),
-            (None, None) => Write::Initial,
+            (Some(step), _) => WrittenBy::Step(step),
+            (None, Some(edit)) => WrittenBy::Edit(edit),
+            (None, None) => WrittenBy::Initial,
         })
     }
 
     /// The last step before `before` with an access for which `condition`
-    /// holds.
+    /// holds. `None` if there is none, or if this was
+    /// [cancelled](Self::with_progress).
     pub fn last_access(
         &self,
         before: u64,

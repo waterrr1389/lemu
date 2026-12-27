@@ -19,7 +19,9 @@ use std::sync::Arc;
 /// one it jumped to, without a gap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame {
+    /// The first step in it. The call is the step before.
     pub start: u64,
+    /// The first step after it.
     pub end: u64,
     /// Address the function was entered at.
     pub func: u64,

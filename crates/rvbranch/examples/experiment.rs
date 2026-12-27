@@ -6,8 +6,8 @@
 //! Run with `cargo run --example experiment`.
 
 use rvbranch::{
-    Computer, Config, Edit, Execution, Input, Location, Machine, Program, Stop, Trace, Via, Write,
-    compare,
+    Computer, Config, Edit, Execution, Input, Location, Machine, Program, Stop, Trace, Via,
+    WrittenBy, compare,
     riscv::{Ebreak, REGISTERS},
 };
 
@@ -91,7 +91,7 @@ fn main() -> Result<(), String> {
     // The register's run passes its self-check, yet its limit has changed: the
     // window overflowed. Follow the value back, and undo it right there.
     let end = register.position();
-    let Some(Write::Step(culprit)) = register.recording().last_write(limit, end) else {
+    let Some(WrittenBy::Step(culprit)) = register.recording().last_write(limit, end) else {
         return Err("no instruction writes the limit".into());
     };
     let trace = Trace::new(register.recording(), 0..end, program.symbols.clone())

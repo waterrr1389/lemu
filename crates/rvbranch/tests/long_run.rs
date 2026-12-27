@@ -2,7 +2,7 @@
 //! it, and run on.
 
 use rvbranch::{
-    Computer, Config, Edit, Execution, Location, Program, Stop, Write,
+    Computer, Config, Edit, Execution, Location, Program, Stop, WrittenBy,
     riscv::{Ebreak, RAM_BASE},
 };
 use std::time::Instant;
@@ -99,7 +99,7 @@ fn culprit_is_found_after(steps: u64) {
 
     let clock = Instant::now();
     let past = run.recording();
-    let Some(Write::Step(culprit)) = past.last_write(POINTER, end) else {
+    let Some(WrittenBy::Step(culprit)) = past.last_write(POINTER, end) else {
         panic!("somebody wrote it");
     };
     println!("last write at {culprit}: {:?}", clock.elapsed());

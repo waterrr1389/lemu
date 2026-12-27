@@ -4,7 +4,7 @@
 use crate::json::{Json, array, hex};
 use rvbranch::{
     AccessKind, Computer, Edit, Event, Execution, Input, Location, Machine, Program, Recording,
-    Saved, Source, Step, Stop, Wait, Write,
+    Saved, Source, Step, Stop, Wait, WrittenBy,
     riscv::{
         Device, disassemble,
         inst::{Inst, Op},
@@ -320,12 +320,14 @@ impl Session {
     pub fn last_write(&self, location: Location) -> String {
         let write = self.recording().last_write(location, self.position());
         let (kind, position) = match write {
-            Some(Write::Step(position)) => ("step", position),
-            Some(Write::Edit(position)) => ("edit", position),
-            Some(Write::Initial | Write::Earlier) | None => ("start", self.recording().start()),
+            Some(WrittenBy::Step(position)) => ("step", position),
+            Some(WrittenBy::Edit(position)) => ("edit", position),
+            Some(WrittenBy::Initial | WrittenBy::Earlier) | None => {
+                ("start", self.recording().start())
+            }
         };
         let json = Json::object().text("kind", kind).raw("position", position);
-        let step = matches!(write, Some(Write::Step(_)))
+        let step = matches!(write, Some(WrittenBy::Step(_)))
             .then(|| self.step_at(position))
             .flatten();
         let Some((step, inst)) = step else {
@@ -480,7 +482,7 @@ mod tests {
         assert!(output(&session).contains("kernel panic: exception 5"));
 
         let next = session.find("tasks+0x101c").unwrap();
-        let Some(Write::Step(position)) = session.recording().last_write(
+        let Some(WrittenBy::Step(position)) = session.recording().last_write(
             Location::Memory {
                 addr: next,
                 size: 4,

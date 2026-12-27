@@ -43,7 +43,7 @@ mod tests {
     use super::*;
     use rvbranch::{
         Computer, Input, Location, Machine, Program, Stop, Symbols,
-        history::{Execution, Write},
+        history::{Execution, WrittenBy},
         riscv::Board,
     };
 
@@ -77,7 +77,7 @@ mod tests {
         };
         let writer = |run: &Execution<Machine>| {
             let recording = run.recording();
-            let Some(Write::Step(step)) = recording.last_write(limit, recording.end()) else {
+            let Some(WrittenBy::Step(step)) = recording.last_write(limit, recording.end()) else {
                 panic!("nothing wrote the limit");
             };
             let pc = recording.at(step).unwrap().pc();

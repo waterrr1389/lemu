@@ -22,5 +22,5 @@ pub use calls::{Frame, Stepper};
 pub use compare::{Comparison, Difference, compare, compare_machines};
 pub use execution::Execution;
 pub use recording::{Edit, Event, Progress, Recording};
-pub use search::Write;
+pub use search::WrittenBy;
 pub use trace::{Hop, State, Trace, Via};

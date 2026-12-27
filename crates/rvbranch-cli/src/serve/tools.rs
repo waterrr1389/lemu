@@ -744,7 +744,6 @@ fn last_write(server: &mut Server, arguments: &Arguments) -> Outcome {
 }
 
 fn origin(server: &mut Server, arguments: &Arguments) -> Outcome {
-    use rvbranch::history::Via;
     let interrupted = Arc::clone(&server.interrupted);
     let subject = server.choose(arguments)?;
     let location = located(subject, arguments)?;
@@ -758,9 +757,8 @@ fn origin(server: &mut Server, arguments: &Arguments) -> Outcome {
             "value": hex(hop.value),
             "how": describe::via(&hop.via, machine, subject.symbols()),
         });
-        let stepped = !matches!(hop.via, Via::Initial | Via::Edited | Via::Earlier);
-        if let Some(step) = origin.step.as_ref().filter(|_| stepped) {
-            result["step"] = present::step(subject, hop.position - 1, step);
+        if let Some((position, step)) = &origin.step {
+            result["step"] = present::step(subject, *position, step);
         }
         result
     });

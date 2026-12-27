@@ -2,7 +2,7 @@
 
 use rvbranch::{
     Accesses, Breakpoints, Computer, Config, Edit, Execution, Input, Location, Machine, Observer,
-    Program, Progress, Recording, Stop, Wait, Watch, Write,
+    Program, Progress, Recording, Stop, Wait, Watch, WrittenBy,
     riscv::{Device, Ebreak, RAM_BASE},
 };
 use std::sync::Arc;
@@ -185,7 +185,10 @@ fn a_cancelled_search_answers_nothing() {
     let progress = Arc::new(Progress::default());
     let past = run.recording().with_progress(progress.clone());
     let register = Location::Register(1);
-    assert_eq!(past.last_write(register, past.end()), Some(Write::Initial));
+    assert_eq!(
+        past.last_write(register, past.end()),
+        Some(WrittenBy::Initial)
+    );
     assert!(progress.position() > 1_000_000);
     progress.cancel();
     assert_eq!(past.last_write(register, past.end()), None);
@@ -277,12 +280,12 @@ fn traps_and_returns_write_control_registers() {
     let past = run.recording();
     let last = |csr, at| past.last_write(Location::Control(csr), at).unwrap();
     let (mstatus, mepc, mcause, mtval) = (0x300, 0x341, 0x342, 0x343);
-    assert_eq!(last(mcause, 4), Write::Step(3));
+    assert_eq!(last(mcause, 4), WrittenBy::Step(3));
     for csr in [mstatus, mepc, mcause, mtval] {
-        assert_eq!(last(csr, 5), Write::Step(4), "{csr:#x}");
+        assert_eq!(last(csr, 5), WrittenBy::Step(4), "{csr:#x}");
     }
-    assert_eq!(last(mstatus, 6), Write::Step(5));
-    assert_eq!(last(mepc, 6), Write::Step(4));
+    assert_eq!(last(mstatus, 6), WrittenBy::Step(5));
+    assert_eq!(last(mepc, 6), WrittenBy::Step(4));
 
     let mut machine = past.at(4).unwrap();
     let step = rvbranch::Step::take(&mut machine).unwrap();
@@ -308,7 +311,7 @@ fn the_culprit_is_found_and_the_run_repaired() {
         size: 4,
     };
     let last = run.recording().last_write(pointer, run.position());
-    assert_eq!(last, Some(Write::Step(3)));
+    assert_eq!(last, Some(WrittenBy::Step(3)));
     let before = run.recording().at(3).unwrap();
     let mut value = [0; 4];
     assert!(before.read(DATA, &mut value));
@@ -322,7 +325,7 @@ fn the_culprit_is_found_and_the_run_repaired() {
     let edited = repaired
         .recording()
         .last_write(pointer, repaired.position());
-    assert_eq!(edited, Some(Write::Edit(repaired.position())));
+    assert_eq!(edited, Some(WrittenBy::Edit(repaired.position())));
 }
 
 #[test]
@@ -413,5 +416,5 @@ fn a_bus_error_for_a_store_is_repeated_by_a_fork() {
     }
     let cause = Location::Control(0x342);
     let last = run.recording().last_write(cause, run.position());
-    assert_eq!(last, Some(Write::Step(failed)));
+    assert_eq!(last, Some(WrittenBy::Step(failed)));
 }

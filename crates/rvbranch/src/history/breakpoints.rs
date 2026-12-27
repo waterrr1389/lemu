@@ -8,17 +8,22 @@ use std::collections::BTreeSet;
 /// Which accesses a [`Watch`] is interested in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Accesses {
+    /// Loads, also from devices and from outside.
     Reads,
+    /// Stores, also to devices and to the console.
     Writes,
+    /// Both.
     All,
 }
 
 /// A range of addresses whose accesses are looked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Watch {
+    /// First address.
     pub addr: u64,
-    /// Bytes from there on.
+    /// Bytes from there on. An access that touches one of them counts.
     pub size: u64,
+    /// Which accesses to look for.
     pub accesses: Accesses,
 }
 
@@ -60,6 +65,7 @@ pub struct Hit {
 }
 
 impl Breakpoints {
+    /// Whether there is nothing to stop at.
     pub fn is_empty(&self) -> bool {
         self.code.is_empty() && self.watches.is_empty()
     }
@@ -169,7 +175,8 @@ impl<C: Computer> Execution<C> {
 impl<C: Computer> Recording<C> {
     /// The first hit after `position`, as [`Execution::run_to`] would find it.
     /// For a watch, that is an access by the step from `position` or a later
-    /// one.
+    /// one. `None` if there is none, if `position` is not in the recording, or
+    /// if this was [cancelled](Self::with_progress).
     pub fn next_hit(&self, position: u64, places: &Breakpoints) -> Option<Hit> {
         let end = self.end();
         let mut lookout = Lookout::new(places, true, position.checked_add(1)?, u64::MAX);
@@ -179,7 +186,8 @@ impl<C: Computer> Recording<C> {
 
     /// The last hit before `position`: an instruction with a breakpoint, or a
     /// step with an access, whichever is later. Asking again with the
-    /// [`step`](Hit::step) of the answer goes on backwards.
+    /// [`step`](Hit::step) of the answer goes on backwards. `None` if there is
+    /// none, or if this was [cancelled](Self::with_progress).
     pub fn last_hit(&self, position: u64, places: &Breakpoints) -> Option<Hit> {
         self.backwards(0..position, |replay, part| {
             let mut lookout = Lookout::new(places, false, part.start, part.end);

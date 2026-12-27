@@ -2,7 +2,7 @@
 
 use rvbranch::{
     AccessKind, Computer, Config, Edit, Execution, Flow, Frame, Input, Location, Machine, Program,
-    Step, Stop, Symbol, SymbolKind, Symbols, Trace, Via, Wait, Write,
+    Step, Stop, Symbol, SymbolKind, Symbols, Trace, Via, Wait, WrittenBy,
     riscv::{Ebreak, RAM_BASE, Xlen},
 };
 use std::sync::Arc;
@@ -78,8 +78,8 @@ fn mem(addr: u64, size: u8) -> Location {
     Location::Memory { addr, size }
 }
 
-fn step(position: u64) -> Option<Write> {
-    Some(Write::Step(position))
+fn step(position: u64) -> Option<WrittenBy> {
+    Some(WrittenBy::Step(position))
 }
 
 /// Bytes and words of one place written in different sizes and alignments.
@@ -136,10 +136,10 @@ fn overlapping_writes_are_told_apart_by_byte() {
 
     assert_eq!(trace.last_write(mem(DATA, 1), 5), step(3));
     assert_eq!(trace.last_write(mem(DATA, 2), 5), step(4));
-    assert_eq!(trace.last_write(mem(DATA, 4), 3), Some(Write::Initial));
+    assert_eq!(trace.last_write(mem(DATA, 4), 3), Some(WrittenBy::Initial));
     assert_eq!(trace.last_write(mem(DATA, 4), 4), step(3));
     let between = trace.last_write(mem(DATA + 4, 2), end);
-    assert_eq!(between, Some(Write::Initial));
+    assert_eq!(between, Some(WrittenBy::Initial));
     assert_eq!(trace.value(mem(DATA, 4), 5), Some(0x1234_0078));
     assert_eq!(trace.value(mem(DATA + 5, 4), end), Some(0x3456_7800));
     assert_eq!(trace.value(mem(DATA, 9), end), None);
@@ -155,7 +155,7 @@ fn the_window_does_not_claim_to_know_what_was_before() {
     let mut run = load(&MIXED_STORES);
     finish(&mut run, &[], 100);
     let trace = Trace::new(run.recording(), 5..11, Arc::default()).unwrap();
-    assert_eq!(trace.last_write(mem(DATA, 4), 7), Some(Write::Earlier));
+    assert_eq!(trace.last_write(mem(DATA, 4), 7), Some(WrittenBy::Earlier));
     assert_eq!(trace.last_write(mem(DATA, 4), 10), step(9));
     assert_eq!(trace.last_write(mem(DATA, 4), 4), None);
     let origin = trace.origin(Location::Register(11), 6);
@@ -351,18 +351,24 @@ fn edits_take_effect_at_their_position() {
     assert_eq!(trace.value(mem(DATA, 4), 4), Some(0x1234_5678));
     assert_eq!(trace.value(mem(DATA, 4), 5), Some(0x12ff_0078));
     assert_eq!(trace.last_write(mem(DATA, 4), 4), step(3));
-    assert_eq!(trace.last_write(mem(DATA, 4), 5), Some(Write::Edit(5)));
+    assert_eq!(trace.last_write(mem(DATA, 4), 5), Some(WrittenBy::Edit(5)));
     assert_eq!(trace.last_write(mem(DATA, 2), 5), step(4));
     assert_eq!(trace.last_write(mem(DATA, 4), 10), step(9));
     assert_eq!(trace.writes(mem(DATA, 4)), [3, 4, 9]);
     let edited = trace.origin(mem(DATA + 2, 1), 6);
     assert_eq!((edited[0].position, &edited[0].via), (5, &Via::Edited));
+    // Put together from a store and an edit, which no step did.
+    let word = &trace.origin(mem(DATA, 4), 5)[0];
+    assert!(matches!(word.via, Via::Computed { .. }));
+    assert_eq!((word.position, word.step), (5, None));
+    let half = &trace.origin(mem(DATA, 2), 5)[0];
+    assert_eq!((half.position, half.step), (5, Some(4)));
     assert_eq!((trace.value(a1, 4), trace.value(a1, 5)), (Some(0), Some(7)));
-    assert_eq!(trace.last_write(a1, 5), Some(Write::Edit(5)));
+    assert_eq!(trace.last_write(a1, 5), Some(WrittenBy::Edit(5)));
     assert_eq!(trace.last_write(a1, 6), step(5));
     // The same holds in a window that begins there.
     let window = Trace::new(fork.recording(), 5..8, Arc::default()).unwrap();
-    assert_eq!(window.last_write(a1, 5), Some(Write::Edit(5)));
+    assert_eq!(window.last_write(a1, 5), Some(WrittenBy::Edit(5)));
 }
 
 #[test]
@@ -642,6 +648,10 @@ fn threads_have_stacks_of_their_own() {
         assert_eq!(trace.function_name(frame.func), name);
     }
     assert!(trace.frames(2).all(|f: Frame| f.trap));
+    // No instruction says that it writes mepc, but a known step did.
+    let (trapped, _) = trace.traps().next().unwrap();
+    let mepc = &trace.origin(Location::Control(0x341), trapped + 1)[0];
+    assert_eq!((&mepc.via, mepc.step), (&Via::Machine, Some(trapped)));
     // Stepping over the yield comes back to the same thread.
     let yields = trace.visits(RAM_BASE + 76)[0];
     let back = trace.step_over(yields, true);

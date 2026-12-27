@@ -4,7 +4,7 @@
 //!
 //! `cargo run --example last_write`
 
-use rvbranch::{Edit, Execution, Input, Location, Program, Step, Stop, Write};
+use rvbranch::{Edit, Execution, Input, Location, Program, Step, Stop, WrittenBy};
 
 /// Its source is `web/programs/system-nemu.c`.
 const SYSTEM: &[u8] = include_bytes!("../../../web/programs/system-nemu.elf");
@@ -26,7 +26,7 @@ fn main() -> Result<(), String> {
     let tasks = program.symbols.find("tasks").ok_or("no such symbol")?.addr;
     let addr = tasks + TASK + NEXT;
     let pointer = Location::Memory { addr, size: 4 };
-    let Some(Write::Step(culprit)) = run.recording().last_write(pointer, run.position()) else {
+    let Some(WrittenBy::Step(culprit)) = run.recording().last_write(pointer, run.position()) else {
         return Err("no instruction wrote the pointer".into());
     };
 

@@ -369,7 +369,7 @@ fn the_events_of_a_recording_are_enough_to_repeat_it() {
 }
 
 /// The last write as a look through everything that happened finds it.
-fn slow_last_write(sample: &Sample, location: Location, position: u64) -> Write {
+fn slow_last_write(sample: &Sample, location: Location, position: u64) -> WrittenBy {
     let steps = &sample.log.steps[..position as usize];
     let step = steps.iter().rposition(|done| match location {
         Location::Register(index) => done.registers.contains(&index),
@@ -396,10 +396,10 @@ fn slow_last_write(sample: &Sample, location: Location, position: u64) -> Write 
         hit && *at <= position
     });
     match (step, edit) {
-        (Some(step), Some(edit)) if edit.0 > step as u64 => Write::Edit(edit.0),
-        (Some(step), _) => Write::Step(step as u64),
-        (None, Some(edit)) => Write::Edit(edit.0),
-        (None, None) => Write::Initial,
+        (Some(step), Some(edit)) if edit.0 > step as u64 => WrittenBy::Edit(edit.0),
+        (Some(step), _) => WrittenBy::Step(step as u64),
+        (None, Some(edit)) => WrittenBy::Edit(edit.0),
+        (None, None) => WrittenBy::Initial,
     }
 }
 
@@ -511,17 +511,17 @@ fn a_trace_knows_every_state_and_write_of_its_window() {
             let location = random_location(random);
             let write = slow_last_write(&sample, location, position);
             let expected = match write {
-                Write::Initial if start == 0 => write,
-                Write::Step(at) if at >= start => write,
-                Write::Edit(at) if at >= start => write,
-                _ => Write::Earlier,
+                WrittenBy::Initial if start == 0 => write,
+                WrittenBy::Step(at) if at >= start => write,
+                WrittenBy::Edit(at) if at >= start => write,
+                _ => WrittenBy::Earlier,
             };
             assert_eq!(trace.last_write(location, position), Some(expected));
             let steps = trace.writes(location);
             let mut at = position;
             let mut last_steps = steps.iter().rev().skip_while(|&&s| s >= position);
             // Without edits in between, one follows from the other.
-            while let Some(Write::Step(step)) = trace.last_write(location, at) {
+            while let Some(WrittenBy::Step(step)) = trace.last_write(location, at) {
                 assert_eq!(last_steps.next(), Some(&step));
                 at = step;
             }

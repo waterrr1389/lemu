@@ -10,7 +10,7 @@ use super::{
 use crate::{load::Loaded, number};
 use rvbranch::{
     Accesses, Computer, Edit, Execution, Flow, Location, Machine, Program, Source, Step, Stop,
-    Symbols, Watch, Write,
+    Symbols, Watch, WrittenBy,
     history::{Frame, Hop, Trace, Via},
 };
 use std::{
@@ -43,15 +43,16 @@ pub struct Call {
     pub frame: Frame,
 }
 
-/// A place a value has been, and the step that brought it there.
+/// A place a value has been, and the step that brought it there, with its
+/// position.
 pub struct Origins {
     pub hop: Hop,
-    pub step: Option<Step>,
+    pub step: Option<(u64, Step)>,
 }
 
 /// Something that gave a value to a location.
 pub struct Writer {
-    pub write: Write,
+    pub write: WrittenBy,
     /// What the step did, if a step it was.
     pub step: Option<Step>,
 }
@@ -245,7 +246,7 @@ impl Subject {
         self.timeline.ask(interrupted, |recording| {
             let write = recording.last_write(location, position)?;
             let step = match write {
-                Write::Step(step) => self.step_at(step),
+                WrittenBy::Step(step) => self.step_at(step),
                 _ => None,
             };
             Some(Writer { write, step })
@@ -372,13 +373,14 @@ impl Subject {
             };
             let changed = |position, via| Hop {
                 position,
+                step: None,
                 location,
                 value: trace.value(location, trace.begin()).unwrap_or(0),
                 via,
             };
             let next = match write {
-                Some(Write::Step(step)) => Some(step + 1),
-                Some(Write::Edit(at)) => {
+                Some(WrittenBy::Step(step)) => Some(step + 1),
+                Some(WrittenBy::Edit(at)) => {
                     hops.push(changed(at, Via::Edited));
                     None
                 }
@@ -389,7 +391,7 @@ impl Subject {
                 None => None,
             };
             let hops = hops.into_iter().map(|hop| {
-                let step = hop.position.checked_sub(1).and_then(|at| trace.step(at));
+                let step = hop.step.and_then(|at| Some((at, trace.step(at)?)));
                 Origins { hop, step }
             });
             all.extend(hops);

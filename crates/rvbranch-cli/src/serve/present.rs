@@ -6,7 +6,7 @@ use crate::debug::{
     session::{Subject, Writer},
 };
 use rvbranch::{
-    Access, AccessKind, Computer, Location, Step, Write,
+    Access, AccessKind, Computer, Location, Step, WrittenBy,
     history::{Comparison, Difference},
     riscv::{Exception, disassemble},
 };
@@ -140,10 +140,10 @@ pub fn step(subject: &Subject, position: u64, step: &Step) -> Value {
 
 pub fn writer(subject: &Subject, writer: &Writer) -> Value {
     match (writer.write, &writer.step) {
-        (Write::Step(position), Some(done)) => json!({"step": step(subject, position, done)}),
-        (Write::Step(position), None) => json!({"step": {"position": position}}),
-        (Write::Edit(position), _) => json!({"changed_by_hand_at": position}),
-        (Write::Initial | Write::Earlier, _) => {
+        (WrittenBy::Step(position), Some(done)) => json!({"step": step(subject, position, done)}),
+        (WrittenBy::Step(position), None) => json!({"step": {"position": position}}),
+        (WrittenBy::Edit(position), _) => json!({"changed_by_hand_at": position}),
+        (WrittenBy::Initial | WrittenBy::Earlier, _) => {
             json!({"never": "it has had this value since the start of the recording"})
         }
     }

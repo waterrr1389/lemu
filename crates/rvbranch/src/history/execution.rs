@@ -99,6 +99,7 @@ impl<C: Computer> Execution<C> {
         &self.machine
     }
 
+    /// Its past, to look at and to search.
     pub fn recording(&self) -> &Recording<C> {
         &self.recording
     }
@@ -119,6 +120,7 @@ impl<C: Computer> Execution<C> {
         self.recording.set_memory(bytes);
     }
 
+    /// The present [position](Computer::position), where its recording ends.
     pub fn position(&self) -> u64 {
         self.machine.position()
     }
