@@ -3,7 +3,8 @@
 //   node web/test.mjs [directory for screenshots]
 //
 // Needs `web/build.sh` to have run. CHROMIUM names the browser if it is not
-// `chromium`.
+// `chromium`. RVBRANCH_LINUX names the output of
+// `crates/rvbranch/tests/linux/build.sh`; without it Linux is left out.
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -360,6 +361,36 @@ const scenarios = {
     await explains(/not changed since the start/);
   },
 
+  async "Linux is opened from files"() {
+    const folder = process.env.RVBRANCH_LINUX;
+    if (!folder) return "no RVBRANCH_LINUX";
+    await open(page);
+    const { root: { nodeId } } = await call("DOM.getDocument");
+    const input = await call("DOM.querySelector", { nodeId, selector: "#file" });
+    const files = ["disk.img", "linux.elf"].map((name) => join(folder, name));
+    await call("DOM.setFileInputFiles", { nodeId: input.nodeId, files });
+    await until("the program", `document.querySelector("#board").textContent.includes("virt")`);
+    await click("#run");
+    const began = Date.now();
+    await until("the shell", consoleShows("\n$ "), 120_000);
+    const seconds = ((Date.now() - began) / 1000).toFixed(1);
+    const steps = await position();
+    await picture("linux");
+    await type("mount\r");
+    await until("the disk", consoleShows("mount: 0"));
+    await type("write one\r");
+    await until("the prompt", `/write one\\n[^]*\\n\\$ $/.test(document.querySelector("#console").textContent)`);
+    await type("cat /disk/new\r");
+    await until("the file", consoleShows("cat /disk/new\none"));
+    await click("#typed button:nth-child(2)");
+    await type("write two\r");
+    await until("the prompt", `/write two\\n[^]*\\n\\$ $/.test(document.querySelector("#console").textContent)`);
+    await type("cat /disk/new\r");
+    await until("the other file", consoleShows("cat /disk/new\ntwo"));
+    await picture("linux-futures");
+    return `the shell after ${seconds} s and ${steps} steps`;
+  },
+
   async "a game listens to the keyboard"() {
     await open(page);
     await pick("snake-nemu.elf");
@@ -428,9 +459,9 @@ try {
   await call("Log.enable");
   await call("Page.enable");
   for (const [name, scenario] of Object.entries(scenarios)) {
-    await scenario();
+    const remark = await scenario();
     assert.deepEqual(errors, [], name);
-    console.log(`ok    ${name}`);
+    console.log(`ok    ${name}${remark ? ` (${remark})` : ""}`);
   }
 } catch (error) {
   failed = true;
