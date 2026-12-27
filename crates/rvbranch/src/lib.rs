@@ -9,6 +9,7 @@ mod memory;
 mod observe;
 mod program;
 pub mod riscv;
+mod saved;
 mod symbols;
 
 pub use computer::{Computer, Isa, Screen, Snapshot, Stop, Wait};
@@ -19,4 +20,5 @@ pub use history::{
 pub use observe::{Access, AccessKind, Observer, Step, Trap};
 pub use program::{Program, Segment};
 pub use riscv::{Config, Input, Machine};
+pub use saved::{Origin, Saved};
 pub use symbols::{Symbol, SymbolKind, Symbols};
