@@ -1,0 +1,295 @@
+from collections.abc import Callable, Iterator, Sequence
+from os import PathLike
+from typing import Literal, final
+
+from typing_extensions import Self
+
+__all__ = [
+    "BOARDS",
+    "Access",
+    "Difference",
+    "Instruction",
+    "Machine",
+    "Registers",
+    "Screen",
+    "Snapshot",
+    "Step",
+    "Stop",
+    "Stopped",
+    "Write",
+]
+
+BOARDS: dict[str, str]
+"""The machines there are, with what each of them has."""
+
+_Address = int | str
+"""A number, or the name of a symbol, as in "main" or "table+0x10"."""
+
+_Range = _Address | tuple[_Address, int]
+"""An address, which stands for one byte there, or an address and a size."""
+
+@final
+class Machine:
+    """A computer that remembers its past.
+
+    `program` is the path of an ELF file or flat image, or its contents.
+    Without a `board`, the one that the program seems to be built for is taken.
+    """
+
+    def __new__(
+        cls,
+        program: str | PathLike[str] | bytes,
+        *,
+        name: str | None = None,
+        board: str | None = None,
+        rv64: bool = False,
+        memory: int | None = None,
+    ) -> Self: ...
+
+    @property
+    def name(self) -> str: ...
+    @property
+    def board(self) -> str: ...
+    @property
+    def bits(self) -> int:
+        """Bits of a register: 32 or 64."""
+    @property
+    def position(self) -> int:
+        """Steps executed so far. A step is one instruction or one interrupt."""
+    @property
+    def time(self) -> int:
+        """The machine's own clock, 10 million ticks per second."""
+    @property
+    def pc(self) -> int: ...
+    @pc.setter
+    def pc(self, value: _Address) -> None: ...
+    @property
+    def registers(self) -> Registers:
+        """The registers by name: `machine.registers["a0"] = 1`."""
+    @property
+    def controls(self) -> Registers:
+        """The control and status registers by name, such as "mepc"."""
+
+    def read(self, addr: _Address, size: int) -> bytes:
+        """Memory, without side effects. Raises IndexError outside of RAM."""
+    def write(self, addr: _Address, data: bytes) -> None:
+        """Changes memory, or nothing if not all of it is RAM."""
+    def read_int(self, addr: _Address, size: int = 4) -> int:
+        """The unsigned little-endian number of 1 to 8 bytes at an address."""
+    def write_int(self, addr: _Address, value: int, size: int = 4) -> None: ...
+
+    def step(self) -> Step:
+        """Executes one step and tells what it did. Raises `Stopped` if the
+        machine cannot go on."""
+    def run(
+        self,
+        limit: int | None = None,
+        *,
+        code: _Address | Sequence[_Address] = ...,
+        reads: _Range | Sequence[_Range] = ...,
+        writes: _Range | Sequence[_Range] = ...,
+    ) -> Stop:
+        """Runs until the program ends or cannot go on, for at most `limit`
+        steps, up to an instruction in `code`, or until memory in `reads` or
+        `writes` was accessed. The breakpoint that a run starts at does not
+        count. Other threads run meanwhile."""
+    def run_until(
+        self, condition: Callable[[Machine], object], limit: int | None = None
+    ) -> Stop:
+        """Runs until `condition(machine)` is true before a step. Calling
+        Python for every step is slow; `run` is a hundred times faster."""
+
+    def send_serial(self, data: bytes | str, *, at: int | None = None) -> None:
+        """Characters for the serial line, now or at a later position."""
+    def send_key(self, name: str, down: bool = True, *, at: int | None = None) -> None:
+        """A key is pressed or released, such as "A", "RETURN" or "UP"."""
+    def send_interrupt(self, cause: int, *, at: int | None = None) -> None:
+        """Makes an interrupt pending, such as 7, the machine timer."""
+    def answer(self, *values: int) -> None:
+        """Values for reads from outside, in the order in which they ask."""
+
+    @property
+    def output(self) -> bytes:
+        """What the program has printed; of very much output only the end."""
+    def screen(self) -> Screen | None: ...
+
+    def fork(self, at: int | None = None) -> Machine:
+        """An independent machine with the same past, here or at an earlier
+        position. What arrived later from outside will arrive there too, at the
+        same positions, until `forget_schedule` is called."""
+    def snapshot(self) -> Snapshot:
+        """This instant, to fork any number of machines from cheaply."""
+    def forget_schedule(self) -> None:
+        """Forgets everything that would arrive later."""
+
+    def last_write(
+        self, place: _Address | tuple[_Address, int], before: int | None = None
+    ) -> Write:
+        """What gave a register, by name, or memory the value it has at the
+        position `before`, or now."""
+    def last_hit(
+        self,
+        *,
+        code: _Address | Sequence[_Address] = ...,
+        reads: _Range | Sequence[_Range] = ...,
+        writes: _Range | Sequence[_Range] = ...,
+        before: int | None = None,
+    ) -> int | None:
+        """The last position before `before`, or before now, at which one of
+        these was executed or accessed."""
+    def step_at(self, position: int) -> Step:
+        """What the step from a past position did."""
+    def compare(self, other: Machine) -> Difference:
+        """How the present states of two machines differ."""
+
+    def address(self, name: str) -> int:
+        """The address of a symbol. Raises KeyError if there is none."""
+    def label(self, addr: int) -> str | None:
+        """The symbol at an address, as in "main+0x10"."""
+    def disassemble(self, addr: _Address | None = None, count: int = 1) -> list[Instruction]:
+        """Instructions from an address on, or from the next one."""
+
+    def save(self, position: int | None = None) -> bytes:
+        """The whole execution as bytes, which the command line and the web
+        page open too, there at `position`."""
+    @staticmethod
+    def open(data: bytes, limit: int = ...) -> Machine:
+        """Executes a saved execution again. Refuses more than `limit` steps."""
+
+    def __eq__(self, other: object, /) -> bool:
+        """Whether the present states are equal, whatever led to them."""
+    def __copy__(self) -> Machine: ...
+    def __deepcopy__(self, memo: object) -> Machine: ...
+
+@final
+class Registers:
+    """Registers by name. A live view of the machine."""
+
+    def __getitem__(self, name: str, /) -> int: ...
+    def __setitem__(self, name: str, value: int, /) -> None: ...
+    def __iter__(self) -> Iterator[str]: ...
+    def __len__(self) -> int: ...
+    def __contains__(self, name: object, /) -> bool: ...
+    def keys(self) -> list[str]: ...
+    def items(self) -> list[tuple[str, int]]: ...
+
+@final
+class Snapshot:
+    """An instant of a machine. It cannot run or change."""
+
+    @property
+    def position(self) -> int: ...
+    def fork(self) -> Machine: ...
+
+@final
+class Stop:
+    """Why a run ended."""
+
+    @property
+    def kind(
+        self,
+    ) -> Literal[
+        "limit", "breakpoint", "watch", "condition", "ended", "answer", "asleep", "fault"
+    ]: ...
+    @property
+    def code(self) -> int | None:
+        """The program's exit code, if it ended."""
+    @property
+    def access(self) -> Access | None:
+        """The access to watched memory, or the read that waits for an answer."""
+    @property
+    def position(self) -> int:
+        """Where the machine is, or for "watch" the step that made the access."""
+
+@final
+class Stopped(Exception):
+    """The machine cannot execute another step. `args[0]` is the `Stop`."""
+
+@final
+class Step:
+    """What one step did."""
+
+    @property
+    def position(self) -> int: ...
+    @property
+    def pc(self) -> int: ...
+    @property
+    def text(self) -> str | None:
+        """The instruction, or None if an interrupt came before it."""
+    @property
+    def registers(self) -> dict[str, int]:
+        """Registers that got a value, perhaps the one they had."""
+    @property
+    def controls(self) -> dict[str, int]: ...
+    @property
+    def accesses(self) -> list[Access]: ...
+    @property
+    def trap(self) -> tuple[Literal["exception", "interrupt"], int, int] | None:
+        """What was trapped: its kind, cause and further value."""
+    @property
+    def next(self) -> int:
+        """Where execution continues."""
+
+@final
+class Access:
+    @property
+    def addr(self) -> int: ...
+    @property
+    def size(self) -> int: ...
+    @property
+    def value(self) -> int: ...
+    @property
+    def kind(
+        self,
+    ) -> Literal["load", "store", "device load", "device store", "input", "output"]: ...
+
+@final
+class Write:
+    """What gave a place its value: a step, an edit from outside, or nothing
+    since the start."""
+
+    @property
+    def kind(self) -> Literal["step", "edit", "start"]: ...
+    @property
+    def position(self) -> int: ...
+
+@final
+class Instruction:
+    @property
+    def addr(self) -> int: ...
+    @property
+    def size(self) -> int: ...
+    @property
+    def raw(self) -> int: ...
+    @property
+    def text(self) -> str: ...
+
+@final
+class Screen:
+    @property
+    def width(self) -> int: ...
+    @property
+    def height(self) -> int: ...
+    @property
+    def frames(self) -> int:
+        """Pictures completed so far."""
+    @property
+    def pixels(self) -> bytes:
+        """Red, green and blue of each pixel, row by row."""
+
+@final
+class Difference:
+    """How two machines differ. False if they do not."""
+
+    @property
+    def registers(self) -> dict[str, tuple[int, int]]:
+        """Values in the first and the second machine, "pc" included."""
+    @property
+    def controls(self) -> dict[str, tuple[int, int]]: ...
+    @property
+    def memory(self) -> list[tuple[int, int]]:
+        """_Address and size of each range that differs."""
+    @property
+    def other(self) -> bool:
+        """Whether something else differs: devices, the clock or the position."""
+    def __bool__(self) -> bool: ...

@@ -1,0 +1,314 @@
+import copy
+import signal
+import threading
+
+import pytest
+import rvbranch
+from conftest import MONITOR, SNAKE, SYSTEM, assemble
+
+BASE = 0x8000_0000
+
+COUNT = assemble(
+    0x0010_0513,  # li a0, 1
+    0x0015_0513,  # addi a0, a0, 1
+    0xFFDF_F06F,  # j .-4
+)
+SUM = assemble(
+    0x1000_02B7,  # lui t0, 0x10000
+    0x0002_A303,  # lw t1, 0(t0)
+    0x0002_A383,  # lw t2, 0(t0)
+    0x0073_0533,  # add a0, t1, t2
+    0x0010_0073,  # ebreak
+)
+ILLEGAL = assemble(0xFFFF_FFFF)
+
+
+def test_a_program_comes_from_a_path_or_from_bytes():
+    from_path = rvbranch.Machine(SYSTEM, board="nemu")
+    from_text = rvbranch.Machine(str(SYSTEM), board="nemu")
+    from_bytes = rvbranch.Machine(SYSTEM.read_bytes(), board="nemu", name="other")
+    assert from_path == from_text == from_bytes
+    assert (from_path.name, from_bytes.name) == ("system.elf", "other")
+    assert set(rvbranch.BOARDS) >= {"basic", "nemu", "npc"}
+
+
+def test_what_cannot_be_loaded_is_refused():
+    with pytest.raises(OSError, match="nowhere"):
+        rvbranch.Machine("/nowhere.elf")
+    with pytest.raises(ValueError, match="empty"):
+        rvbranch.Machine(b"")
+    with pytest.raises(ValueError, match="toaster"):
+        rvbranch.Machine(COUNT, board="toaster")
+
+
+def test_registers_are_a_mapping():
+    machine = rvbranch.Machine(COUNT)
+    machine.registers["a0"] = -1
+    assert machine.registers["a0"] == 0xFFFF_FFFF
+    assert dict(machine.registers)["a0"] == 0xFFFF_FFFF
+    assert len(machine.registers) == 32 and "a0" in machine.registers
+    assert "x99" not in machine.registers and None not in machine.registers
+    with pytest.raises(KeyError):
+        machine.registers["x99"]
+    with pytest.raises(OverflowError):
+        machine.registers["a0"] = 1 << 32
+    with pytest.raises(ValueError):
+        machine.registers["zero"] = 1
+    machine.controls["mscratch"] = 5
+    assert machine.controls["mscratch"] == 5
+
+
+def test_64_bit_registers():
+    machine = rvbranch.Machine(COUNT, rv64=True)
+    machine.registers["a0"] = (1 << 64) - 1
+    assert machine.bits == 64
+    assert machine.registers["a0"] == (1 << 64) - 1
+
+
+def test_memory():
+    machine = rvbranch.Machine(COUNT)
+    assert machine.read(BASE, len(COUNT)) == COUNT
+    machine.write(BASE + 0x100, b"abc")
+    assert machine.read_int(BASE + 0x100, 2) == 0x6261
+    machine.write_int(BASE + 0x100, -2)
+    assert machine.read_int(BASE + 0x100) == 0xFFFF_FFFE
+    for addr, size in [(0, 1), (BASE - 1, 2), (BASE, 1 << 40), ((1 << 64) - 1, 2)]:
+        with pytest.raises(IndexError):
+            machine.read(addr, size)
+    with pytest.raises(IndexError):
+        machine.write(0, b"x")
+    with pytest.raises(OverflowError):
+        machine.write_int(BASE, 256, 1)
+
+
+def test_a_step_tells_what_it_did(system):
+    system.send_serial("rename 1 other\r")
+    system.run(1_000_000, code="rename")
+    step = system.step()
+    assert step.pc == system.address("rename")
+    assert step.text.startswith("lbu")
+    [access] = step.accesses
+    assert (access.kind, access.size) == ("load", 1)
+    assert step.registers == {"a2": access.value}
+    assert step.next == system.pc
+    assert system.step_at(step.position) == step
+
+
+def test_why_a_run_ends():
+    machine = rvbranch.Machine(COUNT)
+    assert machine.run(10).kind == "limit"
+    assert machine.position == 10
+    assert machine.run(code=BASE + 4).kind == "breakpoint"
+    # The breakpoint it stands on does not stop it again at once.
+    before = machine.position
+    machine.run(code=BASE + 4)
+    assert machine.position == before + 2
+
+    stop = rvbranch.Machine(ILLEGAL).run(100)
+    assert stop.kind == "fault" and "illegal instruction" in str(stop)
+    with pytest.raises(rvbranch.Stopped) as stopped:
+        rvbranch.Machine(ILLEGAL).step()
+    assert stopped.value.args[0].kind == "fault"
+
+
+def test_answers_go_to_reads_in_order():
+    machine = rvbranch.Machine(SUM)
+    stop = machine.run()
+    assert (stop.kind, stop.access.addr, stop.access.size) == ("answer", 0x1000_0000, 4)
+    machine.answer(40, 2)
+    stop = machine.run()
+    assert (stop.kind, stop.code) == ("ended", 42)
+
+
+def test_a_condition_may_look_at_the_machine():
+    machine = rvbranch.Machine(COUNT)
+    assert machine.run_until(lambda m: m.registers["a0"] == 7).kind == "condition"
+    assert machine.registers["a0"] == 7
+    assert machine.run_until(lambda m: False, limit=5).kind == "limit"
+
+    def broken(_):
+        raise RuntimeError("no")
+
+    with pytest.raises(RuntimeError, match="no"):
+        machine.run_until(broken)
+    assert machine.run(1).kind == "limit"
+
+
+def test_input_the_machine_cannot_take_is_refused():
+    machine = rvbranch.Machine(COUNT, board="basic")
+    with pytest.raises(ValueError, match="basic"):
+        machine.send_serial("x")
+    with pytest.raises(ValueError, match="no key"):
+        rvbranch.Machine(SNAKE, board="nemu").send_key("ANY")
+
+
+def test_forks_are_independent(system):
+    snapshot = system.snapshot()
+    futures = []
+    for command in ["echo one\r", "echo two\r"]:
+        machine = snapshot.fork()
+        machine.send_serial(command)
+        machine.run(20_000)
+        futures.append(machine)
+    one, two = futures
+    assert b"one" in one.output and b"two" in two.output
+    assert system == snapshot.fork() == copy.copy(system) == copy.deepcopy(system)
+    assert one != two and one != "one"
+
+
+def test_a_fork_of_the_past_repeats_it_until_told_otherwise(system):
+    before = system.position
+    system.send_serial("echo one\r")
+    system.run(20_000)
+    again = system.fork(at=before)
+    assert again.position == before and b"\none\n" not in again.output
+    again.run(20_000)
+    assert again == system
+
+    other = system.fork(at=before)
+    other.forget_schedule()
+    other.send_serial("echo two\r", at=before + 100)
+    other.run(20_000)
+    assert b"\ntwo\n" in other.output and b"\none\n" not in other.output
+    with pytest.raises(IndexError):
+        system.fork(at=system.position + 1)
+    with pytest.raises(ValueError, match="past"):
+        system.send_serial("x", at=0)
+
+
+def test_a_panic_is_traced_back_to_its_cause(system):
+    system.send_serial("rename 1 primefinder\r")
+    stop = system.run()
+    assert (stop.kind, stop.code) == ("ended", 1)
+    assert b"kernel panic: exception 5" in system.output
+
+    pointer = system.address("tasks+0x101c")
+    assert system.read(pointer, 4) == b"der\0"
+    write = system.last_write((pointer, 4))
+    assert write.kind == "step"
+    step = system.step_at(write.position)
+    assert system.label(step.pc).startswith("rename")
+    assert step.accesses[0].addr == pointer + 3
+    assert system.last_hit(writes=(pointer, 4)) == write.position
+    # The function starts with its loop. Go back to the first time around.
+    call = system.last_hit(code="rename")
+    while call - (earlier := system.last_hit(code="rename", before=call)) < 10:
+        call = earlier
+    assert call < write.position
+
+    fixed = system.fork(at=call)
+    fixed.forget_schedule()
+    fixed.write(fixed.registers["a1"] + 7, b"\0")
+    assert fixed.run(1_000_000).kind != "ended"
+    fixed.send_serial("ps\r")
+    fixed.run(100_000)
+    assert b"primefi\n" in fixed.output
+
+
+def test_edits_are_part_of_the_past(system):
+    system.registers["s11"] = 77
+    write = system.last_write("s11")
+    assert (write.kind, write.position) == ("edit", system.position)
+    assert system.last_write("s11", before=0).kind == "start"
+
+
+def test_watching_memory(system):
+    stop = system.fork().run(1_000_000, writes="uptime")
+    assert (stop.kind, stop.access.kind) == ("watch", "store")
+    assert stop.access.addr == system.address("uptime")
+
+
+def test_comparison(system):
+    a, b = system.fork(), system.fork()
+    assert not a.compare(b)
+    b.registers["a0"] = a.registers["a0"] ^ 1
+    b.write("primes_found", b"\1\2")
+    difference = a.compare(b)
+    assert difference
+    assert list(difference.registers) == ["a0"]
+    assert difference.memory == [(system.address("primes_found"), 2)]
+    b = system.fork()
+    b.send_serial("x")
+    difference = a.compare(b)
+    assert difference and difference.other
+    with pytest.raises(ValueError):
+        a.compare(rvbranch.Machine(COUNT, rv64=True))
+
+
+def test_saved_executions(system):
+    here = system.position
+    system.send_serial("ps\r")
+    system.run(20_000)
+    data = system.save(position=here)
+    opened = rvbranch.Machine.open(data)
+    assert opened == system.fork(at=here)
+    opened.run(system.position - here)
+    assert opened == system
+    with pytest.raises(ValueError):
+        rvbranch.Machine.open(data[:-1])
+    with pytest.raises(ValueError, match="steps"):
+        rvbranch.Machine.open(data, limit=10)
+
+
+def test_the_screen():
+    machine = rvbranch.Machine(SNAKE, board="nemu")
+    while machine.screen().frames < 2:
+        machine.run(100_000)
+    screen = machine.screen()
+    assert (screen.width, screen.height) == (400, 300)
+    assert len(screen.pixels) == 3 * 400 * 300
+    assert screen.pixels[:3] == bytes([0x2A, 0x32, 0x3A])
+    machine.send_key("UP")
+    before = screen.pixels
+    machine.run(200_000)
+    assert machine.screen().pixels != before
+    assert rvbranch.Machine(COUNT, board="basic").screen() is None
+
+
+def test_disassembly():
+    machine = rvbranch.Machine(MONITOR)
+    [first, second] = machine.disassemble("read_input", 2)
+    assert (first.text, first.size) == ("lui a0, 0x10000", 4)
+    assert second.addr == first.addr + 4
+    assert machine.disassemble()[0].addr == machine.pc
+    with pytest.raises(IndexError):
+        machine.disassemble(0)
+    with pytest.raises(KeyError):
+        machine.address("nothing")
+
+
+def test_machines_run_in_parallel_threads():
+    machines = [rvbranch.Machine(COUNT) for _ in range(4)]
+    threads = [threading.Thread(target=m.run, args=(3_000_000,)) for m in machines]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len({m.registers["a0"] for m in machines}) == 1
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="needs a timer signal")
+def test_an_endless_run_can_be_interrupted():
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    machine = rvbranch.Machine(COUNT)
+    old = signal.signal(signal.SIGALRM, interrupt)
+    signal.setitimer(signal.ITIMER_REAL, 0.2)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            machine.run()
+    finally:
+        signal.signal(signal.SIGALRM, old)
+    position = machine.position
+    assert position > 0
+    machine.run(1)
+    assert machine.position == position + 1
+
+
+def test_every_result_can_be_printed(system):
+    results = [system, system.snapshot(), system.registers, system.step(), system.run(1)]
+    results += [system.last_write("sp"), system.disassemble()[0], system.screen()]
+    results += [system.compare(system), system.controls]
+    for result in results:
+        assert "object at 0x" not in repr(result)

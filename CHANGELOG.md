@@ -19,6 +19,8 @@ may change the interface.
   backwards for the last write, access or breakpoint.
 - A web page that runs programs, goes back in their past, finds what wrote a
   register, a word or a pixel, and shares an instant as a link (`web/`).
+- Python bindings that run hundreds of forks in parallel and answer questions
+  about their past (`bindings/python`).
 - `Saved`, an execution as bytes: whoever opens them has the whole past.
 
 ### Changed

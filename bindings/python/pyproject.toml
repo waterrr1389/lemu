@@ -1,0 +1,23 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "rvbranch"
+version = "0.2.0"
+description = "Run, stop, copy, change and replay whole computers as ordinary values"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT OR Apache-2.0"
+
+[project.optional-dependencies]
+test = ["mypy", "pytest"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "rvbranch._rvbranch"
+# Also for `maturin develop`: an unoptimized emulator is too slow to be of use.
+profile = "release"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

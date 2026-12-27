@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/*", "legacy"]
-exclude = ["studio"]
+exclude = ["studio", "bindings/python"]
 resolver = "3"
 
 [workspace.package]
