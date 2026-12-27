@@ -9,12 +9,24 @@ network card.
 
 It needs what `../linux` needs, all for 64 bits, and besides `curl`, `openssl`,
 `python3` and `unshare` with ranges of user IDs (`/etc/subuid`), so that the files
-belong to the right users without root's rights. Linux comes from
-<https://kernel.org>, which also has `sha256sums.asc` to check it with. The script
-fetches the rest from Alpine's server or another `MIRROR`. It checks the root file
-system against its published checksum, and the package manager and all packages
-against Alpine's signatures. Nothing of these is in this repository: they have
-licences of their own.
+belong to the right users without root's rights. The script fetches the root file
+system and the packages from Alpine's server or another `MIRROR`. It does not trust
+the server: the checksum of the root file system is in the script, the keys are in
+that file system, and the package manager, which runs on this computer, must be
+signed with them and no older than the one that the script was written with. The
+package manager checks the other packages itself. `test_verify.py` tries this with
+forged packages. A server can still offer packages for the disk that are signed but
+not the newest.
+
+Building Linux runs programs from its source, and the script takes the source as it
+is. Check what you fetch from <https://kernel.org>, for the version used here with
+
+```sh
+echo "392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5  linux-6.12.123.tar.xz" |
+    sha256sum -c
+```
+
+Nothing of these is in this repository: they have licences of their own.
 
 ```sh
 crates/rvbranch/tests/alpine/build.sh ~/linux-6.12.123 /tmp/alpine

@@ -7,6 +7,11 @@ source=$(cd "$1" && pwd)
 mkdir -p "$2"
 out=$(cd "$2" && pwd)
 version=3.25.1
+# Of the mini root file system. The keys that everything else is checked with are
+# in it, so the server must not be the one that vouches for it.
+checksum=a063c755016f21902d3fee36674737e9dffd2008b610eeefe59221512c93cd72
+# When the package manager was built that this was written with, 3.0.15-r0.
+oldest=1798011868
 branch=v${version%.*}
 mirror=${MIRROR:-https://dl-cdn.alpinelinux.org/alpine}
 packages="openrc busybox-openrc python3 sqlite"
@@ -35,10 +40,12 @@ cp "$out/kernel/arch/riscv/boot/Image" "$out/Image"
 mkdir -p "$out/download"
 cd "$out/download"
 root=alpine-minirootfs-$version-riscv64.tar.gz
-for file in "$root" "$root.sha256"; do
-	[ -e "$file" ] || curl -fsSO "$mirror/$branch/releases/riscv64/$file"
-done
-sha256sum -c "$root.sha256"
+if [ ! -e "$root" ]; then
+	# A download that was cut off must not look like a whole one next time.
+	curl -fsS -o "$root.part" "$mirror/$branch/releases/riscv64/$root"
+	mv "$root.part" "$root"
+fi
+echo "$checksum  $root" | sha256sum -c
 [ ! -e "$out/root" ] || as_root rm -rf "$out/root"
 mkdir "$out/root"
 as_root tar xzf "$root" -C "$out/root"
@@ -46,13 +53,14 @@ as_root tar xzf "$root" -C "$out/root"
 # Alpine's package manager for this host, signed with a key that came along.
 host=$(uname -m)
 tool=$(curl -fsS "$mirror/$branch/main/$host/" |
-	sed -n 's/.*href="\(apk-tools-static-[^"]*\.apk\)".*/\1/p' | tail -n 1)
-[ -e "$tool" ] || curl -fsSO "$mirror/$branch/main/$host/$tool"
-python3 -I "$here/verify.py" "$tool" "$out/root/usr/share/apk/keys/$host"
-tar xzf "$tool" sbin/apk.static 2>/dev/null
+	sed -n 's/.*href="\(apk-tools-static-[0-9a-z._-]*\.apk\)".*/\1/p' | tail -n 1)
+curl -fsS -o apk-tools-static.apk \
+	"$mirror/$branch/main/$host/${tool:?is not there for $host}"
+python3 -I "$here/verify.py" apk-tools-static.apk "$out/root/usr/share/apk/keys/$host" \
+	"$oldest" apk.static
 # It checks the signatures itself. Scripts of packages would need a RISC-V host.
 mkdir -p cache
-as_root sbin/apk.static --root "$out/root" --arch riscv64 --keys-dir etc/apk/keys \
+as_root ./apk.static --root "$out/root" --arch riscv64 --keys-dir etc/apk/keys \
 	--repositories-file /dev/null --repository "$mirror/$branch/main" \
 	--cache-dir "$out/download/cache" --no-scripts --no-progress add $packages
 

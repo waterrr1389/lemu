@@ -65,6 +65,15 @@ fn contents(machine: &Machine) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "needs python3 and openssl"]
+fn the_recipe_refuses_forged_packages() {
+    let test = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/alpine/test_verify.py");
+    let output = Command::new("python3").args(["-I", test]).output().unwrap();
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{text}");
+}
+
+#[test]
 #[ignore = "needs an Alpine Linux that alpine/build.sh has built"]
 fn a_distribution_boots_works_and_keeps_its_files() {
     let start = std::time::Instant::now();
