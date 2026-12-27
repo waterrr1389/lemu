@@ -1,6 +1,7 @@
 import copy
 import signal
 import threading
+from pathlib import Path
 
 import pytest
 import rvbranch
@@ -256,6 +257,22 @@ def test_saving_keeps_what_has_not_arrived():
     machine.run(1)
     opened = rvbranch.Machine.open(machine.save())
     assert opened.run().code == 42
+
+
+def test_a_disk():
+    programs = Path(__file__).parents[3] / "web" / "programs" / "xv6"
+    machine = rvbranch.Machine(programs / "kernel", disk=programs / "fs.img")
+    assert machine.board == "virt"
+    machine.run(60_000_000)
+    machine.send_serial("cat README\n")
+    machine.run(10_000_000)
+    assert b"xv6 is a re-implementation" in machine.output
+    # The kernel is mapped to where it is.
+    main = machine.translate("main")
+    assert main is not None and machine.translate(main) == main
+    assert machine.translate(0x4000_0000) is None
+    with pytest.raises(ValueError, match="disk"):
+        rvbranch.Machine(SUM, board="basic", disk=b"x")
 
 
 def test_the_screen():

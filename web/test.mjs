@@ -201,6 +201,39 @@ const scenarios = {
     assert.match(await text("#message"), /cannot be opened/);
   },
 
+  async "an operating system runs programs from its disk"() {
+    await open(page);
+    await pick("kernel");
+    await until("the shell", consoleShows("init: starting sh\n$ "), 60_000);
+    await type("ls\r");
+    await until("the list of files", consoleShows("console        3 23 0\n$ "));
+
+    // The first block that the kernel keeps came from the disk.
+    await click("#run");
+    await evaluate(`{
+      document.querySelector("#address").value = "bcache+0x70";
+      document.querySelector("#goto").requestSubmit();
+    }`);
+    await evaluate(`document.querySelector("#memory .word").click()`);
+    assert.match(await text("#cause"), /Written by a device.*asked in virtio_disk_rw/);
+    await click("#run");
+    await picture("xv6");
+    await click("#run");
+    const before = await position();
+    await type("echo kept > note\r");
+    await type("cat note\r");
+    await until("the file", consoleShows("kept\n$ "));
+
+    // Before the file was written, it is not on the disk.
+    await evaluate(`{
+      const slider = document.querySelector("#timeline");
+      slider.value = ${before};
+      slider.dispatchEvent(new Event("input"));
+    }`);
+    await type("cat note\r");
+    await until("the error", consoleShows("cat: cannot open note"));
+  },
+
   async "a game listens to the keyboard"() {
     await open(page);
     await pick("snake-nemu.elf");

@@ -2,6 +2,7 @@ import { Engine } from "./engine.js";
 
 const PROGRAMS = [
   { name: "system-nemu.elf", board: "nemu", about: "Small system with a bug" },
+  { name: "kernel", at: "xv6/", disk: "fs.img", board: "virt", about: "xv6, a small Unix" },
   { name: "snake-nemu.elf", board: "nemu", about: "Snake" },
   { name: "monitor.elf", board: "basic", about: "Sensor monitor that asks for numbers" },
 ];
@@ -83,17 +84,23 @@ function fail(error) {
   $("message").className = "bad";
 }
 
-const isSaved = (bytes) => new TextDecoder().decode(bytes.subarray(0, 8)) === "RVBRANCH";
+const begins = (bytes, text) => new TextDecoder().decode(bytes.subarray(0, text.length)) === text;
+const isSaved = (bytes) => begins(bytes, "RVBRANCH");
+const isElf = (bytes) => begins(bytes, "\x7fELF");
 
-function openBytes(name, bytes, board) {
-  return attempt(() => (isSaved(bytes) ? engine.openSaved(bytes) : engine.open(name, bytes, board)));
-}
-
-async function openIncluded(program) {
-  const response = await fetch(`programs/${program.name}`);
-  if (!response.ok) return fail(new Error(`${program.name}: ${response.status}`));
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (openBytes(program.name, bytes, program.board)) setRunning(true);
+async function openIncluded({ name, at = "", disk, board }) {
+  const load = async (file) => {
+    const response = await fetch(`programs/${at}${file}`);
+    if (!response.ok) throw new Error(`${file}: ${response.status}`);
+    return new Uint8Array(await response.arrayBuffer());
+  };
+  let files;
+  try {
+    files = await Promise.all([name, disk].filter(Boolean).map(load));
+  } catch (error) {
+    return fail(error);
+  }
+  if (attempt(() => engine.open(name, files[0], board, files[1]))) setRunning(true);
 }
 
 function showName(name) {
@@ -107,8 +114,17 @@ function showName(name) {
   $("program").value = name;
 }
 
-async function openFile(file) {
-  openBytes(file.name, new Uint8Array(await file.arrayBuffer()), "");
+// One file, or a program and what its disk contains, in any order.
+async function openFiles(list) {
+  const files = await Promise.all(Array.from(list, async (file) => (
+    { name: file.name, bytes: new Uint8Array(await file.arrayBuffer()) })));
+  const programs = files.filter(({ bytes }) => isElf(bytes));
+  if (files.length > 2 || (files.length === 2 && programs.length !== 1)) {
+    return fail(new Error("it takes one program, or an ELF file and one disk"));
+  }
+  const { name, bytes } = programs[0] ?? files[0];
+  const disk = files.find((file) => file.bytes !== bytes)?.bytes;
+  attempt(() => (isSaved(bytes) ? engine.openSaved(bytes) : engine.open(name, bytes, "", disk)));
 }
 
 // Sharing: the saved execution itself is in the link, so no server is involved.
@@ -460,7 +476,9 @@ function showCause() {
       parts.push(element("p", "", `You changed it at position ${at}.`));
     } else {
       const where = write.place ? ` in ${write.place}` : "";
-      parts.push(element("p", "", `Written at position ${at}${where}:`));
+      parts.push(element("p", "", write.device
+        ? `Written by a device at position ${at}, asked${where} by:`
+        : `Written at position ${at}${where}:`));
       if (write.text) parts.push(element("p", "mono", write.text));
     }
     const there = element("button", "", "Go there");
@@ -553,7 +571,7 @@ $("program").onchange = () => {
 };
 $("open").onclick = () => $("file").click();
 $("file").onchange = async () => {
-  if ($("file").files[0]) await openFile($("file").files[0]);
+  if ($("file").files.length) await openFiles($("file").files);
   $("file").value = "";
 };
 $("why").onclick = findCause;
@@ -622,7 +640,7 @@ document.onkeydown = (event) => {
 document.ondragover = (event) => event.preventDefault();
 document.ondrop = (event) => {
   event.preventDefault();
-  if (event.dataTransfer.files[0]) openFile(event.dataTransfer.files[0]);
+  if (event.dataTransfer.files.length) openFiles(event.dataTransfer.files);
 };
 window.onhashchange = openLink;
 

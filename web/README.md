@@ -10,14 +10,18 @@ web/build.sh
 python3 -m http.server --directory web 8000   # or any other static server
 ```
 
-Then open <http://localhost:8000>. Three programs are included; ELF files, flat
-images and saved executions can be opened or dropped on the page.
+Then open <http://localhost:8000>. Four programs are included; ELF files, flat
+images and saved executions can be opened or dropped on the page. An ELF file and
+a second file together are a program and what its disk contains.
 
 - **Small system with a bug** has three tasks, a timer and a shell. Type
   `rename 1 primefinder`: the kernel panics a little later. *Find the cause*
   goes to the instruction that failed. From there, *Follow it to* leads from the
   bad address to the pointer it was read from, and to the instruction that
   overwrote the pointer.
+- **xv6** is the teaching Unix of MIT, with a shell and a disk. Try `ls`, or
+  `echo hello > note` and `cat note`. The disk belongs to the machine: go back to
+  before the file was written, and it is not there.
 - **Snake** draws on the screen and is played with the arrow keys. Pause it and
   click a pixel to find the instruction that drew it.
 - **Sensor monitor** waits for numbers. Its source is in `studio/demo`.
@@ -31,4 +35,5 @@ images and saved executions can be opened or dropped on the page.
 While the console or the screen has the focus, keys go to the program.
 
 `node web/test.mjs` checks the page in a headless Chromium. The programs' sources
-and the Makefile that builds them are in `programs/`.
+and the Makefile that builds them are in `programs/`, except those of xv6:
+`programs/xv6/build.sh` fetches and builds it.

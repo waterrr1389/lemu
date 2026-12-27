@@ -142,8 +142,9 @@ export class Engine {
     return this.text(this.wasm.rv_set_word(addr, Number(BigInt.asUintN(32, value))));
   }
 
-  // Both return { kind, position, place, text, source }: what wrote a value, and
-  // the { register } or { addr } it came from, if that is one place.
+  // Both return { kind, position, place, text, device, source }: what wrote a
+  // value, whether a device did it for the instruction, and the { register } or
+  // { addr } it came from, if that is one place.
   lastRegisterWrite(index) {
     return withSource(JSON.parse(this.text(this.wasm.rv_last_register_write(index))));
   }
