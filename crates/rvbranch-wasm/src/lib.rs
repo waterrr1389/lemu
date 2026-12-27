@@ -177,7 +177,7 @@ pub extern "C" fn rv_send_serial(byte: u8) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn rv_send_key(down: bool) -> bool {
     let code = rvbranch::riscv::nemu::key_code(&take_text());
-    session(|s| code.map(|code| s.send(Input::Key { code, down })).is_some())
+    session(|s| code.is_some_and(|code| s.send(Input::Key { code, down })))
 }
 
 /// Changes a register. Returns an error, or nothing.
@@ -223,4 +223,25 @@ pub extern "C" fn rv_find() -> *const u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn rv_label(addr: u64) -> *const u8 {
     give(session(|s| s.label(addr)).unwrap_or_default().into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_learns_whether_a_key_arrived() {
+        let press = |board: &str, key: &str| {
+            let open = [board.as_bytes(), b"\nx\n", &[0x13, 0, 0, 0]].concat();
+            with(|instance| instance.given = open);
+            rv_open();
+            assert_eq!(rv_length(), 0, "the program is open");
+            with(|instance| instance.given = key.into());
+            rv_send_key(true)
+        };
+        assert!(press("nemu", "A"));
+        assert!(!press("nemu", "no key"));
+        // This board has no keyboard.
+        assert!(!press("npc", "A"));
+    }
 }
