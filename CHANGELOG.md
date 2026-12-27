@@ -8,6 +8,19 @@ may change the interface.
 
 ### Added
 
+- A deterministic RISC-V machine as a value: RV32 and RV64 IMAC, machine and
+  user mode, traps, interrupts, and a clock that follows the step count.
+- Cheap snapshots and forks, and observers of everything an instruction does.
+- Ready machines for programs built for AM on NEMU and on NPC.
+- `rvbranch run` and `rvbranch nemu`.
+- Disassembly, and loading of ELF files and flat images with their symbols.
+- `Execution` and `Recording`: a machine that keeps its past in sparse
+  snapshots, can be restored at any position, forked there, and searched
+  backwards for the last write, access or breakpoint.
 - A web page that runs programs, goes back in their past, finds what wrote a
   register, a word or a pixel, and shares an instant as a link (`web/`).
 - `Saved`, an execution as bytes: whoever opens them has the whole past.
+
+### Changed
+
+- The library for recorded runs is in `legacy/` until its replacement covers it.

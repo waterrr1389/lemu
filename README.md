@@ -1,107 +1,132 @@
 # RVBranch
 
-Run a RISC-V program, go back to any instruction, change something, and see
-what would have happened. It comes as a Rust library without dependencies, a
-small command line runner, and Studio, a desktop time-travel debugger for Linux
-and macOS.
+A programmable instruction set emulator. A computer is an ordinary value: run
+it, stop it anywhere, copy it, change it, let the copies run on, and compare
+what became of them.
 
-[docs/trace-design.md](docs/trace-design.md) explains the ideas behind it, what exists and
-what is only planned.
+- **Complete state in your hands.** Registers, control registers, memory,
+  devices and time can be read and changed at any instruction. There is no
+  global state, so one process can hold hundreds of independent machines.
+- **Cheap copies.** Machines share memory until one of them writes to it.
+  Forking three hundred futures from one instant is a normal thing to do.
+- **Exact repetition.** Execution depends only on the state and on the inputs
+  sent to it, never on the host's clock or files. The same inputs give the same
+  run, down to the last bit.
+- **The specification first.** Conventions of other emulators are available as
+  ready machines that you choose, not as deviations you discover.
+
+RISC-V is the first architecture: RV32 and RV64, IMAC with Zicsr and Zifencei,
+machine and user mode, traps and interrupts.
+
+- **A usable past.** An execution can keep its history at little cost. Go back
+  to any instruction, ask who last wrote a value, and continue from there
+  differently.
+
+> **Status.** The library, the command line and the web page work today, and
+> the interfaces still change. See [what is not there yet](#what-is-not-there-yet).
+
+## Try it in a browser
+
+```sh
+rustup target add wasm32-unknown-unknown
+web/build.sh
+python3 -m http.server --directory web 8000
+```
+
+Open <http://localhost:8000>. The first program is a small system with a shell
+and a bug: type `rename 1 primefinder`, watch the kernel panic, and find the
+instruction that broke its task list. In Snake, pause and click a pixel to see
+what drew it. [More about the page](web/README.md).
+
+## Run a program
+
+```sh
+cargo install --path crates/rvbranch-cli
+rvbranch run program.elf
+```
+
+The terminal is the machine's console, and the exit code is the program's. The
+machine follows from the file; `--machine` chooses another one, and
+`rvbranch run --help` lists them.
+
+Programs for [Abstract Machine](https://github.com/NJU-ProjectN/abstract-machine)
+run as they are, with keyboard and screen in the terminal:
+
+```sh
+rvbranch run snake-riscv32-nemu.elf --screen
+rvbranch run litenes-riscv32-nemu.elf --limit 400M --screenshot litenes.png
+```
+
+`rvbranch nemu` takes the options of NEMU, so that AM's Makefiles can call it
+in NEMU's place.
+
+## Use it as a library
+
+```rust,no_run
+use rvbranch::{Computer, Input, Program, Stop};
+
+let program = Program::load("kernel.elf", &std::fs::read("kernel.elf")?)?;
+let schedule = program.symbols.find("schedule").ok_or("no such symbol")?.addr;
+
+// Run to an interesting instant and set it aside.
+let mut machine = program.machine()?;
+let stop = machine.run_until(10_000_000, |m| m.pc() == schedule);
+assert_eq!(stop, Stop::Met);
+let past = machine.snapshot();
+
+// Two futures of the same past.
+let (mut timer, mut external) = (past.fork(), past.fork());
+assert!(timer.send(Input::Interrupt(7)));
+assert!(external.send(Input::Interrupt(11)));
+timer.run(1_000_000);
+external.run(1_000_000);
+println!("{:#x} {:#x}", timer.pc(), external.pc());
+
+// Neither touched the past, nor the other.
+assert!(machine == past.fork());
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The library has no dependencies and no `unsafe` code. An `Observer` hears of
+every instruction, register write, memory access and trap; a run without one
+does not pay for it.
+
+## How it is checked
+
+`cargo test --workspace` runs the programs of
+[riscv-tests](https://github.com/riscv-software-src/riscv-tests) for both
+register widths, except those that need supervisor mode. Random programs are
+compared with QEMU by hand so far, not in the test suite.
+
+## What is not there yet
+
+- Supervisor mode, address translation and block devices, and with them
+  operating systems such as xv6 and Linux.
+- Floating point.
+- Reverse execution on the command line; the library and the web page have it.
+- Following a value through copies to its origin, call structure, and comparing
+  two runs. An earlier version in `legacy/` does this for RV32 programs of up to
+  two million steps.
+- A second architecture. AArch64 is next.
 
 ## Studio
 
+`studio/` holds a desktop window that explores a recorded run on a timeline. It
+still uses the earlier version and is being rebuilt to operate live machines.
+
 ```sh
 cd studio
-cargo run --release --locked                      # built-in example
-cargo run --release --locked -- path/to/prog.elf  # your program
+cargo run --release --locked                      # a built-in example
+cargo run --release --locked -- path/to/prog.elf
 ```
 
-Studio opens RV32IM ELF files and flat images. ELF symbols name functions and
-variables; in a flat image, functions are found from the calls it makes.
-Another program can be dropped on the window.
+On Linux it needs a Vulkan driver. It has not been tried on macOS.
 
-The program is recorded first, up to two million instructions. After that,
-everything on screen follows the playhead:
+## More
 
-- **Timeline.** Calls, written addresses, input and output, and every write to
-  the selected value. Scroll to zoom from the whole run to single
-  instructions; drag to move through time.
-- **Cause.** Select a register or a word of memory. Studio shows the
-  instruction that wrote it and follows copies back to an input, a constant, or
-  a computation, whose operands can be followed further.
-- **What if.** Press `E` to change the selected value. The program runs on from
-  there as a new run, and the old one stays as it is. Runs can be forked again;
-  a fork reads the same inputs as its parent, except for the one you change.
-- **Compare.** Two runs are lined up on one time axis, with the place where
-  their paths split and the final values that differ. Clicking a value leads to
-  the instruction that wrote it.
+- [Architecture](docs/architecture.md): the rules that everything relies on.
+- [Contributing](CONTRIBUTING.md)
+- [Changelog](CHANGELOG.md)
 
-| Key | |
-| --- | --- |
-| `←` `→` | one instruction back or forward (also `H` `L`) |
-| `Shift` + `←` `→` | step over calls |
-| `Shift` + `↑` `↓` | before or after the current call |
-| `Enter`, `[` `]` | last write; previous and next write of the selection |
-| `E` | change the selection and fork |
-| `↑` `↓` | switch run |
-| `D` | where the paths split |
-| `G` | go to a step, symbol or address |
-| `Backspace` | back to where you were |
-| `?` | all keys |
-
-The built-in example ([studio/demo/monitor.c](studio/demo/monitor.c)) is a
-sensor monitor with a real bug. One frame announces a sample too many, nothing
-seems to happen, and the last check fails thousands of instructions later.
-
-On Linux, Studio needs a Vulkan driver. The macOS build is meant to work but
-has not been tried yet.
-
-## Library
-
-`cargo run --example experiment` stops a program in the middle of its work,
-continues it from there with a changed register, a changed word of memory and a
-changed input, and then finds out why one of the results is wrong. The
-essential calls:
-
-```rust
-let program = Arc::new(Program::load("monitor.elf", &bytes)?);
-
-let main = program.symbols.find("main").unwrap().addr as u32;
-let mut vm = program.machine();
-vm.run_until(100_000, || 0, |vm| vm.pc() == main)?;
-let past = vm.snapshot();
-let mut other = past.fork();            // independent; pages are shared
-other.set_register(10, 5);
-other.run_until(100_000, || 0, |_| false)?;
-
-let a = Trace::record(program);         // every step, indexed
-let b = a.fork(4_000, Edit::Reg(10, 5))?;
-let difference = compare(&a, &b);       // shared prefix, split, end states
-let cause = b.last_write(Location::Reg(10), b.len());
-```
-
-A `Machine` runs, a `Snapshot` waits to be forked, a `Recording` holds inputs
-and re-executes exactly, and a `Trace` answers questions about the past. Traces
-use 64-bit addresses and values so that they do not depend on RV32.
-
-## Command line
-
-`cargo run --release -- prog.elf [more.bin ...]` runs each program in a fresh
-machine, prints what it prints, and fails unless every one of them stops at
-EBREAK with `a0 == 0`, the convention of AM. Without arguments it runs a small
-self-checking fork and replay.
-
-## The machine
-
-RV32IM with 32 MiB of RAM at `0x80000000`. A flat image starts there, an ELF
-file at its entry point. A word load from `0x10000000` reads the next input,
-a byte store to it prints a character. Unaligned data accesses are allowed.
-There are no privileged instructions, interrupts, clock or compressed
-instructions; a program that uses them stops with a fault that names the
-instruction.
-
-## Development
-
-`cargo test` covers the library and the command line. Studio is a separate
-package with its own toolchain and dependencies: run `cargo test` in `studio/`
-too.
+Licensed under either [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at
+your option.

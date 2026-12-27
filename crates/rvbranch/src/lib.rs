@@ -22,3 +22,8 @@ pub use program::{Program, Segment};
 pub use riscv::{Config, Input, Machine};
 pub use saved::{Origin, Saved};
 pub use symbols::{Symbol, SymbolKind, Symbols};
+
+/// Compiles the example in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+struct Readme;
