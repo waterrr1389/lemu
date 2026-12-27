@@ -9,6 +9,9 @@ gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
 rvbranch = { path = "../legacy", package = "rvbranch-legacy" }
 
+# A package of its own wherever the repository is checked out.
+[workspace]
+
 [profile.dev]
 debug = 0
 
