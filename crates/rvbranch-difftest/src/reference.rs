@@ -262,10 +262,28 @@ impl Reference {
     }
 
     fn next_is_store_conditional(&self) -> bool {
-        let mut raw = [0; 4];
-        self.machine.read(self.machine.pc(), &mut raw)
-            && Inst::decode(u32::from_le_bytes(raw), self.machine.xlen())
-                .is_some_and(|inst| matches!(inst.op, Op::StoreConditional { .. }))
+        self.next()
+            .is_some_and(|inst| matches!(inst.op, Op::StoreConditional { .. }))
+    }
+
+    fn next(&self) -> Option<Inst> {
+        Inst::decode(self.code(self.machine.pc())?, self.machine.xlen())
+    }
+
+    /// The instruction at `pc` in the present address space. Its halves may be
+    /// in different pages.
+    fn code(&self, pc: u64) -> Option<u32> {
+        let half = |addr| {
+            let mut bytes = [0; 2];
+            let place = self.machine.page(addr)?.addr;
+            let read = self.machine.read(place, &mut bytes);
+            read.then(|| u32::from(u16::from_le_bytes(bytes)))
+        };
+        let low = half(pc)?;
+        if low & 3 != 3 {
+            return Some(low);
+        }
+        Some(half(pc.wrapping_add(2))? << 16 | low)
     }
 
     /// What the device gave the design.
@@ -417,11 +435,7 @@ impl Reference {
     }
 
     fn describe(&self, pc: u64, raw: Option<u32>) -> String {
-        let raw = raw.or_else(|| {
-            let mut bytes = [0; 4];
-            let read = self.machine.read(pc, &mut bytes) || self.machine.read(pc, &mut bytes[..2]);
-            read.then(|| u32::from_le_bytes(bytes))
-        });
+        let raw = raw.or_else(|| self.code(pc));
         let asm = raw.map(|raw| {
             rvbranch::riscv::disassemble(raw, pc, self.machine.xlen(), |_| None).to_string()
         });

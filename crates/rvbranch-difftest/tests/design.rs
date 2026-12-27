@@ -623,3 +623,39 @@ fn all_registers_can_be_compared_and_no_more() {
     assert!(without.check_registers(&[0; 32]).is_ok());
     assert!(without.check_registers(&[0; 64]).is_err());
 }
+
+/// In supervisor mode with translation, where the program counter is not the
+/// address of the instruction in memory.
+#[test]
+fn what_a_design_may_choose_is_known_in_an_address_space() {
+    const VIRTUAL: u64 = 0x4000_0000;
+    const TABLE: u64 = RAM_BASE + 0x1_0000;
+    // lr.w a2, (a1); sc.w a3, a2, (a1)
+    let program = [0x1005_a62f_u32, 0x18c5_a6af];
+    let mut reference = Reference::new(Config {
+        supervisor: true,
+        ..config()
+    })
+    .unwrap();
+    let machine = &mut reference.machine;
+    let image: Vec<u8> = program.iter().flat_map(|i| i.to_le_bytes()).collect();
+    assert!(machine.write(RAM_BASE, &image));
+    // A page of 4 MiB with everything allowed to the system.
+    let entry = (RAM_BASE >> 12 << 10) as u32 | 0xcf;
+    assert!(machine.write(TABLE + (VIRTUAL >> 22) * 4, &entry.to_le_bytes()));
+    assert!(machine.set_control(0x180, 1 << 31 | TABLE >> 12));
+    machine.set_register(11, VIRTUAL + 0x100);
+    machine.set_pc(VIRTUAL);
+    assert!(machine.set_privilege(1));
+
+    let wrote = |register, value| Claim {
+        register: Some(Some((register, value))),
+        ..Claim::default()
+    };
+    // The store fails without a reason.
+    let claims = [wrote(12, 0), wrote(13, 1)];
+    assert_eq!(first_mismatch(reference.clone(), &claims), None);
+    // The report has the instruction.
+    let report = reference.check(&wrote(12, 1)).unwrap_err().report;
+    assert!(report.contains("lr.w"), "{report}");
+}
