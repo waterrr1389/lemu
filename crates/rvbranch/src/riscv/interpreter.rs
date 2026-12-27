@@ -476,12 +476,12 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
     fn load_reserved(&mut self, addr: u64, size: u8) -> Result<u64, Break> {
         Self::aligned(addr, size, 4)?;
         let value = self.load(addr, size, true)?;
-        self.machine.reservation = Some(addr);
+        self.machine.reservation = Some((addr, size));
         Ok(value)
     }
     fn store_conditional(&mut self, addr: u64, size: u8, value: u64) -> Result<u64, Break> {
         Self::aligned(addr, size, 6)?;
-        let held = self.machine.reservation == Some(addr);
+        let held = self.machine.reservation == Some((addr, size));
         if held {
             self.write(addr, size, value)?;
         }

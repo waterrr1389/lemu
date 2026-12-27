@@ -137,8 +137,9 @@ pub struct Machine {
     pub(super) regs: [u64; 32],
     pub(super) privilege: u8,
     pub(super) csrs: Csrs,
-    /// Address reserved by the last load-reserved.
-    pub(super) reservation: Option<u64>,
+    /// Address and size reserved by the last load-reserved. A trap ends it, so
+    /// that no other context can use it by accident.
+    pub(super) reservation: Option<(u64, u8)>,
     pub(super) ram: Vec<Ram>,
     pub(super) devices: Vec<(Range<u64>, Device)>,
     /// Values for loads from outside that have not happened yet.
@@ -392,6 +393,7 @@ impl Machine {
         c.mstatus |= (u64::from(enabled) * MPIE) | (u64::from(self.privilege) << 11);
         c.instret = c.instret.wrapping_sub(1);
         self.privilege = MACHINE;
+        self.reservation = None;
         self.pc = self.narrow(base.wrapping_add(if vectored { 4 * trap.cause } else { 0 }));
         self.reconsider_interrupts();
         true
