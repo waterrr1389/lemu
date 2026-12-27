@@ -235,7 +235,8 @@ fn values_from_outside_fit_the_registers() {
 #[test]
 fn a_step_can_be_taken_with_everything_it_did() {
     // amoadd.w a0, a1, (a2); csrrw a3, mscratch, a1; ecall
-    let mut m = machine(Config::default(), &[0x00b6_252f, 0x3405_96f3, 0x73]);
+    let program = [0x00b6_252f, 0x3405_96f3, 0x73, EBREAK];
+    let mut m = machine(Config::default(), &program);
     assert!(m.write(RAM_BASE + 0x100, &40u32.to_le_bytes()));
     m.set_register(11, 2);
     m.set_register(12, RAM_BASE + 0x100);
@@ -262,4 +263,8 @@ fn a_step_can_be_taken_with_everything_it_did() {
     let before = m.clone();
     assert!(matches!(Step::take(&mut m), Err(Stop::Fault(_))));
     assert!(m == before);
+    // Ending the program is a step as well, the last one.
+    m.set_pc(RAM_BASE + 12);
+    assert_eq!(Step::take(&mut m).unwrap().inst, Some((EBREAK, 4)));
+    assert_eq!(Step::take(&mut m), Err(Stop::Halted(40)));
 }

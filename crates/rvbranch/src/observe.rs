@@ -103,13 +103,14 @@ impl Step {
             pc: computer.pc(),
             ..Self::default()
         };
-        match computer.run_with(1, &mut step) {
-            Stop::Limit => {
-                step.next = computer.pc();
-                Ok(step)
-            }
-            stop => Err(stop),
+        let before = computer.position();
+        let stop = computer.run_with(1, &mut step);
+        // The step that ends the program completes too.
+        if computer.position() == before {
+            return Err(stop);
         }
+        step.next = computer.pc();
+        Ok(step)
     }
 }
 
