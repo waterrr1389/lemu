@@ -1,6 +1,7 @@
 //! What the machine printed, and what is typed to it.
 
 use super::{widgets::*, *};
+use rvbranch::riscv::Device;
 use rvbranch_studio::engine::{
     console::{Console, lines},
     session::Command,
@@ -11,10 +12,15 @@ const ROW: f32 = 18.;
 const CHARACTER: f32 = 7.2;
 /// Text that can be scrolled back to.
 const SHOWN: usize = 128 << 10;
+/// Unread characters that are shown.
+const UNREAD: usize = 4 << 10;
 
 #[derive(Default)]
 pub struct ConsoleView {
     lines: Rc<Vec<SharedString>>,
+    /// What was typed and not read yet, continuing the last line.
+    unread: Rc<Vec<SharedString>>,
+    typed: Vec<u8>,
     printed: u64,
     /// Characters that fit in a line, measured while painting.
     columns: Rc<Cell<usize>>,
@@ -26,10 +32,26 @@ pub struct ConsoleView {
 }
 
 impl ConsoleView {
+    #[cfg(test)]
+    pub fn unread(&self) -> &[SharedString] {
+        &self.unread
+    }
+
+    /// Unread text begins in the last line that was printed.
+    fn rows(&self) -> usize {
+        let printed = self.lines.len();
+        match self.unread.len() {
+            0 => printed,
+            more => printed.max(1) + more - 1,
+        }
+    }
+
     /// Takes over new text, and stays at the end if the end was shown.
-    pub fn follow(&mut self, console: &Console) {
+    pub fn follow(&mut self, console: &Console, state: &Machine) {
         let columns = self.columns.get();
-        if console.printed() == self.printed && columns == self.broken {
+        let typed = unread(state);
+        let known = (self.printed, self.broken, &self.typed);
+        if known == (console.printed(), columns, &typed) {
             return;
         }
         self.broken = columns;
@@ -44,23 +66,64 @@ impl ConsoleView {
             true => vec![],
             false => lines(&text, columns),
         };
+        let used = lines.last().map_or(0, |line| line.chars().count());
+        self.unread = Rc::new(broken(&typed, used, columns));
+        self.typed = typed;
         self.lines = Rc::new(lines.into_iter().map(Into::into).collect());
-        if at_end && !self.lines.is_empty() {
+        if at_end && self.rows() > 0 {
             self.scroll
-                .scroll_to_item(self.lines.len() - 1, ScrollStrategy::Bottom);
+                .scroll_to_item(self.rows() - 1, ScrollStrategy::Bottom);
         }
     }
 }
 
+/// Characters that wait in the machine until the program reads them.
+fn unread(state: &Machine) -> Vec<u8> {
+    let uarts = state.devices().filter_map(|(_, device)| match device {
+        Device::Uart(uart) => Some(&uart.received),
+        _ => None,
+    });
+    uarts.flatten().copied().take(UNREAD).collect()
+}
+
+/// Shows typed characters, those that move or act included, in lines of which
+/// the first has `used` columns already.
+fn broken(typed: &[u8], used: usize, columns: usize) -> Vec<SharedString> {
+    let text: Vec<char> = String::from_utf8_lossy(typed)
+        .chars()
+        .flat_map(|c| match c {
+            '\r' | '\n' => vec!['↵'],
+            '\x7f' => vec!['^', '?'],
+            c if c.is_ascii_control() => vec!['^', char::from(c as u8 ^ 0x40)],
+            c => vec![c],
+        })
+        .collect();
+    if text.is_empty() {
+        return vec![];
+    }
+    let columns = columns.max(1);
+    let (first, rest) = text.split_at(text.len().min(columns.saturating_sub(used)));
+    let rest = rest.chunks(columns);
+    std::iter::once(first)
+        .chain(rest)
+        .map(|line| line.iter().collect::<String>().into())
+        .collect()
+}
+
 impl Studio {
     pub(super) fn console_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let panel = column().id("console").size_full();
+        let panel = column()
+            .id("console")
+            .debug_selector(|| "console".into())
+            .size_full();
         let Some(w) = &self.workspace else {
             return panel;
         };
         let typing = self.typing == Typing::Console;
         let asks = w.waits_for_number() && !w.is_past();
-        let hint = match (typing, w.takes_text() && !w.is_past()) {
+        let past = w.is_past();
+        let hint = match (typing, w.takes_text()) {
+            (_, true) if past => self.past_choices(Typing::Console, cx),
             (true, _) => row()
                 .gap_2()
                 .child(text(
@@ -77,30 +140,40 @@ impl Studio {
                 .gap_2()
                 .child(key_hint(actions::shortcut(Action::TypeToConsole)))
                 .child(text("to type", FAINT)),
-            _ if w.is_past() && w.takes_text() => self.past_choices("console-past", cx),
             (false, false) => row(),
         };
         let all = w.console.lines.clone();
-        let last = all.len().saturating_sub(1);
-        let caret = typing && !asks;
+        let unread = w.console.unread.clone();
+        let rows = w.console.rows();
+        // Where unread text begins.
+        let end = all.len().saturating_sub(1);
+        let caret = typing && !asks && !past;
         let list = uniform_list(
             "console-lines",
-            all.len(),
+            rows,
             move |range: std::ops::Range<usize>, _, _| {
                 range
                     .map(|i| {
                         row()
                             .h(px(ROW))
                             .px_3()
-                            .child(mono(all[i].clone(), TEXT).whitespace_nowrap())
-                            .when(caret && i == last, |s| s.child(self::caret()))
+                            .children(
+                                all.get(i)
+                                    .map(|line| mono(line.clone(), TEXT).whitespace_nowrap()),
+                            )
+                            .children(
+                                i.checked_sub(end)
+                                    .and_then(|i| unread.get(i))
+                                    .map(|line| mono(line.clone(), FAINT).whitespace_nowrap()),
+                            )
+                            .when(caret && i + 1 == rows, |s| s.child(self::caret()))
                     })
                     .collect::<Vec<_>>()
             },
         )
         .track_scroll(&w.console.scroll)
         .flex_1();
-        let empty = w.console.lines.is_empty();
+        let empty = rows == 0;
         let nothing = match w.console.printed {
             0 => "Nothing printed yet",
             _ => "What was printed by then is no longer kept",
@@ -122,7 +195,10 @@ impl Studio {
             .relative()
             .child(measure.absolute().size_full())
             .on_click(cx.listener(|this, _, _, cx| {
-                if this.can(Action::TypeToConsole) {
+                let takes = |w: &Workspace| w.takes_text();
+                let past = this.workspace.as_ref().is_some_and(Workspace::is_past);
+                let takes = this.workspace.as_ref().is_some_and(takes);
+                if takes && past || this.can(Action::TypeToConsole) {
                     this.typing = Typing::Console;
                     cx.notify();
                 }

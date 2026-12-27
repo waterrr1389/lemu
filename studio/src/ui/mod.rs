@@ -90,6 +90,8 @@ pub struct Studio {
     /// Pointer over the timeline.
     hover: Option<Point<Pixels>>,
     typing: Typing,
+    /// Whether the past was shown when the machine was last heard of.
+    in_past: bool,
     details: details::DetailsView,
     field: Option<Field>,
     palette: Option<palette::Palette>,
@@ -127,6 +129,7 @@ impl Studio {
             time_drag: None,
             hover: None,
             typing: Typing::Commands,
+            in_past: false,
             details: Default::default(),
             field: None,
             palette: None,
@@ -150,14 +153,19 @@ impl Studio {
         if let Some(message) = message {
             self.message = Some(message.into());
         }
-        if w.has_ended() && self.typing != Typing::Commands {
+        let past = w.is_past();
+        if !past && w.has_ended() && self.typing != Typing::Commands {
             self.stop_typing(cx);
         }
-        // Keys would go to a present that is not shown.
-        if self.workspace.as_ref().is_some_and(Workspace::is_past) {
+        if past {
             self.release_keys();
-            self.typing = Typing::Commands;
+            // Whoever goes to the past wants to move in it. Clicking a place to
+            // type at takes the keyboard again, and then leads nowhere.
+            if !self.in_past {
+                self.typing = Typing::Commands;
+            }
         }
+        self.in_past = past;
         if changed {
             cx.notify();
         }
@@ -567,6 +575,17 @@ impl Studio {
             self.stop_typing(cx);
             return;
         }
+        let past = self.workspace.as_ref().is_some_and(Workspace::is_past);
+        if past && self.typing != Typing::Commands {
+            // What is meant for the machine must not become a command.
+            if key == "escape" {
+                return self.stop_typing(cx);
+            }
+            return self.say(
+                "Nothing was typed: this is the past. Go back to now, or branch here.",
+                cx,
+            );
+        }
         match self.typing {
             Typing::Console => return self.console_key(event, cx),
             Typing::Screen => {
@@ -613,10 +632,11 @@ impl Studio {
     /// Presses a key of the machine while the screen has the keyboard, or
     /// releases one that is held.
     fn press_key(&mut self, key: &str, down: bool) {
-        let has_keyboard = self.typing == Typing::Screen;
         let (Some(w), Some(code)) = (&mut self.workspace, machine_key(key)) else {
             return;
         };
+        // Keys would go to a present that is not shown.
+        let has_keyboard = self.typing == Typing::Screen && !w.is_past();
         let changes = if down {
             has_keyboard && w.held.insert(code)
         } else {

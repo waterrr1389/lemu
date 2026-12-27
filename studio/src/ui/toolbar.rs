@@ -212,7 +212,11 @@ impl Studio {
 
     /// Stands where the keyboard would go to the machine: what is shown is the
     /// past, and that cannot be typed to.
-    pub(super) fn past_choices(&self, id: &'static str, cx: &mut Context<Self>) -> Div {
+    pub(super) fn past_choices(&self, place: Typing, cx: &mut Context<Self>) -> Div {
+        let id = match place {
+            Typing::Screen => "screen-past",
+            _ => "console-past",
+        };
         let choice = |action, label: &'static str, cx: &mut Context<Self>| {
             link((id, action as usize), label)
                 .px_1()
@@ -220,11 +224,16 @@ impl Studio {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.act(action, cx);
+                    this.typing = place;
                 }))
         };
+        let tried = self.typing == place;
         row()
             .gap_2()
-            .child(text("To type here:", FAINT))
+            .child(match tried {
+                true => text("The past cannot be typed to.", CHANGED),
+                false => text("To type here:", FAINT),
+            })
             .child(choice(Action::BackToNow, "Back to now", cx))
             .child(choice(Action::Branch, "Branch here", cx))
     }

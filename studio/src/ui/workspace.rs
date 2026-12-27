@@ -530,7 +530,7 @@ impl Workspace {
     }
 
     fn show_moment(&mut self, moment: Moment) {
-        self.console.follow(&moment.console);
+        self.console.follow(&moment.console, &moment.state);
         self.moment = Some(moment);
         self.follow_pc();
     }
@@ -577,7 +577,7 @@ impl Workspace {
             self.view = Viewport::all(self.longest());
         }
         if !self.is_past() {
-            self.console.follow(&self.frame.console);
+            self.console.follow(&self.frame.console, &self.frame.state);
             if behind && self.is_readable() {
                 self.follow_pc();
             }
@@ -615,11 +615,11 @@ impl Workspace {
 
     /// Shows what was printed by the time that is looked at.
     pub fn follow_console(&mut self) {
-        let console = match &self.moment {
-            Some(moment) => &moment.console,
-            None => &self.frame.console,
+        let (console, state) = match &self.moment {
+            Some(moment) => (&moment.console, &*moment.state),
+            None => (&self.frame.console, &**self.frame.state),
         };
-        self.console.follow(console);
+        self.console.follow(console, state);
     }
 
     pub fn has_ended(&self) -> bool {

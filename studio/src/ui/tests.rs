@@ -48,6 +48,13 @@ fn press(rig: &mut Rig, keys: &str) {
     window.simulate_keystrokes(keys);
 }
 
+fn click(rig: &mut Rig, name: &'static str) {
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.run_until_parked();
+    let at = window.debug_bounds(name).unwrap().center();
+    window.simulate_click(at, Modifiers::default());
+}
+
 /// Characters that arrived on the console of a run.
 fn typed(w: &Workspace, run: usize) -> String {
     let events = w.frame.runs[run].recording.events().iter();
@@ -357,6 +364,59 @@ fn a_sleeping_machine_is_found_where_it_is_paused(cx: &mut TestAppContext) {
             "{row} not in {top}+{rows}"
         );
     });
+}
+
+#[gpui::test]
+fn keys_do_nothing_after_a_click_into_the_console_of_the_past(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 1000);
+    for (panel, choice) in [
+        ("console", Action::BackToNow),
+        ("screen", Action::BackToNow),
+        ("console", Action::Branch),
+    ] {
+        rig.with(|studio, cx| {
+            // A click would go there too, but the screen is not used yet.
+            studio.workspace().screen.ask_for();
+            studio.workspace().look_at(500);
+            cx.notify();
+        });
+        rig.until(|w| w.is_past() && !w.is_asking());
+        click(&mut rig, panel);
+        press(&mut rig, "x b space left enter ctrl-r 1");
+        rig.until(|_| true);
+        rig.with(|studio, _| {
+            let said = studio.message.take().unwrap();
+            assert!(said.contains("Back to now") || said.contains("back to now"));
+            assert!(studio.palette.is_none());
+            let w = studio.workspace();
+            assert_eq!(w.state().position(), 500);
+            assert_eq!(w.frame.state.position(), 1000);
+            assert!(w.is_past() && !w.is_asking());
+            assert!(w.frame.breakpoints.is_empty());
+            assert_eq!(typed(w, 0), "");
+        });
+        rig.act(choice);
+        rig.until(|w| !w.is_past());
+    }
+    // The keyboard still belongs to the console, which is that of the branch.
+    press(&mut rig, "h i");
+    rig.until(|w| typed(w, 1) == "hi");
+    rig.with(|studio, _| {
+        assert_eq!(typed(studio.workspace(), 0), "");
+        // Nobody has read it, which can be seen.
+        assert_eq!(*studio.workspace().console.unread(), ["hi"]);
+    });
+}
+
+#[gpui::test]
+fn escape_gives_the_keys_of_the_past_back(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 1000);
+    rig.with(|studio, _| studio.workspace().look_at(500));
+    rig.until(|w| w.is_past() && !w.is_asking());
+    click(&mut rig, "console");
+    press(&mut rig, "right escape right");
+    rig.until(|w| !w.is_asking());
+    rig.with(|studio, _| assert_eq!(studio.workspace().state().position(), 501));
 }
 
 #[gpui::test]

@@ -81,7 +81,11 @@ fn enlarge(screen: &Screen, scale: u32) -> Option<Arc<RenderImage>> {
 
 impl Studio {
     pub(super) fn screen_panel(&self, large: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let panel = column().id("screen").size_full().bg(rgb(BG));
+        let panel = column()
+            .id("screen")
+            .debug_selector(|| "screen".into())
+            .size_full()
+            .bg(rgb(BG));
         let Some(w) = &self.workspace else {
             return panel;
         };
@@ -129,7 +133,7 @@ impl Studio {
         let hint = if !has_keyboard(&w.frame.state) {
             row()
         } else if w.is_past() {
-            self.past_choices("screen-past", cx)
+            self.past_choices(Typing::Screen, cx)
         } else if typing {
             row()
                 .gap_2()
@@ -145,7 +149,8 @@ impl Studio {
         };
         panel
             .on_click(cx.listener(|this, _, _, cx| {
-                if this.can(Action::TypeToScreen) {
+                let past = this.workspace.as_ref().is_some_and(Workspace::is_past);
+                if past || this.can(Action::TypeToScreen) {
                     this.typing = Typing::Screen;
                     cx.notify();
                 }
