@@ -330,3 +330,29 @@ fn ram_that_the_host_cannot_address_is_refused() {
     };
     assert!(with(1 << 40).is_err());
 }
+
+#[test]
+fn a_copy_goes_on_from_address_zero_like_the_machine() {
+    // A jump to a null pointer, where there is no memory: jr zero
+    let handler = RAM_BASE + 0x100;
+    let mut m = machine(Config::default(), &[0x0000_0067]);
+    m.set_control(0x305, handler);
+    m.step().unwrap();
+    assert_eq!(m.pc(), 0);
+    let mut copy = m.clone();
+    m.step().unwrap();
+    copy.step().unwrap();
+    assert_eq!(copy.pc(), handler);
+    assert!(copy == m);
+
+    // Where there is memory.
+    let config = Config {
+        ram: vec![(0, 0x1000)],
+        devices: vec![],
+        ..Config::default()
+    };
+    let mut m = Machine::new(config).unwrap();
+    assert!(m.write(0, &0x0015_0513_u32.to_le_bytes())); // addi a0, a0, 1
+    m.step().unwrap();
+    assert_eq!(m.register(10), 1);
+}

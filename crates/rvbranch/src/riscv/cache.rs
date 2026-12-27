@@ -19,7 +19,6 @@ const MODES: u64 = 0xffe;
 
 /// Says which numbers in [`Tables`] are valid now. It is apart from them
 /// because everything that changes the mode of the hart reaches it.
-#[derive(Default)]
 pub(super) struct Caches {
     /// Tags of the current modes for data and for instructions, without the
     /// page number. Zero if they have to be looked up.
@@ -32,6 +31,20 @@ pub(super) struct Caches {
     /// The number of the first of them, less 1.
     before: u64,
     pub tables: Option<Box<Tables>>,
+}
+
+impl Default for Caches {
+    /// Nothing is known. Zero would be a page, so `here` is not zero.
+    fn default() -> Self {
+        Self {
+            data: 0,
+            fetch: 0,
+            here: 1,
+            modes: vec![],
+            before: 0,
+            tables: None,
+        }
+    }
 }
 
 impl Caches {
