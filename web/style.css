@@ -63,6 +63,11 @@ h1 { margin-right: 12px; }
 #message { margin: 0; color: var(--quiet); }
 #message.bad { color: var(--bad); }
 #message.end { color: var(--text); }
+.work { display: flex; align-items: center; gap: 12px; }
+.work progress { flex: 1; min-width: 60px; max-width: 320px; height: 6px; accent-color: var(--accent); }
+#work .work { padding: 0 16px 8px; }
+#cause .work { flex-wrap: wrap; margin-bottom: 8px; }
+#cause .work span { flex-basis: 100%; }
 #answer { display: flex; align-items: center; gap: 8px; padding: 0 16px 8px; }
 
 main {

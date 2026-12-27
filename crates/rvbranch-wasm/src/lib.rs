@@ -9,7 +9,7 @@
 mod json;
 mod session;
 
-pub use session::Session;
+pub use session::{Reopening, Session};
 
 use rvbranch::{Computer, Edit, Input, Location};
 use std::cell::RefCell;
@@ -17,6 +17,8 @@ use std::cell::RefCell;
 #[derive(Default)]
 struct Instance {
     session: Option<Session>,
+    /// A saved session on its way to become `session`.
+    opening: Option<Reopening>,
     /// What the page passes in.
     given: Vec<u8>,
     /// What the last call returned.
@@ -89,10 +91,65 @@ pub extern "C" fn rv_open() -> *const u8 {
     opened(Session::open(&name, file, &board, disk))
 }
 
-/// Opens the saved execution in the buffer. Returns an error, or nothing.
+/// Begins to open the saved execution in the buffer, for [`rv_work`]. Returns
+/// an error, or nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn rv_open_saved() -> *const u8 {
-    opened(Session::open_saved(&take()))
+    match Session::open_saved(&take()) {
+        Ok(opening) => {
+            with(|instance| instance.opening = Some(opening));
+            give(vec![])
+        }
+        Err(error) => give(error.into_bytes()),
+    }
+}
+
+/// Goes on for about `steps` steps with what takes long: opening a saved
+/// execution, or else the question that was asked last. True if there is more
+/// to do. Otherwise the result is in the buffer: an error or nothing after
+/// opening, and the answer to a question.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_work(steps: u64) -> bool {
+    let Some(mut opening) = with(|instance| instance.opening.take()) else {
+        let answer = with(|instance| match &mut instance.session {
+            Some(session) => session.search(steps),
+            None => Some(String::new()),
+        });
+        let goes_on = answer.is_none();
+        give(answer.unwrap_or_default().into_bytes());
+        return goes_on;
+    };
+    match opening.run(steps) {
+        Ok(false) => {
+            with(|instance| instance.opening = Some(opening));
+            return true;
+        }
+        Ok(true) => opened(opening.finish()),
+        Err(error) => give(error.into_bytes()),
+    };
+    false
+}
+
+/// The result of the last call that left one, see [`rv_length`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_result() -> *const u8 {
+    with(|instance| instance.result.as_ptr())
+}
+
+/// How many steps [`rv_work`] has to do at most.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_work_left() -> u64 {
+    with(|instance| match (&instance.opening, &instance.session) {
+        (Some(opening), _) => opening.left(),
+        (None, Some(session)) => session.search_left(),
+        _ => 0,
+    })
+}
+
+/// See [`Session::cancel_search`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_cancel_search() {
+    session(|s| s.cancel_search());
 }
 
 fn opened(result: Result<Session, String>) -> *const u8 {
@@ -199,22 +256,22 @@ pub extern "C" fn rv_set_word(addr: u64, value: u32) -> *const u8 {
     give(result.unwrap_or_default().into_bytes())
 }
 
-/// See [`Session::last_write`].
+/// See [`Session::ask_write`]. [`rv_work`] finds the answer.
 #[unsafe(no_mangle)]
-pub extern "C" fn rv_last_register_write(index: u8) -> *const u8 {
-    give(session(|s| s.last_write(Location::Register(index))).into_bytes())
+pub extern "C" fn rv_ask_register_write(index: u8) {
+    session(|s| s.ask_write(Location::Register(index)));
 }
 
-/// See [`Session::last_write`].
+/// See [`Session::ask_write`]. [`rv_work`] finds the answer.
 #[unsafe(no_mangle)]
-pub extern "C" fn rv_last_memory_write(addr: u64, size: u8) -> *const u8 {
-    give(session(|s| s.last_write(Location::Memory { addr, size })).into_bytes())
+pub extern "C" fn rv_ask_memory_write(addr: u64, size: u8) {
+    session(|s| s.ask_write(Location::Memory { addr, size }));
 }
 
-/// See [`Session::failure`].
+/// See [`Session::ask_failure`]. [`rv_work`] finds the answer.
 #[unsafe(no_mangle)]
-pub extern "C" fn rv_failure() -> *const u8 {
-    give(session(|s| s.failure()).into_bytes())
+pub extern "C" fn rv_ask_failure() {
+    session(|s| s.ask_failure());
 }
 
 /// The address that the text in the buffer names, as a number in hexadecimal,

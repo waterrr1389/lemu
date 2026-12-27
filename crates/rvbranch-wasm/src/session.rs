@@ -3,8 +3,8 @@
 
 use crate::json::{Json, array, hex};
 use rvbranch::{
-    AccessKind, Computer, Edit, Event, Execution, Input, Location, Machine, Program, Recording,
-    Saved, Source, Step, Stop, Wait, WrittenBy,
+    AccessKind, Computer, Edit, Event, Execution, Input, Location, Machine, Opening, Program,
+    Recording, Saved, Search, Sought, Source, Step, Stop, Trap, Wait, WrittenBy,
     riscv::{
         Device, disassemble,
         inst::{Inst, Op},
@@ -16,9 +16,6 @@ const SNAPSHOTS: u64 = 256 << 20;
 /// Longest execution that is opened: some ten seconds in a browser.
 const LONGEST: u64 = 1 << 30;
 
-/// Control registers that hold the address of a trap handler.
-const MTVEC: u16 = 0x305;
-const STVEC: u16 = 0x105;
 /// Causes of the exceptions that a program raises on purpose.
 const ENVIRONMENT_CALLS: std::ops::RangeInclusive<u64> = 8..=11;
 
@@ -33,6 +30,35 @@ pub struct Session {
     /// Why the machine shown cannot go on, or did not.
     stop: Option<Stop<<Machine as Computer>::Trap>>,
     breakpoints: Vec<u64>,
+    question: Option<Question>,
+    known: Option<Known>,
+}
+
+/// A question about the past that takes long to answer.
+struct Question {
+    about: About,
+    search: Search<Machine>,
+}
+
+enum About {
+    /// What gave a location its value at a position. If the search finds
+    /// nothing, it was `otherwise`.
+    Write {
+        location: Location,
+        position: u64,
+        otherwise: WrittenBy,
+    },
+    Failure,
+}
+
+/// The last write to a location that was found. There is no other one up to
+/// the position `until`. Whoever goes through the past step by step asks for the
+/// same one each time.
+#[derive(Clone, Copy)]
+struct Known {
+    location: Location,
+    write: WrittenBy,
+    until: u64,
 }
 
 impl Session {
@@ -56,13 +82,14 @@ impl Session {
         Ok(Self::new(source, program, Execution::new(machine)))
     }
 
-    /// Opens what [`save`](Self::save) returned, at the same position.
-    pub fn open_saved(bytes: &[u8]) -> Result<Self, String> {
+    /// Prepares to open what [`save`](Self::save) returned.
+    pub fn open_saved(bytes: &[u8]) -> Result<Reopening, String> {
         let saved = Saved::from_bytes(bytes)?;
-        let (program, run) = saved.open(LONGEST)?;
-        let mut session = Self::new(saved.source, program, run);
-        session.go(saved.position);
-        Ok(session)
+        Ok(Reopening {
+            opening: saved.opening(LONGEST)?,
+            source: saved.source,
+            position: saved.position,
+        })
     }
 
     fn new(source: Source, program: Program, mut run: Execution<Machine>) -> Self {
@@ -74,6 +101,8 @@ impl Session {
             past: None,
             stop: None,
             breakpoints: vec![],
+            question: None,
+            known: None,
         }
     }
 
@@ -173,6 +202,8 @@ impl Session {
             }
         }
         self.stop = None;
+        self.question = None;
+        self.known = None;
         Ok(())
     }
 
@@ -186,7 +217,6 @@ impl Session {
         self.change(|run| run.edit(edit))
     }
 
-    /// Adds or removes a breakpoint.
     /// Memory at an address of the program, or nothing if not all of it is
     /// there.
     pub fn memory(&self, addr: u64, size: usize) -> Option<Vec<u8>> {
@@ -201,6 +231,7 @@ impl Session {
         self.edit(Edit::Memory { addr: place, bytes })
     }
 
+    /// Adds or removes a breakpoint.
     pub fn toggle_breakpoint(&mut self, pc: u64) {
         match self.breakpoints.iter().position(|&b| b == pc) {
             Some(index) => {
@@ -331,9 +362,10 @@ impl Session {
             .unwrap_or(pc)
     }
 
-    /// What gave a place its present value, and if one other place decided
-    /// about that value, which. Memory is named by the program's address.
-    pub fn last_write(&self, location: Location) -> String {
+    /// Asks what gave a place its present value. Memory is named by the
+    /// program's address. This and [`ask_failure`](Self::ask_failure) replace
+    /// the question before; [`search`](Self::search) finds the answer.
+    pub fn ask_write(&mut self, location: Location) {
         let location = match location {
             Location::Memory { addr, size } => Location::Memory {
                 addr: self.machine().translate(addr).unwrap_or(addr),
@@ -341,16 +373,99 @@ impl Session {
             },
             other => other,
         };
-        let write = self.recording().last_write(location, self.position());
-        let (kind, position) = match write {
-            Some(WrittenBy::Step(position)) => ("step", position),
-            Some(WrittenBy::Edit(position)) => ("edit", position),
-            Some(WrittenBy::Initial | WrittenBy::Earlier) | None => {
-                ("start", self.recording().start())
+        let position = self.position();
+        let recording = self.recording();
+        let edit = recording.last_edit(location, position);
+        let mut otherwise = edit.map_or(WrittenBy::Initial, WrittenBy::Edit);
+        let mut since = edit.unwrap_or(recording.start());
+        if let Some(known) = self.known
+            && known.location == location
+            && valid_from(known.write).max(since) <= position
+        {
+            if valid_from(known.write) >= since {
+                otherwise = known.write;
             }
+            since = since.max(position.min(known.until));
+        }
+        let search = recording.search(Sought::Write(location), since..position);
+        let about = About::Write {
+            location,
+            position,
+            otherwise,
+        };
+        self.question = Some(Question { about, search });
+    }
+
+    /// Asks for the last instruction up to here that raised an exception other
+    /// than an environment call.
+    pub fn ask_failure(&mut self) {
+        let failed = |trap: &Trap| !trap.interrupt && !ENVIRONMENT_CALLS.contains(&trap.cause);
+        let range = self.recording().start()..self.position();
+        self.question = Some(Question {
+            about: About::Failure,
+            search: self.recording().search(Sought::Trap(failed), range),
+        });
+    }
+
+    /// Looks for the answer by executing about `steps` steps. `None` if it has to
+    /// go on after that. Without a question the answer is `null`.
+    pub fn search(&mut self, steps: u64) -> Option<String> {
+        let Some(question) = &mut self.question else {
+            return Some("null".into());
+        };
+        // An instruction that nobody handles ends the run, so it is not a step.
+        let fault =
+            matches!(question.about, About::Failure) && matches!(self.stop, Some(Stop::Fault(_)));
+        let found = if fault {
+            None
+        } else {
+            question.search.run(steps)?
+        };
+        match self.question.take()?.about {
+            About::Failure if fault => Some(self.failure(self.position())),
+            About::Failure => Some(found.map_or("null".into(), |step| self.failure(step))),
+            About::Write {
+                location,
+                position,
+                otherwise,
+            } => {
+                let write = found.map_or(otherwise, WrittenBy::Step);
+                let until = match self.known {
+                    Some(known) if (known.location, known.write) == (location, write) => {
+                        known.until.max(position)
+                    }
+                    _ => position,
+                };
+                self.known = Some(Known {
+                    location,
+                    write,
+                    until,
+                });
+                Some(self.written(location, write))
+            }
+        }
+    }
+
+    /// How many steps the search looks at if it finds nothing.
+    pub fn search_left(&self) -> u64 {
+        self.question.as_ref().map_or(0, |q| q.search.left())
+    }
+
+    /// Gives up the question.
+    pub fn cancel_search(&mut self) {
+        self.question = None;
+    }
+
+    /// What wrote a location, and if one other place decided about the value,
+    /// which.
+    fn written(&self, location: Location, write: WrittenBy) -> String {
+        let (kind, position) = match write {
+            WrittenBy::Step(position) => ("step", position),
+            WrittenBy::Edit(position) => ("edit", position),
+            WrittenBy::Initial | WrittenBy::Earlier => ("start", self.recording().start()),
         };
         let json = Json::object().text("kind", kind).raw("position", position);
-        let step = matches!(write, Some(WrittenBy::Step(_)))
+        let step = matches!(write, WrittenBy::Step(_))
             .then(|| self.step_at(position))
             .flatten();
         let Some((step, inst)) = step else {
@@ -386,18 +501,9 @@ impl Session {
         json.raw("source", source.unwrap_or("null".into())).end()
     }
 
-    /// The last instruction up to here that raised an exception other than an
-    /// environment call, and the register that held its address, if it was a
-    /// load, store or jump. `null` if there is none.
-    pub fn failure(&self) -> String {
-        let found = if matches!(self.stop, Some(Stop::Fault(_))) {
-            Some(self.position())
-        } else {
-            self.last_exception()
-        };
-        let Some(position) = found else {
-            return "null".into();
-        };
+    /// The step that failed, and the register that held its address, if it was a
+    /// load, store or jump.
+    fn failure(&self, position: u64) -> String {
         let inst = self.recording().at(position).and_then(|machine| {
             let (raw, _) = instruction_in(&machine, machine.pc())?;
             Inst::decode(raw, machine.xlen())
@@ -410,28 +516,6 @@ impl Session {
             .raw("position", position)
             .raw("source", base.unwrap_or("null".into()))
             .end()
-    }
-
-    /// The position of the last step that raised an exception.
-    fn last_exception(&self) -> Option<u64> {
-        let mut before = self.position() + 1;
-        loop {
-            // The state right after one is at the handler. Whether the handler
-            // was entered by an exception, only the step itself tells.
-            let entered = self.recording().rfind(before, |machine| {
-                let handler = |vector| machine.control(vector).map(|v| v & !3);
-                [MTVEC, STVEC].map(handler).contains(&Some(machine.pc()))
-            })?;
-            let position = entered.checked_sub(1)?;
-            if let Some((step, _)) = self.step_at(position)
-                && let Some(trap) = step.trap
-                && !trap.interrupt
-                && !ENVIRONMENT_CALLS.contains(&trap.cause)
-            {
-                return Some(position);
-            }
-            before = entered;
-        }
     }
 
     /// What the step from a past position did, and its instruction.
@@ -465,6 +549,41 @@ impl Session {
 
     pub fn label(&self, addr: u64) -> Option<String> {
         self.program.symbols.label(addr)
+    }
+}
+
+/// The first position at which a write shows.
+fn valid_from(write: WrittenBy) -> u64 {
+    match write {
+        WrittenBy::Step(step) => step + 1,
+        WrittenBy::Edit(position) => position,
+        WrittenBy::Initial | WrittenBy::Earlier => 0,
+    }
+}
+
+/// A saved session that is being opened: everything in it is executed again.
+pub struct Reopening {
+    opening: Opening,
+    source: Source,
+    position: u64,
+}
+
+impl Reopening {
+    /// Executes at most `steps` steps. True once all of them are done.
+    pub fn run(&mut self, steps: u64) -> Result<bool, String> {
+        self.opening.run(steps)
+    }
+
+    pub fn left(&self) -> u64 {
+        self.opening.left()
+    }
+
+    /// The session, at the position where it was saved.
+    pub fn finish(self) -> Result<Session, String> {
+        let (program, run) = self.opening.finish()?;
+        let mut session = Session::new(self.source, program, run);
+        session.go(self.position);
+        Ok(session)
     }
 }
 
@@ -511,6 +630,26 @@ mod tests {
         }
     }
 
+    /// The answer to the present question, found in small parts.
+    fn answer(session: &mut Session) -> String {
+        loop {
+            if let Some(answer) = session.search(1000) {
+                return answer;
+            }
+        }
+    }
+
+    fn last_write(session: &mut Session, location: Location) -> String {
+        session.ask_write(location);
+        answer(session)
+    }
+
+    fn reopen(bytes: &[u8]) -> Result<Session, String> {
+        let mut opening = Session::open_saved(bytes)?;
+        while !opening.run(1000)? {}
+        opening.finish()
+    }
+
     fn output(session: &Session) -> String {
         String::from_utf8_lossy(session.output(0)).into_owned()
     }
@@ -544,7 +683,8 @@ mod tests {
 
         // From the panic there, without knowing the address.
         session.go(session.recording().end());
-        let failure = session.failure();
+        session.ask_failure();
+        let failure = answer(&mut session);
         let number = |json: &str, name: &str| {
             let (_, rest) = json.split_once(&format!("\"{name}\":")).unwrap();
             let digits = rest.split([',', '}']).next().unwrap();
@@ -552,7 +692,7 @@ mod tests {
         };
         session.go(number(&failure, "position"));
         let base = Location::Register(number(&failure, "register") as u8);
-        assert!(session.last_write(base).contains(&format!("{next:x}")));
+        assert!(last_write(&mut session, base).contains(&format!("{next:x}")));
     }
 
     #[test]
@@ -638,7 +778,7 @@ mod tests {
         assert_eq!(session.memory(4, 4), Some(file[4..8].to_vec()));
         assert_eq!(session.memory(0x4000_0000, 1), None);
         // What was read is followed by the address that the program used.
-        let read = session.last_write(Location::Register(10));
+        let read = last_write(&mut session, Location::Register(10));
         assert!(read.contains("\"addr\":\"4\""), "{read}");
         session.set_word(0x100, 7).unwrap();
         assert_eq!(session.memory(0x100, 4), Some(vec![7, 0, 0, 0]));
@@ -646,7 +786,7 @@ mod tests {
             addr: 0x100,
             size: 4,
         };
-        assert!(session.last_write(place).contains("edit"));
+        assert!(last_write(&mut session, place).contains("edit"));
     }
 
     #[test]
@@ -656,8 +796,53 @@ mod tests {
         type_line(&mut session, "ps");
         session.advance(1 << 20, 1_000_000);
         session.go(session.position() / 2);
-        let opened = Session::open_saved(&session.save()).unwrap();
+        let opened = reopen(&session.save()).unwrap();
         assert_eq!(opened.state(), session.state());
-        assert!(Session::open_saved(b"RVBRANCH").is_err());
+        assert!(reopen(b"RVBRANCH").is_err());
+    }
+
+    #[test]
+    fn an_answer_is_the_same_whatever_was_asked_before() {
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
+        session.advance(1 << 20, 200_000);
+        session.edit(Edit::Register(9, 5)).unwrap();
+        session.advance(1000, FOREVER);
+        type_line(&mut session, "ps");
+        session.advance(1 << 18, 400_000);
+        let end = session.position();
+        let events = session.recording().events().to_vec();
+        let edit = events.iter().find(|e| matches!(e.1, Event::Edit(_)));
+        let edit = edit.unwrap().0;
+        let tasks = session.find("tasks").unwrap();
+        let word = Location::Memory {
+            addr: tasks,
+            size: 4,
+        };
+        // Neighbours, far jumps, and both sides of the edit.
+        let near = [edit - 1, edit, edit + 1, edit + 1, edit, edit - 1];
+        let far = [end, end / 3, end - 1, end / 2, end, 0, 1, end];
+        for location in [Location::Register(9), Location::Register(3), word] {
+            for position in near.into_iter().chain(far).chain(near) {
+                session.go(position);
+                let found = last_write(&mut session, location);
+                let expected = session.recording().last_write(location, position);
+                assert_eq!(found, session.written(location, expected.unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_question_ends_with_what_it_was_about() {
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
+        session.advance(1 << 20, 200_000);
+        session.ask_write(Location::Register(3));
+        assert_eq!(session.search(1), None);
+        assert!(session.search_left() > 0);
+        type_line(&mut session, "ps");
+        assert_eq!(session.search_left(), 0);
+        assert_eq!(session.search(1).as_deref(), Some("null"));
+        session.ask_write(Location::Register(3));
+        session.cancel_search();
+        assert_eq!(session.search(1).as_deref(), Some("null"));
     }
 }

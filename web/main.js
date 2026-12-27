@@ -28,7 +28,7 @@ const LONGEST_CONSOLE = 1 << 16; // bytes shown
 const ROWS = 32;                // of memory, 16 bytes each
 
 const $ = (id) => document.getElementById(id);
-const engine = await Engine.load("rvbranch.wasm");
+let engine = await Engine.load("rvbranch.wasm");
 
 let state = null;
 let before = null;        // the state shown previously, to mark what changed
@@ -51,6 +51,64 @@ function element(tag, className, text) {
   return made;
 }
 
+// Work that takes long is done in parts, and the page lives on in between.
+
+const PART = 25;    // milliseconds
+const PATIENCE = 200; // milliseconds after which the page shows that it works
+
+const works = new Map(); // what is being done, by kind: "opening" or "search"
+const waiting = [];
+const channel = new MessageChannel();
+channel.port1.onmessage = () => waiting.shift()();
+
+// Lets the browser handle events and draw. Unlike with timers, the work goes on
+// when nobody looks at the page.
+const breathe = () => new Promise((resolve) => {
+  waiting.push(resolve);
+  channel.port2.postMessage(null);
+});
+
+// Does the work of an engine and shows the progress in `box`. False if it was
+// cancelled or something else took its place. `cancelled` runs if the person
+// did that.
+async function finish(kind, worker, { text, show, cancelled }) {
+  stopWork(kind);
+  const work = { shown: null };
+  works.set(kind, work);
+  const began = performance.now();
+  const all = Math.max(worker.workLeft(), 1);
+  while (!worker.work(PART)) {
+    if (!work.shown && performance.now() - began > PATIENCE) {
+      work.shown = element("div", "work");
+      work.bar = element("progress");
+      const cancel = element("button", "", "Cancel");
+      cancel.onclick = () => {
+        stopWork(kind);
+        cancelled?.();
+      };
+      work.shown.append(element("span", "", text), work.bar, cancel);
+      show(work.shown);
+    }
+    if (work.bar) work.bar.value = 1 - worker.workLeft() / all;
+    await breathe();
+    if (works.get(kind) !== work) return false;
+  }
+  stopWork(kind);
+  return true;
+}
+
+function stopWork(kind) {
+  works.get(kind)?.shown?.remove();
+  works.delete(kind);
+}
+
+function stopSearch() {
+  stopWork("search");
+  engine.cancelSearch();
+}
+
+const showWork = (shown) => $("work").append(shown);
+
 // Opening
 
 function opened() {
@@ -59,6 +117,9 @@ function opened() {
   selection = null;
   picture = -1;
   state = engine.state();
+  // Without a program there is nothing to use them on.
+  for (const area of document.querySelectorAll("[inert]")) area.inert = false;
+  $("link").disabled = $("save").disabled = false;
   memoryStart = state.pc & ~0xfn;
   $("address").value = "";
   $("notice").textContent = "";
@@ -68,7 +129,9 @@ function opened() {
 }
 
 function attempt(open) {
+  stopWork("opening");
   try {
+    stopWork("search");
     open();
   } catch (error) {
     running = false;
@@ -124,7 +187,23 @@ async function openFiles(list) {
   }
   const { name, bytes } = programs[0] ?? files[0];
   const disk = files.find((file) => file.bytes !== bytes)?.bytes;
-  attempt(() => (isSaved(bytes) ? engine.openSaved(bytes) : engine.open(name, bytes, "", disk)));
+  if (isSaved(bytes)) await openSaved(bytes);
+  else attempt(() => engine.open(name, bytes, "", disk));
+}
+
+// Everything is executed again. Until then the program before stays. False if
+// the person did not want to wait.
+async function openSaved(bytes) {
+  try {
+    const next = engine.opening(bytes);
+    const text = "Executing the saved run again";
+    if (!(await finish("opening", next, { text, show: showWork }))) return false;
+    next.checkOpened();
+    attempt(() => (engine = next));
+  } catch (error) {
+    fail(error);
+  }
+  return true;
 }
 
 // Sharing: the saved execution itself is in the link, so no server is involved.
@@ -164,9 +243,10 @@ async function copyLink() {
 async function openLink() {
   const packed = location.hash.match(/^#run=(.+)$/)?.[1];
   if (!packed) return false;
+  if (!state) $("program").value = "";
   try {
     const bytes = await through(new DecompressionStream("deflate-raw"), fromBase64(packed));
-    return attempt(() => engine.openSaved(bytes));
+    return await openSaved(bytes);
   } catch {
     fail(new Error("the link is damaged or incomplete"));
     return true;
@@ -195,6 +275,7 @@ function setRunning(value) {
   if (running === value) return;
   running = value;
   if (running) {
+    stopSearch();
     last = { at: performance.now(), time: state.time };
     requestAnimationFrame(frame);
   }
@@ -436,8 +517,11 @@ function follow(position, place) {
   go(position);
 }
 
-function findCause() {
-  const failure = engine.failure();
+async function findCause() {
+  engine.askFailure();
+  const text = "Looking for the instruction that failed";
+  if (!(await finish("search", engine, { text, show: showWork, cancelled: stopSearch }))) return;
+  const failure = engine.answer();
   if (failure) follow(failure.position, failure.source);
   else notify("No instruction failed; the program ended by itself");
 }
@@ -448,10 +532,14 @@ function selectedValue() {
   return bytes ? BigInt(new DataView(bytes.buffer).getUint32(0, true)) : 0n;
 }
 
-function showCause() {
+let explained = null;     // the register or address that the panel is about
+
+async function showCause() {
   const box = $("cause");
+  stopSearch();
   $("change").hidden = selection === null;
   if (selection === null) {
+    explained = null;
     $("selected").textContent = "Selection";
     box.replaceChildren(element("p", "quiet",
       "Select a register or a word of memory to see which instruction wrote it."));
@@ -466,7 +554,28 @@ function showCause() {
   const meaning = engine.label(value);
   if (meaning) described.append(element("span", "quiet", `  ${meaning}`));
 
-  const write = register ? engine.lastRegisterWrite(register) : engine.lastMemoryWrite(addr, 4);
+  if (document.activeElement !== $("new")) $("new").value = `0x${hex(value, 1)}`;
+
+  // The value is known at once. Going step by step, the last explanation stays
+  // until there is a new one, or the panel would flicker.
+  if (explained === (register ?? addr)) box.firstChild.replaceWith(described);
+  else box.replaceChildren(described);
+  explained = register ?? addr;
+
+  if (register) engine.askRegisterWrite(register);
+  else engine.askMemoryWrite(addr, 4);
+  const done = await finish("search", engine, {
+    text: "Looking for what wrote it",
+    show: (shown) => box.replaceChildren(described, shown),
+    cancelled: () => {
+      stopSearch();
+      const again = element("button", "", "Find what wrote it");
+      again.onclick = showCause;
+      box.replaceChildren(described, again);
+    },
+  });
+  if (!done) return;
+  const write = engine.answer();
   const parts = [described];
   if (write.kind === "start") {
     parts.push(element("p", "quiet", "It has not changed since the start."));
@@ -493,7 +602,6 @@ function showCause() {
     }
   }
   box.replaceChildren(...parts);
-  if (document.activeElement !== $("new")) $("new").value = `0x${hex(value, 1)}`;
 }
 
 function parseNumber(text) {
@@ -618,13 +726,15 @@ $("change").onsubmit = change;
 $("goto").onsubmit = (event) => {
   event.preventDefault();
   const addr = engine.find($("address").value);
-  if (addr === null) notify("There is no such symbol or address");
-  else showMemoryAt(addr);
+  if (addr === null) return notify("There is no such symbol or address");
+  showMemoryAt(addr);
+  // Whoever watches a running program goes on watching.
+  if (!running) select({ addr: addr & ~3n });
 };
 
 document.onkeydown = (event) => {
   const busy = event.target.closest("input, select, #console, #screen");
-  if (busy || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (!state || busy || event.ctrlKey || event.metaKey || event.altKey) return;
   const action = {
     " ": () => setRunning(!running),
     ArrowLeft: () => go(state.position - 1),

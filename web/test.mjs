@@ -84,8 +84,13 @@ async function evaluate(expression) {
   return result.value;
 }
 
-const follow = () => evaluate(`[...document.querySelectorAll("#cause button")]
-  .find((button) => button.textContent.startsWith("Follow")).click()`);
+const follow = () => press("Follow");
+const press = (name) => until(`the button ${name}`, `(() => {
+  const button = [...document.querySelectorAll("#cause button")]
+    .find((button) => button.textContent.startsWith("${name}"));
+  button?.click();
+  return button !== undefined;
+})()`);
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 
 async function until(what, expression, limit = 10_000) {
@@ -141,6 +146,18 @@ async function pick(name) {
   }`);
 }
 
+// Waits until the panel about the selection says something.
+const explains = (what) => until(`the explanation ${what}`,
+  `${what}.test(document.querySelector("#cause").textContent)`, 60_000);
+
+// Goes to an address of the memory of a paused machine, which selects it.
+async function selectWord(place) {
+  await evaluate(`{
+    document.querySelector("#address").value = ${quoted(place)};
+    document.querySelector("#goto").requestSubmit();
+  }`);
+}
+
 const scenarios = {
   async "a panic is traced back and avoided in another future"() {
     await open(page);
@@ -160,9 +177,9 @@ const scenarios = {
     await picture("cause");
     await follow();
     assert.equal(await text("#selected"), "tasks+0x101c");
-    assert.match(await text("#cause"), /in rename/);
+    await explains(/in rename/);
     await picture("pointer");
-    await click("#cause button");
+    await press("Go there");
     assert.match(await text("#place"), /^rename/);
     assert.equal(await evaluate(consoleShows("kernel panic")), false);
     await picture("past");
@@ -187,7 +204,7 @@ const scenarios = {
     await until("the panic", consoleShows("kernel panic: exception 5"));
     await click("#why");
     await follow();
-    await click("#cause button");
+    await press("Go there");
     const [there, shown] = [await position(), await text("#registers")];
     await click("#link");
     await until("the link", `location.hash.startsWith("#run=")`);
@@ -210,12 +227,8 @@ const scenarios = {
 
     // The first block that the kernel keeps came from the disk.
     await click("#run");
-    await evaluate(`{
-      document.querySelector("#address").value = "bcache+0x70";
-      document.querySelector("#goto").requestSubmit();
-    }`);
-    await evaluate(`document.querySelector("#memory .word").click()`);
-    assert.match(await text("#cause"), /Written by a device.*asked in virtio_disk_rw/);
+    await selectWord("bcache+0x70");
+    await explains(/Written by a device.*asked in virtio_disk_rw/);
     await click("#run");
     await picture("xv6");
     await click("#run");
@@ -232,6 +245,38 @@ const scenarios = {
     }`);
     await type("cat note\r");
     await until("the error", consoleShows("cat: cannot open note"));
+  },
+
+  async "the page lives on while it searches a long past"() {
+    await evaluate(`document.querySelector("#run").textContent === "Pause"
+      && document.querySelector("#run").click()`);
+    // Nothing ever wrote to this word, but its neighbours change all the time.
+    await selectWord("ticks+0x4");
+    await until("the progress", `document.querySelector("#cause progress")?.value > 0`);
+    await picture("searching");
+    const there = await position();
+    await click("#back");
+    assert.equal(await position(), there - 1);
+    await until("the progress", `document.querySelector("#cause progress")?.value > 0`);
+    await click("#cause .work button");
+    assert.equal(await evaluate(`document.querySelector("#cause progress")`), null);
+    await press("Find");
+    await explains(/not changed since the start/);
+    // The next instruction does not need another search.
+    await click("#back");
+    await explains(/not changed since the start/);
+
+    await click("#link");
+    await until("the link", `location.hash.startsWith("#run=")`);
+    const at = await position();
+    const link = await evaluate("location.href");
+    await call("Page.navigate", { url: "about:blank" });
+    await call("Page.navigate", { url: link });
+    await until("the progress", `document.querySelector("#work progress")?.value > 0`);
+    await picture("opening");
+    assert.ok(await evaluate(`document.querySelector("main").inert`));
+    await until("the saved run", `document.querySelector("#position")?.value.replaceAll(",", "") === "${at}"`, 60_000);
+    assert.ok(await evaluate(`!document.querySelector("main").inert`));
   },
 
   async "a game listens to the keyboard"() {
@@ -256,8 +301,8 @@ const scenarios = {
       const at = { clientX: box.left + 2, clientY: box.top + 2 };
       document.querySelector("#screen").dispatchEvent(new MouseEvent("click", at));
     }`);
-    assert.match(await text("#cause"), /0x2a323a.*Written at position/);
-    await click("#cause button");
+    await explains(/0x2a323a.*Written at position/);
+    await press("Go there");
     assert.match(await text("#place"), /^restart/);
     await picture("snake");
   },
@@ -285,7 +330,7 @@ const scenarios = {
     assert.equal(
       await evaluate(`document.querySelector("#registers").children[10].lastChild.textContent`),
       "ffffffff");
-    assert.match(await text("#cause"), /You changed it/);
+    await explains(/You changed it/);
   },
 
   async "it fits a narrow window"() {

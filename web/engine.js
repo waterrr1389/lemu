@@ -3,6 +3,9 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+// Steps between two looks at the clock, some milliseconds.
+const WORK = 200_000n;
+
 function withSource(found) {
   if (found?.source?.addr) found.source.addr = BigInt(`0x${found.source.addr}`);
   return found;
@@ -64,11 +67,62 @@ export class Engine {
     });
   }
 
-  openSaved(bytes) {
-    this.replace(() => {
-      this.give(bytes);
-      return this.text(this.wasm.rv_open_saved());
+  // Another engine that opens a saved execution. Its `work` has to be done
+  // before it is of use.
+  opening(bytes) {
+    const next = new Engine(this.module);
+    next.replace(() => {
+      next.give(bytes);
+      return next.text(next.wasm.rv_open_saved());
     });
+    return next;
+  }
+
+  // Goes on for some milliseconds with opening a saved execution, or with the
+  // question asked last. True if it is done.
+  work(milliseconds) {
+    const until = performance.now() + milliseconds;
+    while (this.wasm.rv_work(WORK)) {
+      if (performance.now() >= until) return false;
+    }
+    return true;
+  }
+
+  // Steps that the work takes at most.
+  workLeft() {
+    return Number(this.wasm.rv_work_left());
+  }
+
+  // Once opening is done: throws if it failed.
+  checkOpened() {
+    const error = this.text(this.wasm.rv_result());
+    if (error) throw new Error(error);
+  }
+
+  // Once a question is answered. What wrote a value is { kind, position, place,
+  // text, device, source }: `device` tells whether a device did it for the
+  // instruction, `source` is the { register } or { addr } it came from, if that
+  // is one place. A failure is { position, source }, with what held the
+  // address, or null.
+  answer() {
+    return withSource(JSON.parse(this.text(this.wasm.rv_result())));
+  }
+
+  askRegisterWrite(index) {
+    this.wasm.rv_ask_register_write(index);
+  }
+
+  askMemoryWrite(addr, size) {
+    this.wasm.rv_ask_memory_write(addr, size);
+  }
+
+  // The last instruction that failed.
+  askFailure() {
+    this.wasm.rv_ask_failure();
+  }
+
+  cancelSearch() {
+    this.wasm.rv_cancel_search();
   }
 
   save() {
@@ -140,22 +194,6 @@ export class Engine {
 
   setWord(addr, value) {
     return this.text(this.wasm.rv_set_word(addr, Number(BigInt.asUintN(32, value))));
-  }
-
-  // Both return { kind, position, place, text, device, source }: what wrote a
-  // value, whether a device did it for the instruction, and the { register } or
-  // { addr } it came from, if that is one place.
-  lastRegisterWrite(index) {
-    return withSource(JSON.parse(this.text(this.wasm.rv_last_register_write(index))));
-  }
-
-  lastMemoryWrite(addr, size) {
-    return withSource(JSON.parse(this.text(this.wasm.rv_last_memory_write(addr, size))));
-  }
-
-  // The last instruction that failed and what held its address, or null.
-  failure() {
-    return withSource(JSON.parse(this.text(this.wasm.rv_failure())));
   }
 
   // The address of a symbol or hexadecimal number, or null.

@@ -21,11 +21,11 @@
     <span id="board" class="quiet"></span>
     <span class="space"></span>
     <span id="notice" class="quiet" role="status"></span>
-    <button id="link" type="button" title="A link that opens at this position">Copy link</button>
-    <button id="save" type="button" title="A file that opens at this position">Save file</button>
+    <button id="link" type="button" disabled title="A link that opens at this position">Copy link</button>
+    <button id="save" type="button" disabled title="A file that opens at this position">Save file</button>
   </header>
 
-  <section class="transport" aria-label="Execution">
+  <section class="transport" aria-label="Execution" inert>
     <button id="first" type="button" title="To the start (Home)">Start</button>
     <button id="back" type="button" title="One instruction back (left arrow)">Back</button>
     <button id="run" type="button" class="primary" title="Run or pause (space)">Run</button>
@@ -42,13 +42,14 @@
     <p id="message" role="status"></p>
     <button id="why" type="button" hidden>Find the cause</button>
   </div>
+  <div id="work"></div>
   <form id="answer" hidden>
     <label for="value">Number to read</label>
     <input id="value" autocomplete="off" spellcheck="false">
     <button type="submit" class="primary">Send</button>
   </form>
 
-  <main>
+  <main inert>
     <section class="code" aria-label="Instructions">
       <h2>Instructions <span id="place" class="quiet"></span></h2>
       <div id="listing" class="mono"></div>

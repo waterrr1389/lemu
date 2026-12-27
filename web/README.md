@@ -32,6 +32,10 @@ a second file together are a program and what its disk contains.
 | `←` `→` | one instruction back or forward |
 | `Home` `End` | start and end of the execution |
 
+Selecting a register or a word of memory, or going to an address, shows what
+wrote it. In a run of billions of instructions that can take a while; the rest
+of the page can be used meanwhile, and *Cancel* gives up.
+
 While the console or the screen has the focus, keys go to the program.
 
 `node web/test.mjs` checks the page in a headless Chromium. The programs' sources
