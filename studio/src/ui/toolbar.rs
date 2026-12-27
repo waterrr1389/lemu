@@ -280,7 +280,7 @@ impl Studio {
             .occlude();
         match menu {
             Menu::Speed => {
-                list = list.right(px(90.)).w(px(200.));
+                list = list.right(px(90.)).w(px(230.));
                 for (i, (name, speed)) in SPEEDS.into_iter().enumerate() {
                     let on = w.frame.speed == speed;
                     list = list.child(menu_row(("speed", i), on).child(name).on_click(
@@ -289,6 +289,10 @@ impl Studio {
                         }),
                     ));
                 }
+                // The clock has already gone on to the end of the sleep.
+                let early = "Real time: a key may end a program's sleep early, \
+                             so that it answers at once.";
+                list = list.child(text(early, FAINT).px_2().py_1().text_size(px(11.5)));
             }
             Menu::Machine => {
                 list = list.left(px(60.)).w(px(420.));
