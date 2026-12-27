@@ -5,8 +5,8 @@ import pytest
 import rvbranch
 
 ROOT = Path(__file__).parents[3]
-SYSTEM = ROOT / "web/programs/system.elf"
-SNAKE = ROOT / "web/programs/snake.elf"
+SYSTEM = ROOT / "web/programs/system-nemu.elf"
+SNAKE = ROOT / "web/programs/snake-nemu.elf"
 MONITOR = ROOT / "studio/demo/monitor.elf"
 
 

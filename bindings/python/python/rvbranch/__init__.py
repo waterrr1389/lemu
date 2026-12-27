@@ -1,7 +1,7 @@
 """Run, stop, copy, change and replay whole computers as ordinary values.
 
 >>> import rvbranch
->>> machine = rvbranch.Machine("system.elf", board="nemu")
+>>> machine = rvbranch.Machine("system-nemu.elf")
 >>> machine.run(code="trap_entry").kind
 'breakpoint'
 

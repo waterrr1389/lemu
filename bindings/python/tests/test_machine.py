@@ -28,7 +28,7 @@ def test_a_program_comes_from_a_path_or_from_bytes():
     from_text = rvbranch.Machine(str(SYSTEM), board="nemu")
     from_bytes = rvbranch.Machine(SYSTEM.read_bytes(), board="nemu", name="other")
     assert from_path == from_text == from_bytes
-    assert (from_path.name, from_bytes.name) == ("system.elf", "other")
+    assert (from_path.name, from_bytes.name) == ("system-nemu.elf", "other")
     assert set(rvbranch.BOARDS) >= {"basic", "nemu", "npc"}
 
 

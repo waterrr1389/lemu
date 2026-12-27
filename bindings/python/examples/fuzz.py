@@ -14,7 +14,7 @@ from pathlib import Path
 
 import rvbranch
 
-SYSTEM = Path(__file__).parents[3] / "web/programs/system.elf"
+SYSTEM = Path(__file__).parents[3] / "web/programs/system-nemu.elf"
 FORKS = 400
 
 

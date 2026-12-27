@@ -181,7 +181,7 @@ const scenarios = {
   },
 
   async "a link opens at the same position"() {
-    await pick("system.elf");
+    await pick("system-nemu.elf");
     await until("the prompt", consoleShows("\n> "));
     await type("rename 1 primefinder\r");
     await until("the panic", consoleShows("kernel panic: exception 5"));
@@ -203,7 +203,7 @@ const scenarios = {
 
   async "a game listens to the keyboard"() {
     await open(page);
-    await pick("snake.elf");
+    await pick("snake-nemu.elf");
     await until("the first picture", `(() => {
       const canvas = document.querySelector("#screen");
       return canvas.width === 400

@@ -1,8 +1,8 @@
 import { Engine } from "./engine.js";
 
 const PROGRAMS = [
-  { name: "system.elf", board: "nemu", about: "Small system with a bug" },
-  { name: "snake.elf", board: "nemu", about: "Snake" },
+  { name: "system-nemu.elf", board: "nemu", about: "Small system with a bug" },
+  { name: "snake-nemu.elf", board: "nemu", about: "Snake" },
   { name: "monitor.elf", board: "basic", about: "Sensor monitor that asks for numbers" },
 ];
 

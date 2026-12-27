@@ -453,7 +453,7 @@ fn register(index: u8) -> Option<String> {
 mod tests {
     use super::*;
 
-    const SYSTEM: &[u8] = include_bytes!("../../../web/programs/system.elf");
+    const SYSTEM: &[u8] = include_bytes!("../../../web/programs/system-nemu.elf");
     const FOREVER: u64 = u64::MAX;
 
     fn type_line(session: &mut Session, line: &str) {
@@ -468,7 +468,7 @@ mod tests {
 
     #[test]
     fn the_panic_is_traced_back_to_the_write_that_caused_it() {
-        let mut session = Session::open("system.elf", SYSTEM, "nemu").unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu").unwrap();
         session.advance(1 << 20, 200_000);
         type_line(&mut session, "rename 1 primefinder");
         assert!(!session.advance(1 << 24, FOREVER));
@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn the_past_repeats_until_something_else_arrives() {
-        let mut session = Session::open("system.elf", SYSTEM, "nemu").unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu").unwrap();
         session.advance(1 << 20, 200_000);
         let before = session.position();
         type_line(&mut session, "echo one");
@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn what_cannot_happen_leaves_the_future_as_it_is() {
-        let mut session = Session::open("system.elf", SYSTEM, "nemu").unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu").unwrap();
         session.advance(1 << 20, 200_000);
         let end = session.position();
         session.go(10);
@@ -540,7 +540,7 @@ mod tests {
 
     #[test]
     fn a_breakpoint_stops_a_run_once() {
-        let mut session = Session::open("system.elf", SYSTEM, "nemu").unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu").unwrap();
         let entry = session.find("trap_entry").unwrap();
         session.toggle_breakpoint(entry);
         assert!(!session.advance(1 << 20, FOREVER));
@@ -552,7 +552,7 @@ mod tests {
 
     #[test]
     fn a_saved_session_opens_where_it_was() {
-        let mut session = Session::open("system.elf", SYSTEM, "nemu").unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu").unwrap();
         session.advance(1 << 20, 200_000);
         type_line(&mut session, "ps");
         session.advance(1 << 20, 1_000_000);

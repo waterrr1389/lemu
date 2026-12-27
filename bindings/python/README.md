@@ -10,7 +10,7 @@ pip install ./bindings/python      # needs a Rust toolchain; Python 3.10 or newe
 ```python
 import rvbranch
 
-machine = rvbranch.Machine("web/programs/system.elf", board="nemu")
+machine = rvbranch.Machine("web/programs/system-nemu.elf")
 machine.run(1_000_000)
 machine.send_serial("rename 1 primefinder\r")
 stop = machine.run()                              # <Stop ended: ... exit code 1 ...>
