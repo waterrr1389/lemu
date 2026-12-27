@@ -80,6 +80,97 @@ fn sum_to_odd(a: f64, b: f64) -> (f64, bool) {
     (f64::from_bits(odd), true)
 }
 
+/// The result alone, if at most the flag for inexact ones is to be raised. That
+/// is enough while the flag is raised already, which it is soon in most
+/// programs. What the host has rounded is right if it is a finite number, and
+/// did not become too small.
+pub mod value {
+    use super::*;
+
+    /// A number of full precision. The smallest one may have been rounded up to
+    /// that, which would raise a flag.
+    macro_rules! normal {
+        ($type:ty, $value:expr) => {{
+            let value: $type = $value;
+            let size = value.abs();
+            (size > <$type>::MIN_POSITIVE && size <= <$type>::MAX).then(|| value.to_bits().into())
+        }};
+    }
+
+    #[inline(always)]
+    pub fn add(format: Format, rounding: Rounding, a: u64, b: u64) -> Option<u64> {
+        if !applies(rounding) {
+            return None;
+        }
+        // Sums that are small are exact.
+        match format {
+            Format::Single => {
+                let sum = single(a) + single(b);
+                sum.is_finite().then(|| sum.to_bits().into())
+            }
+            Format::Double => {
+                let sum = f64::from_bits(a) + f64::from_bits(b);
+                sum.is_finite().then(|| sum.to_bits())
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn multiply(format: Format, rounding: Rounding, a: u64, b: u64) -> Option<u64> {
+        if !applies(rounding) {
+            return None;
+        }
+        match format {
+            Format::Single => normal!(f32, single(a) * single(b)),
+            Format::Double => normal!(f64, f64::from_bits(a) * f64::from_bits(b)),
+        }
+    }
+
+    /// Whether `mul_add` rounds only once: in hardware, or in the C library of
+    /// GNU. Some others are known not to.
+    const FUSED: bool = cfg!(any(
+        target_arch = "aarch64",
+        target_feature = "fma",
+        all(target_os = "linux", target_env = "gnu")
+    ));
+
+    #[inline(always)]
+    pub fn multiply_add(format: Format, rounding: Rounding, a: u64, b: u64, c: u64) -> Option<u64> {
+        if !FUSED || !applies(rounding) {
+            return None;
+        }
+        match format {
+            Format::Single => normal!(f32, single(a).mul_add(single(b), single(c))),
+            Format::Double => {
+                let [a, b, c] = [a, b, c].map(f64::from_bits);
+                normal!(f64, a.mul_add(b, c))
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn divide(format: Format, rounding: Rounding, a: u64, b: u64) -> Option<u64> {
+        if !applies(rounding) {
+            return None;
+        }
+        match format {
+            Format::Single => normal!(f32, single(a) / single(b)),
+            Format::Double => normal!(f64, f64::from_bits(a) / f64::from_bits(b)),
+        }
+    }
+
+    #[inline(always)]
+    pub fn square_root(format: Format, rounding: Rounding, a: u64) -> Option<u64> {
+        if !applies(rounding) {
+            return None;
+        }
+        match format {
+            Format::Single => normal!(f32, single(a).sqrt()),
+            Format::Double => normal!(f64, f64::from_bits(a).sqrt()),
+        }
+    }
+}
+
 pub fn add(format: Format, rounding: Rounding, a: u64, b: u64) -> Option<Rounded> {
     if !applies(rounding) {
         return None;

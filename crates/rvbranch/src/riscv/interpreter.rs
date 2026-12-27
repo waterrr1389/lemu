@@ -8,7 +8,7 @@ use super::{
         SEPC, SIE, SIP, SPIE, SPP, STVAL, SUPERVISOR, TSR, TVM, TW, USER,
     },
     device::{Device, Loaded, Stored},
-    float::{Format, Rounding},
+    float::{Flags, Format, Rounding},
     inst::{Alu, CsrOp, Fpu, Inst, System, Test, Width},
     machine::{Ebreak, Misaligned, Reservation},
     pmp::Use,
@@ -1004,7 +1004,8 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
         let Some(mode) = Rounding::numbered(mode) else {
             return self.illegal();
         };
-        let (value, flags) = f.on(format, mode, &operands);
+        let raised = Flags(self.machine.csrs.fcsr as u8 & 0x1f);
+        let (value, flags) = f.on(format, mode, raised, &operands);
         // A flag that was already set changes nothing.
         let fcsr = self.machine.csrs.fcsr | u64::from(flags.0);
         if fcsr != self.machine.csrs.fcsr {

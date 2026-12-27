@@ -9,7 +9,7 @@
 //! the canonical one, and a number is tiny if it is so after rounding.
 
 mod exact;
-mod host;
+pub(super) mod host;
 
 use std::cmp::Ordering;
 
@@ -428,7 +428,7 @@ mod tests {
         use Format::{Double, Single};
         let mut random = Random(3);
         // How often each function took its shortcut, of how many tries.
-        let mut taken = [(0u32, 0u32); 8];
+        let mut taken = [(0u32, 0u32); 12];
         let mut check = |i: usize, host: Option<Rounded>, exact: Rounded, of: [u64; 3]| {
             taken[i].1 += 1;
             if let Some(host) = host {
@@ -465,6 +465,28 @@ mod tests {
                     host::convert(x, other, r, a),
                     exact::convert(x, other, r, a),
                     of,
+                );
+                // The same without the flag, of which nothing else may be raised.
+                let mut value = |i: usize, host: Option<u64>, exact: Rounded| {
+                    let known = exact.1.and(Flags::INEXACT) == Flags::INEXACT;
+                    assert!(host.is_none() || known, "function {i} of {of:#x?}");
+                    check(i, host.map(|bits| (bits, exact.1)), exact, of);
+                };
+                value(8, host::value::add(x, r, a, b), exact::add(x, r, a, b));
+                value(9, host::value::multiply(x, r, a, b), product);
+                // Not every host has a shortcut for this one.
+                if let Some(host) = host::value::multiply_add(x, r, a, b, c) {
+                    value(2, Some(host), fused);
+                }
+                value(
+                    10,
+                    host::value::divide(x, r, a, b),
+                    exact::divide(x, r, a, b),
+                );
+                value(
+                    11,
+                    host::value::square_root(x, r, a),
+                    exact::square_root(x, r, a),
                 );
                 let bits = random.next() >> (random.next() % 64);
                 for i in [Integer::I32, Integer::U32, Integer::I64, Integer::U64] {

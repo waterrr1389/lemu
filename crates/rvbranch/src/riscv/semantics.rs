@@ -6,7 +6,7 @@
 //! analyses cannot disagree with execution about what an instruction does.
 
 use super::{
-    float::{self, Flags, Format, Rounded, Rounding},
+    float::{self, Flags, Format, Rounded, Rounding, host::value},
     inst::{Alu, CsrOp, Fpu, Inst, Op, ROWS, Sources, System, Test, Width},
 };
 
@@ -325,10 +325,42 @@ impl Alu {
 impl Fpu {
     /// The result for the contents of registers, as many as the function has.
     /// Integers are sign-extended to 64 bits.
-    pub fn on(self, format: Format, rounding: Rounding, operands: &[u64]) -> Rounded {
+    /// Flags that are `raised` already may be missing.
+    #[inline(always)]
+    pub fn on(
+        self,
+        format: Format,
+        rounding: Rounding,
+        raised: Flags,
+        operands: &[u64],
+    ) -> Rounded {
         let number = |i: usize| format.unboxed(operands[i]);
-        let exact = |bits: u64| (bits, Flags::NONE);
         let sign = float::negate(format, 0);
+        if raised.0 & Flags::INEXACT.0 != 0 {
+            let value = match self {
+                Self::Add => value::add(format, rounding, number(0), number(1)),
+                Self::Sub => {
+                    let subtrahend = float::negate(format, number(1));
+                    value::add(format, rounding, number(0), subtrahend)
+                }
+                Self::Mul => value::multiply(format, rounding, number(0), number(1)),
+                Self::Div => value::divide(format, rounding, number(0), number(1)),
+                Self::Sqrt => value::square_root(format, rounding, number(0)),
+                Self::MulAdd {
+                    negate_product,
+                    negate_sum,
+                } => {
+                    let a = number(0) ^ if negate_product { sign } else { 0 };
+                    let c = number(2) ^ if negate_sum { sign } else { 0 };
+                    value::multiply_add(format, rounding, a, number(1), c)
+                }
+                _ => None,
+            };
+            if let Some(value) = value {
+                return (value, Flags::NONE);
+            }
+        }
+        let exact = |bits: u64| (bits, Flags::NONE);
         let signed = |by: u64| exact(number(0) & !sign | by & sign);
         let truth = |(holds, flags): (bool, Flags)| (u64::from(holds), flags);
         match self {
