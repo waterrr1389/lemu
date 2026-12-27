@@ -194,7 +194,15 @@ impl<C: Computer> Recording<C> {
     /// [`step`](Hit::step) of the answer goes on backwards. `None` if there is
     /// none, or if this was [cancelled](Self::with_progress).
     pub fn last_hit(&self, position: u64, places: &Breakpoints) -> Option<Hit> {
-        self.backwards(0..position, |replay, part| {
+        // Only writes leave traces in the snapshots.
+        let writes = |watch: &Watch| watch.accesses == Accesses::Writes;
+        let only_writes = places.code.is_empty() && places.watches.iter().all(writes);
+        let unwritten = |mark: usize| {
+            let mut watches = places.watches.iter();
+            watches.all(|watch| self.unwritten_after(mark, watch.addr, watch.size))
+        };
+        let skip = |mark| only_writes && unwritten(mark);
+        self.backwards(0..position, skip, |replay, part| {
             let mut lookout = Lookout::new(places, false, part.start, part.end);
             replay.run(part.end, &mut lookout);
             lookout.hit

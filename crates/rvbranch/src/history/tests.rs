@@ -146,6 +146,8 @@ impl Log {
 #[derive(Clone, Default)]
 struct Done {
     pc: u64,
+    fetches: Vec<u64>,
+    interrupted: bool,
     registers: Vec<u8>,
     controls: Vec<u16>,
     accesses: Vec<Access>,
@@ -161,6 +163,9 @@ impl Observer<Machine> for Log {
         self.current.pc = machine.pc();
         false
     }
+    fn fetch(&mut self, pc: u64, _: u32, _: u8) {
+        self.current.fetches.push(pc);
+    }
     fn register(&mut self, index: u8, _: u64) {
         self.current.registers.push(index);
     }
@@ -171,6 +176,7 @@ impl Observer<Machine> for Log {
         self.current.accesses.push(access);
     }
     fn trap(&mut self, trap: Trap, _: u64) {
+        self.current.interrupted |= trap.interrupt;
         if trap.interrupt {
             self.interrupts += 1;
         } else {
@@ -368,10 +374,10 @@ fn the_events_of_a_recording_are_enough_to_repeat_it() {
     });
 }
 
-/// The last write as a look through everything that happened finds it.
-fn slow_last_write(sample: &Sample, location: Location, position: u64) -> WrittenBy {
+/// The last step that wrote, as a look through everything that happened finds it.
+fn slow_last_step(sample: &Sample, location: Location, position: u64) -> Option<usize> {
     let steps = &sample.log.steps[..position as usize];
-    let step = steps.iter().rposition(|done| match location {
+    steps.iter().rposition(|done| match location {
         Location::Register(index) => done.registers.contains(&index),
         Location::Control(index) => done.controls.contains(&index),
         Location::Memory { addr, size } => done.accesses.iter().any(|a| {
@@ -382,7 +388,12 @@ fn slow_last_write(sample: &Sample, location: Location, position: u64) -> Writte
             );
             writes && (addr..addr + u64::from(size)).any(|b| bytes.contains(&b))
         }),
-    });
+    })
+}
+
+/// The last write, by a step or an edit, found in the same way.
+fn slow_last_write(sample: &Sample, location: Location, position: u64) -> WrittenBy {
+    let step = slow_last_step(sample, location, position);
     let mut events = sample.run.recording().events().iter();
     let edit = events.rfind(|(at, event)| {
         let hit = match (event, location) {
@@ -424,6 +435,26 @@ fn searches_find_what_a_look_at_every_step_finds() {
                 "{location:?} at {position}"
             );
 
+            // In parts of any length, a search finds the same.
+            let in_parts = |random: &mut Random, sought| {
+                let mut search = recording.search(sought, 0..position);
+                loop {
+                    if let Some(found) = search.run(1 + random.below(40)) {
+                        break found.map(|step| step as usize);
+                    }
+                }
+            };
+            let before = &steps[..position as usize];
+            let wrote = in_parts(random, Sought::Write(location));
+            let expected = slow_last_step(&sample, location, position);
+            assert_eq!(wrote, expected, "{location:?} at {position}");
+            let pc = RAM_BASE + 4 * random.below(100);
+            let fetched = in_parts(random, Sought::Fetch(pc));
+            let expected = before.iter().rposition(|s| s.fetches.contains(&pc));
+            assert_eq!(fetched, expected, "{pc:#x} before {position}");
+            let trapped = in_parts(random, Sought::Trap(|trap| trap.interrupt));
+            assert_eq!(trapped, before.iter().rposition(|s| s.interrupted));
+
             let places = Breakpoints {
                 code: [RAM_BASE + 4 * random.below(100)].into(),
                 watches: vec![Watch {
@@ -462,6 +493,9 @@ fn searches_find_what_a_look_at_every_step_finds() {
             let found = recording.next_hit(position, &places);
             let next = (position as usize..steps.len())
                 .find(|&step| step as u64 > position && here(step) || access(step).is_some());
+            // The machine may stand at a breakpoint now, with no step from there yet.
+            let now = position < recording.end() && places.code.contains(&sample.direct.pc());
+            let next = next.or(now.then_some(steps.len()));
             assert_eq!(found.map(|h| h.step), next.map(|step| step as u64));
 
             let pc = RAM_BASE + 4 * random.below(60);

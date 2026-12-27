@@ -789,6 +789,10 @@ impl Computer for Machine {
         });
         found
     }
+    fn unwritten_since(&self, earlier: &Self, addr: u64, len: u64) -> bool {
+        let place = self.ram.offset(addr, len as usize);
+        place.is_some_and(|place| self.ram.unwritten_since(&earlier.ram, place, len as usize))
+    }
     fn unshared(&self, other: &Self) -> u64 {
         let devices = self.devices.iter().zip(&other.devices);
         let disks = devices.map(|devices| match (&devices.0.1, &devices.1.1) {

@@ -80,6 +80,13 @@ are processors for them.
   position for which any condition on the machine holds.
 - With `with_progress`, another thread can follow a search and cancel it. A
   cancelled question has the answer `None`, never a wrong one.
+- `search` looks in parts for the last write, the last execution of an
+  instruction or the last trap. It is for callers with a single thread, such as
+  a web page. `Repeat` and `Saved::opening` build an execution again in parts.
+
+A search for a write to memory skips the stretches in which nothing wrote to its
+page. The snapshots tell: the first write after one gives the machine a page of
+its own, so a page that two snapshots share was not written in between.
 
 Steps are counted when they complete. An instruction that waits for an answer,
 or that stops the machine with a fault, has not happened.

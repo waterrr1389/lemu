@@ -214,6 +214,13 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     /// Addresses, in ascending ranges, outside of which the memory of both is
     /// the same.
     fn differing(&self, other: &Self) -> Vec<Range<u64>>;
+    /// Whether nothing was written to `len` bytes of memory at `addr` between
+    /// `earlier`, a state that this computer went through, and now. False if
+    /// this is not known, which only makes a search take longer.
+    fn unwritten_since(&self, earlier: &Self, addr: u64, len: u64) -> bool {
+        let _ = (earlier, addr, len);
+        false
+    }
     /// About how many bytes keeping this computer costs next to `other`, an
     /// older copy of it.
     fn unshared(&self, other: &Self) -> u64 {

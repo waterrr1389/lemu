@@ -30,9 +30,14 @@ may change the interface.
 - Python bindings that run hundreds of forks in parallel and answer questions
   about their past (`bindings/python`).
 - `Saved`, an execution as bytes: whoever opens them has the whole past.
+- `Recording::search`, `Repeat` and `Saved::opening` do in parts what takes long,
+  for callers with a single thread. The web page shows their progress and lets
+  the person cancel.
 
 ### Changed
 
+- Searches for a write to memory skip everything between two snapshots that
+  share the page.
 - `Trace` indexes a window of a recording instead of a whole run from its start.
   It works for RV64, traps and threads, grows with a live machine, and gives the
   origin of a value and the call structure as before.

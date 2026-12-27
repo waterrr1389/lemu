@@ -74,12 +74,13 @@ pub use computer::{
 };
 pub use history::{
     Accesses, Breakpoints, Comparison, Difference, Edit, Event, Execution, Frame, Hit, Hop,
-    Lookout, Progress, Recording, Stepper, Trace, Via, Watch, WrittenBy, compare, compare_machines,
+    Lookout, Progress, Recording, Repeat, Search, Sought, Stepper, Trace, Via, Watch, WrittenBy,
+    compare, compare_machines,
 };
 pub use observe::{Access, AccessKind, Observer, Step, Trap};
 pub use program::{Program, Segment};
 pub use riscv::{Config, Input, Machine};
-pub use saved::{Saved, Source};
+pub use saved::{Opening, Saved, Source};
 pub use symbols::{Symbol, SymbolKind, Symbols};
 
 /// Compiles the example in the README.

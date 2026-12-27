@@ -228,6 +228,23 @@ impl Ram {
         }
     }
 
+    /// Whether nothing was written to these bytes, not even what was there
+    /// already, on the way here from `earlier`, a state of the same machine.
+    /// Writes elsewhere in their pages make this false, too.
+    pub fn unwritten_since(&self, earlier: &Self, offset: usize, len: usize) -> bool {
+        let last = offset + len.max(1) - 1;
+        (offset / PAGE..=last / PAGE).all(|page| {
+            let owned = |ram: &Self| ram.slots[page] & !GUARDED != 0;
+            // The first write after a snapshot makes a page of its own, which
+            // never becomes the shared one again.
+            let shared = match (self.image.page(page), earlier.image.page(page)) {
+                (Some(now), Some(then)) => Arc::ptr_eq(now, then),
+                (now, then) => now.is_none() && then.is_none(),
+            };
+            shared && !owned(self) && !owned(earlier)
+        })
+    }
+
     /// Bytes this RAM needs beyond what it shares with `other`.
     pub fn unshared(&self, other: &Self) -> u64 {
         let mut pages = self.own.len();
@@ -315,6 +332,26 @@ mod tests {
         b.freeze();
         assert!(a == b);
         assert_eq!(b.unshared(&a), 2 * PAGE as u64);
+    }
+
+    #[test]
+    fn a_write_of_what_was_there_is_a_write() {
+        let mut a = Ram::new([(0, 1 << 20)]);
+        let _ = a.write(PAGE, &[7; 8]);
+        a.freeze();
+        let mut b = a.clone();
+        assert!(b.unwritten_since(&a, 0, 1 << 20));
+        let _ = b.write(PAGE, &[7]);
+        for _ in 0..2 {
+            assert!(!b.unwritten_since(&a, PAGE + 100, 4));
+            assert!(!b.unwritten_since(&a, PAGE - 2, 4));
+            assert!(b.unwritten_since(&a, PAGE - 4, 4));
+            assert!(b.unwritten_since(&a, 2 * PAGE, 4));
+            b.freeze();
+        }
+        // So is the first write of zeros.
+        let _ = b.write(9 * PAGE, &[0]);
+        assert!(!b.unwritten_since(&a, 9 * PAGE, 1));
     }
 
     #[test]

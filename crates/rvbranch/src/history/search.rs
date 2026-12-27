@@ -2,7 +2,7 @@
 //! end backwards, one stretch between two snapshots at a time.
 
 use super::recording::{Edit, Event, Recording, Replay};
-use crate::{Access, Computer, Location, Observer};
+use crate::{Access, Computer, Location, Observer, Trap};
 use std::ops::Range;
 
 /// What gave a location the value it has at some position.
@@ -73,6 +73,8 @@ struct LastStep<F> {
 
 /// What a step may do, as an observer hears it.
 enum Effect<'a> {
+    Fetch(u64),
+    Trap(&'a Trap),
     Register(u8),
     Control(u16),
     Access(&'a Access),
@@ -87,6 +89,14 @@ impl<C: Computer, F: Fn(Effect) -> bool> Observer<C> for LastStep<F> {
         }
         self.now = position;
         false
+    }
+    #[inline]
+    fn fetch(&mut self, pc: u64, _: u32, _: u8) {
+        self.does |= (self.matches)(Effect::Fetch(pc));
+    }
+    #[inline]
+    fn trap(&mut self, trap: Trap, _: u64) {
+        self.does |= (self.matches)(Effect::Trap(&trap));
     }
     #[inline]
     fn register(&mut self, index: u8, _: u64) {
@@ -162,7 +172,15 @@ impl<C: Computer> Recording<C> {
         search(&mut replay, stretch).filter(|_| !self.is_cancelled())
     }
 
-    /// Finds something in the last stretch of `range` that has it.
+    /// Whether nothing between a mark and the next one wrote to this memory. If
+    /// it is false, something may have.
+    pub(super) fn unwritten_after(&self, mark: usize, addr: u64, size: u64) -> bool {
+        let states = self.state_of(mark).zip(self.state_of(mark + 1));
+        states.is_some_and(|(earlier, next)| next.unwritten_since(earlier, addr, size))
+    }
+
+    /// Finds something in the last stretch of `range` that has it. `skip` names
+    /// marks after which it certainly is not.
     ///
     /// Stretches do not depend on each other, so several are executed at once
     /// if there are processors for it. The first one is executed alone, since
@@ -170,9 +188,10 @@ impl<C: Computer> Recording<C> {
     pub(super) fn backwards<T: Send>(
         &self,
         range: Range<u64>,
+        skip: impl Fn(usize) -> bool,
         search: impl Fn(&mut Replay<C>, Range<u64>) -> Option<T> + Sync,
     ) -> Option<T> {
-        let mut stretches = self.stretches(range);
+        let mut stretches = self.stretches(range).filter(|stretch| !skip(stretch.0));
         // An error means that there are no threads here, as in a browser.
         let limit = std::thread::available_parallelism().map_or(1, usize::from);
         let mut count = 1;
@@ -246,20 +265,18 @@ impl<C: Computer> Recording<C> {
         }
         let computer = self.first();
         let location = location.whole(computer);
-        let events = self.events();
-        let edited = events[..events.partition_point(|e| e.0 <= position)]
-            .iter()
-            .rev()
-            .find_map(|(at, event)| match event {
-                Event::Edit(edit) if location.changed_by(edit, computer) => Some(*at),
-                _ => None,
-            });
+        let edited = self.last_edit(location, position);
         // A step from the position of the edit comes after it.
         let since = edited.unwrap_or(self.start());
-        let step = self.last_step(since..position, |effect| match effect {
+        let skip = |mark| match location {
+            Location::Memory { addr, size } => self.unwritten_after(mark, addr, size.into()),
+            _ => false,
+        };
+        let step = self.last_step(since..position, skip, |effect| match effect {
             Effect::Register(index) => location == Location::Register(index),
             Effect::Control(index) => location == Location::Control(index).whole(computer),
             Effect::Access(access) => location.written_by(access),
+            _ => false,
         });
         if self.is_cancelled() {
             return None;
@@ -271,6 +288,34 @@ impl<C: Computer> Recording<C> {
         })
     }
 
+    /// The position of the last edit, at `position` or before, that gave
+    /// `location` a value.
+    pub fn last_edit(&self, location: Location, position: u64) -> Option<u64> {
+        let events = self.events();
+        let before = &events[..events.partition_point(|e| e.0 <= position)];
+        before.iter().rev().find_map(|(at, event)| match event {
+            Event::Edit(edit) if location.changed_by(edit, self.first()) => Some(*at),
+            _ => None,
+        })
+    }
+
+    /// Prepares to look for the last step from a position in `range` that did
+    /// something, in parts.
+    pub fn search(&self, sought: Sought, range: Range<u64>) -> Search<C> {
+        let sought = match sought {
+            Sought::Write(location) => Sought::Write(location.whole(self.first())),
+            other => other,
+        };
+        let start = range.start.max(self.start());
+        Search {
+            recording: self.clone(),
+            sought,
+            start,
+            end: range.end.clamp(start, self.end().max(start)),
+            stretch: None,
+        }
+    }
+
     /// The last step before `before` with an access for which `condition`
     /// holds. `None` if there is none, or if this was
     /// [cancelled](Self::with_progress).
@@ -279,14 +324,23 @@ impl<C: Computer> Recording<C> {
         before: u64,
         condition: impl Fn(&Access) -> bool + Sync,
     ) -> Option<u64> {
-        self.last_step(0..before, |effect| match effect {
-            Effect::Access(access) => condition(access),
-            _ => false,
-        })
+        self.last_step(
+            0..before,
+            |_| false,
+            |effect| match effect {
+                Effect::Access(access) => condition(access),
+                _ => false,
+            },
+        )
     }
 
-    fn last_step(&self, range: Range<u64>, matches: impl Fn(Effect) -> bool + Sync) -> Option<u64> {
-        self.backwards(range, |replay, part| {
+    fn last_step(
+        &self,
+        range: Range<u64>,
+        skip: impl Fn(usize) -> bool,
+        matches: impl Fn(Effect) -> bool + Sync,
+    ) -> Option<u64> {
+        self.backwards(range, skip, |replay, part| {
             let mut last = LastStep {
                 now: part.start,
                 does: false,
@@ -296,5 +350,126 @@ impl<C: Computer> Recording<C> {
             replay.run(part.end, &mut last);
             last.found
         })
+    }
+}
+
+/// What a [`Search`] looks for in a step.
+#[derive(Clone, Copy, Debug)]
+pub enum Sought {
+    /// It gave this location a value, as for [`Recording::last_write`]. Edits
+    /// are not steps, see [`Recording::last_edit`].
+    Write(Location),
+    /// It executed the instruction at this address.
+    Fetch(u64),
+    /// It took a trap for which this is true.
+    Trap(fn(&Trap) -> bool),
+}
+
+/// A search backwards that is done in parts, for callers that have only one
+/// thread and something else to do in between. [`Recording::search`] makes one.
+///
+/// It keeps the past as it was then. To cancel it, drop it.
+pub struct Search<C: Computer> {
+    recording: Recording<C>,
+    sought: Sought,
+    /// Where it gives up.
+    start: u64,
+    /// Everything from here on has been looked at.
+    end: u64,
+    stretch: Option<Stretch<C>>,
+}
+
+/// A stretch between two snapshots that is being executed again.
+struct Stretch<C> {
+    computer: C,
+    /// Index of the event that comes next.
+    next: usize,
+    range: Range<u64>,
+    found: Option<u64>,
+}
+
+impl<C: Computer> Search<C> {
+    /// Executes about `steps` steps. `None` if it has to go on after that;
+    /// otherwise the position of the step, or `None` if there is none.
+    pub fn run(&mut self, steps: u64) -> Option<Option<u64>> {
+        match self.sought {
+            Sought::Write(location) => self.run_for(steps, |effect| match effect {
+                Effect::Register(index) => location == Location::Register(index),
+                Effect::Control(index) => {
+                    matches!(location, Location::Control(whole) if whole == index)
+                }
+                Effect::Access(access) => location.written_by(access),
+                _ => false,
+            }),
+            Sought::Fetch(addr) => self.run_for(
+                steps,
+                |effect| matches!(effect, Effect::Fetch(pc) if pc == addr),
+            ),
+            Sought::Trap(wanted) => self.run_for(
+                steps,
+                |effect| matches!(effect, Effect::Trap(trap) if wanted(trap)),
+            ),
+        }
+    }
+
+    /// How many positions are left to look at, if it finds nothing.
+    pub fn left(&self) -> u64 {
+        self.end - self.start
+    }
+
+    fn run_for(&mut self, steps: u64, matches: impl Fn(Effect) -> bool) -> Option<Option<u64>> {
+        let mut left = steps.max(1);
+        while left > 0 {
+            let Some(mut stretch) = self.stretch.take() else {
+                let next = self.recording.stretches(self.start..self.end).next();
+                let Some((mark, range)) = next else {
+                    return Some(None);
+                };
+                if let Sought::Write(Location::Memory { addr, size }) = self.sought
+                    && self.recording.unwritten_after(mark, addr, size.into())
+                {
+                    self.end = range.start;
+                    continue;
+                }
+                let replay = self.recording.replay_from(mark);
+                self.stretch = Some(Stretch {
+                    next: replay.next,
+                    computer: replay.computer,
+                    range,
+                    found: None,
+                });
+                continue;
+            };
+            let now = stretch.computer.position();
+            let Range { start, end } = stretch.range;
+            if now == end {
+                if stretch.found.is_some() {
+                    return Some(stretch.found);
+                }
+                self.end = start;
+                continue;
+            }
+            let part = if now < start { start } else { end };
+            let to = part.min(now.saturating_add(left));
+            let events = self.recording.events();
+            let mut replay = Replay::new(stretch.computer, events, stretch.next, None);
+            if now < start {
+                replay.go(to);
+            } else {
+                let mut last = LastStep {
+                    now,
+                    does: false,
+                    found: stretch.found,
+                    matches: &matches,
+                };
+                replay.run(to, &mut last);
+                stretch.found = last.found;
+            }
+            left -= to - now;
+            stretch.next = replay.next;
+            stretch.computer = replay.computer;
+            self.stretch = Some(stretch);
+        }
+        None
     }
 }

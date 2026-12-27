@@ -27,7 +27,7 @@
 //! Version 1 has no inputs that had not arrived, and version 2 no disk.
 
 use crate::{
-    Computer, Edit, Event, Execution, Input, Machine, Program,
+    Computer, Edit, Event, Execution, Input, Machine, Program, Repeat,
     riscv::{Board, Xlen},
 };
 
@@ -115,6 +115,13 @@ impl Saved {
     /// Executes everything again, which takes as long as it did the first
     /// time. More than `limit` steps are refused.
     pub fn open(&self, limit: u64) -> Result<(Program, Execution<Machine>), String> {
+        let mut opening = self.opening(limit)?;
+        while !opening.run(u64::MAX)? {}
+        opening.finish()
+    }
+
+    /// Prepares to do what [`open`](Self::open) does in parts.
+    pub fn opening(&self, limit: u64) -> Result<Opening, String> {
         if self.end > limit {
             return Err(format!(
                 "the execution has {} steps, more than the {limit} allowed",
@@ -122,18 +129,12 @@ impl Saved {
             ));
         }
         let (program, machine) = self.source.machine()?;
-        let mut execution = Execution::repeat(machine, self.events.iter().cloned(), self.end)?;
-        if digest(&execution) != self.digest {
-            return Err(
-                "this version executes the program differently from the one that saved it".into(),
-            );
-        }
-        for (position, input) in &self.scheduled {
-            if !execution.schedule(*position, *input) {
-                return Err(format!("this machine cannot take {input:?}"));
-            }
-        }
-        Ok((program, execution))
+        Ok(Opening {
+            program,
+            repeat: Repeat::new(machine, self.events.iter().cloned(), self.end),
+            scheduled: self.scheduled.clone(),
+            digest: self.digest,
+        })
     }
 
     /// The contents of a file, for [`from_bytes`](Self::from_bytes). They include
@@ -176,6 +177,44 @@ impl Saved {
 }
 
 const DAMAGED: &str = "the saved execution is damaged or incomplete";
+
+/// A saved execution that is being opened in parts. [`Saved::opening`] makes
+/// one.
+pub struct Opening {
+    program: Program,
+    repeat: Repeat<Machine>,
+    scheduled: Vec<(u64, Input)>,
+    digest: u64,
+}
+
+impl Opening {
+    /// Executes at most `steps` steps. True once all of them are done.
+    pub fn run(&mut self, steps: u64) -> Result<bool, String> {
+        self.repeat.run(steps)
+    }
+
+    /// How many steps are left.
+    pub fn left(&self) -> u64 {
+        self.repeat.left()
+    }
+
+    /// The program and its execution. An error if that is not what was saved,
+    /// or not all of it was executed.
+    pub fn finish(self) -> Result<(Program, Execution<Machine>), String> {
+        let mut execution = self.repeat.finish();
+        if digest(&execution) != self.digest {
+            return Err(
+                "this version executes the program differently from the one that saved it".into(),
+            );
+        }
+        for (position, input) in self.scheduled {
+            if !execution.schedule(position, input) {
+                return Err(format!("this machine cannot take {input:?}"));
+            }
+        }
+        Ok((self.program, execution))
+    }
+}
 
 /// FNV-1a over what a difference in execution would soon show up in.
 fn digest(execution: &Execution<Machine>) -> u64 {
@@ -415,6 +454,15 @@ mod tests {
         assert_eq!(opened.recording().output(), b"F");
         assert!(opened.recording().at(3) == run.recording().at(3));
         assert!(read.open(3).is_err());
+
+        let mut opening = read.opening(1000).unwrap();
+        let mut left = vec![opening.left()];
+        while !opening.run(1).unwrap() {
+            left.push(opening.left());
+        }
+        assert!(left.is_sorted_by(|a, b| a > b), "{left:?}");
+        assert_eq!(opening.left(), 0);
+        assert!(opening.finish().unwrap().1.machine() == run.machine());
     }
 
     #[test]

@@ -312,6 +312,11 @@ impl<C: Computer> Recording<C> {
         after.checked_sub(1)
     }
 
+    pub(super) fn state_of(&self, mark: usize) -> Option<&C> {
+        let state: &C = &self.marks.get(mark)?.state;
+        Some(state)
+    }
+
     pub(super) fn position_of(&self, mark: usize) -> u64 {
         self.marks[mark].position
     }

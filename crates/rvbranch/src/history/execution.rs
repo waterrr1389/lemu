@@ -57,7 +57,7 @@ impl<C: Computer> Execution<C> {
 
     /// Builds an execution again from the state it started in, the
     /// [events](Recording::events) of its recording, and how far it came. This
-    /// takes as long as the original run.
+    /// takes as long as the original run. Use a [`Repeat`] to do it in parts.
     ///
     /// Events may come from an untrusted source. An error tells which of them
     /// cannot have happened to this machine.
@@ -66,31 +66,9 @@ impl<C: Computer> Execution<C> {
         events: impl IntoIterator<Item = (u64, Event<C::Input>)>,
         end: u64,
     ) -> Result<Self, String> {
-        let mut execution = Self::new(machine);
-        let run_to = |execution: &mut Self, position: u64| {
-            let now = execution.position();
-            let steps = position
-                .checked_sub(now)
-                .ok_or_else(|| format!("position {position} comes after {now}"))?;
-            execution.run(steps);
-            match execution.position() {
-                at if at == position => Ok(()),
-                at => Err(format!("the run ends at {at}, before position {position}")),
-            }
-        };
-        for (position, event) in events {
-            run_to(&mut execution, position)?;
-            match event {
-                Event::Input(input) => {
-                    if !execution.send(input.clone()) {
-                        return Err(format!("this machine cannot take {input:?}"));
-                    }
-                }
-                Event::Edit(edit) => execution.edit(edit)?,
-            }
-        }
-        run_to(&mut execution, end)?;
-        Ok(execution)
+        let mut repeat = Repeat::new(machine, events, end);
+        while !repeat.run(u64::MAX)? {}
+        Ok(repeat.finish())
     }
 
     /// The machine as it is now. To change it, use [`edit`](Self::edit) and
@@ -346,5 +324,69 @@ struct Until<F>(F);
 impl<C: Computer, F: FnMut(&C) -> bool> Observer<C> for Until<F> {
     fn stop(&mut self, computer: &C) -> bool {
         (self.0)(computer)
+    }
+}
+
+/// An execution that is built again in parts, as [`Execution::repeat`] does at
+/// once.
+pub struct Repeat<C: Computer> {
+    execution: Execution<C>,
+    events: VecDeque<(u64, Event<C::Input>)>,
+    end: u64,
+}
+
+impl<C: Computer> Repeat<C> {
+    /// Prepares it, from the state the execution started in.
+    pub fn new(
+        machine: C,
+        events: impl IntoIterator<Item = (u64, Event<C::Input>)>,
+        end: u64,
+    ) -> Self {
+        Self {
+            execution: Execution::new(machine),
+            events: events.into_iter().collect(),
+            end,
+        }
+    }
+
+    /// Goes on for at most `steps` steps. True once everything has happened. An
+    /// error tells which event cannot have happened to this machine.
+    pub fn run(&mut self, steps: u64) -> Result<bool, String> {
+        let until = self.execution.position().saturating_add(steps);
+        loop {
+            let target = self.events.front().map_or(self.end, |event| event.0);
+            let now = self.execution.position();
+            if target < now {
+                return Err(format!("position {target} comes after {now}"));
+            }
+            let part = target.min(until);
+            self.execution.run(part - now);
+            let at = self.execution.position();
+            if at != part {
+                return Err(format!("the run ends at {at}, before position {target}"));
+            }
+            if part != target {
+                return Ok(false);
+            }
+            match self.events.pop_front() {
+                Some((_, Event::Input(input))) => {
+                    if !self.execution.send(input.clone()) {
+                        return Err(format!("this machine cannot take {input:?}"));
+                    }
+                }
+                Some((_, Event::Edit(edit))) => self.execution.edit(edit)?,
+                None => return Ok(true),
+            }
+        }
+    }
+
+    /// How many steps are left.
+    pub fn left(&self) -> u64 {
+        self.end.saturating_sub(self.execution.position())
+    }
+
+    /// The execution as far as it has come.
+    pub fn finish(self) -> Execution<C> {
+        self.execution
     }
 }
