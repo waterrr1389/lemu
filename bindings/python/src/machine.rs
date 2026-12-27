@@ -5,7 +5,7 @@ use crate::{
     results::{Difference, Instruction, Screen, Step, Stop, Stopped, Write},
 };
 use pyo3::{
-    exceptions::{PyIndexError, PyKeyError, PyOSError, PyValueError},
+    exceptions::{PyIndexError, PyKeyError, PyValueError},
     prelude::*,
     types::{PyBytes, PyString},
 };
@@ -119,26 +119,28 @@ impl Machine {
 #[pymethods]
 impl Machine {
     #[new]
-    #[pyo3(signature = (program, *, name=None, board=None, rv64=false, memory=None))]
+    #[pyo3(signature = (program, *, name=None, board=None, rv64=false, memory=None, disk=None))]
     fn new(
         program: File,
         name: Option<String>,
         board: Option<String>,
         rv64: bool,
         memory: Option<u64>,
+        disk: Option<File>,
     ) -> PyResult<Self> {
-        let (file, own_name) = match program {
-            File::Contents(bytes) => (bytes, "program".into()),
+        let own_name = match &program {
+            File::Contents(_) => "program".into(),
             File::Path(path) => {
-                let file = std::fs::read(&path)
-                    .map_err(|e| PyOSError::new_err(format!("{}: {e}", path.display())))?;
                 let name = path.file_name().unwrap_or_default();
-                (file, name.to_string_lossy().into_owned())
+                name.to_string_lossy().into_owned()
             }
         };
+        let file = program.read()?;
+        let disk = disk.map(File::read).transpose()?;
         let name = name.unwrap_or(own_name);
         let board = match board {
             Some(board) => board,
+            None if disk.is_some() => "virt".into(),
             None => {
                 let program = Program::load(&name, &file).map_err(refuse)?;
                 program.board().name.into()
@@ -150,6 +152,7 @@ impl Machine {
             board,
             rv64,
             memory,
+            disk,
         };
         let (program, machine) = source.machine().map_err(refuse)?;
         Ok(Self {
@@ -222,6 +225,11 @@ impl Machine {
             return Err(outside());
         }
         Ok(PyBytes::new(py, &bytes))
+    }
+
+    /// See [`Computer::translate`].
+    fn translate(&self, addr: Address) -> PyResult<Option<u64>> {
+        Ok(self.machine().translate(self.resolve(addr)?))
     }
 
     fn write(&mut self, addr: Address, data: Vec<u8>) -> PyResult<()> {

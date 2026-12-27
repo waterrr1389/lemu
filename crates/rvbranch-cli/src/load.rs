@@ -20,6 +20,9 @@ pub struct Options {
     /// Size of the RAM, such as 32M or 1G
     #[arg(long, value_name = "SIZE", value_parser = number::size)]
     pub memory: Option<u64>,
+    /// The contents of the machine's disk; the file itself is never changed
+    #[arg(long, value_name = "FILE")]
+    pub disk: Option<PathBuf>,
     /// Run a flat image as a 64-bit program; ELF files say it themselves
     #[arg(long)]
     pub rv64: bool,
@@ -104,13 +107,25 @@ const SAVED_LIMIT: u64 = 100_000_000_000;
 pub fn load(options: &Options) -> Result<Loaded, String> {
     let path = options.program.display();
     let file = std::fs::read(&options.program).map_err(|e| format!("{path}: {e}"))?;
+    let disk = options.disk.as_ref();
+    let disk = disk.map(|path| std::fs::read(path).map_err(|e| format!("{}: {e}", path.display())));
     let name = options.program.file_name().unwrap_or_default();
-    read(&name.to_string_lossy(), file, options).map_err(|e| format!("{path}: {e}"))
+    read(&name.to_string_lossy(), file, disk.transpose()?, options)
+        .map_err(|e| format!("{path}: {e}"))
 }
 
-fn read(name: &str, file: Vec<u8>, options: &Options) -> Result<Loaded, String> {
+fn read(
+    name: &str,
+    file: Vec<u8>,
+    disk: Option<Vec<u8>>,
+    options: &Options,
+) -> Result<Loaded, String> {
     if let Ok(saved) = Saved::from_bytes(&file) {
-        if options.machine.is_some() || options.memory.is_some() || options.args.is_some() {
+        if options.machine.is_some()
+            || options.memory.is_some()
+            || options.args.is_some()
+            || disk.is_some()
+        {
             return Err("a saved execution has its machine and arguments already".into());
         }
         let (program, run) = saved.open(SAVED_LIMIT)?;
@@ -126,6 +141,8 @@ fn read(name: &str, file: Vec<u8>, options: &Options) -> Result<Loaded, String> 
     }
     let board = match options.machine {
         Some(board) => board,
+        // Only one machine has a disk.
+        None if disk.is_some() => board("virt")?,
         None => Program::load(name, &file)?.board(),
     };
     let source = Source {
@@ -134,6 +151,7 @@ fn read(name: &str, file: Vec<u8>, options: &Options) -> Result<Loaded, String> 
         board: board.name.into(),
         rv64: options.rv64,
         memory: options.memory,
+        disk,
     };
     let (program, machine) = source.machine()?;
     let mut run = Execution::new(machine);

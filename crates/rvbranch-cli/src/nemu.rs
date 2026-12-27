@@ -121,6 +121,7 @@ fn load(options: &Options) -> Result<Loaded, String> {
         board: board.into(),
         rv64: told.config().xlen == Xlen::Rv64,
         memory: None,
+        disk: None,
     };
     let (mut program, machine) = source.machine()?;
     program.symbols = told.symbols;

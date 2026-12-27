@@ -1,7 +1,7 @@
 //! What the methods accept beyond plain numbers.
 
 use pyo3::{
-    exceptions::{PyKeyError, PyOverflowError, PyValueError},
+    exceptions::{PyKeyError, PyOSError, PyOverflowError, PyValueError},
     prelude::*,
 };
 use rvbranch::{Accesses, Breakpoints, Symbols, Watch};
@@ -12,6 +12,16 @@ use std::path::PathBuf;
 pub enum File {
     Contents(Vec<u8>),
     Path(PathBuf),
+}
+
+impl File {
+    pub fn read(self) -> PyResult<Vec<u8>> {
+        match self {
+            Self::Contents(bytes) => Ok(bytes),
+            Self::Path(path) => std::fs::read(&path)
+                .map_err(|e| PyOSError::new_err(format!("{}: {e}", path.display()))),
+        }
+    }
 }
 
 #[derive(FromPyObject)]

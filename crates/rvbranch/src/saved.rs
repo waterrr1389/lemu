@@ -10,6 +10,7 @@
 //!
 //! ```text
 //! name  file  board  rv64 (0 or 1)  memory (0: the board's)
+//! disk (0: none, 1: its contents follow)
 //! number of events, then for each:
 //!     steps since the event before, kind, and depending on the kind:
 //!     0 answer: value       1 serial: byte       2 key down: code
@@ -23,7 +24,7 @@
 //! digest (8 bytes, little-endian)
 //! ```
 //!
-//! Version 1 has no inputs that had not arrived.
+//! Version 1 has no inputs that had not arrived, and version 2 no disk.
 
 use crate::{
     Computer, Edit, Event, Execution, Input, Machine, Program,
@@ -31,7 +32,7 @@ use crate::{
 };
 
 const MAGIC: &[u8] = b"RVBRANCH";
-const VERSION: u64 = 2;
+const VERSION: u64 = 3;
 /// The most RAM a machine is given. Even untouched memory costs a little.
 const MEMORY_LIMIT: u64 = 64 << 30;
 
@@ -48,6 +49,9 @@ pub struct Source {
     pub rv64: bool,
     /// Bytes of RAM, if not as many as the board has.
     pub memory: Option<u64>,
+    /// What the disk contains at the start, for a board that has a place for
+    /// one.
+    pub disk: Option<Vec<u8>>,
 }
 
 impl Source {
@@ -65,6 +69,11 @@ impl Source {
                 return Err(format!("{memory} bytes of RAM are too many"));
             }
             config.ram[0].1 = memory;
+        }
+        if let Some(disk) = &self.disk
+            && !config.insert_disk(disk)
+        {
+            return Err(format!("the board {} has no place for a disk", self.board));
         }
         let machine = program.machine_with(config)?;
         Ok((program, machine))
@@ -137,6 +146,10 @@ impl Saved {
         out.bytes(self.source.board.as_bytes());
         out.number(self.source.rv64.into());
         out.number(self.source.memory.unwrap_or(0));
+        out.number(self.source.disk.is_some().into());
+        if let Some(disk) = &self.source.disk {
+            out.bytes(disk);
+        }
         out.events(&self.events);
         out.number(self.end);
         out.number(self.position);
@@ -323,6 +336,11 @@ impl<'a> Reader<'a> {
                 _ => return None,
             },
             memory: Some(self.number()?).filter(|&size| size > 0),
+            disk: match if version >= 3 { self.number()? } else { 0 } {
+                0 => None,
+                1 => Some(self.bytes()?.into()),
+                _ => return None,
+            },
         };
         let events = self.events()?;
         let end = self.number()?;
@@ -350,6 +368,7 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::riscv::Device;
 
     /// Reads two numbers, prints the character with their sum, and ends.
     const PROGRAM: [u32; 6] = [
@@ -368,6 +387,7 @@ mod tests {
             board: "basic".into(),
             rv64: true,
             memory: Some(1 << 20),
+            disk: None,
         };
         let (_, machine) = source.machine().unwrap();
         let mut run = Execution::new(machine);
@@ -418,16 +438,43 @@ mod tests {
     }
 
     #[test]
-    fn the_first_version_is_still_read() {
+    fn earlier_versions_are_still_read() {
         let (_, saved) = example();
         let mut bytes = saved.to_bytes();
-        assert!(saved.scheduled.is_empty());
-        // The empty list is one zero in front of the digest.
+        bytes[MAGIC.len()] = VERSION as u8 + 1;
+        assert!(Saved::from_bytes(&bytes).unwrap_err().contains("newer"));
+        // That there is no disk is a zero after the memory, 2^20 in LEB128.
+        let memory = bytes.windows(4).position(|at| at == [0x80, 0x80, 0x40, 0]);
+        bytes.remove(memory.unwrap() + 3);
+        bytes[MAGIC.len()] = 2;
+        assert_eq!(Saved::from_bytes(&bytes).unwrap(), saved);
+        // That nothing was to arrive is a zero in front of the digest.
         assert_eq!(bytes.remove(bytes.len() - 9), 0);
         bytes[MAGIC.len()] = 1;
         assert_eq!(Saved::from_bytes(&bytes).unwrap(), saved);
-        bytes[MAGIC.len()] = 3;
-        assert!(Saved::from_bytes(&bytes).unwrap_err().contains("newer"));
+    }
+
+    #[test]
+    fn a_disk_is_part_of_the_origin() {
+        let mut source = example().1.source;
+        source.disk = Some(vec![7; 1000]);
+        assert!(source.machine().is_err());
+        source.board = "virt".into();
+        source.memory = None;
+        let saved = Saved::new(
+            source.clone(),
+            &Execution::new(source.machine().unwrap().1),
+            0,
+        );
+        let read = Saved::from_bytes(&saved.to_bytes()).unwrap();
+        assert_eq!(read, saved);
+        let (_, opened) = read.open(0).unwrap();
+        let mut devices = opened.machine().devices();
+        let disk = devices.find_map(|(_, device)| match device {
+            Device::Disk(disk) => Some(disk),
+            _ => None,
+        });
+        assert_eq!(disk.unwrap().size(), Some(1024));
     }
 
     #[test]

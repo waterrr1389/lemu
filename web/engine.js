@@ -47,11 +47,17 @@ export class Engine {
     return decoder.decode(this.bytes(at));
   }
 
-  open(name, file, board = "") {
-    const head = encoder.encode(`${board}\n${name.replaceAll("\n", " ")}\n`);
-    const given = new Uint8Array(head.length + file.length);
-    given.set(head);
-    given.set(file, head.length);
+  // A disk is what it contains, for the board virt.
+  open(name, file, board = "", disk = null) {
+    const line = name.replaceAll("\n", " ");
+    const head = encoder.encode(`${board}\n${line}\n${disk ? disk.length : ""}\n`);
+    const parts = disk ? [head, disk, file] : [head, file];
+    const given = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+    let at = 0;
+    for (const part of parts) {
+      given.set(part, at);
+      at += part.length;
+    }
     this.replace(() => {
       this.give(given);
       return this.text(this.wasm.rv_open());

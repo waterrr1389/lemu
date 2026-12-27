@@ -37,9 +37,10 @@ pub struct Session {
 
 impl Session {
     /// Opens a program on the board with this name, or without one on the board
-    /// that it seems to be built for.
-    pub fn open(name: &str, file: &[u8], board: &str) -> Result<Self, String> {
+    /// that it seems to be built for. The disk is for the board `virt`.
+    pub fn open(name: &str, file: &[u8], board: &str, disk: Option<&[u8]>) -> Result<Self, String> {
         let board = match board {
+            "" if disk.is_some() => "virt",
             "" => Program::load(name, file)?.board().name,
             board => board,
         };
@@ -49,6 +50,7 @@ impl Session {
             board: board.into(),
             rv64: false,
             memory: None,
+            disk: disk.map(Into::into),
         };
         let (program, machine) = source.machine()?;
         Ok(Self::new(source, program, Execution::new(machine)))
@@ -185,6 +187,20 @@ impl Session {
     }
 
     /// Adds or removes a breakpoint.
+    /// Memory at an address of the program, or nothing if not all of it is
+    /// there.
+    pub fn memory(&self, addr: u64, size: usize) -> Option<Vec<u8>> {
+        let mut bytes = vec![0; size];
+        read(self.machine(), addr, &mut bytes).then_some(bytes)
+    }
+
+    /// Writes a word at an address of the program.
+    pub fn set_word(&mut self, addr: u64, value: u32) -> Result<(), String> {
+        let place = self.machine().translate(addr).unwrap_or(addr);
+        let bytes = value.to_le_bytes().into();
+        self.edit(Edit::Memory { addr: place, bytes })
+    }
+
     pub fn toggle_breakpoint(&mut self, pc: u64) {
         match self.breakpoints.iter().position(|&b| b == pc) {
             Some(index) => {
@@ -316,8 +332,15 @@ impl Session {
     }
 
     /// What gave a place its present value, and if one other place decided
-    /// about that value, which.
+    /// about that value, which. Memory is named by the program's address.
     pub fn last_write(&self, location: Location) -> String {
+        let location = match location {
+            Location::Memory { addr, size } => Location::Memory {
+                addr: self.machine().translate(addr).unwrap_or(addr),
+                size,
+            },
+            other => other,
+        };
         let write = self.recording().last_write(location, self.position());
         let (kind, position) = match write {
             Some(WrittenBy::Step(position)) => ("step", position),
@@ -339,13 +362,25 @@ impl Session {
             return json.end();
         };
         let json = json.text("text", &self.text(&inst, step.pc));
+        // The step may have made the machine write there, not the instruction.
+        let writer = match location {
+            Location::Memory { addr, size } => step.accesses.iter().rev().find(|a| {
+                let apart = a.addr + u64::from(a.size) <= addr || addr + u64::from(size) <= a.addr;
+                a.kind.writes() && !apart
+            }),
+            _ => None,
+        };
+        let writer = writer.map(|access| access.kind);
+        let json = json.raw("device", writer == Some(AccessKind::Transfer));
         let source = match (location, inst.op) {
             (Location::Register(_), Op::Load { .. }) => {
                 let load = step.accesses.iter().find(|a| a.kind == AccessKind::Load);
-                load.map(|load| Json::object().hex("addr", load.addr).end())
+                load.map(|load| Json::object().hex("addr", load.virt).end())
             }
             (Location::Register(_), Op::Imm(..)) => register(inst.rs1),
-            (Location::Memory { .. }, Op::Store { .. }) => register(inst.rs2),
+            (Location::Memory { .. }, Op::Store { .. }) if writer == Some(AccessKind::Store) => {
+                register(inst.rs2)
+            }
             _ => None,
         };
         json.raw("source", source.unwrap_or("null".into())).end()
@@ -433,16 +468,28 @@ impl Session {
     }
 }
 
+/// Reads what the program would see at an address. False if not all of it is
+/// memory.
+fn read(machine: &Machine, addr: u64, bytes: &mut [u8]) -> bool {
+    const PAGE: u64 = 4096;
+    let first = bytes.len().min((PAGE - addr % PAGE) as usize);
+    let (now, rest) = bytes.split_at_mut(first);
+    let found = machine
+        .translate(addr)
+        .is_some_and(|at| machine.read(at, now));
+    found && (rest.is_empty() || read(machine, addr.wrapping_add(first as u64), rest))
+}
+
 /// The bytes of the instruction at an address, and how many there are.
 fn instruction_in(machine: &Machine, addr: u64) -> Option<(u32, usize)> {
     let mut bytes = [0; 4];
-    if !machine.read(addr, &mut bytes[..2]) {
+    if !read(machine, addr, &mut bytes[..2]) {
         return None;
     }
     if bytes[0] & 3 != 3 {
         return Some((u32::from_le_bytes(bytes), 2));
     }
-    let whole = machine.read(addr, &mut bytes);
+    let whole = read(machine, addr, &mut bytes);
     whole.then_some((u32::from_le_bytes(bytes), 4))
 }
 
@@ -470,7 +517,7 @@ mod tests {
 
     #[test]
     fn the_panic_is_traced_back_to_the_write_that_caused_it() {
-        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu").unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
         session.advance(1 << 20, 200_000);
         type_line(&mut session, "rename 1 primefinder");
         assert!(!session.advance(1 << 24, FOREVER));
@@ -510,7 +557,7 @@ mod tests {
 
     #[test]
     fn the_past_repeats_until_something_else_arrives() {
-        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu").unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
         session.advance(1 << 20, 200_000);
         let before = session.position();
         type_line(&mut session, "echo one");
@@ -531,7 +578,7 @@ mod tests {
 
     #[test]
     fn what_cannot_happen_leaves_the_future_as_it_is() {
-        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu").unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
         session.advance(1 << 20, 200_000);
         let end = session.position();
         session.go(10);
@@ -542,7 +589,7 @@ mod tests {
 
     #[test]
     fn a_breakpoint_stops_a_run_once() {
-        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu").unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
         let entry = session.find("trap_entry").unwrap();
         session.toggle_breakpoint(entry);
         assert!(!session.advance(1 << 20, FOREVER));
@@ -553,8 +600,58 @@ mod tests {
     }
 
     #[test]
+    fn a_program_is_shown_by_its_own_addresses() {
+        const TABLE: u64 = 0x8000_1000;
+        let program = [
+            0x3020_0073u32, // mret
+            0x0041_3503,    // ld a0, 4(sp)
+            0x0000_0013,    // nop
+        ];
+        let file: Vec<u8> = program.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let mut session = Session::open("mapped", &file, "virt", None).unwrap();
+        // The first GiB of addresses is the RAM.
+        let entry: u64 = 0x8000_0000 >> 12 << 10 | 0xcf;
+        session
+            .edit(Edit::Memory {
+                addr: TABLE,
+                bytes: entry.to_le_bytes().into(),
+            })
+            .unwrap();
+        for (name, value) in [
+            ("satp", 8 << 60 | TABLE >> 12),
+            ("pmpaddr0", u64::MAX >> 10),
+            ("pmpcfg0", 0xf),
+            ("mepc", 4),
+            ("mstatus", 1 << 11),
+        ] {
+            let csr = rvbranch::riscv::csr_number(name).unwrap();
+            session.edit(Edit::Control(csr, value)).unwrap();
+        }
+        session.edit(Edit::Register(2, 0)).unwrap();
+        session.advance(2, u64::MAX);
+        assert_eq!(session.machine().pc(), 8);
+        assert!(
+            session.listing(1, 2).contains("ld"),
+            "{}",
+            session.listing(1, 2)
+        );
+        assert_eq!(session.memory(4, 4), Some(file[4..8].to_vec()));
+        assert_eq!(session.memory(0x4000_0000, 1), None);
+        // What was read is followed by the address that the program used.
+        let read = session.last_write(Location::Register(10));
+        assert!(read.contains("\"addr\":\"4\""), "{read}");
+        session.set_word(0x100, 7).unwrap();
+        assert_eq!(session.memory(0x100, 4), Some(vec![7, 0, 0, 0]));
+        let place = Location::Memory {
+            addr: 0x100,
+            size: 4,
+        };
+        assert!(session.last_write(place).contains("edit"));
+    }
+
+    #[test]
     fn a_saved_session_opens_where_it_was() {
-        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu").unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
         session.advance(1 << 20, 200_000);
         type_line(&mut session, "ps");
         session.advance(1 << 20, 1_000_000);

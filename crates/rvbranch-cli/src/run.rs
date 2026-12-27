@@ -13,7 +13,7 @@ use rvbranch::{
 };
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
     sync::atomic::Ordering,
@@ -61,7 +61,8 @@ pub struct ConsoleOptions {
     /// Write the screen as a PNG file at the end
     #[arg(long, value_name = "FILE")]
     screenshot: Option<PathBuf>,
-    /// Let the machine's clock run no faster than the real one; implied by --screen
+    /// Let the machine's clock run no faster than the real one; implied by --screen,
+    /// and on a terminal by a machine with a disk
     #[arg(long)]
     realtime: bool,
 }
@@ -240,6 +241,13 @@ impl Console {
         // port are typed as lines, which the terminal shows and lets people edit.
         let mut devices = run.machine().devices();
         let serial = devices.any(|(_, device)| matches!(device, Device::Uart(_)));
+        // An operating system never ends, and its timer never lets it wait. Without
+        // a terminal, nothing may depend on how fast the host is.
+        let system = run
+            .machine()
+            .devices()
+            .any(|(_, device)| matches!(device, Device::Disk(disk) if disk.size().is_some()));
+        let system = system && open && io::stdin().is_terminal();
         let display = options.screen.then(terminal::Display::open).transpose()?;
         Ok(Self {
             interrupted: terminal::interruption(),
@@ -250,7 +258,7 @@ impl Console {
             },
             display,
             open,
-            realtime: options.realtime || options.screen,
+            realtime: options.realtime || options.screen || system,
             limit: options.limit.unwrap_or(u64::MAX),
             output: vec![],
             sender,

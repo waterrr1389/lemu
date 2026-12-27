@@ -106,6 +106,10 @@ pub const TOOLS: &[Tool] = &[
                     "description": "Devices around the processor; follows from the program if left out",
                 },
                 "memory": {"type": "string", "description": "Size of the RAM, such as `32M`"},
+                "disk": {
+                    "type": "string",
+                    "description": "File with the contents of the disk; it is never changed",
+                },
                 "rv64": {"type": "boolean", "description": "Run a flat image as a 64-bit program"},
                 "args": {"type": "string", "description": "The arguments of an AM program"},
             })
@@ -408,6 +412,7 @@ fn load_program(server: &mut Server, arguments: &Arguments) -> Outcome {
         program: PathBuf::from(arguments.text("path")?.unwrap_or_default()),
         machine: board,
         memory: arguments.text("memory")?.map(number::size).transpose()?,
+        disk: arguments.text("disk")?.map(PathBuf::from),
         rv64: arguments.flag("rv64")?,
         args: arguments.text("args")?.map(Into::into),
     })?;

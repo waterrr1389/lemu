@@ -68,16 +68,25 @@ pub extern "C" fn rv_length() -> usize {
     with(|instance| instance.result.len())
 }
 
-/// Opens the program in the buffer, which begins with a line that names the
-/// board, perhaps empty, and one that names the program. Returns an error, or nothing.
+/// Opens the program in the buffer. It begins with three lines: the name of the
+/// board, perhaps empty; that of the program; and the size of a disk, or nothing
+/// if there is none. The disk follows, and then the program. Returns an error,
+/// or nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn rv_open() -> *const u8 {
     let given = take();
-    let mut parts = given.splitn(3, |&byte| byte == b'\n');
+    let mut parts = given.splitn(4, |&byte| byte == b'\n');
     let mut text = || String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned();
-    let (board, name) = (text(), text());
-    let file = parts.next().unwrap_or_default();
-    opened(Session::open(&name, file, &board))
+    let (board, name, size) = (text(), text(), text());
+    let files = parts.next().unwrap_or_default();
+    let (disk, file) = match size.parse() {
+        Ok(size) => {
+            let (disk, file) = files.split_at_checked(size).unwrap_or_default();
+            (Some(disk), file)
+        }
+        Err(_) => (None, files),
+    };
+    opened(Session::open(&name, file, &board, disk))
 }
 
 /// Opens the saved execution in the buffer. Returns an error, or nothing.
@@ -133,9 +142,7 @@ pub extern "C" fn rv_listing(before: u64, count: usize) -> *const u8 {
 /// `size` bytes of memory, or nothing if they are not all RAM.
 #[unsafe(no_mangle)]
 pub extern "C" fn rv_memory(addr: u64, size: usize) -> *const u8 {
-    let mut bytes = vec![0; size];
-    let found = session(|s| s.machine().read(addr, &mut bytes));
-    give(if found { bytes } else { vec![] })
+    give(session(|s| s.memory(addr, size)).unwrap_or_default())
 }
 
 /// What was printed, from the byte `from` on.
@@ -188,8 +195,7 @@ pub extern "C" fn rv_set_register(index: u8, value: u64) -> *const u8 {
 /// Changes a word of memory. Returns an error, or nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn rv_set_word(addr: u64, value: u32) -> *const u8 {
-    let bytes = value.to_le_bytes().to_vec();
-    let result = session(|s| s.edit(Edit::Memory { addr, bytes }).err());
+    let result = session(|s| s.set_word(addr, value).err());
     give(result.unwrap_or_default().into_bytes())
 }
 
@@ -236,7 +242,7 @@ mod tests {
     #[test]
     fn a_page_learns_whether_a_key_arrived() {
         let press = |board: &str, key: &str| {
-            let open = [board.as_bytes(), b"\nx\n", &[0x13, 0, 0, 0]].concat();
+            let open = [board.as_bytes(), b"\nx\n\n", &[0x13, 0, 0, 0]].concat();
             with(|instance| instance.given = open);
             rv_open();
             assert_eq!(rv_length(), 0, "the program is open");

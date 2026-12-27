@@ -34,6 +34,8 @@ class Machine:
 
     `program` is the path of an ELF file or flat image, or its contents.
     Without a `board`, the one that the program seems to be built for is taken.
+    `disk` is what the disk of the board `virt` contains; the file itself is
+    never changed.
     """
 
     def __new__(
@@ -44,6 +46,7 @@ class Machine:
         board: str | None = None,
         rv64: bool = False,
         memory: int | None = None,
+        disk: str | PathLike[str] | bytes | None = None,
     ) -> Self: ...
 
     @property
@@ -71,7 +74,13 @@ class Machine:
         """The control and status registers by name, such as "mepc"."""
 
     def read(self, addr: _Address, size: int) -> bytes:
-        """Memory, without side effects. Raises IndexError outside of RAM."""
+        """Memory, without side effects. Raises IndexError outside of RAM.
+
+        Addresses are physical, here and everywhere else: see `translate`.
+        """
+    def translate(self, addr: _Address) -> int | None:
+        """The physical address of what the program would load from `addr`
+        now, or None if it could not. The two differ under virtual memory."""
     def write(self, addr: _Address, data: bytes) -> None:
         """Changes memory, or nothing if not all of it is RAM."""
     def read_int(self, addr: _Address, size: int = 4) -> int:
