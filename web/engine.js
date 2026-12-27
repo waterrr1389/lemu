@@ -126,6 +126,13 @@ export class Engine {
     this.wasm.rv_ask_execution(addr);
   }
 
+  // The calls that led to the present step, the innermost first: { name, call,
+  // trap }, where `call` is the position of the step that entered the function,
+  // or null.
+  askCalls() {
+    this.wasm.rv_ask_calls();
+  }
+
   // The last instruction that failed.
   askFailure() {
     this.wasm.rv_ask_failure();

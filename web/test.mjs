@@ -348,6 +348,23 @@ const scenarios = {
     assert.match(await text("#memory .row .text"), /hello wo/);
     await explains(/in memmove/);
 
+    // Who had it copied there: from memmove up to the system call.
+    await press("Go there");
+    const there = await position();
+    await click("#calls");
+    const calls = `[...document.querySelectorAll("#chain button")].map((call) => call.textContent).join(" ")`;
+    await until("the calls", `/^memmove .*syscall usertrap trap: /.test(${calls})`, 60_000);
+    await picture("calls");
+    await evaluate(`[...document.querySelectorAll("#chain button")]
+      .find((call) => call.textContent === "syscall").click()`);
+    assert.match(await text("#place"), /^syscall/);
+    assert.ok(await position() < there);
+    await picture("caller");
+    await click("#chain button");
+    assert.equal(await position(), there);
+    await click("#step");
+    assert.ok(await evaluate(`document.querySelector("#chain").hidden`));
+
     // What was read from the disk leads there.
     await click("#first");
     await evaluate(`{
@@ -375,6 +392,7 @@ const scenarios = {
     await until("the shell", consoleShows("\n$ "), 120_000);
     const seconds = ((Date.now() - began) / 1000).toFixed(1);
     const steps = await position();
+    assert.ok(await evaluate(`document.querySelector("#memory .word") !== null`));
     await picture("linux");
     await type("mount\r");
     await until("the disk", consoleShows("mount: 0"));

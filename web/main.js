@@ -38,6 +38,8 @@ let selection = null;     // { register }, { addr } or { disk }
 let memoryStart = 0x80000000n;
 let diskStart = 0;
 let showsDisk = false;    // instead of the memory
+let memoryChosen = false; // whether the person asked for what the memory shows
+let chain = null;         // the calls shown, and the positions to look at them from
 let codeAt = null;        // address of the code that is shown instead of the next instruction
 let printed = 0;          // bytes of output that the console shows
 let picture = -1;         // frame that the canvas shows
@@ -125,6 +127,8 @@ function opened() {
   for (const area of document.querySelectorAll("[inert]")) area.inert = false;
   $("link").disabled = $("save").disabled = false;
   memoryStart = state.pc & ~0xfn;
+  memoryChosen = false;
+  chain = null;
   diskStart = 0;
   codeAt = null;
   $("code").value = "";
@@ -345,6 +349,7 @@ function refresh(jumped = false) {
   showTransport();
   showTyped();
   showMessage();
+  showChain();
   showConsole(jumped);
   showScreen(jumped);
   showRegisters();
@@ -514,7 +519,15 @@ function showListing() {
   }
 }
 
+// Until somebody asks for an address, the memory shows one that is there: a
+// program may set up translation and lose the one it began at.
+function findMemory() {
+  const places = [memoryStart, state.registers[2] & ~0xfn, state.pc & ~0xfn];
+  memoryStart = places.find((addr) => engine.memory(addr, 16)) ?? memoryStart;
+}
+
 function showMemory() {
+  if (!showsDisk && !memoryChosen) findMemory();
   const rows = [];
   for (let row = 0; row < (showsDisk ? DISK_ROWS : ROWS); row++) {
     const at = showsDisk ? diskStart + 16 * row : memoryStart + BigInt(16 * row);
@@ -555,6 +568,7 @@ function showStorage(disk) {
 
 function showMemoryAt(addr) {
   showStorage(false);
+  memoryChosen = true;
   memoryStart = addr & ~0xfn;
   $("memory").scrollTop = 0;
   showMemory();
@@ -609,6 +623,42 @@ function goToStorage(event) {
   if (!running) select({ addr: addr & ~3n });
 }
 
+// The calls that led to the present step
+
+async function findCalls() {
+  if (running) setRunning(false);
+  const { position } = state;
+  engine.askCalls();
+  const text = "Looking for the calls that led here";
+  if (!(await finish("search", engine, { text, show: showWork, cancelled: stopSearch }))) return;
+  let from = position;
+  const calls = engine.answer().map((call) => {
+    const at = from;
+    from = call.call;
+    return { ...call, at };
+  });
+  chain = { end: state.end, calls };
+  showChain();
+}
+
+// Each call leads to where it was then: the innermost to where the question was
+// asked, the others to the step that called the next one. The chain stays while
+// somebody goes from one to the other.
+function showChain() {
+  if (!chain?.calls.some(({ at }) => at === state.position) || chain.end !== state.end) chain = null;
+  const box = $("chain");
+  box.hidden = chain === null;
+  if (chain === null) return;
+  box.replaceChildren(...chain.calls.map(({ name, trap, at }, index) => {
+    const call = element("button", trap ? "trap" : "", trap ? `trap: ${name}` : name);
+    call.title = index === 0 ? "Where you asked"
+      : `Go to where it ${chain.calls[index - 1].trap ? "was interrupted or trapped" : `called ${chain.calls[index - 1].name}`}`;
+    call.classList.toggle("chosen", at === state.position);
+    call.onclick = () => go(at);
+    return call;
+  }));
+}
+
 // Code that does not run now
 
 function goToCode(event) {
@@ -658,6 +708,7 @@ function follow(position, place) {
   if (place?.addr !== undefined) {
     place = { addr: place.addr & ~3n };
     showStorage(false);
+    memoryChosen = true;
     memoryStart = place.addr & ~0xfn;
   } else if (place?.disk !== undefined) {
     place = { disk: place.disk - place.disk % 4 };
@@ -869,6 +920,7 @@ $("screen").onclick = (event) => {
   const y = Math.floor((event.clientY - box.top) / scale);
   if (x < 0 || x >= canvas.width || y < 0 || y >= canvas.height) return;
   const addr = state.pixels + BigInt(4 * (y * canvas.width + x));
+  memoryChosen = true;
   memoryStart = addr & ~0xfn;
   select({ addr });
 };
@@ -889,6 +941,7 @@ $("disk").onclick = () => {
   showStorage(true);
   showMemory();
 };
+$("calls").onclick = findCalls;
 $("function").onsubmit = goToCode;
 $("ran").onclick = goToLastRun;
 $("stop").onclick = runUntilIt;

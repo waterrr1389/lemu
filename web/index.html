@@ -61,7 +61,9 @@
         <form id="function"><input id="code" autocomplete="off" spellcheck="false"
           aria-label="Function or address of code" placeholder="function or address"></form>
         <span id="place" class="quiet"></span>
+        <button id="calls" type="button" title="Which calls led to this instruction">Calls</button>
       </h2>
+      <div id="chain" class="mono" hidden></div>
       <div id="elsewhere" hidden>
         <button id="ran" type="button">Go to its last run</button>
         <button id="stop" type="button">Stop when it runs next</button>

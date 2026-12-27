@@ -3,8 +3,9 @@
 
 use crate::json::{Json, array, hex};
 use rvbranch::{
-    Access, AccessKind, Computer, DiskTransfer, Edit, Event, Execution, Input, Location, Machine,
-    Opening, Program, Recording, Saved, Search, Sought, Source, Step, Stop, Trap, Wait, WrittenBy,
+    Access, AccessKind, CallSearch, Computer, DiskTransfer, Edit, Event, Execution, Frame, Input,
+    Location, Machine, Opening, Program, Recording, Saved, Search, Sought, Source, Step, Stop,
+    Trap, Wait, WrittenBy,
     riscv::{
         Device,
         device::Disk,
@@ -39,9 +40,13 @@ pub struct Session {
 }
 
 /// A question about the past that takes long to answer.
-struct Question {
-    about: About,
-    search: Search<Machine>,
+enum Question {
+    Past {
+        about: About,
+        search: Search<Machine>,
+    },
+    /// Which calls led to a position.
+    Calls(CallSearch<Machine>),
 }
 
 enum About {
@@ -477,13 +482,13 @@ impl Session {
             position,
             otherwise,
         };
-        self.question = Some(Question { about, search });
+        self.question = Some(Question::Past { about, search });
     }
 
     /// Asks when the instruction at `addr` was executed last before here.
     pub fn ask_execution(&mut self, addr: u64) {
         let range = self.recording().start()..self.position();
-        self.question = Some(Question {
+        self.question = Some(Question::Past {
             about: About::Execution,
             search: self.recording().search(Sought::Fetch(addr), range),
         });
@@ -494,28 +499,47 @@ impl Session {
     pub fn ask_failure(&mut self) {
         let failed = |trap: &Trap| !trap.interrupt && !ENVIRONMENT_CALLS.contains(&trap.cause);
         let range = self.recording().start()..self.position();
-        self.question = Some(Question {
+        self.question = Some(Question::Past {
             about: About::Failure,
             search: self.recording().search(Sought::Trap(failed), range),
         });
     }
 
+    /// Asks for the calls that led to the present step. Everything is executed
+    /// again for that.
+    pub fn ask_calls(&mut self) {
+        let recording = self.recording();
+        let calls = recording.calls_at(self.position(), &self.program.symbols);
+        self.question = Some(Question::Calls(calls));
+    }
+
     /// Looks for the answer by executing about `steps` steps. `None` if it has to
     /// go on after that. Without a question the answer is `null`.
     pub fn search(&mut self, steps: u64) -> Option<String> {
-        let Some(question) = &mut self.question else {
-            return Some("null".into());
+        let (about, found) = match &mut self.question {
+            None => return Some("null".into()),
+            Some(Question::Calls(search)) => {
+                let calls = search.run(steps)?;
+                self.question = None;
+                return Some(self.calls(&calls));
+            }
+            // An instruction that nobody handles ends the run, so it is not a
+            // step.
+            Some(Question::Past { about, .. })
+                if matches!(about, About::Failure) && matches!(self.stop, Some(Stop::Fault(_))) =>
+            {
+                self.question = None;
+                return Some(self.failure(self.position()));
+            }
+            Some(Question::Past { search, .. }) => {
+                let found = search.run(steps)?;
+                let Some(Question::Past { about, .. }) = self.question.take() else {
+                    unreachable!("it was one");
+                };
+                (about, found)
+            }
         };
-        // An instruction that nobody handles ends the run, so it is not a step.
-        let fault =
-            matches!(question.about, About::Failure) && matches!(self.stop, Some(Stop::Fault(_)));
-        let found = if fault {
-            None
-        } else {
-            question.search.run(steps)?
-        };
-        match self.question.take()?.about {
-            About::Failure if fault => Some(self.failure(self.position())),
+        match about {
             About::Failure => Some(found.map_or("null".into(), |step| self.failure(step))),
             About::Execution => Some(found.map_or("null".into(), |step| {
                 Json::object().raw("position", step).end()
@@ -544,12 +568,30 @@ impl Session {
 
     /// How many steps the search looks at if it finds nothing.
     pub fn search_left(&self) -> u64 {
-        self.question.as_ref().map_or(0, |q| q.search.left())
+        match &self.question {
+            None => 0,
+            Some(Question::Past { search, .. }) => search.left(),
+            Some(Question::Calls(search)) => search.left(),
+        }
     }
 
     /// Gives up the question.
     pub fn cancel_search(&mut self) {
         self.question = None;
+    }
+
+    /// Calls, the innermost first: the name of the function, the step that
+    /// entered it, and whether that was a trap.
+    fn calls(&self, calls: &[Frame]) -> String {
+        array(calls.iter().rev().map(|frame| {
+            let name = self.label(frame.func);
+            let call = frame.call.map_or("null".into(), |step| step.to_string());
+            Json::object()
+                .text("name", &name.unwrap_or(format!("{:#x}", frame.func)))
+                .raw("call", call)
+                .raw("trap", frame.trap)
+                .end()
+        }))
     }
 
     /// What wrote a place, and if one other place decided about the value,
@@ -1093,5 +1135,21 @@ mod tests {
             size: 4,
         });
         assert!(answer(&mut session).contains("start"));
+    }
+
+    #[test]
+    fn the_calls_that_led_here_are_named() {
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
+        session.advance(1 << 20, 200_000);
+        session.ask_calls();
+        assert!(session.search_left() > 0);
+        let calls = answer(&mut session);
+        let place = session.label(session.machine().pc()).unwrap();
+        let function = place.split('+').next().unwrap();
+        assert!(
+            calls.starts_with(&format!(r#"[{{"name":"{function}","call":"#)),
+            "{calls}"
+        );
+        assert!(calls.ends_with(r#""call":null,"trap":false}]"#), "{calls}");
     }
 }

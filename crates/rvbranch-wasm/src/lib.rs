@@ -298,6 +298,12 @@ pub extern "C" fn rv_ask_execution(addr: u64) {
     session(|s| s.ask_execution(addr));
 }
 
+/// See [`Session::ask_calls`]. [`rv_work`] finds the answer.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_ask_calls() {
+    session(|s| s.ask_calls());
+}
+
 /// See [`Session::ask_failure`]. [`rv_work`] finds the answer.
 #[unsafe(no_mangle)]
 pub extern "C" fn rv_ask_failure() {
