@@ -7,5 +7,7 @@ publish = false
 [lib]
 name = "rvbranch"
 doctest = false
+# Its documentation would overwrite that of the current library.
+doc = false
 
 [dependencies]
