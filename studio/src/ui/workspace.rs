@@ -552,7 +552,7 @@ impl Workspace {
     /// The value that the next instruction gives a location, if that is known.
     pub fn value_to_come(&self, location: Location) -> Option<u64> {
         let next = self.moment.as_ref()?.next.as_ref()?;
-        if !writes(next, location) {
+        if !writes(next, location, self.state()) {
             return None;
         }
         let after = self.state().position() + 1;
@@ -667,7 +667,7 @@ impl Workspace {
             return moment
                 .last
                 .as_ref()
-                .is_some_and(|step| writes(step, location));
+                .is_some_and(|step| writes(step, location, &moment.state));
         }
         match &self.before {
             Some(before) if !self.is_running() => {

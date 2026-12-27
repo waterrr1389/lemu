@@ -61,7 +61,9 @@ impl Moment {
         // the program was given.
         let reads = |step: &Step| step.accesses.iter().any(|a| a.kind == AccessKind::Input);
         let by = |step: &Option<Step>| {
-            let step = step.as_ref().filter(|step| writes(step, location))?;
+            let step = step
+                .as_ref()
+                .filter(|step| writes(step, location, &self.state))?;
             Some(reads(step))
         };
         match (by(&self.next), by(&self.last)) {
@@ -81,9 +83,11 @@ fn changes_memory(kind: AccessKind) -> bool {
     )
 }
 
-/// Whether a step wrote to a location, perhaps the value it had.
-pub fn writes(step: &Step, location: Location) -> bool {
-    match location {
+/// Whether a step of `machine` wrote to a location, perhaps the value it had.
+pub fn writes(step: &Step, location: Location, machine: &Machine) -> bool {
+    // Every write of a control register that is a part of another one is reported
+    // as one of that, but not the other way around.
+    match location.whole(machine) {
         Location::Register(index) => step.registers.iter().any(|(r, _)| *r == index),
         Location::Control(number) => step.controls.iter().any(|(c, _)| *c == number),
         Location::Memory { addr, size } => step.accesses.iter().any(|access| {
@@ -351,7 +355,7 @@ fn answer(recording: &Recording<Machine>, question: &Question, symbols: &Arc<Sym
             let before = position.checked_sub(1).filter(|&p| p >= recording.start());
             before.and_then(|before| {
                 let step = moment(recording, before)?.next?;
-                if writes(&step, *location) {
+                if writes(&step, *location, recording.first()) {
                     return Some(before);
                 }
                 last_write(recording, *location, before)
@@ -694,6 +698,39 @@ mod tests {
         assert_eq!(change(3, 6), (4, edited(6)));
         assert_eq!(change(6, 6), (7, edited(6)));
         assert_eq!(change(5, 6), (5, edited(6)));
+    }
+
+    #[test]
+    fn a_register_is_also_written_through_the_one_it_is_part_of() {
+        const PROGRAM: [u32; 4] = [
+            0x0000_62b7, // lui t0, 6
+            0x3002_a073, // csrs mstatus, t0
+            0x1ab5_f553, // fdiv.d fa0, fa1, fa1
+            0x0000_006f, // j .
+        ];
+        const FFLAGS: Location = Location::Control(0x001);
+        const SSTATUS: Location = Location::Control(0x100);
+        let image: Vec<u8> = PROGRAM.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let program = Program::flat("test", &image, BASE).unwrap();
+        let board = rvbranch::riscv::Board::find("virt").unwrap();
+        let mut run = Execution::new(program.machine_with(board.config()).unwrap());
+        run.run(10);
+        let past = past();
+        for (location, step) in [(SSTATUS, 1), (FFLAGS, 2)] {
+            let Location::Control(number) = location else {
+                unreachable!()
+            };
+            let edit = Edit::Control(number, 1);
+            let before = ask(&past, &run, Question::At(step));
+            assert!(writes(
+                before.next.as_ref().unwrap(),
+                location,
+                &before.state
+            ));
+            // Made before the step, it would be lost.
+            let change = before.change(location, 1, edit.clone());
+            assert_eq!(change, (step + 1, Change::Edit(edit)));
+        }
     }
 
     #[test]
