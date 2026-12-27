@@ -61,6 +61,8 @@ impl Qemu {
         // Registers beyond the general ones exist once they were described.
         qemu.ask("qSupported:xmlRegisters=riscv");
         qemu.ask("qXfer:features:read:target.xml:0,1000");
+        // Interrupts are taken also between single steps.
+        assert_eq!(qemu.ask("Qqemu.sstep=1"), "OK");
         qemu
     }
 
@@ -93,9 +95,9 @@ impl Qemu {
         std::array::from_fn(|i| number(&text[i * digits..(i + 1) * digits]))
     }
 
-    fn register(&mut self, index: usize) -> u64 {
+    fn register(&mut self, index: usize) -> Option<u64> {
         let text = self.ask(&format!("p{index:x}"));
-        number(&text)
+        (text.len() == 2 * self.word).then(|| number(&text))
     }
 
     fn set_register(&mut self, index: usize, value: u64) {
@@ -104,12 +106,13 @@ impl Qemu {
         assert_eq!(self.ask(&command), "OK");
     }
 
-    pub fn csr(&mut self, csr: u16) -> u64 {
+    /// `None` if the hart may not read it now.
+    pub fn csr(&mut self, csr: u16) -> Option<u64> {
         self.register(CSRS + usize::from(csr))
     }
 
     pub fn privilege(&mut self) -> u64 {
-        self.register(PRIVILEGE)
+        self.register(PRIVILEGE).expect("it can always be read")
     }
 
     /// Continues at `pc` in machine mode, with all registers zero.

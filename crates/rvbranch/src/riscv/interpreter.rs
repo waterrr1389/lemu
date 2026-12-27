@@ -2,18 +2,21 @@
 
 use super::{
     Exception, Machine,
-    csr::{MACHINE, MCAUSE, MEPC, MIE, MPIE, MPP, MSTATUS, MTVAL, USER},
+    cache::{Decoded, Tables, Translation, find, remember},
+    csr::{
+        MACHINE, MCAUSE, MEPC, MIE, MIP, MPIE, MPP, MPRV, MSTATUS, MTVAL, SCAUSE, SEI, SEPC, SIE,
+        SIP, SPIE, SPP, STVAL, SUPERVISOR, TSR, TVM, TW, USER,
+    },
     device::{Device, Loaded, Stored},
     inst::{Alu, CsrOp, Inst, System, Test, Width},
-    machine::{Ebreak, Misaligned},
+    machine::{Ebreak, Misaligned, Reservation},
+    pmp::Use,
     semantics::{Hart, execute},
 };
-use crate::{Access, AccessKind, Observer, Stop, Trap, Wait};
-
-/// Entries of the decode cache.
-const DECODED: usize = 4096;
+use crate::{Access, AccessKind, Observer, Stop, Trap, Wait, memory::PAGE};
 
 /// Why an instruction did not complete normally.
+#[derive(Clone, Copy)]
 pub(super) enum Break {
     Exception(Trap),
     /// The outside answered with an error, which has been taken from the
@@ -23,32 +26,45 @@ pub(super) enum Break {
     Halt(u64),
 }
 
-fn exception(cause: u64, value: u64) -> Break {
-    Break::Exception(Trap {
+/// Out of the way, so that the usual result fits in a register.
+type Stopped = Box<Break>;
+
+fn trap(cause: u64, value: u64) -> Trap {
+    Trap {
         interrupt: false,
         cause,
         value,
-    })
+    }
 }
 
-fn bus_error(cause: u64, value: u64) -> Break {
-    Break::BusError(Trap {
-        interrupt: false,
-        cause,
-        value,
-    })
+#[cold]
+fn exception(cause: u64, value: u64) -> Stopped {
+    Box::new(Break::Exception(trap(cause, value)))
+}
+
+/// Where the bytes of an access are.
+#[derive(Clone, Copy)]
+struct Spot {
+    phys: u64,
+    /// Their place in RAM, if it is RAM.
+    place: Option<usize>,
 }
 
 struct Active<'a, O, const RV64: bool> {
     machine: &'a mut Machine,
+    tables: &'a mut Tables,
     observer: &'a mut O,
+    /// The encoding of the instruction.
     raw: u32,
-    len: u8,
     /// Where to continue.
     next: u64,
-    /// Whether the observer has heard of this instruction. It does so before
-    /// the first effect: until then the step can still stop the machine.
-    reported: bool,
+    /// Page table entries that a step has changed: their place and contents
+    /// before, and the position of the step. If it does not complete, they are
+    /// restored.
+    updated: Vec<(usize, u64)>,
+    updated_at: u64,
+    /// Such changes that the observer has not heard of.
+    unreported: Vec<Access>,
 }
 
 impl Machine {
@@ -58,189 +74,44 @@ impl Machine {
         limit: u64,
         observer: &mut O,
     ) -> Stop<Exception> {
-        // Held outside the machine, so that instructions can be borrowed from
-        // it while they change the machine.
-        let mut decoded = std::mem::take(&mut *self.decoded);
+        let tables = self.caches.tables.take();
+        let mut tables = tables.unwrap_or_else(|| Tables::new(self.ram.pages()));
         let end = self.steps.saturating_add(limit);
-        let stop = loop {
-            if observer.stop(self) {
-                break Stop::Met;
-            }
-            if let Some(code) = self.halted {
-                break Stop::Halted(code);
-            }
-            if self.steps == end {
-                break Stop::Limit;
-            }
-            if let Err(stop) = self.advance::<O, RV64>(&mut decoded, observer) {
-                break stop;
-            }
-            self.steps += 1;
-        };
-        *self.decoded = decoded;
-        stop
-    }
-
-    /// Everything a step does except counting it.
-    #[inline(always)]
-    fn advance<O: Observer<Self>, const RV64: bool>(
-        &mut self,
-        decoded: &mut Vec<(u64, Inst)>,
-        observer: &mut O,
-    ) -> Result<(), Stop<Exception>> {
-        if self.steps >= *self.quiet_until
-            && let Some(cause) = self.awake()?
-        {
-            let trap = Trap {
-                interrupt: true,
-                cause: cause.into(),
-                value: 0,
-            };
-            self.injected &= !(1 << cause);
-            self.enter_trap(trap);
-            self.report_trap(trap, observer);
-            return Ok(());
-        }
-        let pc = self.pc;
-        let fault = |cause, value| Trap {
-            interrupt: false,
-            cause,
-            value,
-        };
-        let Some(raw) = self.fetch(pc) else {
-            let absent = self.first_absent(pc, 4);
-            return self.raise(fault(1, absent), observer);
-        };
-        // The slot follows from the address, which is known before the
-        // encoding is; comparing the encoding keeps modified code correct. One
-        // is added so that nothing matches a slot that was never filled.
-        let tag = u64::from(raw) + 1;
-        let slot = pc as usize / 2 % DECODED;
-        if decoded.get(slot).is_none_or(|entry| entry.0 != tag) && !self.decode(raw, slot, decoded)
-        {
-            return self.raise(fault(2, raw.into()), observer);
-        }
-        let inst = &decoded[slot].1;
-        let next = pc.wrapping_add(inst.len.into());
+        self.reconsider_interrupts();
         let mut hart = Active::<O, RV64> {
             machine: self,
+            tables: &mut tables,
             observer,
-            raw,
-            len: inst.len,
-            reported: false,
-            next: if RV64 { next } else { u64::from(next as u32) },
+            raw: 0,
+            next: 0,
+            updated: vec![],
+            updated_at: 0,
+            unreported: vec![],
         };
-        let result = execute(&mut hart, inst);
-        match result {
-            Ok(()) => {
-                hart.report();
-                self.pc = hart.next;
+        let stop = loop {
+            if hart.observer.stop(hart.machine) {
+                break Stop::Met;
             }
-            Err(ref stop @ (Break::Exception(trap) | Break::BusError(trap))) => {
-                let reported = hart.reported;
-                if !self.enter_trap(trap) {
-                    if matches!(stop, Break::BusError(_)) {
-                        self.answers.push_front(None);
+            if hart.machine.steps >= *hart.machine.quiet_until {
+                match hart.attend(end) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        hart.machine.steps += 1;
+                        continue;
                     }
-                    return Err(Stop::Fault(Exception(trap)));
+                    Err(stop) => break stop,
                 }
-                if !reported {
-                    observer.fetch(pc, raw, inst.len);
-                }
-                self.report_trap(trap, observer);
             }
-            Err(Break::Wait(wait)) => return Err(Stop::Waiting(wait)),
-            Err(Break::Halt(code)) => {
-                hart.report();
-                self.halted = Some(code);
+            if let Err(stop) = hart.advance() {
+                hart.restore();
+                break stop;
             }
-        }
-        Ok(())
-    }
-
-    /// The interrupt to take now, unless the hart sleeps.
-    #[cold]
-    fn awake(&mut self) -> Result<Option<u8>, Stop<Exception>> {
-        if self.asleep {
-            return Err(Stop::Waiting(Wait::Interrupt));
-        }
-        Ok(self.due_interrupt())
-    }
-
-    /// The first of the bytes from `addr` that is not in RAM, where an access
-    /// to them fails.
-    #[cold]
-    fn first_absent(&self, addr: u64, len: u8) -> u64 {
-        let absent = |at: &u64| !crate::Computer::read(self, *at, &mut [0]);
-        let bytes = (0..u64::from(len)).map(|i| addr.wrapping_add(i));
-        bytes.into_iter().find(absent).unwrap_or(addr)
-    }
-
-    /// Fills a slot. False if there is no such instruction.
-    #[cold]
-    fn decode(&self, raw: u32, slot: usize, decoded: &mut Vec<(u64, Inst)>) -> bool {
-        if raw & 3 != 3 && !self.compressed {
-            return false;
-        }
-        let Some(inst) = Inst::decode(raw, self.xlen) else {
-            return false;
+            hart.machine.steps += 1;
         };
-        if decoded.is_empty() {
-            decoded.resize(DECODED, (0, inst));
-        }
-        decoded[slot] = (u64::from(raw) + 1, inst);
-        true
-    }
-
-    #[cold]
-    fn raise<O: Observer<Self>>(
-        &mut self,
-        trap: Trap,
-        observer: &mut O,
-    ) -> Result<(), Stop<Exception>> {
-        if !self.enter_trap(trap) {
-            return Err(Stop::Fault(Exception(trap)));
-        }
-        self.report_trap(trap, observer);
-        Ok(())
-    }
-
-    /// Reports a trap that was entered, and the registers that it wrote.
-    #[cold]
-    fn report_trap<O: Observer<Self>>(&self, trap: Trap, observer: &mut O) {
-        observer.trap(trap, self.pc);
-        let c = &self.csrs;
-        let written = [
-            (MSTATUS, c.mstatus),
-            (MEPC, c.mepc),
-            (MCAUSE, c.mcause),
-            (MTVAL, c.mtval),
-        ];
-        for (csr, value) in written {
-            observer.control(csr, value);
-        }
-    }
-
-    /// The instruction at `pc`; a compressed one has zeros above it.
-    #[inline(always)]
-    pub(super) fn fetch(&self, pc: u64) -> Option<u32> {
-        let Some(offset) = self.ram[0].offset(pc, 4) else {
-            return self.fetch_elsewhere(pc);
-        };
-        let raw = u32::from_le_bytes(self.ram[0].get(offset));
-        Some(if raw & 3 == 3 { raw } else { raw & 0xffff })
-    }
-
-    #[cold]
-    fn fetch_elsewhere(&self, pc: u64) -> Option<u32> {
-        let mut bytes = [0; 4];
-        if !crate::Computer::read(self, pc, &mut bytes[..2]) {
-            return None;
-        }
-        if bytes[0] & 3 == 3 && !crate::Computer::read(self, pc, &mut bytes) {
-            return None;
-        }
-        Some(u32::from_le_bytes(bytes))
+        self.caches.tables = Some(tables);
+        // It was limited to the end of this run.
+        self.reconsider_interrupts();
+        stop
     }
 }
 
@@ -255,19 +126,295 @@ fn extend(value: u64, size: u8) -> u64 {
     }
 }
 
+#[inline(always)]
 fn low(value: u64, size: u8) -> u64 {
     value & u64::MAX >> (64 - 8 * u32::from(size))
 }
 
 impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
-    /// The observer, which has heard of this instruction.
-    #[inline(always)]
-    fn report(&mut self) -> &mut O {
-        if !self.reported {
-            self.reported = true;
-            self.observer.fetch(self.machine.pc, self.raw, self.len);
+    /// Does what is not part of every step. True if an interrupt was taken.
+    #[cold]
+    fn attend(&mut self, end: u64) -> Result<bool, Stop<Exception>> {
+        let machine = &mut *self.machine;
+        if let Some(code) = machine.halted {
+            return Err(Stop::Halted(code));
         }
-        self.observer
+        if machine.steps == end {
+            return Err(Stop::Limit);
+        }
+        if machine.asleep {
+            return Err(Stop::Waiting(Wait::Interrupt));
+        }
+        let Some(cause) = machine.due_interrupt() else {
+            *machine.quiet_until = end.min(*machine.quiet_until);
+            return Ok(false);
+        };
+        machine.injected &= !(1 << cause);
+        let trap = Trap {
+            interrupt: true,
+            cause: cause.into(),
+            value: 0,
+        };
+        machine.enter_trap(trap);
+        self.report_trap(trap);
+        Ok(true)
+    }
+
+    /// Everything a step does except counting it.
+    #[inline(always)]
+    fn advance(&mut self) -> Result<(), Stop<Exception>> {
+        let pc = self.machine.pc;
+        let mut decoded = None;
+        if pc & !(PAGE as u64 - 1) == self.machine.caches.here {
+            let code = &self.tables.code[self.tables.here];
+            decoded =
+                Some(code.decoded[pc as usize % PAGE / 2]).filter(|found| found.inst.len != 0);
+        }
+        let Decoded { inst, raw } = match decoded {
+            Some(decoded) => {
+                self.observer.fetch(pc, decoded.raw, decoded.inst.len);
+                decoded
+            }
+            None => match self.fetch(pc) {
+                Ok(decoded) => decoded,
+                Err(trap) => return self.raise(trap),
+            },
+        };
+        self.raw = raw;
+        self.next = Self::canonical(pc.wrapping_add(inst.len.into()));
+        match execute(self, &inst) {
+            Ok(()) => {
+                self.machine.pc = self.next;
+                Ok(())
+            }
+            Err(stop) => self.end(*stop),
+        }
+    }
+
+    /// Ends an instruction that did not complete normally.
+    #[cold]
+    fn end(&mut self, stop: Break) -> Result<(), Stop<Exception>> {
+        match stop {
+            Break::Exception(trap) => self.raise(trap),
+            Break::BusError(trap) => {
+                let raised = self.raise(trap);
+                if raised.is_err() {
+                    self.machine.answers.push_front(None);
+                }
+                raised
+            }
+            Break::Wait(wait) => Err(Stop::Waiting(wait)),
+            Break::Halt(code) => {
+                self.machine.halted = Some(code);
+                self.machine.reconsider_interrupts();
+                Ok(())
+            }
+        }
+    }
+
+    #[cold]
+    fn raise(&mut self, trap: Trap) -> Result<(), Stop<Exception>> {
+        if !self.machine.enter_trap(trap) {
+            return Err(Stop::Fault(Exception(trap)));
+        }
+        self.report_trap(trap);
+        Ok(())
+    }
+
+    /// Reports a trap that was entered, and the registers that it wrote.
+    #[cold]
+    fn report_trap(&mut self, trap: Trap) {
+        self.observer.trap(trap, self.machine.pc);
+        self.report_updates();
+        let c = &self.machine.csrs;
+        let written = match self.machine.privilege {
+            SUPERVISOR => [(SEPC, c.sepc), (SCAUSE, c.scause), (STVAL, c.stval)],
+            _ => [(MEPC, c.mepc), (MCAUSE, c.mcause), (MTVAL, c.mtval)],
+        };
+        self.observer.control(MSTATUS, c.mstatus);
+        for (csr, value) in written {
+            self.observer.control(csr, value);
+        }
+    }
+
+    fn report_updates(&mut self) {
+        for access in self.unreported.drain(..) {
+            self.observer.access(access);
+        }
+    }
+
+    /// Undoes what a step that did not complete changed in page tables.
+    #[cold]
+    fn restore(&mut self) {
+        if self.updated_at != self.machine.steps {
+            return;
+        }
+        for (place, entry) in std::mem::take(&mut self.updated).into_iter().rev() {
+            self.set_entry(place, entry);
+        }
+        self.machine.caches.forget_rights();
+    }
+
+    /// Writes a page table entry without giving up what is known from it.
+    fn set_entry(&mut self, place: usize, entry: u64) {
+        let size = usize::from(self.machine.entry_size());
+        if self.machine.ram.write(place, &entry.to_le_bytes()[..size]) {
+            self.tables.forget_code(place, size);
+        }
+    }
+
+    /// Finds and decodes the instruction at `pc`, and reports it.
+    #[inline(never)]
+    fn fetch(&mut self, pc: u64) -> Result<Decoded, Trap> {
+        let tag = self.fetch_tag();
+        if let Some(&Translation { page, .. }) = find(&self.tables.fetch, tag, pc) {
+            self.tables.here = page as usize;
+            self.machine.caches.here = pc & !(PAGE as u64 - 1);
+            let decoded = self.tables.code[page as usize].decoded[pc as usize % PAGE / 2];
+            if decoded.inst.len != 0 {
+                self.observer.fetch(pc, decoded.raw, decoded.inst.len);
+                return Ok(decoded);
+            }
+        }
+        // A part of an instruction that cannot be fetched is what the trap
+        // tells about, so the two halves are looked up one by one.
+        let half = |hart: &mut Self, at: u64| {
+            let at = Self::canonical(at);
+            let place = match find(&hart.tables.fetch, tag, at) {
+                Some(found) => {
+                    hart.tables.code[found.page as usize].page * PAGE + at as usize % PAGE
+                }
+                None => {
+                    let spot = hart.locate(at, 2, Use::Fetch)?;
+                    spot.place.ok_or(trap(1, at))?
+                }
+            };
+            Ok((u16::from_le_bytes(hart.machine.ram.get(place)), place))
+        };
+        let (first, place) = half(self, pc)?;
+        let mut raw = u32::from(first);
+        if raw & 3 == 3 {
+            raw |= u32::from(half(self, pc.wrapping_add(2))?.0) << 16;
+        }
+        let known = raw & 3 == 3 || self.machine.compressed;
+        let inst = known.then(|| Inst::decode(raw, self.machine.xlen));
+        let inst = inst.flatten().ok_or(trap(2, raw.into()))?;
+        let decoded = Decoded { inst, raw };
+        let at = place % PAGE;
+        let tag = self.fetch_tag();
+        if at + usize::from(inst.len) <= PAGE
+            && let Some(&Translation { page, .. }) = find(&self.tables.fetch, tag, pc)
+        {
+            self.tables.code[page as usize].decoded[at / 2] = decoded;
+        }
+        self.observer.fetch(pc, raw, inst.len);
+        self.report_updates();
+        Ok(decoded)
+    }
+
+    fn fetch_tag(&mut self) -> u64 {
+        if self.machine.caches.fetch == 0 {
+            let mode = self.machine.fetch_mode();
+            let tag = self.machine.caches.tag(mode, self.tables);
+            self.machine.caches.fetch = tag;
+        }
+        self.machine.caches.fetch
+    }
+
+    fn data_tag(&mut self) -> u64 {
+        if self.machine.caches.data == 0 {
+            let mode = self.machine.data_mode();
+            let tag = self.machine.caches.tag(mode, self.tables);
+            self.machine.caches.data = tag;
+        }
+        self.machine.caches.data
+    }
+
+    /// Translates the address of an access within one page, and checks whether
+    /// it is allowed. Remembers the translation if it holds for the whole page.
+    #[inline(never)]
+    fn locate(&mut self, virt: u64, size: u8, usage: Use) -> Result<Spot, Trap> {
+        let (mode, tag) = match usage {
+            Use::Fetch => (self.machine.fetch_mode(), self.fetch_tag()),
+            _ => (self.machine.data_mode(), self.data_tag()),
+        };
+        let walk = self.machine.walk(virt, usage, mode);
+        let walk = walk.map_err(|cause| trap(cause, virt))?;
+        if let Some((addr, place, entry)) = walk.update {
+            self.update_entry(addr, place, entry);
+        }
+        let Machine {
+            ram, csrs, caches, ..
+        } = &mut *self.machine;
+        let phys = walk.phys;
+        if !csrs.pmp.allows(phys, size.into(), usage, mode.level) {
+            return Err(trap(usage.access_fault(), virt));
+        }
+        for place in walk.entries.into_iter().flatten() {
+            self.tables.walked(place, ram);
+        }
+        let place = ram.offset(phys, size.into());
+        let start = phys & !(PAGE as u64 - 1);
+        if let Some(page) = place.map(|place| place / PAGE)
+            && ram.is_whole(page)
+            && csrs.pmp.is_uniform(start, PAGE as u64)
+        {
+            let tables = &mut *self.tables;
+            let (table, page) = match usage {
+                Use::Fetch => {
+                    let page = tables.code_page(page, ram, caches);
+                    (&mut tables.fetch, page)
+                }
+                Use::Load => (&mut tables.load, page),
+                Use::Store => (&mut tables.store, page),
+            };
+            remember(table, tag, virt, phys, page);
+        }
+        Ok(Spot { phys, place })
+    }
+
+    /// Marks a page as accessed or written in its page table entry.
+    #[cold]
+    fn update_entry(&mut self, addr: u64, place: usize, entry: u64) {
+        let size = self.machine.entry_size();
+        let mut old = [0; 8];
+        self.machine.ram.read(place, &mut old[..size.into()]);
+        if self.updated_at != self.machine.steps {
+            self.updated.clear();
+            self.updated_at = self.machine.steps;
+        }
+        self.updated.push((place, u64::from_le_bytes(old)));
+        self.set_entry(place, entry);
+        self.unreported.push(Access {
+            addr,
+            virt: addr,
+            value: entry,
+            size,
+            kind: AccessKind::PageTable,
+        });
+    }
+
+    /// As [`locate`](Self::locate) for data, and reports what that changed.
+    fn locate_data(&mut self, virt: u64, size: u8, usage: Use) -> Result<Spot, Stopped> {
+        let spot = self.locate(virt, size, usage);
+        self.report_updates();
+        let spot = spot.map_err(|trap| exception(trap.cause, trap.value))?;
+        if spot.place.is_none() && self.device(spot.phys, size).is_none() {
+            // The first byte that is not there is the one at fault.
+            let ram = &self.machine.ram;
+            let absent = |i: &u64| ram.offset(spot.phys.wrapping_add(*i), 1).is_none();
+            let first = (0..u64::from(size)).find(absent).unwrap_or(0);
+            return Err(exception(usage.access_fault(), virt.wrapping_add(first)));
+        }
+        Ok(spot)
+    }
+
+    /// The device that has all these bytes, and the offset in it.
+    fn device(&mut self, phys: u64, size: u8) -> Option<(&mut Device, u64)> {
+        let mut devices = self.machine.devices.iter_mut();
+        let (range, device) = devices
+            .find(|(range, _)| range.contains(&phys) && u64::from(size) <= range.end - phys)?;
+        Some((device, phys - range.start))
     }
 
     #[inline(always)]
@@ -275,126 +422,199 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         if RV64 { value } else { u64::from(value as u32) }
     }
 
+    /// Reads a number that is in one page.
     #[inline(always)]
-    fn read(&mut self, addr: u64, size: u8) -> Result<u64, Break> {
-        let ram = &self.machine.ram[0];
-        let Some(offset) = ram.offset(addr, size.into()) else {
-            return self.read_elsewhere(addr, size);
-        };
-        let value = match size {
-            1 => ram.get::<1>(offset)[0].into(),
-            2 => u16::from_le_bytes(ram.get(offset)).into(),
-            4 => u32::from_le_bytes(ram.get(offset)).into(),
-            _ => u64::from_le_bytes(ram.get(offset)),
-        };
-        self.report().access(Access {
-            addr,
-            value,
-            size,
-            kind: AccessKind::Load,
-        });
-        Ok(value)
+    fn get(&self, place: usize, size: u8) -> u64 {
+        let ram = &self.machine.ram;
+        match size {
+            1 => ram.get::<1>(place)[0].into(),
+            2 => u16::from_le_bytes(ram.get(place)).into(),
+            4 => u32::from_le_bytes(ram.get(place)).into(),
+            _ => u64::from_le_bytes(ram.get(place)),
+        }
     }
 
-    #[inline(never)]
-    fn read_elsewhere(&mut self, addr: u64, size: u8) -> Result<u64, Break> {
-        let mut bytes = [0; 8];
-        if crate::Computer::read(self.machine, addr, &mut bytes[..size.into()]) {
-            let value = u64::from_le_bytes(bytes);
-            self.report().access(Access {
-                addr,
+    /// Writes a number that is in one page.
+    #[inline(always)]
+    fn put(&mut self, place: usize, size: u8, value: u64) {
+        let ram = &mut self.machine.ram;
+        let guarded = match size {
+            1 => ram.set(place, [value as u8]),
+            2 => ram.set(place, (value as u16).to_le_bytes()),
+            4 => ram.set(place, (value as u32).to_le_bytes()),
+            _ => ram.set(place, value.to_le_bytes()),
+        };
+        if guarded {
+            let Machine { ram, caches, .. } = &mut *self.machine;
+            self.tables.changed(place, size.into(), ram, caches);
+        }
+    }
+
+    #[inline(always)]
+    fn read(&mut self, virt: u64, size: u8) -> Result<u64, Stopped> {
+        let tag = self.machine.caches.data;
+        if virt & (u64::from(size) - 1) == 0
+            && let Some(&Translation { page, phys, .. }) = find(&self.tables.load, tag, virt)
+        {
+            let at = virt as usize % PAGE;
+            let value = self.get(page as usize * PAGE + at, size);
+            self.observer.access(Access {
+                addr: phys + at as u64,
+                virt,
                 value,
                 size,
                 kind: AccessKind::Load,
             });
             return Ok(value);
         }
-        let time = self.machine.time();
-        let found = self
-            .machine
-            .devices
-            .iter_mut()
-            .find(|(range, _)| range.contains(&addr) && u64::from(size) <= range.end - addr);
-        let Some((range, device)) = found else {
-            return Err(exception(5, self.machine.first_absent(addr, size)));
-        };
-        let (value, kind) = match device.load(addr - range.start, size, time) {
-            Loaded::Value(value) => (value, AccessKind::DeviceLoad),
-            Loaded::Ask => match self.machine.answers.pop_front() {
-                Some(Some(value)) => (low(value, size), AccessKind::Input),
-                Some(None) => return Err(bus_error(5, addr)),
-                None => return Err(Break::Wait(Wait::Answer { addr, size })),
-            },
-            Loaded::Fault => return Err(exception(5, addr)),
-        };
-        self.machine.reconsider_interrupts();
-        self.report().access(Access {
+        self.read_slowly(virt, size)
+    }
+
+    #[inline(never)]
+    fn read_slowly(&mut self, virt: u64, size: u8) -> Result<u64, Stopped> {
+        let misaligned = virt & (u64::from(size) - 1) != 0;
+        if misaligned && self.machine.misaligned == Misaligned::Trap {
+            return Err(exception(4, virt));
+        }
+        let first = self.first_part(virt, size);
+        let spot = self.locate_data(virt, first, Use::Load)?;
+        if first < size {
+            let second = Self::canonical(virt.wrapping_add(first.into()));
+            let rest = self.locate_data(second, size - first, Use::Load)?;
+            let (Some(place), Some(rest_place)) = (spot.place, rest.place) else {
+                return Err(exception(5, virt));
+            };
+            let mut bytes = [0; 8];
+            let (low, high) = bytes[..size.into()].split_at_mut(first.into());
+            self.machine.ram.read(place, low);
+            self.machine.ram.read(rest_place, high);
+            let value = u64::from_le_bytes(bytes);
+            let bits = 8 * u32::from(first);
+            self.report(spot.phys, virt, value, first, AccessKind::Load);
+            let kind = AccessKind::Load;
+            self.report(rest.phys, second, value >> bits, size - first, kind);
+            return Ok(value);
+        }
+        if let Some(place) = spot.place {
+            let value = self.get(place, size);
+            self.report(spot.phys, virt, value, size, AccessKind::Load);
+            return Ok(value);
+        }
+        self.read_device(spot.phys, virt, size, 5)
+    }
+
+    /// How many bytes of an access are in the page where it begins.
+    fn first_part(&self, virt: u64, size: u8) -> u8 {
+        let left = PAGE as u64 - virt % PAGE as u64;
+        left.min(size.into()) as u8
+    }
+
+    fn report(&mut self, addr: u64, virt: u64, value: u64, size: u8, kind: AccessKind) {
+        self.observer.access(Access {
             addr,
-            value,
+            virt,
+            value: low(value, size),
             size,
             kind,
         });
+    }
+
+    /// `cause` is the exception if the device refuses.
+    fn read_device(&mut self, phys: u64, virt: u64, size: u8, cause: u64) -> Result<u64, Stopped> {
+        let time = self.machine.time();
+        let (device, offset) = self
+            .device(phys, size)
+            .ok_or_else(|| exception(cause, virt))?;
+        let (value, kind) = match device.load(offset, size, time) {
+            Loaded::Value(value) => (value, AccessKind::DeviceLoad),
+            Loaded::Ask => match self.machine.answers.pop_front() {
+                Some(Some(value)) => (low(value, size), AccessKind::Input),
+                Some(None) => return Err(Box::new(Break::BusError(trap(cause, virt)))),
+                None => {
+                    let wait = Wait::Answer { addr: phys, size };
+                    return Err(Box::new(Break::Wait(wait)));
+                }
+            },
+            Loaded::Fault => return Err(exception(cause, virt)),
+        };
+        self.machine.reconsider_interrupts();
+        self.report(phys, virt, value, size, kind);
         Ok(value)
     }
 
     #[inline(always)]
-    fn write(&mut self, addr: u64, size: u8, value: u64, agreed: bool) -> Result<(), Break> {
-        let ram = &mut self.machine.ram[0];
-        let Some(offset) = ram.offset(addr, size.into()) else {
-            return self.write_elsewhere(addr, size, value, agreed);
-        };
-        match size {
-            1 => ram.set(offset, [value as u8]),
-            2 => ram.set(offset, (value as u16).to_le_bytes()),
-            4 => ram.set(offset, (value as u32).to_le_bytes()),
-            _ => ram.set(offset, value.to_le_bytes()),
-        }
-        self.report().access(Access {
-            addr,
-            value: low(value, size),
-            size,
-            kind: AccessKind::Store,
-        });
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn write_elsewhere(
-        &mut self,
-        addr: u64,
-        size: u8,
-        value: u64,
-        agreed: bool,
-    ) -> Result<(), Break> {
-        let value = low(value, size);
-        let bytes = value.to_le_bytes();
-        if crate::Computer::write(self.machine, addr, &bytes[..size.into()]) {
-            self.report().access(Access {
-                addr,
-                value,
+    fn write(&mut self, virt: u64, size: u8, value: u64) -> Result<(), Stopped> {
+        let tag = self.machine.caches.data;
+        if virt & (u64::from(size) - 1) == 0
+            && let Some(&Translation { page, phys, .. }) = find(&self.tables.store, tag, virt)
+        {
+            let at = virt as usize % PAGE;
+            self.put(page as usize * PAGE + at, size, value);
+            self.observer.access(Access {
+                addr: phys + at as u64,
+                virt,
+                value: low(value, size),
                 size,
                 kind: AccessKind::Store,
             });
             return Ok(());
         }
-        let time = self.machine.time();
-        let found = self
-            .machine
-            .devices
-            .iter_mut()
-            .find(|(range, _)| range.contains(&addr) && u64::from(size) <= range.end - addr);
-        let Some((range, device)) = found else {
-            return Err(exception(7, self.machine.first_absent(addr, size)));
-        };
-        let answers = &mut self.machine.answers;
-        if matches!(device, Device::External) && !agreed && answers.front() == Some(&None) {
-            answers.pop_front();
-            return Err(bus_error(7, addr));
+        self.write_slowly(virt, size, value)
+    }
+
+    #[inline(never)]
+    fn write_slowly(&mut self, virt: u64, size: u8, value: u64) -> Result<(), Stopped> {
+        let misaligned = virt & (u64::from(size) - 1) != 0;
+        if misaligned && self.machine.misaligned == Misaligned::Trap {
+            return Err(exception(6, virt));
         }
-        let stored = device.store(addr - range.start, size, value, time);
+        let first = self.first_part(virt, size);
+        let spot = self.locate_data(virt, first, Use::Store)?;
+        if first < size {
+            // Nothing is written unless both parts can be.
+            let second = Self::canonical(virt.wrapping_add(first.into()));
+            let rest = self.locate_data(second, size - first, Use::Store)?;
+            let (Some(place), Some(rest_place)) = (spot.place, rest.place) else {
+                return Err(exception(7, virt));
+            };
+            let bits = 8 * u32::from(first);
+            self.put_bytes(place, first, value);
+            self.put_bytes(rest_place, size - first, value >> bits);
+            self.report(spot.phys, virt, value, first, AccessKind::Store);
+            let kind = AccessKind::Store;
+            self.report(rest.phys, second, value >> bits, size - first, kind);
+            return Ok(());
+        }
+        if let Some(place) = spot.place {
+            self.put(place, size, value);
+            self.report(spot.phys, virt, value, size, AccessKind::Store);
+            return Ok(());
+        }
+        let external = matches!(self.device(spot.phys, size), Some((Device::External, _)));
+        if external && self.machine.answers.front() == Some(&None) {
+            self.machine.answers.pop_front();
+            return Err(Box::new(Break::BusError(trap(7, virt))));
+        }
+        self.write_device(spot.phys, virt, size, value)
+    }
+
+    /// Writes any number of bytes, up to 8, in one page.
+    fn put_bytes(&mut self, place: usize, count: u8, value: u64) {
+        let Machine { ram, caches, .. } = &mut *self.machine;
+        let count = usize::from(count);
+        if ram.write(place, &value.to_le_bytes()[..count]) {
+            self.tables.changed(place, count, ram, caches);
+        }
+    }
+
+    fn write_device(&mut self, phys: u64, virt: u64, size: u8, value: u64) -> Result<(), Stopped> {
+        let value = low(value, size);
+        let time = self.machine.time();
+        let (device, offset) = self.device(phys, size).ok_or_else(|| exception(7, virt))?;
+        let stored = device.store(offset, size, value, time);
         let mut kind = AccessKind::DeviceStore;
         match stored {
-            Stored::Done => {}
+            Stored::Done | Stored::Halt(_) => {}
             Stored::Print(byte) => {
                 self.machine.output.push(byte);
                 kind = AccessKind::Output;
@@ -403,29 +623,18 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
                 let clock = self.machine.clock.wrapping_add(new.wrapping_sub(time));
                 self.machine.clock = clock;
             }
-            Stored::Halt(_) => {}
-            Stored::Fault => return Err(exception(7, addr)),
+            Stored::Fault => return Err(exception(7, virt)),
         }
         self.machine.reconsider_interrupts();
-        self.report().access(Access {
-            addr,
-            value,
-            size,
-            kind,
-        });
+        self.report(phys, virt, value, size, kind);
         match stored {
-            Stored::Halt(code) => Err(Break::Halt(code)),
+            Stored::Halt(code) => Err(Box::new(Break::Halt(code))),
             _ => Ok(()),
         }
     }
 
-    #[inline(always)]
-    fn traps_misaligned(&self, addr: u64, size: u8) -> bool {
-        addr & (u64::from(size) - 1) != 0 && self.machine.misaligned == Misaligned::Trap
-    }
-
     /// Atomics must be aligned; `cause` is the exception if not.
-    fn aligned(addr: u64, size: u8, cause: u64) -> Result<(), Break> {
+    fn aligned(addr: u64, size: u8, cause: u64) -> Result<(), Stopped> {
         if addr.is_multiple_of(size.into()) {
             Ok(())
         } else {
@@ -433,14 +642,31 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         }
     }
 
-    fn illegal<T>(&self) -> Result<T, Break> {
+    /// Where an aligned access goes.
+    #[inline(always)]
+    fn resolve(&mut self, virt: u64, size: u8, usage: Use) -> Result<Spot, Stopped> {
+        let table = match usage {
+            Use::Store => &self.tables.store,
+            _ => &self.tables.load,
+        };
+        if let Some(found) = find(table, self.machine.caches.data, virt) {
+            let at = virt as usize % PAGE;
+            return Ok(Spot {
+                phys: found.phys + at as u64,
+                place: Some(found.page as usize * PAGE + at),
+            });
+        }
+        self.locate_data(virt, size, usage)
+    }
+
+    fn illegal<T>(&self) -> Result<T, Stopped> {
         Err(exception(2, self.raw.into()))
     }
 }
 
 impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
     type Value = u64;
-    type Stop = Break;
+    type Stop = Stopped;
 
     #[inline(always)]
     fn constant(&mut self, value: i64) -> u64 {
@@ -454,7 +680,7 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
     fn set_register(&mut self, index: u8, value: u64) {
         if index != 0 {
             self.machine.regs[usize::from(index & 31)] = value;
-            self.report().register(index, value);
+            self.observer.register(index, value);
         }
     }
     #[inline(always)]
@@ -473,7 +699,7 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
     }
 
     #[inline(always)]
-    fn branch(&mut self, test: Test, a: u64, b: u64, offset: i64) -> Result<(), Break> {
+    fn branch(&mut self, test: Test, a: u64, b: u64, offset: i64) -> Result<(), Stopped> {
         let wide = |value| if RV64 { value } else { extend(value, 4) };
         if test.holds(wide(a), wide(b)) {
             let target = self.relative(offset);
@@ -482,7 +708,7 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
         Ok(())
     }
     #[inline(always)]
-    fn jump(&mut self, target: u64) -> Result<(), Break> {
+    fn jump(&mut self, target: u64) -> Result<(), Stopped> {
         let target = target & !1;
         if target & 2 != 0 && !self.machine.compressed {
             return Err(exception(0, target));
@@ -492,10 +718,7 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
     }
 
     #[inline(always)]
-    fn load(&mut self, addr: u64, size: u8, signed: bool) -> Result<u64, Break> {
-        if self.traps_misaligned(addr, size) {
-            return Err(exception(4, addr));
-        }
+    fn load(&mut self, addr: u64, size: u8, signed: bool) -> Result<u64, Stopped> {
         let value = self.read(addr, size)?;
         Ok(if signed {
             Self::canonical(extend(value, size))
@@ -504,112 +727,169 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
         })
     }
     #[inline(always)]
-    fn store(&mut self, addr: u64, size: u8, value: u64) -> Result<(), Break> {
-        if self.traps_misaligned(addr, size) {
-            return Err(exception(6, addr));
-        }
-        self.write(addr, size, value, false)
+    fn store(&mut self, addr: u64, size: u8, value: u64) -> Result<(), Stopped> {
+        self.write(addr, size, value)
     }
-    fn load_reserved(&mut self, addr: u64, size: u8) -> Result<u64, Break> {
+    /// Only RAM can be reserved.
+    fn load_reserved(&mut self, addr: u64, size: u8) -> Result<u64, Stopped> {
         Self::aligned(addr, size, 4)?;
-        let value = self.load(addr, size, true)?;
-        self.machine.reservation = Some((addr, size));
-        Ok(value)
+        let spot = self.resolve(addr, size, Use::Load)?;
+        let place = spot.place.ok_or_else(|| exception(5, addr))?;
+        let value = self.get(place, size);
+        self.report(spot.phys, addr, value, size, AccessKind::Load);
+        self.machine.reservation = Some(Reservation {
+            virt: addr,
+            place,
+            size,
+        });
+        Ok(Self::canonical(extend(value, size)))
     }
-    fn store_conditional(&mut self, addr: u64, size: u8, value: u64) -> Result<u64, Break> {
+    fn store_conditional(&mut self, addr: u64, size: u8, value: u64) -> Result<u64, Stopped> {
         Self::aligned(addr, size, 6)?;
-        let held = self.machine.reservation == Some((addr, size));
-        if held {
-            self.write(addr, size, value, false)?;
-        }
-        self.machine.reservation = None;
-        Ok(u64::from(!held))
-    }
-    fn amo(&mut self, f: Alu, addr: u64, size: u8, value: u64) -> Result<u64, Break> {
-        Self::aligned(addr, size, 6)?;
-        let mut devices = self.machine.devices.iter();
-        if devices.any(|(range, device)| range.contains(&addr) && !device.has_atomics()) {
+        // The address must be good even if nothing is stored.
+        let spot = self.resolve(addr, size, Use::Store)?;
+        let Some(place) = spot.place else {
             return Err(exception(7, addr));
+        };
+        let reserved = self.machine.reservation.take();
+        let wanted = Reservation {
+            virt: addr,
+            place,
+            size,
+        };
+        if reserved != Some(wanted) {
+            return Ok(1);
         }
+        self.put(place, size, value);
+        self.report(spot.phys, addr, value, size, AccessKind::Store);
+        Ok(0)
+    }
+    fn amo(&mut self, f: Alu, addr: u64, size: u8, value: u64) -> Result<u64, Stopped> {
+        Self::aligned(addr, size, 6)?;
         // An atomic access that fails is a failed store, also in its read.
-        let old = self.read(addr, size).map_err(|stop| match stop {
-            Break::Exception(trap) => exception(7, trap.value),
-            Break::BusError(trap) => bus_error(7, trap.value),
-            stop => stop,
-        })?;
+        let spot = self.resolve(addr, size, Use::Store)?;
+        let old = match spot.place {
+            Some(place) => {
+                let old = self.get(place, size);
+                self.report(spot.phys, addr, old, size, AccessKind::Load);
+                old
+            }
+            None => {
+                let device = self.device(spot.phys, size);
+                if !device.is_some_and(|(device, _)| device.has_atomics()) {
+                    return Err(exception(7, addr));
+                }
+                self.read_device(spot.phys, addr, size, 7)?
+            }
+        };
         let new = match size {
             4 => f.on_u32(old as u32, value as u32).into(),
             _ => f.on_u64(old, value),
         };
-        // The outside has agreed to the whole access with its answer.
-        self.write(addr, size, new, true)?;
+        match spot.place {
+            Some(place) => {
+                self.put(place, size, new);
+                self.report(spot.phys, addr, new, size, AccessKind::Store);
+            }
+            // The outside has agreed to the whole access with its answer.
+            None => self.write_device(spot.phys, addr, size, new)?,
+        }
         Ok(Self::canonical(extend(old, size)))
     }
 
-    fn csr(&mut self, csr: u16, change: Option<(CsrOp, u64)>) -> Result<u64, Break> {
+    fn csr(&mut self, csr: u16, change: Option<(CsrOp, u64)>) -> Result<u64, Stopped> {
         let machine = &mut *self.machine;
-        let read_only = csr >> 10 == 3;
-        if u16::from(machine.privilege) < csr >> 8 & 3 || read_only && change.is_some() {
-            return self.illegal();
-        }
-        // Lower levels see only the counters that machine mode shares.
-        let counter = 1u64.checked_shl(u32::from(csr) & 0x1f).unwrap_or(0);
-        let hidden = machine.privilege < MACHINE && machine.csrs.mcounteren & counter == 0;
-        if csr >> 8 == 0xc && hidden {
+        if !machine.may_access(csr, change.is_some()) {
             return self.illegal();
         }
         let Some(old) = machine.csr(csr) else {
             return self.illegal();
         };
         if let Some((op, operand)) = change {
+            let mut kept = old;
+            if csr == MIP || csr == SIP {
+                // What a device does with this line is not software's to keep.
+                kept = kept & !SEI | machine.csrs.mip & SEI;
+            }
             let new = match op {
                 CsrOp::Write => operand,
-                CsrOp::Set => old | operand,
-                CsrOp::Clear => old & !operand,
+                CsrOp::Set => kept | operand,
+                CsrOp::Clear => kept & !operand,
             };
             // The next instruction reads what was written, so this one does not
             // count.
             machine.set_csr_at(machine.steps + 1, csr, new);
-            self.report().control(csr, new);
+            self.observer.control(csr, new);
+            // Registers of supervisor mode that are parts of others.
+            let whole = match csr {
+                0x100 => Some((MSTATUS, self.machine.csrs.mstatus)),
+                0x104 => Some((0x304, self.machine.csrs.mie)),
+                SIP => Some((MIP, self.machine.pending())),
+                _ => None,
+            };
+            if let Some((csr, value)) = whole {
+                self.observer.control(csr, value);
+            }
         }
         Ok(old)
     }
 
-    fn system(&mut self, system: System) -> Result<(), Break> {
+    fn system(&mut self, system: System) -> Result<(), Stopped> {
         let machine = &mut *self.machine;
+        let level = machine.privilege;
+        let forbids = |bit| machine.csrs.mstatus & bit != 0;
+        let allowed = match system {
+            System::Mret => level == MACHINE,
+            System::Sret | System::SfenceVma => {
+                let bit = if system == System::Sret { TSR } else { TVM };
+                let supervisor = level == SUPERVISOR && !forbids(bit);
+                machine.supervisor && (level == MACHINE || supervisor)
+            }
+            // User mode cannot wait where supervisor mode could run instead.
+            System::Wfi => {
+                level == MACHINE || !(forbids(TW) || level == USER && machine.supervisor)
+            }
+            _ => true,
+        };
+        if !allowed {
+            return self.illegal();
+        }
         match system {
-            // One hart sees its own accesses in order, and instructions are
-            // always fetched from memory.
-            System::Fence | System::FenceI => {}
-            System::Ecall => return Err(exception(8 + u64::from(machine.privilege), 0)),
+            // One hart sees its own accesses in order, and instructions and
+            // page tables are as good as always read from memory.
+            System::Fence | System::FenceI | System::SfenceVma => {}
+            System::Ecall => return Err(exception(8 + u64::from(level), 0)),
             System::Ebreak => {
                 return Err(match machine.ebreak {
-                    Ebreak::Halt => Break::Halt(machine.regs[10]),
+                    Ebreak::Halt => Box::new(Break::Halt(machine.regs[10])),
                     Ebreak::Trap => exception(3, machine.pc),
                 });
             }
-            System::Mret if machine.privilege == MACHINE => {
+            System::Mret | System::Sret => {
                 let c = &mut machine.csrs;
-                let level = (c.mstatus & MPP) >> 11;
-                let enabled = c.mstatus & MPIE != 0;
-                c.mstatus &= !(MIE | MPP);
-                c.mstatus |= MPIE | (u64::from(enabled) * MIE);
-                if level as u8 != MACHINE {
-                    c.mstatus &= !(1 << 17);
+                let to = if system == System::Mret {
+                    let to = (c.mstatus & MPP) >> 11;
+                    let enabled = u64::from(c.mstatus & MPIE != 0);
+                    c.mstatus = c.mstatus & !(MIE | MPP) | MPIE | (enabled * MIE);
+                    self.next = c.mepc;
+                    to as u8
+                } else {
+                    let to = u8::from(c.mstatus & SPP != 0);
+                    let enabled = u64::from(c.mstatus & SPIE != 0);
+                    c.mstatus = c.mstatus & !(SIE | SPP) | SPIE | (enabled * SIE);
+                    self.next = c.sepc;
+                    to
+                };
+                if to != MACHINE {
+                    c.mstatus &= !MPRV;
                 }
-                machine.privilege = if level == 0 { USER } else { MACHINE };
-                self.next = c.mepc;
                 let mstatus = c.mstatus;
+                machine.privilege = to;
+                machine.caches.forget_mode();
                 machine.reconsider_interrupts();
-                self.report().control(MSTATUS, mstatus);
+                self.observer.control(MSTATUS, mstatus);
             }
-            System::Wfi => {
-                if machine.privilege < MACHINE && machine.csrs.mstatus & 1 << 21 != 0 {
-                    return self.illegal();
-                }
-                machine.sleep();
-            }
-            System::Mret | System::Sret | System::SfenceVma => return self.illegal(),
+            System::Wfi => machine.sleep(),
         }
         Ok(())
     }

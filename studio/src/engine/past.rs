@@ -74,6 +74,10 @@ impl Moment {
     }
 }
 
+fn changes_memory(kind: AccessKind) -> bool {
+    matches!(kind, AccessKind::Store | AccessKind::PageTable)
+}
+
 /// Whether a step wrote to a location, perhaps the value it had.
 pub fn writes(step: &Step, location: Location) -> bool {
     match location {
@@ -81,7 +85,7 @@ pub fn writes(step: &Step, location: Location) -> bool {
         Location::Control(number) => step.controls.iter().any(|(c, _)| *c == number),
         Location::Memory { addr, size } => step.accesses.iter().any(|access| {
             let (end, access_end) = (addr + u64::from(size), access.addr + u64::from(access.size));
-            access.kind == AccessKind::Store && access.addr < end && addr < access_end
+            changes_memory(access.kind) && access.addr < end && addr < access_end
         }),
     }
 }
@@ -439,7 +443,7 @@ fn next_write(recording: &Recording<Machine>, location: Location, position: u64)
             if let Location::Memory { addr, size } = self.location {
                 let ends = (addr + u64::from(size), access.addr + u64::from(access.size));
                 let shared = access.addr < ends.0 && addr < ends.1;
-                self.writes |= shared && access.kind == AccessKind::Store;
+                self.writes |= shared && changes_memory(access.kind);
             }
         }
     }

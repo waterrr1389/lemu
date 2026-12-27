@@ -7,12 +7,6 @@ use rvbranch::{
 };
 use std::path::Path;
 
-/// Those for hardware the machine does not have.
-fn needs_more(name: &str) -> bool {
-    let supervisor = name.contains("-v-") || name.contains("si-p-");
-    supervisor || name.ends_with("-pmpaddr") || name.ends_with("-breakpoint")
-}
-
 const LIMIT: u64 = 2_000_000;
 
 /// Listens to everything, so that runs with and without an observer can be
@@ -35,6 +29,8 @@ fn run(name: &str, image: &[u8], tohost: u64) -> Result<(), String> {
         } else {
             Xlen::Rv64
         },
+        supervisor: true,
+        pmp: 16,
         ..Config::default()
     };
     let mut machine = Machine::new(config).unwrap();
@@ -73,9 +69,6 @@ fn every_program_succeeds() {
     let mut count = 0;
     for line in index.lines() {
         let (name, tohost) = line.split_once(' ').unwrap();
-        if needs_more(name) {
-            continue;
-        }
         count += 1;
         let image = std::fs::read(dir.join(name).with_extension("bin")).unwrap();
         if let Err(reason) = run(name, &image, u64::from_str_radix(tohost, 16).unwrap()) {

@@ -34,15 +34,11 @@ fn rv64() -> Config {
 
 #[derive(Default)]
 struct Log {
-    fetches: usize,
     accesses: Vec<Access>,
     traps: Vec<Trap>,
 }
 
 impl Observer<Machine> for Log {
-    fn fetch(&mut self, _: u64, _: u32, _: u8) {
-        self.fetches += 1;
-    }
     fn access(&mut self, access: Access) {
         self.accesses.push(access);
     }
@@ -52,7 +48,7 @@ impl Observer<Machine> for Log {
 }
 
 #[test]
-fn a_step_that_waits_is_not_reported_and_changes_nothing() {
+fn a_step_that_waits_changes_nothing_and_accesses_nothing() {
     // lw a0, 0(t0); ebreak
     let mut m = machine(Config::default(), &[0x0002_a503, EBREAK]);
     m.set_register(5, 0x1000_0000);
@@ -63,11 +59,11 @@ fn a_step_that_waits_is_not_reported_and_changes_nothing() {
         size: 4,
     };
     assert_eq!(m.run_with(9, &mut log), Stop::Waiting(wait));
-    assert_eq!((log.fetches, log.accesses.len()), (0, 0));
+    assert_eq!(log.accesses.len(), 0);
     assert!(m == before);
     assert!(m.send(Input::Answer(7)));
     assert_eq!(m.run_with(9, &mut log), Stop::Halted(7));
-    assert_eq!((log.fetches, m.position()), (2, 2));
+    assert_eq!(m.position(), 2);
     assert_eq!(log.accesses[0].kind, AccessKind::Input);
 }
 
@@ -242,6 +238,7 @@ fn a_step_can_be_taken_with_everything_it_did() {
     m.set_register(12, RAM_BASE + 0x100);
     let access = |kind, value| Access {
         addr: RAM_BASE + 0x100,
+        virt: RAM_BASE + 0x100,
         value,
         size: 4,
         kind,

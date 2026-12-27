@@ -103,6 +103,7 @@ fn claim(commit: &RvbCommit) -> Result<Claim, String> {
     }
     let accesses = commit.access.iter().take(count).map(|access| Access {
         addr: access.addr,
+        virt: access.addr,
         value: access.value,
         size: access.size,
         kind: if access.kind == STORE {
@@ -231,6 +232,7 @@ unsafe fn new(config: &RvbConfig) -> Result<Reference, String> {
         ebreak: Ebreak::Trap,
         ram: ram.iter().map(|r| (r.base, r.size)).collect(),
         devices: devices.collect(),
+        ..Config::default()
     })
 }
 

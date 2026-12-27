@@ -163,7 +163,8 @@ pub struct Inst {
     /// Immediate, shift amount, CSR number, the sets of a fence, or the ordering
     /// bits of an atomic.
     pub imm: i32,
-    row: u16,
+    /// The row of the table.
+    pub(super) row: u8,
 }
 
 const fn row(name: &'static str, mask: u32, bits: u32, format: Format, op: Op) -> Encoding {
@@ -196,8 +197,11 @@ const F5: u32 = 0xf800_707f;
 const ALL: u32 = u32::MAX;
 
 /// Every instruction, in the order of the ISA manual.
+pub static TABLE: &[Encoding] = ROWS;
+
+/// The same as a constant, from which code can be made for each row.
 #[rustfmt::skip]
-pub static TABLE: &[Encoding] = {
+pub(super) const ROWS: &[Encoding] = {
     use {Alu::*, Format::*, Op::*, Width::*, Xlen::*};
     &[
         row("lui",       OPCODE, 0x37, U, Lui),
@@ -333,12 +337,12 @@ fn imm_j(raw: u32) -> i32 {
 }
 
 /// Rows by opcode, so that decoding looks at a few of them only.
-fn candidates(opcode: u32) -> &'static [u16] {
-    static INDEX: OnceLock<Vec<Vec<u16>>> = OnceLock::new();
+fn candidates(opcode: u32) -> &'static [u8] {
+    static INDEX: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
     let index = INDEX.get_or_init(|| {
         let mut index = vec![vec![]; 128];
         for (row, encoding) in TABLE.iter().enumerate() {
-            index[(encoding.bits & OPCODE) as usize].push(row as u16);
+            index[(encoding.bits & OPCODE) as usize].push(row as u8);
         }
         index
     });
@@ -346,6 +350,17 @@ fn candidates(opcode: u32) -> &'static [u16] {
 }
 
 impl Inst {
+    /// Takes the place of an instruction where there is none.
+    pub(super) const NONE: Self = Self {
+        op: Op::Lui,
+        rd: 0,
+        rs1: 0,
+        rs2: 0,
+        len: 0,
+        imm: 0,
+        row: 0,
+    };
+
     /// Decodes the instruction in the low bits of `raw`. `None` if there is no
     /// such instruction, which executes as an illegal one.
     pub fn decode(raw: u32, xlen: Xlen) -> Option<Self> {

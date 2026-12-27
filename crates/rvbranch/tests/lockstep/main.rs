@@ -25,7 +25,9 @@ const CODE_SIZE: u64 = 0x2000;
 const TABLES: u64 = 0x3000;
 const DATA: u64 = 0x4000;
 const DATA_SIZE: u64 = 0x2000;
-const SIZE: usize = 0x6000;
+/// Page tables, one page for each level.
+const PAGING: u64 = 0x6000;
+const SIZE: usize = 0x9000;
 
 /// Registers that usually point into the data. Compressed instructions can use
 /// all of them.
@@ -83,12 +85,22 @@ impl Random {
 struct Hart {
     xlen: Xlen,
     compressed: bool,
+    /// Also protected memory.
+    supervisor: bool,
 }
 
 /// CSRs that a program starts with random values in, and those that it changes.
 const CSRS: &[u16] = &[
     0x300, 0x304, 0x305, 0x306, 0x340, 0x341, 0x342, 0x343, 0x344, 0x301,
 ];
+/// As above, for a hart with supervisor mode. The address space comes last but
+/// for the registers that must not change after it.
+const SUPERVISOR: &[u16] = &[
+    0x302, 0x303, 0x304, 0x305, 0x306, 0x340, 0x341, 0x342, 0x343, 0x105, 0x106, 0x10a, 0x140,
+    0x141, 0x142, 0x143, 0x3b0, 0x3b1, 0x3b2, 0x3b3, 0x3a0, 0x180, 0x344, 0x300,
+];
+/// Other names for some of them, which programs use too.
+const ALIASES: &[u16] = &[0x100, 0x104, 0x144];
 /// CSRs that are only read, among them some that do not exist.
 const READ_ONLY: &[u16] = &[0xf11, 0xf14, 0x7c0, 0x5c0, 0xcff, 0x3ff];
 
@@ -101,6 +113,8 @@ impl Hart {
         Config {
             xlen: self.xlen,
             compressed: self.compressed,
+            supervisor: self.supervisor,
+            pmp: if self.supervisor { 16 } else { 0 },
             ram: vec![(RAM_BASE, (MEGABYTES as u64) << 20)],
             ..Config::default()
         }
@@ -109,20 +123,33 @@ impl Hart {
     fn qemu(self) -> Qemu {
         let bits = self.bits();
         let compressed = if self.compressed { "on" } else { "off" };
+        let supervisor = match (self.supervisor, bits) {
+            (false, _) => "s=off,mmu=off,pmp=off",
+            (_, 32) => "s=on,mmu=on,pmp=on,sv32=on,sstc=on,svadu=on",
+            _ => "s=on,mmu=on,pmp=on,sv39=on,sstc=on,svadu=on",
+        };
         let cpu = format!(
-            "rv{bits}i,m=on,a=on,c={compressed},zicsr=on,zifencei=on,zicntr=on,u=on,s=off,\
-             mmu=off,pmp=off"
+            "rv{bits}i,m=on,a=on,c={compressed},zicsr=on,zifencei=on,zicntr=on,u=on,{supervisor}"
         );
         Qemu::start(bits, &cpu, MEGABYTES)
     }
 
     fn csrs(self) -> &'static [u16] {
-        CSRS
+        if self.supervisor { SUPERVISOR } else { CSRS }
     }
 
-    /// The bits of a CSR that both harts have. Without supervisor mode, QEMU
-    /// still keeps many that belong to it.
+    /// The bits of a CSR that both harts have. QEMU keeps many that belong to
+    /// extensions the hart does not have.
     fn comparable(self, csr: u16) -> u64 {
+        if self.supervisor {
+            return match csr {
+                0x302 => 0xb3ff,
+                0x303 | 0x144 | 0x104 => 0x222,
+                0x304 | 0x344 => 0xaaa,
+                0x10a => 1,
+                _ => u64::MAX,
+            };
+        }
         match csr {
             0x300 => 3 << 32 | 1 << 21 | 1 << 17 | 3 << 11 | 1 << 7 | 1 << 3,
             0x304 | 0x344 => 0x888,
@@ -134,10 +161,97 @@ impl Hart {
     fn csr_value(self, csr: u16, random: &mut Random) -> u64 {
         match csr {
             0x305 => random.code() | u64::from(random.one_in(4)),
-            0x341 => random.code() | random.below(4),
+            0x105 => self.virtual_code(random) | u64::from(random.one_in(4)),
+            0x341 | 0x141 => self.virtual_code(random) | random.below(4),
+            // Most exceptions and interrupts, with a few exceptions.
+            0x302 | 0x303 if !random.one_in(4) => !random.value() & self.comparable(csr),
+            0x180 => {
+                let mode = if self.bits() == 32 { 1 << 31 } else { 8 << 60 };
+                let mode = if random.one_in(5) { 0 } else { mode };
+                mode | (RAM_BASE + PAGING) >> 12
+            }
+            // Entries that protect parts of the data and of the page tables,
+            // and one after them that allows everything.
+            0x3b0..=0x3b2 => {
+                let size = random.pick(&[4, 8, 64, 4096, 8192]);
+                let at = random.pick(&[CODE, DATA, DATA, DATA, PAGING]) + random.below(0x1000);
+                ((RAM_BASE + at) & !(size - 1)) >> 2 | (size / 8).saturating_sub(1)
+            }
+            0x3b3 => u64::MAX,
+            0x3a0 => {
+                let entry = |random: &mut Random| {
+                    // Off, or some range with some rights. Never locked, since
+                    // that would last.
+                    let mode = random.pick(&[0, 0, 1, 2, 3]) << 3;
+                    let rights = random.pick(&[0, 1, 3, 4, 5, 7]);
+                    mode | rights
+                };
+                (0..3).fold(0x1f, |all, _| all << 8 | entry(random))
+            }
+            0x300 if self.supervisor => {
+                // Mostly to a lower level, and as wide as the hart. Setting up
+                // goes on without interrupts and translation.
+                let level = random.pick(&[0, 0, 1, 1, 1, 3]) << 11;
+                let widths = if self.bits() == 32 { 0 } else { 0xa << 32 };
+                random.next() & 0x7c_19a2 & !(3 << 11) | level | widths
+            }
             // User mode is as wide as the hart. QEMU could make it narrower.
             0x300 => random.value() & self.comparable(csr) & !(3 << 32) | 2 << 32,
             _ => random.value() & self.comparable(csr),
+        }
+    }
+
+    /// Where code is for lower levels: most of it is mapped at its physical
+    /// address and at others.
+    fn virtual_code(self, random: &mut Random) -> u64 {
+        random.code()
+    }
+
+    /// Page tables that map the program and random pages, with random rights.
+    fn page_tables(self, random: &mut Random) -> Vec<u8> {
+        let rv32 = self.bits() == 32;
+        let size = if rv32 { 4 } else { 8 };
+        let mut tables = vec![0; 0x3000];
+        let mut put = |table: usize, index: usize, entry: u64| {
+            let at = table * 0x1000 + index * size;
+            tables[at..at + size].copy_from_slice(&entry.to_le_bytes()[..size]);
+        };
+        let page = |offset: u64| (RAM_BASE + offset) >> 12 << 10;
+        // The lowest table is for the 4 MiB or 2 MiB at the start of RAM. The
+        // tables above it also have large pages.
+        let levels: &[(usize, usize)] = if rv32 {
+            &[(0, 0x200)]
+        } else {
+            &[(0, 2), (1, 0)]
+        };
+        for (i, &(table, index)) in levels.iter().enumerate() {
+            let next = if i + 1 == levels.len() { 2 } else { 1 };
+            put(table, index, page(0x1000 * next + PAGING) | 1);
+            let shift = if rv32 || table == 1 { 0 } else { 18 };
+            let base = if table == 0 && !rv32 {
+                2 << shift
+            } else {
+                RAM_BASE >> 12
+            };
+            // The same memory once more as a large page, perhaps not aligned.
+            let odd = if random.one_in(4) { 1 << 10 } else { 0 };
+            put(table, index + 1, base << 10 | odd | self.rights(random));
+        }
+        for i in 0..16 {
+            // Pages at their own address, or at that of another.
+            let to = if random.one_in(4) { random.below(9) } else { i };
+            put(2, i as usize, page(to * 0x1000) | self.rights(random));
+        }
+        tables
+    }
+
+    fn rights(self, random: &mut Random) -> u64 {
+        match random.below(12) {
+            0 => random.next() & 0x3ff,
+            // Everything, for one level, not yet used or used.
+            1..4 => 0x0f | random.pick(&[0, 0x40, 0xc0]),
+            4..7 => 0x1f | random.pick(&[0, 0x40, 0xc0]),
+            _ => random.pick(&[0xcf, 0xdf]),
         }
     }
 
@@ -149,12 +263,13 @@ impl Hart {
             let differs = inst.is_some_and(|inst| match inst.op {
                 Op::System(System::Wfi) => true,
                 // QEMU has it even without supervisor mode.
-                Op::System(System::SfenceVma) => true,
+                Op::System(System::SfenceVma) => !self.supervisor,
                 Op::Csr(_) | Op::CsrImm(_) => {
                     let csr = inst.imm as u16;
                     matches!(csr, 0x7a0..=0x7af | 0xb00..=0xb9f | 0xc00..=0xc9f | 0x320..=0x33f)
-                        || self.comparable(csr) != u64::MAX
-                        || matches!(csr, 0x305 | 0x307) && !random.one_in(8)
+                        || !self.supervisor && self.comparable(csr) != u64::MAX
+                        || matches!(csr, 0x14d | 0x15d | 0x3a0..=0x3af | 0x30a | 0x31a)
+                        || matches!(csr, 0x305 | 0x307 | 0x105 | 0x180) && !random.one_in(8)
                 }
                 _ => false,
             });
@@ -214,9 +329,16 @@ impl Hart {
             Op::Csr(_) | Op::CsrImm(_) if usually => {
                 let csr = match random.below(4) {
                     0 => random.pick(READ_ONLY),
+                    1 if self.supervisor => random.pick(ALIASES),
                     _ => random.pick(self.csrs()),
                 };
                 put(20, 12, csr.into());
+                let mask = self.comparable(csr);
+                if mask != u64::MAX {
+                    // Only small numbers, without the bits that differ.
+                    let number = noise >> 15 & 0x1f & mask as u32;
+                    return raw & !(0x1f << 15) | number << 15 | 4 << 12;
+                }
             }
             _ => {}
         }
@@ -275,6 +397,9 @@ impl Hart {
         let start: Vec<u8> = start.iter().flat_map(|raw| raw.to_le_bytes()).collect();
         put(0, &start);
 
+        if self.supervisor {
+            put(PAGING, &self.page_tables(random));
+        }
         let mut at = CODE;
         while at < CODE + CODE_SIZE {
             let raw = self.instruction(random);
@@ -314,7 +439,8 @@ impl Observer<Machine> for Last {
             access.addr.wrapping_sub(RAM_BASE) >= SIZE as u64 && access.addr >= RAM_BASE;
     }
     fn control(&mut self, index: u16, value: u64) {
-        self.control = Some((index, value));
+        // Of several, the first is the one that the instruction names.
+        self.control.get_or_insert((index, value));
     }
     fn trap(&mut self, trap: Trap, _: u64) {
         self.trap = Some(trap);
@@ -329,7 +455,7 @@ impl Last {
         let end = RAM_BASE + ((MEGABYTES as u64) << 20);
         let foreign = self.trap.is_some_and(|trap| {
             let absent = matches!(trap.cause, 1 | 5 | 7) && !trap.interrupt;
-            absent && !(end..1 << 32).contains(&trap.value)
+            absent && !(end..0xffff_f000).contains(&trap.value)
         });
         // A reserved vector mode loses its upper bit here. QEMU ignores the
         // whole write. The ISA manual allows both.
@@ -337,9 +463,12 @@ impl Last {
         // QEMU remembers there what earlier programs stored.
         let outside = self.outside;
         // QEMU calls a misaligned store-conditional without a reservation a
-        // load, against the manual.
+        // load, against the manual, and lets one fail where there is no memory.
         let conditional = self.raw & 0xf800_007f == 0x1800_002f;
-        foreign || vector || outside || conditional && self.trap.is_some_and(|trap| trap.cause == 6)
+        foreign
+            || vector
+            || outside
+            || conditional && self.trap.is_some_and(|trap| matches!(trap.cause, 6 | 7))
     }
 }
 
@@ -358,6 +487,7 @@ fn round(hart: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
     let mut different = vec![];
     while steps < STEPS && different.is_empty() {
         let mut last = Last::default();
+        let waiting = machine.csr(0x344).unwrap() & machine.csr(0x304).unwrap();
         let stop = machine.run_with(1, &mut last);
         let text = match last.raw {
             0 => String::new(),
@@ -377,7 +507,16 @@ fn round(hart: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
             0x1800_002f => reserved.take().is_some_and(|reserved| reserved != size),
             _ => false,
         };
-        if last.differs() || mixed {
+        // Without the extension for more interrupts, QEMU takes the one with the
+        // lowest number first and not the one that the manual says.
+        let interrupted = last.trap.is_some_and(|trap| trap.interrupt);
+        let order = interrupted && waiting.count_ones() > 1;
+        // Lower levels are as wide as the hart. QEMU can make them narrower, but
+        // ignores a width of zero.
+        let narrower = |value: u64| matches!(value >> 32 & 3, 1 | 3) && hart.xlen == Xlen::Rv64;
+        let width = matches!(last.control, Some((0x100 | 0x300, value)) if narrower(value))
+            && last.trap.is_none();
+        if last.differs() || mixed || order || width {
             break;
         }
         steps += 1;
@@ -401,7 +540,8 @@ fn round(hart: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
         if steps >= setup && (interesting || steps == STEPS || !different.is_empty()) {
             for &csr in hart.csrs() {
                 let mask = hart.comparable(csr);
-                let (ours, theirs) = (machine.csr(csr).unwrap(), qemu.csr(csr));
+                let ours = machine.csr(csr).unwrap();
+                let theirs = qemu.csr(csr).unwrap_or(ours);
                 let (ours, theirs) = (ours & mask, theirs & mask);
                 if ours != theirs {
                     let name = csr_name(csr).unwrap();
@@ -413,6 +553,10 @@ fn round(hart: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
                 different.push(format!("privilege: {ours}, QEMU {theirs}"));
             }
         }
+    }
+    // A step that QEMU did not make may have changed memory.
+    if steps < STEPS && different.is_empty() {
+        return Ok(steps);
     }
     let mut ours = vec![0; SIZE];
     assert!(machine.read(RAM_BASE, &mut ours));
@@ -449,6 +593,11 @@ fn compare(hart: Hart) {
         }
     }
     println!("{steps} steps agree");
+    // One program may end early for a known difference, but not most of them.
+    assert!(
+        rounds < 10 || steps >= 100 * rounds as usize,
+        "{rounds} programs made only {steps} steps"
+    );
     let shown = failures.iter().take(8).cloned().collect::<Vec<_>>();
     assert!(
         failures.is_empty(),
@@ -464,6 +613,7 @@ fn rv32() {
     compare(Hart {
         xlen: Xlen::Rv32,
         compressed: true,
+        supervisor: false,
     });
 }
 
@@ -473,6 +623,7 @@ fn rv32_without_compressed_instructions() {
     compare(Hart {
         xlen: Xlen::Rv32,
         compressed: false,
+        supervisor: false,
     });
 }
 
@@ -482,5 +633,82 @@ fn rv64() {
     compare(Hart {
         xlen: Xlen::Rv64,
         compressed: true,
+        supervisor: false,
     });
+}
+
+#[test]
+#[ignore = "needs qemu-system-riscv32"]
+fn rv32_with_supervisor_mode() {
+    compare(Hart {
+        xlen: Xlen::Rv32,
+        compressed: true,
+        supervisor: true,
+    });
+}
+
+#[test]
+#[ignore = "needs qemu-system-riscv64"]
+fn rv64_with_supervisor_mode() {
+    compare(Hart {
+        xlen: Xlen::Rv64,
+        compressed: true,
+        supervisor: true,
+    });
+}
+
+/// Listens to everything.
+#[derive(Default, PartialEq, Debug)]
+struct Log(Vec<String>);
+
+impl Observer<Machine> for Log {
+    fn fetch(&mut self, pc: u64, raw: u32, _: u8) {
+        self.0.push(format!("{pc:#x}: {raw:#x}"));
+    }
+    fn register(&mut self, index: u8, value: u64) {
+        self.0.push(format!("x{index} = {value:#x}"));
+    }
+    fn access(&mut self, access: Access) {
+        self.0.push(format!("{access:x?}"));
+    }
+    fn control(&mut self, index: u16, value: u64) {
+        self.0.push(format!("{index:#x} = {value:#x}"));
+    }
+    fn trap(&mut self, trap: Trap, to: u64) {
+        self.0.push(format!("{trap:x?} to {to:#x}"));
+    }
+}
+
+/// What the interpreter remembers of earlier steps must not show: a copy begins
+/// without it.
+#[test]
+fn every_step_is_the_same_for_a_fresh_copy() {
+    for seed in 0..60 {
+        let hart = Hart {
+            xlen: if seed % 2 == 0 {
+                Xlen::Rv32
+            } else {
+                Xlen::Rv64
+            },
+            compressed: true,
+            supervisor: seed % 3 != 0,
+        };
+        let (image, _) = hart.program(&mut Random(seed));
+        let mut machine = Machine::new(hart.config()).unwrap();
+        assert!(machine.write(RAM_BASE, &image));
+        let mut copies = machine.clone();
+        let (mut log, mut copied) = (Log::default(), Log::default());
+        let stop = machine.run_with(1000, &mut log);
+        let mut last = Stop::Limit;
+        while last == Stop::Limit && copies.position() < 1000 {
+            let mut copy = copies.clone();
+            last = copies.run_with(1, &mut copied);
+            assert_eq!(copy.run(1), last);
+            assert!(copy == copies, "seed {seed}, step {}", copy.position());
+            copies = copy;
+        }
+        assert_eq!(last, stop, "seed {seed}");
+        assert!(machine == copies, "seed {seed}");
+        assert_eq!(log, copied, "seed {seed}");
+    }
 }

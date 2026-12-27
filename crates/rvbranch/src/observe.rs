@@ -30,6 +30,11 @@ pub trait Observer<C: ?Sized> {
     fn access(&mut self, access: Access) {
         let _ = access;
     }
+    /// A device wrote `bytes` to memory at the physical address `addr`, by
+    /// itself.
+    fn transfer(&mut self, addr: u64, bytes: &[u8]) {
+        let _ = (addr, bytes);
+    }
     /// A control register was written, by an instruction or by entering a
     /// [`trap`](Self::trap). `value` is what was written, before the register
     /// dropped the bits it does not have.
@@ -48,9 +53,15 @@ impl<C: ?Sized> Observer<C> for () {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Access {
+    /// The physical address, as for [`Computer::read`].
     pub addr: u64,
+    /// The address that the program used. The two differ if addresses are
+    /// translated.
+    pub virt: u64,
     /// The bytes transferred, zero-extended.
     pub value: u64,
+    /// From 1 to 8. An access that spans two pages is reported in two parts,
+    /// since they may be anywhere in memory.
     pub size: u8,
     pub kind: AccessKind,
 }
@@ -66,6 +77,9 @@ pub enum AccessKind {
     Input,
     /// A character printed on the console.
     Output,
+    /// The machine noted in a page table that a page has been used. The value
+    /// is the new entry.
+    PageTable,
 }
 
 /// An exception or interrupt, with the numbers the architecture gives it.

@@ -169,6 +169,11 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     fn controls(&self) -> Vec<(u16, String)>;
     /// Reads memory without side effects. False if any byte is not memory.
     fn read(&self, addr: u64, buf: &mut [u8]) -> bool;
+    /// The address for [`read`](Self::read) of what the program would load from
+    /// `addr` now. `None` if it could not. Without side effects.
+    fn translate(&self, addr: u64) -> Option<u64> {
+        Some(addr)
+    }
     /// Changes memory. False, without any change, if any byte is not RAM.
     fn write(&mut self, addr: u64, bytes: &[u8]) -> bool;
     /// Delivers something from outside. False, without any change, if this

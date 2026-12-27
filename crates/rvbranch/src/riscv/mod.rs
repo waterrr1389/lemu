@@ -2,6 +2,7 @@
 
 mod assembly;
 mod board;
+mod cache;
 mod compressed;
 mod csr;
 pub mod device;
@@ -11,6 +12,8 @@ pub mod inst;
 mod interpreter;
 mod machine;
 pub mod nemu;
+mod paging;
+mod pmp;
 pub mod semantics;
 
 pub use assembly::{Asm, REGISTERS, disassemble};

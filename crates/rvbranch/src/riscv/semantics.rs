@@ -5,7 +5,7 @@
 //! instruction; with sets of locations it tells what a result depends on. So
 //! analyses cannot disagree with execution about what an instruction does.
 
-use super::inst::{Alu, CsrOp, Inst, Op, System, Test, Width};
+use super::inst::{Alu, CsrOp, Inst, Op, ROWS, System, Test, Width};
 
 /// What instructions act on.
 pub trait Hart {
@@ -74,9 +74,32 @@ pub trait Hart {
 /// Executes one instruction. When it stops, no register has been written.
 #[inline(always)]
 pub fn execute<H: Hart>(hart: &mut H, inst: &Inst) -> Result<(), H::Stop> {
+    /// Compiles [`perform`] for each row, with its operation as a constant.
+    macro_rules! rows {
+        ($($row:literal)*) => {{
+            const COUNT: usize = [$($row),*].len();
+            const { assert!(COUNT == ROWS.len()) };
+            match inst.row {
+                $($row => perform(hart, inst, const { ROWS[$row].op }),)*
+                _ => perform(hart, inst, inst.op),
+            }
+        }};
+    }
+    rows!(
+        0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33
+        34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64
+        65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95
+        96 97 98 99 100
+    )
+}
+
+// Without optimization every copy would have its own place on the stack, which
+// takes more than a megabyte.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: Op) -> Result<(), H::Stop> {
     let imm = i64::from(inst.imm);
     let link = i64::from(inst.len);
-    match inst.op {
+    match op {
         Op::Lui => {
             let value = hart.constant(imm);
             hart.set_register(inst.rd, value);

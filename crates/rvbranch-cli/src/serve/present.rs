@@ -83,6 +83,7 @@ fn access(access: &Access) -> Value {
     let what = match access.kind {
         AccessKind::Load => "read",
         AccessKind::Store => "wrote",
+        AccessKind::PageTable => "wrote_page_table",
         AccessKind::DeviceLoad => "read_device",
         AccessKind::DeviceStore => "wrote_device",
         AccessKind::Input => "input",

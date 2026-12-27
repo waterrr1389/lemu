@@ -1,26 +1,19 @@
-//! Measures how fast a flat image runs: `speed image [rv64]`.
-use rvbranch::{
-    Computer, Config, Machine,
-    riscv::{Ebreak, Xlen},
-};
+//! Measures how fast a program runs without anybody looking:
+//! `speed program [steps]`. Host cycles per step, as `perf stat -e
+//! cycles:u,instructions:u` gives them, are the number to compare.
+use rvbranch::{Computer, Program};
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let image = std::fs::read(args.next().expect("an image")).expect("a readable image");
-    let xlen = if args.next().is_some() {
-        Xlen::Rv64
-    } else {
-        Xlen::Rv32
-    };
-    let mut machine = Machine::new(Config {
-        xlen,
-        ebreak: Ebreak::Halt,
-        ..Config::default()
-    })
-    .unwrap();
-    assert!(machine.write(0x8000_0000, &image));
+    let name = args.next().expect("a program");
+    let steps = args
+        .next()
+        .map_or(1_000_000_000, |n| n.parse().expect("a number"));
+    let program = Program::load(&name, &std::fs::read(&name).unwrap()).unwrap();
+    let config = program.adapt(program.board().config());
+    let mut machine = program.machine_with(config).unwrap();
     let start = std::time::Instant::now();
-    let stop = machine.run(u64::MAX);
+    let stop = machine.run(steps);
     let seconds = start.elapsed().as_secs_f64();
     let steps = machine.position();
     println!(

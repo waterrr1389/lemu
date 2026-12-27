@@ -28,6 +28,7 @@ impl From<rvbranch::Access> for Access {
             kind: match access.kind {
                 AccessKind::Load => "load",
                 AccessKind::Store => "store",
+                AccessKind::PageTable => "page table",
                 AccessKind::DeviceLoad => "device load",
                 AccessKind::DeviceStore => "device store",
                 AccessKind::Input => "input",

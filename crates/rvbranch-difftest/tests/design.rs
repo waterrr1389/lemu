@@ -341,6 +341,7 @@ fn a_store_conditional_may_fail_but_not_lie() {
     };
     let store = Access {
         addr: TARGET,
+        virt: TARGET,
         value: 7,
         size: 4,
         kind: AccessKind::Store,

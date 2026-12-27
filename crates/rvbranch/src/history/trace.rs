@@ -236,7 +236,7 @@ impl Index {
                 AccessKind::Input => self.inputs.push(position),
                 AccessKind::Output => self.outputs.push(position),
                 AccessKind::Load | AccessKind::DeviceLoad | AccessKind::DeviceStore => {}
-                AccessKind::Store => {
+                AccessKind::Store | AccessKind::PageTable => {
                     stored = true;
                     let (addr, size) = (access.addr, access.size.into());
                     self.memory

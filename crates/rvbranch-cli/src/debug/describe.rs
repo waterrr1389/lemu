@@ -46,6 +46,7 @@ pub fn access(access: &Access) -> String {
     match access.kind {
         AccessKind::Load => format!("read {value:#x} from {addr:#x}"),
         AccessKind::Store => format!("wrote {value:#x} to {addr:#x} ({})", bytes((*size).into())),
+        AccessKind::PageTable => format!("marked the page table entry at {addr:#x}: {value:#x}"),
         AccessKind::DeviceLoad => format!("read {value:#x} from the device at {addr:#x}"),
         AccessKind::DeviceStore => format!("wrote {value:#x} to the device at {addr:#x}"),
         AccessKind::Input => format!("got {value:#x} from outside at {addr:#x}"),

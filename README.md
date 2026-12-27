@@ -19,7 +19,8 @@ what became of them.
   ready machines that you choose, not as deviations you discover.
 
 RISC-V is the first architecture: RV32 and RV64, IMAC with Zicsr and Zifencei,
-machine and user mode, traps and interrupts.
+machine, supervisor and user mode, Sv32 and Sv39 address translation, physical
+memory protection, traps and interrupts.
 
 > **Status.** The library, the command line, the web page and Studio work today, and
 > the interfaces still change. See [what is not there yet](#what-is-not-there-yet).
@@ -163,8 +164,8 @@ does not pay for it.
 
 `cargo test --workspace` runs the programs of
 [riscv-tests](https://github.com/riscv-software-src/riscv-tests) for both
-register widths, except those that need supervisor mode. Two slower checks run
-on request:
+register widths, including those for supervisor mode and virtual memory. Two
+slower checks run on request:
 
 ```sh
 # random programs against QEMU after every step; needs qemu-system-riscv32 and 64
@@ -175,8 +176,8 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 ## What is not there yet
 
-- Supervisor mode, address translation and block devices, and with them
-  operating systems such as xv6 and Linux.
+- Block devices and an interrupt controller, and with them operating systems
+  such as xv6 and Linux.
 - Floating point.
 - A second architecture. AArch64 is next.
 

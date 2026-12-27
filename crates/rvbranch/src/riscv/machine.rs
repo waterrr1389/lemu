@@ -2,13 +2,17 @@
 
 use super::{
     assembly::REGISTERS,
-    csr::{Csrs, INTERRUPTS, MACHINE, MEI, MIE, MPIE, MPP, MSI, MTI, USER, csr_name},
+    cache::Caches,
+    csr::{
+        Csrs, MACHINE, MEI, MIE, MPIE, MPP, MSI, MTI, SEI, SIE, SPIE, SPP, SSI, STI, SUPERVISOR,
+        USER, csr_name,
+    },
     device::{Clint, Device, STEPS_PER_TICK},
-    inst::{Inst, Xlen},
+    inst::Xlen,
+    pmp::Use,
 };
 use crate::{
-    Computer, Explanation, Flow, Isa, Observer, Screen, Snapshot, Step, Stop, Trap,
-    memory::{PAGE, Ram},
+    Computer, Explanation, Flow, Isa, Observer, Screen, Snapshot, Step, Stop, Trap, memory::Ram,
 };
 use std::{
     collections::VecDeque,
@@ -46,6 +50,12 @@ pub struct Config {
     /// Whether the hart has compressed instructions. Without them, a jump to
     /// an address that is not a multiple of four is an exception.
     pub compressed: bool,
+    /// Whether the hart has supervisor mode, with virtual memory (Sv32 or Sv39)
+    /// and a timer for it (Sstc).
+    pub supervisor: bool,
+    /// Entries for physical memory protection: 0, 16 or 64. With any, lower
+    /// levels can use only the memory that machine mode allows them to.
+    pub pmp: u8,
     pub ebreak: Ebreak,
     pub misaligned: Misaligned,
     /// Address and size of each RAM. The program goes to the first one.
@@ -60,6 +70,8 @@ impl Default for Config {
         Self {
             xlen: Xlen::Rv32,
             compressed: true,
+            supervisor: false,
+            pmp: 0,
             ebreak: Ebreak::Trap,
             misaligned: Misaligned::Complete,
             ram: vec![(RAM_BASE, 128 << 20)],
@@ -87,7 +99,7 @@ pub enum Input {
     Key { code: u8, down: bool },
     /// Makes an interrupt pending until the hart takes it. The number is its
     /// cause: 3, 7 or 11 for the software, timer or external interrupt of
-    /// machine mode.
+    /// machine mode, 1, 5 or 9 for those of supervisor mode.
     Interrupt(u8),
 }
 
@@ -108,6 +120,9 @@ impl fmt::Display for Exception {
             6 => write!(f, "misaligned atomic access to {value:#010x}"),
             7 => write!(f, "store to {value:#010x}, where nothing can be written"),
             8..=11 => write!(f, "environment call without a handler"),
+            12 => write!(f, "the page of {value:#010x} cannot be executed"),
+            13 => write!(f, "the page of {value:#010x} cannot be read"),
+            15 => write!(f, "the page of {value:#010x} cannot be written"),
             cause => write!(f, "exception {cause} ({value:#x})"),
         }
     }
@@ -146,6 +161,7 @@ impl<T> DerefMut for Aside<T> {
 pub struct Machine {
     pub(super) xlen: Xlen,
     pub(super) compressed: bool,
+    pub(super) supervisor: bool,
     pub(super) ebreak: Ebreak,
     pub(super) misaligned: Misaligned,
     pub(super) pc: u64,
@@ -153,10 +169,10 @@ pub struct Machine {
     pub(super) regs: [u64; 32],
     pub(super) privilege: u8,
     pub(super) csrs: Csrs,
-    /// Address and size reserved by the last load-reserved. A trap ends it, so
-    /// that no other context can use it by accident.
-    pub(super) reservation: Option<(u64, u8)>,
-    pub(super) ram: Vec<Ram>,
+    /// What the last load-reserved has reserved. A trap ends it, so that no
+    /// other context can use it by accident.
+    pub(super) reservation: Option<Reservation>,
+    pub(super) ram: Ram,
     pub(super) devices: Vec<(Range<u64>, Device)>,
     /// Values for loads from outside that have not happened yet, `None` for a
     /// bus error.
@@ -172,8 +188,16 @@ pub struct Machine {
     pub(super) output: Aside<Vec<u8>>,
     /// Step before which no interrupt can be taken unless something changes.
     pub(super) quiet_until: Aside<u64>,
-    /// Decoded instructions by a hash of their encoding.
-    pub(super) decoded: Aside<Vec<(u64, Inst)>>,
+    pub(super) caches: Aside<Caches>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Reservation {
+    /// The address the program used.
+    pub virt: u64,
+    /// Where that is in RAM.
+    pub place: usize,
+    pub size: u8,
 }
 
 impl Machine {
@@ -199,6 +223,9 @@ impl Machine {
         if let Some(pair) = ranges.windows(2).find(|pair| pair[0].end > pair[1].start) {
             return Err(format!("two ranges overlap at {:#x}", pair[1].start));
         }
+        if ![0, 16, 64].contains(&config.pmp) {
+            return Err("a hart has 0, 16 or 64 PMP entries".into());
+        }
         // Adjoining RAMs are one, so that an access may span them.
         let mut ram = config.ram.clone();
         ram.sort_unstable();
@@ -212,17 +239,15 @@ impl Machine {
         Ok(Self {
             xlen: config.xlen,
             compressed: config.compressed,
+            supervisor: config.supervisor,
             ebreak: config.ebreak,
             misaligned: config.misaligned,
             pc: first.0,
             regs: [0; 32],
             privilege: MACHINE,
-            csrs: Csrs::default(),
+            csrs: Csrs::new(config.pmp),
             reservation: None,
-            ram: ram
-                .into_iter()
-                .map(|(base, size)| Ram::new(base, size))
-                .collect(),
+            ram: Ram::new(ram),
             devices: config
                 .devices
                 .into_iter()
@@ -236,7 +261,7 @@ impl Machine {
             asleep: false,
             output: Aside::default(),
             quiet_until: Aside::default(),
-            decoded: Aside::default(),
+            caches: Aside::default(),
         })
     }
 
@@ -248,7 +273,7 @@ impl Machine {
         &self.regs
     }
 
-    /// 0 for user mode, 3 for machine mode.
+    /// 0 for user mode, 1 for supervisor mode, 3 for machine mode.
     pub fn privilege(&self) -> u8 {
         self.privilege
     }
@@ -260,10 +285,15 @@ impl Machine {
 
     /// False if the hart does not have this level.
     pub fn set_privilege(&mut self, level: u8) -> bool {
-        if ![USER, MACHINE].contains(&level) {
+        let exists = match level {
+            SUPERVISOR => self.supervisor,
+            level => level == USER || level == MACHINE,
+        };
+        if !exists {
             return false;
         }
         self.privilege = level;
+        self.caches.forget_mode();
         self.changed();
         true
     }
@@ -275,7 +305,7 @@ impl Machine {
 
     /// Addresses of each RAM.
     pub fn memory(&self) -> impl Iterator<Item = Range<u64>> {
-        self.ram.iter().map(Ram::range)
+        self.ram.ranges()
     }
 
     pub fn devices(&self) -> impl Iterator<Item = (u64, &Device)> {
@@ -332,18 +362,28 @@ impl Machine {
             }
             _ => 0,
         });
-        devices.fold(self.injected, |all, bits| all | bits)
+        let software = match self.csrs.supervisor_timer() {
+            Some(compare) if time >= compare => self.csrs.mip | STI,
+            Some(_) => self.csrs.mip & !STI,
+            None => self.csrs.mip,
+        };
+        devices.fold(self.injected | software, |all, bits| all | bits)
     }
 
-    /// Ticks until the first timer goes off that has not yet. The largest
-    /// number means that a timer is not set.
-    pub(super) fn alarm(&self) -> Option<u64> {
+    /// Ticks until a timer goes off that has not yet and that raises one of
+    /// these `interrupts`. The largest number means that a timer is not set.
+    pub(super) fn alarm(&self, interrupts: u64) -> Option<u64> {
         let time = self.time();
         let clints = self.devices.iter().filter_map(|(_, device)| match device {
-            Device::Clint(clint) if clint.compare != u64::MAX => clint.compare.checked_sub(time),
+            Device::Clint(clint) if interrupts & MTI != 0 => Some(clint.compare),
             _ => None,
         });
-        clints.filter(|&ticks| ticks > 0).min()
+        let supervisor = self.csrs.supervisor_timer();
+        clints
+            .chain(supervisor.filter(|_| interrupts & STI != 0))
+            .filter(|&compare| compare > time && compare != u64::MAX)
+            .map(|compare| compare - time)
+            .min()
     }
 
     /// To be called when anything that decides about interrupts has changed.
@@ -356,8 +396,7 @@ impl Machine {
     pub(super) fn sleep(&mut self) {
         self.asleep = self.pending() & self.csrs.mie == 0;
         if self.asleep
-            && self.csrs.mie & MTI != 0
-            && let Some(ticks) = self.alarm()
+            && let Some(ticks) = self.alarm(self.csrs.mie)
         {
             self.clock = self.clock.wrapping_add(ticks);
             self.asleep = false;
@@ -376,44 +415,107 @@ impl Machine {
 
     /// The interrupt to take now. Otherwise notes when to look again.
     pub(super) fn due_interrupt(&mut self) -> Option<u8> {
-        let enabled = self.privilege < MACHINE || self.csrs.mstatus & MIE != 0;
-        if !enabled || self.csrs.mie == 0 {
-            *self.quiet_until = u64::MAX;
+        let c = &self.csrs;
+        let machine = self.privilege < MACHINE || c.mstatus & MIE != 0;
+        let supervisor =
+            self.privilege < SUPERVISOR || self.privilege == SUPERVISOR && c.mstatus & SIE != 0;
+        let mut enabled = 0;
+        if machine {
+            enabled |= c.mie & !c.mideleg;
+        }
+        if supervisor {
+            enabled |= c.mie & c.mideleg;
+        }
+        *self.quiet_until = u64::MAX;
+        if enabled == 0 {
             return None;
         }
-        let due = self.pending() & self.csrs.mie;
-        let first = [MEI, MSI, MTI].into_iter().find(|&bit| due & bit != 0);
-        if first.is_none() {
-            *self.quiet_until = self
-                .alarm()
-                .and_then(|ticks| ticks.checked_add(self.steps / STEPS_PER_TICK))
-                .and_then(|tick| tick.checked_mul(STEPS_PER_TICK))
-                .unwrap_or(u64::MAX);
+        let due = self.pending() & enabled;
+        if due == 0 {
+            if let Some(ticks) = self.alarm(enabled) {
+                let tick = ticks.saturating_add(self.steps / STEPS_PER_TICK);
+                *self.quiet_until = tick.saturating_mul(STEPS_PER_TICK);
+            }
+            return None;
         }
-        first.map(|bit| bit.trailing_zeros() as u8)
+        // Those for machine mode come first.
+        let machine = due & !self.csrs.mideleg;
+        let due = if machine != 0 { machine } else { due };
+        let first = [MEI, MSI, MTI, SEI, SSI, STI];
+        let first = first.into_iter().find(|&bit| due & bit != 0)?;
+        Some(first.trailing_zeros() as u8)
+    }
+
+    /// The level whose handler a trap from `level` goes to.
+    fn handling_level(&self, trap: Trap, level: u8) -> u8 {
+        let delegated = match trap.interrupt {
+            true => self.csrs.mideleg,
+            false => self.csrs.medeleg,
+        };
+        if level <= SUPERVISOR && delegated >> trap.cause & 1 == 1 {
+            SUPERVISOR
+        } else {
+            MACHINE
+        }
+    }
+
+    /// Whether anything happens if `level` handles an exception at `base`. If
+    /// the first instruction cannot be fetched, and that exception goes to the
+    /// same place, the hart would trap forever.
+    fn can_handle(&self, level: u8, base: u64) -> bool {
+        let mode = self.mode(level, false);
+        let usage = Use::Fetch;
+        let cause = match self.walk(base, usage, mode) {
+            Err(cause) => cause,
+            Ok(walk) => {
+                let allowed = self.csrs.pmp.allows(walk.phys, 2, usage, level);
+                if allowed && self.ram.offset(walk.phys, 2).is_some() {
+                    return true;
+                }
+                usage.access_fault()
+            }
+        };
+        let next = Trap {
+            interrupt: false,
+            cause,
+            value: base,
+        };
+        self.handling_level(next, level) != level
     }
 
     /// Enters the handler for `trap`. False, without any change, if none could
-    /// run: the architecture would then trap on the handler's first fetch,
-    /// forever.
+    /// run.
     pub(super) fn enter_trap(&mut self, trap: Trap) -> bool {
-        let base = self.csrs.mtvec & !3;
-        if !trap.interrupt && self.fetch(base).is_none() {
+        let level = self.handling_level(trap, self.privilege);
+        let vector = match level {
+            SUPERVISOR => self.csrs.stvec,
+            _ => self.csrs.mtvec,
+        };
+        let base = vector & !3;
+        if !trap.interrupt && !self.can_handle(level, base) {
             return false;
         }
-        let vectored = trap.interrupt && self.csrs.mtvec & 1 == 1;
         let flag = u64::from(trap.interrupt) << (self.bits() - 1);
+        let cause = flag | trap.cause;
+        let from = u64::from(self.privilege);
         let c = &mut self.csrs;
-        c.mepc = self.pc;
-        c.mcause = flag | trap.cause;
-        c.mtval = trap.value;
-        let enabled = c.mstatus & MIE != 0;
-        c.mstatus &= !(MIE | MPIE | MPP);
-        c.mstatus |= (u64::from(enabled) * MPIE) | (u64::from(self.privilege) << 11);
+        if level == SUPERVISOR {
+            (c.sepc, c.scause, c.stval) = (self.pc, cause, trap.value);
+            let enabled = u64::from(c.mstatus & SIE != 0);
+            c.mstatus &= !(SIE | SPIE | SPP);
+            c.mstatus |= (enabled * SPIE) | (from * SPP);
+        } else {
+            (c.mepc, c.mcause, c.mtval) = (self.pc, cause, trap.value);
+            let enabled = u64::from(c.mstatus & MIE != 0);
+            c.mstatus &= !(MIE | MPIE | MPP);
+            c.mstatus |= (enabled * MPIE) | (from << 11);
+        }
         c.instret = c.instret.wrapping_sub(1);
-        self.privilege = MACHINE;
+        self.privilege = level;
         self.reservation = None;
+        let vectored = trap.interrupt && vector & 1 == 1;
         self.pc = self.narrow(base.wrapping_add(if vectored { 4 * trap.cause } else { 0 }));
+        self.caches.forget_mode();
         self.reconsider_interrupts();
         true
     }
@@ -479,32 +581,42 @@ impl Computer for Machine {
         self.set_csr(index, value)
     }
     fn controls(&self) -> Vec<(u16, String)> {
-        // The read-only ones show other registers or never change, and event
-        // counters count nothing.
-        let events = |csr| matches!(csr, 0x323..=0x33f | 0xb03..=0xb1f | 0xb83..=0xb9f);
+        // The read-only ones show other registers or never change, and these
+        // are always zero.
+        let entries = u16::from(self.csrs.pmp.count());
+        let empty = |csr| match csr {
+            0x3a0..=0x3af => (csr - 0x3a0) * 4 >= entries,
+            0x3b0..=0x3ef => csr - 0x3b0 >= entries,
+            _ => matches!(csr, 0x320..=0x33f | 0x7a0..=0x7af | 0xb03..=0xb1f | 0xb83..=0xb9f),
+        };
         (0..0xc00)
-            .filter(|&csr| self.csr(csr).is_some() && !events(csr))
+            .filter(|&csr| self.csr(csr).is_some() && !empty(csr))
             .filter_map(|csr| Some((csr, csr_name(csr)?)))
             .collect()
     }
     fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
-        let found = self
-            .ram
-            .iter()
-            .find_map(|ram| Some((ram, ram.offset(addr, buf.len())?)));
-        found.map(|(ram, offset)| ram.read(offset, buf)).is_some()
+        let place = self.ram.offset(addr, buf.len());
+        place.map(|place| self.ram.read(place, buf)).is_some()
+    }
+    fn translate(&self, addr: u64) -> Option<u64> {
+        let addr = self.narrow(addr);
+        let load = self.walk(addr, Use::Load, self.data_mode());
+        // Code may be executable but not readable.
+        let walk = load.or_else(|_| self.walk(addr, Use::Fetch, self.fetch_mode()));
+        walk.ok().map(|walk| walk.phys)
     }
     fn write(&mut self, addr: u64, bytes: &[u8]) -> bool {
-        let mut ram = self.ram.iter_mut();
-        let found = ram.find_map(|ram| {
-            let offset = ram.offset(addr, bytes.len())?;
-            Some((ram, offset))
-        });
-        found
-            .map(|(ram, offset)| ram.write(offset, bytes))
-            .is_some()
+        let Some(place) = self.ram.offset(addr, bytes.len()) else {
+            return false;
+        };
+        if self.ram.write(place, bytes) {
+            self.caches.tables = None;
+            self.caches.forget_rights();
+        }
+        true
     }
     fn send(&mut self, input: Input) -> bool {
+        let interrupts = self.interrupts();
         let mut devices = self.devices.iter_mut().map(|(_, device)| device);
         let taken = match input {
             Input::Answer(_) | Input::BusError => {
@@ -532,7 +644,7 @@ impl Computer for Machine {
                 .map(|events| events.push_back(u16::from(code) | u16::from(down) << 15))
                 .is_some(),
             Input::Interrupt(cause) => {
-                let bit = 1u64.checked_shl(cause.into()).unwrap_or(0) & INTERRUPTS;
+                let bit = 1u64.checked_shl(cause.into()).unwrap_or(0) & interrupts;
                 self.injected |= bit;
                 bit != 0
             }
@@ -575,17 +687,11 @@ impl Computer for Machine {
         })
     }
     fn freeze(&mut self) {
-        self.ram.iter_mut().for_each(Ram::freeze);
+        self.ram.freeze();
     }
     fn differing(&self, other: &Self) -> Vec<Range<u64>> {
         let mut found: Vec<Range<u64>> = if self.memory().eq(other.memory()) {
-            let ram = self.ram.iter().zip(&other.ram);
-            ram.flat_map(|(a, b)| {
-                let end = a.range().end;
-                let pages = a.differing(b);
-                pages.map(move |page| page..end.min(page + PAGE as u64))
-            })
-            .collect()
+            self.ram.differing(&other.ram).collect()
         } else {
             self.memory().chain(other.memory()).collect()
         };
@@ -600,7 +706,6 @@ impl Computer for Machine {
         found
     }
     fn unshared(&self, other: &Self) -> u64 {
-        let ram = self.ram.iter().zip(&other.ram);
-        size_of::<Self>() as u64 + ram.map(|(a, b)| a.unshared(b)).sum::<u64>()
+        size_of::<Self>() as u64 + self.ram.unshared(&other.ram)
     }
 }
