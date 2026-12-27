@@ -80,7 +80,7 @@ impl Studio {
         let title = format!(
             "{} = {}",
             w.name_in(at, done.as_ref(), hop.location),
-            w.readable_at(life, at, hop.value)
+            w.shown_at(life, at, hop.location, hop.value)
         );
         let title = row()
             .gap_2()
@@ -113,7 +113,7 @@ impl Studio {
                 && let Some(&(from, value)) = trace.sources(step).first()
             {
                 let name = w.name_in(step, Some(done), from);
-                let label = format!("{name} = {}", w.readable_at(life, step, value));
+                let label = format!("{name} = {}", w.shown_at(life, step, from, value));
                 lines = lines.child(
                     row()
                         .gap_1()
@@ -168,7 +168,7 @@ impl Studio {
                 Via::Computed { at, sources } => {
                     let links = sources.iter().enumerate().map(|(k, &(from, value))| {
                         let name = w.name_in(*at, done.as_ref(), from);
-                        let label = format!("{name} = {}", w.readable_at(life, *at, value));
+                        let label = format!("{name} = {}", w.shown_at(life, *at, from, value));
                         // An instruction reads at most a handful of values.
                         self.place(("source", i * 16 + k), label, from, *at, cx)
                     });

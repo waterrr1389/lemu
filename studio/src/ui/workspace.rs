@@ -153,6 +153,7 @@ impl Prepared {
 #[derive(Clone, Copy, PartialEq)]
 pub enum StateTab {
     Registers,
+    Float,
     Control,
 }
 
@@ -680,9 +681,18 @@ impl Workspace {
         value_in(self.state(), location)
     }
 
+    pub fn is_float(&self, location: Location) -> bool {
+        // The program counter is shown as a register that no machine has.
+        let exists = |index| usize::from(index) < self.isa.registers.len();
+        matches!(location, Location::Register(index)
+            if exists(index) && self.isa.is_float(index))
+    }
+
     pub fn bits(&self, location: Location) -> u32 {
         8 * u32::from(match location {
             Location::Memory { size, .. } => size,
+            // However wide the others are.
+            _ if self.is_float(location) => 8,
             _ => self.isa.word,
         })
     }

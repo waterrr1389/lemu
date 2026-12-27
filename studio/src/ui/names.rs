@@ -5,7 +5,7 @@
 //! those of callers, their states have to be made first, in the background.
 
 use super::*;
-use rvbranch::{Scope, Symbol, Symbols, history::Recording};
+use rvbranch::{Scope, Symbol, Symbols, history::Recording, riscv::float};
 use std::{
     cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -245,14 +245,26 @@ impl<'a> View<'a> {
         self.or_address(name, addr)
     }
 
+    /// The value of a location: numbers for floating point, and else as
+    /// [`readable`](Self::readable).
+    pub fn shown(&self, location: Location, value: u64) -> String {
+        match self.is_float(location) {
+            true => float::text(value),
+            false => self.readable(value),
+        }
+    }
+
+    /// The same at another position of some run.
+    pub fn shown_at(&self, life: u64, position: u64, location: Location, value: u64) -> String {
+        match self.is_float(location) {
+            true => float::text(value),
+            false => readable(value, |value| self.names.label(life, position, value)),
+        }
+    }
+
     /// Small values in decimal, addresses by name, the rest in hexadecimal.
     pub fn readable(&self, value: u64) -> String {
         readable(value, |value| self.scope.label(value))
-    }
-
-    /// The same for a value at another position of some run.
-    pub fn readable_at(&self, life: u64, position: u64, value: u64) -> String {
-        readable(value, |value| self.names.label(life, position, value))
     }
 
     /// What a word means, when that is not obvious from the digits.
@@ -309,8 +321,9 @@ impl<'a> View<'a> {
         match change {
             Change::Answer(value) => format!("input {}", self.readable(*value)),
             Change::Edit(Edit::Register(index, value)) => {
-                let name = self.name(Location::Register(*index));
-                format!("{name} = {}", self.readable(*value))
+                let register = Location::Register(*index);
+                let value = self.shown(register, *value);
+                format!("{} = {value}", self.name(register))
             }
             Change::Edit(Edit::Control(number, value)) => {
                 let name = self.name(Location::Control(*number));

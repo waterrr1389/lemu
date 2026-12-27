@@ -1,7 +1,7 @@
 //! The selected value, and where the machine stops.
 
 use super::{widgets::*, *};
-use rvbranch::riscv::Device;
+use rvbranch::riscv::{Device, float};
 use rvbranch_studio::engine::session::Run;
 
 #[derive(Default)]
@@ -58,6 +58,9 @@ impl Studio {
             );
         };
         let detail = match location {
+            Location::Register(r) if w.is_float(location) => {
+                format!("floating point register {}", r - w.isa.first_float)
+            }
             Location::Register(r) => format!("register {r}"),
             Location::Control(number) => format!("control register {number:#x}"),
             Location::Memory { addr, size } => format!("{size} bytes at 0x{}", w.address(addr)),
@@ -66,6 +69,8 @@ impl Studio {
             .field
             .as_ref()
             .filter(|field| field.purpose == Purpose::Change(location));
+        let widths = (editing.is_some() && w.is_float(location))
+            .then(|| text("1.5 is a double, 1.5f a single.", FAINT));
         section
             .child(
                 column()
@@ -84,7 +89,7 @@ impl Studio {
                     )
                     .children(w.value(location).map(|v| value_lines(w, v, location)))
                     .children(w.value_to_come(location).map(|value| {
-                        text(format!("becomes {}", w.readable(value)), CHANGED).truncate()
+                        text(format!("becomes {}", w.shown(location, value)), CHANGED).truncate()
                     })),
             )
             .child(match editing {
@@ -122,6 +127,7 @@ impl Studio {
                         })
                 }
             })
+            .children(widths.map(|widths| widths.px_3().pb_2().text_size(px(11.5))))
     }
 
     fn interrupt_field(&self) -> Option<Div> {
@@ -389,11 +395,22 @@ fn typed(input: &Field, help: &'static str) -> Div {
         })
 }
 
-fn value_lines(w: &View, value: u64, location: Location) -> impl IntoElement {
+fn value_lines(w: &View, value: u64, location: Location) -> Div {
     let bits = w.bits(location);
     let signed = (value << (64 - bits)) as i64 >> (64 - bits);
     let name = w.scope.label(value).filter(|_| value >= SMALL);
     let mut also = vec![];
+    if w.is_float(location) {
+        // Both are too long for one line.
+        return column()
+            .pt_1()
+            .child(
+                mono(float::text(value), TEXT)
+                    .text_size(px(17.))
+                    .line_height(px(24.)),
+            )
+            .child(mono(format!("0x{value:016x}"), MUTED));
+    }
     if name.is_none() {
         also.push(signed.to_string());
         if signed < 0 {

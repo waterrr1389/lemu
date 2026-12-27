@@ -643,3 +643,26 @@ fn another_position_is_named_in_its_own_state(cx: &mut TestAppContext) {
     rig.cx.run_until_parked();
     rig.with(|studio, _| assert_eq!(studio.workspace().view().label_at(5, main), "main"));
 }
+
+#[gpui::test]
+fn floating_point_registers_are_numbers(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "virt", 10);
+    rig.with(|studio, _| {
+        let w = studio.workspace();
+        let fa0 = w.isa.registers.iter().position(|name| *name == "fa0");
+        w.selection = Some(Location::Register(fa0.unwrap() as u8));
+        w.tab = workspace::StateTab::Float;
+    });
+    rig.act(Action::Change);
+    press(&mut rig, "1 . 5 f enter");
+    let bits = 0xffff_ffff_3fc0_0000;
+    rig.until(|w| w.value(w.selection.unwrap()) == Some(bits));
+    rig.with(|studio, _| {
+        let view = studio.workspace().view();
+        let fa0 = view.selection.unwrap();
+        assert_eq!((view.shown(fa0, bits), view.bits(fa0)), ("1.5f".into(), 64));
+        assert!(!view.is_float(state::PC));
+        let edit = Change::Edit(Edit::Register(10, 7));
+        assert_eq!(view.describe(&edit), "a0 = 7");
+    });
+}

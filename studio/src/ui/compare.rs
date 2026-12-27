@@ -220,7 +220,8 @@ impl Studio {
         let values = all.iter().take(LISTED).enumerate().map(|(i, value)| {
             let (location, a, b) = *value;
             let shown = |value, run: &Run| {
-                mono(w.readable_at(run.life, run.recording.end(), value), 0)
+                let end = run.recording.end();
+                mono(w.shown_at(run.life, end, location, value), 0)
                     .text_color(run_color(run.id))
                     .flex_1()
                     .min_w_0()

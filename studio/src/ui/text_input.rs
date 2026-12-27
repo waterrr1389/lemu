@@ -90,9 +90,27 @@ pub fn parse_value(text: &str, bits: u32) -> Result<u64, String> {
     })
 }
 
+/// The contents of a floating point register: a decimal number for a double,
+/// with the suffix `f` for a single, or the bits in hexadecimal.
+pub fn parse_float(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    if text.starts_with("0x") {
+        return parse_value(text, 64);
+    }
+    let bits = match text.strip_suffix('f').filter(|rest| !rest.ends_with("in")) {
+        // Singles have ones above them.
+        Some(single) => {
+            let number = single.parse::<f32>().map(f32::to_bits);
+            number.map(|bits| u64::from(bits) | 0xffff_ffff << 32)
+        }
+        None => text.parse::<f64>().map(f64::to_bits),
+    };
+    bits.map_err(|_| "Type a number such as 1.5, 1.5f or 0x3ff8000000000000.".into())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_value;
+    use super::{parse_float, parse_value};
 
     #[test]
     fn values_are_checked_against_the_location_width() {
@@ -103,6 +121,19 @@ mod tests {
         assert_eq!(parse_value("0xffff_ffff", 32), Ok(0xffff_ffff));
         for (text, bits) in [("", 32), ("0x", 32), ("ten", 32), ("256", 8), ("-129", 8)] {
             assert!(parse_value(text, bits).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn floating_point_numbers_have_two_widths() {
+        assert_eq!(parse_float("1.5"), Ok(1.5_f64.to_bits()));
+        assert_eq!(parse_float(" -2 "), Ok((-2_f64).to_bits()));
+        assert_eq!(parse_float("1.5f"), Ok(0xffff_ffff_3fc0_0000));
+        assert_eq!(parse_float("1e3f"), Ok(0xffff_ffff_447a_0000));
+        assert_eq!(parse_float("-inf"), Ok(f64::NEG_INFINITY.to_bits()));
+        assert_eq!(parse_float("0x3f"), Ok(0x3f));
+        for text in ["", "f", "one", "1.5.1", "0x1ffffffffffffffff"] {
+            assert!(parse_float(text).is_err(), "{text}");
         }
     }
 }

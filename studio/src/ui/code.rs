@@ -196,6 +196,7 @@ pub fn describe(w: &View, step: &Step) -> Option<String> {
         });
     }
     let (register, value) = step.registers.first()?;
-    let name = w.isa.registers[usize::from(*register)];
-    Some(format!("{name} = {}", w.readable(*value)))
+    let register = Location::Register(*register);
+    let value = w.shown(register, *value);
+    Some(format!("{} = {value}", w.name(register)))
 }

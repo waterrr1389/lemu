@@ -32,7 +32,7 @@ use names::{NameFile, Names, SMALL, View};
 use rvbranch::{
     AccessKind, Computer, Location, Machine, Program, Step, Symbols, Wait,
     history::{Accesses, Breakpoints, Edit, Execution, Progress, Watch},
-    riscv::Board,
+    riscv::{Board, float},
 };
 use rvbranch_studio::engine::{
     keys::{machine_key, terminal_bytes},
@@ -48,7 +48,7 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
-use text_input::{TextInput, parse_value};
+use text_input::{TextInput, parse_float, parse_value};
 use theme::*;
 pub use workspace::Files;
 use workspace::{Otherwise, Prepared, Source, Workspace};
@@ -518,7 +518,15 @@ impl Studio {
                     let value = w.value(location).unwrap_or(0);
                     self.field = Some(Field {
                         purpose: Purpose::Change(location),
-                        input: TextInput::selected(format!("{value:#x}")),
+                        input: TextInput::selected(match w.is_float(location) {
+                            true if f64::from_bits(value).is_finite() => float::text(value),
+                            // Among those that are not are singles.
+                            true => match float::text(value) {
+                                single if single.ends_with('f') => single,
+                                _ => format!("{value:#x}"),
+                            },
+                            false => format!("{value:#x}"),
+                        }),
                         problem: None,
                     });
                     self.layout.show(Panel::Details);
@@ -777,7 +785,10 @@ impl Studio {
         let text = field.input.text();
         match field.purpose {
             Purpose::Change(location) => {
-                let value = parse_value(text, w.bits(location))?;
+                let value = match w.is_float(location) {
+                    true => parse_float(text)?,
+                    false => parse_value(text, w.bits(location))?,
+                };
                 if w.value_to_come(location).or(w.value(location)) == Some(value) {
                     return Err("That is the value it has.".into());
                 }
