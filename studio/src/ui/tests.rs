@@ -263,6 +263,10 @@ fn asking_again_at_an_edit_goes_past_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
 fn borders_between_panels_can_be_dragged(cx: &mut TestAppContext) {
     let mut rig = rig(cx, "basic", 10);
     for (split, name, by, wider) in [
@@ -378,6 +382,10 @@ fn a_sleeping_machine_is_found_where_it_is_paused(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
 fn keys_do_nothing_after_a_click_into_the_console_of_the_past(cx: &mut TestAppContext) {
     let mut rig = rig(cx, "nemu", 1000);
     for (panel, choice) in [
@@ -420,6 +428,10 @@ fn keys_do_nothing_after_a_click_into_the_console_of_the_past(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
 fn escape_gives_the_keys_of_the_past_back(cx: &mut TestAppContext) {
     let mut rig = rig(cx, "nemu", 1000);
     rig.with(|studio, _| studio.workspace().look_at(500));
@@ -465,6 +477,10 @@ fn a_branch_to_type_in_gets_nothing_from_the_old_future(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
 fn the_comparison_is_found_and_brought_into_view(cx: &mut TestAppContext) {
     let mut rig = rig(cx, "basic", 1000);
     assert!(!rig.with(|studio, _| studio.can(Action::Compare)));
@@ -504,6 +520,10 @@ fn arguments_name_a_program_and_further_names() {
 }
 
 #[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
 fn a_file_that_cannot_be_opened_is_told_until_another_is(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let missing = Files::from(vec!["/nonexistent/program".into()]);
