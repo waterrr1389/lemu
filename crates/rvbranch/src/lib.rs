@@ -57,13 +57,16 @@
 //!
 //! The directory `examples` has a short program for each of these uses.
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 mod computer;
 mod elf;
 pub mod history;
 mod memory;
+#[allow(missing_docs)]
 mod observe;
 mod program;
+#[allow(missing_docs)]
 pub mod riscv;
 mod saved;
 mod symbols;
