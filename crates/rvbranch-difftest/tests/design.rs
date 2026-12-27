@@ -624,15 +624,48 @@ fn all_registers_can_be_compared_and_no_more() {
     assert!(without.check_registers(&[0; 64]).is_err());
 }
 
+/// The manual lets a design call floating point changed when it is not, or know
+/// no other state but off.
+#[test]
+fn floating_point_may_be_called_changed_too_often() {
+    const CLEAN: u64 = 2 << 13;
+    const DIRTY: u64 = 1 << 31 | 3 << 13;
+    // csrrc a0, mstatus, a1; csrr a2, mstatus; fmv.x.w a3, fa0
+    let program = [0x3005_b573u32, 0x3000_2673, 0xe005_06d3];
+    let check = |state: u64, first: u64, second: u64| {
+        let mut reference = float_reference(false);
+        let image: Vec<u8> = program.iter().flat_map(|i| i.to_le_bytes()).collect();
+        assert!(reference.machine.write(RAM_BASE, &image));
+        assert!(reference.machine.set_control(0x300, state));
+        // Clears the lower bit of the field.
+        reference.machine.set_register(11, 1 << 13);
+        let claims = [(10, first), (12, second), (13, 0)].map(|write| Claim {
+            register: Some(Some(write)),
+            ..Claim::default()
+        });
+        first_mismatch(reference, &claims).map(|found| found.0)
+    };
+    assert_eq!(check(CLEAN, CLEAN, CLEAN), None);
+    assert_eq!(check(CLEAN, DIRTY, CLEAN), None);
+    assert_eq!(check(CLEAN, DIRTY, DIRTY), None);
+    assert_eq!(check(1 << 13, DIRTY, CLEAN), None);
+    // Other bits still count, and so does a change that the design missed.
+    assert_eq!(check(CLEAN, DIRTY | 8, CLEAN), Some(0));
+    assert_eq!(check(DIRTY, CLEAN, CLEAN), Some(0));
+    assert_eq!(check(0, DIRTY, DIRTY), Some(0));
+}
+
 /// In supervisor mode with translation, where the program counter is not the
 /// address of the instruction in memory.
 #[test]
 fn what_a_design_may_choose_is_known_in_an_address_space() {
     const VIRTUAL: u64 = 0x4000_0000;
     const TABLE: u64 = RAM_BASE + 0x1_0000;
-    // lr.w a2, (a1); sc.w a3, a2, (a1)
-    let program = [0x1005_a62f_u32, 0x18c5_a6af];
+    const CLEAN: u64 = 2 << 13;
+    // csrr a0, sstatus; lr.w a2, (a1); sc.w a3, a2, (a1)
+    let program = [0x1000_2573_u32, 0x1005_a62f, 0x18c5_a6af];
     let mut reference = Reference::new(Config {
+        float: true,
         supervisor: true,
         ..config()
     })
@@ -644,6 +677,7 @@ fn what_a_design_may_choose_is_known_in_an_address_space() {
     let entry = (RAM_BASE >> 12 << 10) as u32 | 0xcf;
     assert!(machine.write(TABLE + (VIRTUAL >> 22) * 4, &entry.to_le_bytes()));
     assert!(machine.set_control(0x180, 1 << 31 | TABLE >> 12));
+    assert!(machine.set_control(0x300, CLEAN));
     machine.set_register(11, VIRTUAL + 0x100);
     machine.set_pc(VIRTUAL);
     assert!(machine.set_privilege(1));
@@ -652,10 +686,10 @@ fn what_a_design_may_choose_is_known_in_an_address_space() {
         register: Some(Some((register, value))),
         ..Claim::default()
     };
-    // The store fails without a reason.
-    let claims = [wrote(12, 0), wrote(13, 1)];
+    // Always changed, and a store that fails without a reason.
+    let claims = [wrote(10, 1 << 31 | 3 << 13), wrote(12, 0), wrote(13, 1)];
     assert_eq!(first_mismatch(reference.clone(), &claims), None);
     // The report has the instruction.
-    let report = reference.check(&wrote(12, 1)).unwrap_err().report;
-    assert!(report.contains("lr.w"), "{report}");
+    let report = reference.check(&wrote(10, 0)).unwrap_err().report;
+    assert!(report.contains("sstatus"), "{report}");
 }

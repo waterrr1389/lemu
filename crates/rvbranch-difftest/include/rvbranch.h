@@ -138,6 +138,9 @@ bool rvb_set_privilege(rvb_ref *ref, uint32_t level);
  * design at any time: rd_value tells, or if it is not reported or rd is 0, that
  * RVB_ACCESS shows no store.
  *
+ * A design may call floating point changed (FS in mstatus and sstatus) although
+ * nothing has changed it, or know no other state but off.
+ *
  * A load or store access fault at a device means that the device answered with
  * a bus error, which is an input like any other answer. An access that ends
  * with an exception does not count for access_count.

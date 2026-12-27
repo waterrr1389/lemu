@@ -80,6 +80,10 @@ pub struct Reference {
 }
 
 const FFLAGS: u16 = 0x001;
+const SSTATUS: u16 = 0x100;
+const MSTATUS: u16 = 0x300;
+/// Floating point in both: 0 if it is off, 3 if its registers have changed.
+const FS: u64 = 3 << 13;
 
 const LOAD_FAULT: u64 = 5;
 const STORE_FAULT: u64 = 7;
@@ -217,6 +221,10 @@ impl Reference {
         if claims_failed_store(claim) && self.next_is_store_conditional() {
             self.machine.cancel_reservation();
         }
+        if self.claims_changed_floats(claim) {
+            let mstatus = self.machine.control(MSTATUS).unwrap_or(0);
+            self.machine.set_control(MSTATUS, mstatus | FS);
+        }
         loop {
             match Step::take(&mut self.machine) {
                 Ok(step) => return Ok(step),
@@ -264,6 +272,18 @@ impl Reference {
     fn next_is_store_conditional(&self) -> bool {
         self.next()
             .is_some_and(|inst| matches!(inst.op, Op::StoreConditional { .. }))
+    }
+
+    /// Whether a design reads from `mstatus` or `sstatus` that floating point has changed. It
+    /// may say so although nothing has, or know no other state but off.
+    fn claims_changed_floats(&self, claim: &Claim) -> bool {
+        let reads = |inst: Inst| {
+            matches!(inst.op, Op::Csr(_) | Op::CsrImm(_))
+                && matches!(inst.imm as u16, SSTATUS | MSTATUS)
+        };
+        matches!(claim.register, Some(Some((_, value))) if value & FS == FS)
+            && self.machine.control(MSTATUS).unwrap_or(0) & FS != 0
+            && self.next().is_some_and(reads)
     }
 
     fn next(&self) -> Option<Inst> {
