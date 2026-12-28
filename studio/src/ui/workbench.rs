@@ -23,6 +23,10 @@ pub enum Do {
     Act(Action),
     /// Makes a run the present.
     Switch(RunId),
+    /// Shows the code at an address.
+    Code(u64),
+    /// Puts a text where it can be pasted from.
+    Copy(SharedString),
 }
 
 /// Where a panel is drawn.
@@ -84,6 +88,8 @@ impl Studio {
                     w.leave_run(Command::Switch(run));
                 }
             }
+            Do::Code(addr) => self.show_code(addr, cx),
+            Do::Copy(text) => self.copy(text.to_string(), cx),
         }
         if self.layout != layout {
             self.keep_layout();
@@ -97,18 +103,23 @@ impl Studio {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let menu = self.context.as_ref()?;
-        let (width, height) = (220., 8. + 26. * menu.items.len() as f32);
-        // Wherever it was asked for, all of it stays in the window.
+        // Wherever it was asked for, all of it stays in the window. One that
+        // is higher than a low window scrolls.
         let area = frame::content_size(window);
+        let most = (f32::from(area.height) - 24.).max(0.);
+        let (width, height) = (220., (8. + 26. * menu.items.len() as f32).min(most));
         let at = menu.at - frame::content_origin(window);
         let left = f32::from(at.x).min(f32::from(area.width) - width - 12.);
         let top = f32::from(at.y).min(f32::from(area.height) - height - 12.);
         let mut list = column()
             .id("context-menu")
+            .debug_selector(|| "context-menu".into())
             .absolute()
             .left(px(left.max(0.)))
             .top(px(top.max(0.)))
             .w(px(width))
+            .max_h(px(most))
+            .overflow_y_scroll()
             .p_1()
             .rounded_md()
             .bg(rgb(PANEL))
@@ -122,8 +133,9 @@ impl Studio {
             let what = what.clone();
             list = list.child(
                 menu_row(("context", i), false)
+                    .flex_shrink_0()
                     .debug_selector(move || format!("context-{i}"))
-                    .child(label.clone())
+                    .child(div().min_w_0().truncate().child(label.clone()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.do_it(what.clone(), window, cx);
                     })),
@@ -549,7 +561,7 @@ impl Studio {
     }
 
     fn panel_body(&self, panel: Panel, cx: &mut Context<Self>) -> AnyElement {
-        match panel {
+        let body = match panel {
             Panel::Console => self.console_panel(cx).into_any_element(),
             Panel::Memory => self.memory_panel(cx).into_any_element(),
             Panel::Screen => self.screen_panel(cx).into_any_element(),
@@ -559,7 +571,22 @@ impl Studio {
             Panel::Value => self.value_panel(cx).into_any_element(),
             Panel::Calls => self.calls_panel(cx).into_any_element(),
             Panel::Stops => self.stops_panel(cx).into_any_element(),
-        }
+        };
+        // A bar beside what can be longer than its panel. Memory has no end
+        // to measure a bar by, and a screen is shown whole.
+        let scroll = match panel {
+            Panel::Memory | Panel::Screen => None,
+            Panel::Console => self.workspace.as_ref().and_then(|w| w.console.scrolled()),
+            Panel::Value => Some(self.details.scrolled()),
+            _ => Some(self.scrolls[panel as usize].clone()),
+        };
+        let bar = scroll.map(|scroll| scrollbar(panel.title(), scroll, self.grip.clone()));
+        column()
+            .relative()
+            .flex_1()
+            .child(body)
+            .children(bar)
+            .into_any_element()
     }
 
     /// What a panel says beside its tabs.

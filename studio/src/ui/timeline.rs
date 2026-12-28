@@ -8,7 +8,6 @@
 use super::{
     viewport::{Viewport, tick},
     widgets::*,
-    workbench::Do,
     *,
 };
 use layout::Split;
@@ -404,15 +403,13 @@ impl Studio {
                 )
             })
             .hover(|s| s.bg(rgb(HOVER)))
-            // In the history, a name says what its run tried. Not over the
-            // menu of the row, which stands in the same place.
-            .map(|s| {
+            // In the history, a name says what its run tried. Nothing is said
+            // over the menu of the row, which stands in the same place.
+            .when(self.context.is_none(), |s| {
                 let how = beginning(w, run);
                 match open {
                     false => s.tooltip(hint),
-                    true if !how.is_empty() && self.context.is_none() => {
-                        s.tooltip(tip(how, String::new()))
-                    }
+                    true if !how.is_empty() => s.tooltip(tip(how, String::new())),
                     true => s,
                 }
             })
@@ -564,14 +561,24 @@ impl Studio {
                     .child(self.time_tail(w, cx)),
             )
             .child(
-                div()
-                    .id("history-pane")
-                    .debug_selector(|| "history-pane".into())
+                column()
+                    .relative()
                     .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.details.pane)
-                    .children(parts),
+                    .child(
+                        div()
+                            .id("history-pane")
+                            .debug_selector(|| "history-pane".into())
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.details.pane)
+                            .children(parts),
+                    )
+                    .child(scrollbar(
+                        "history",
+                        self.details.pane.clone(),
+                        self.grip.clone(),
+                    )),
             )
     }
 

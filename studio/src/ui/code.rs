@@ -4,6 +4,8 @@ use super::{widgets::*, *};
 use lemu_studio::engine::listing::Row;
 
 pub const ROW: f32 = 20.;
+/// Width of the margin: a place for a breakpoint and one for the machine.
+const MARGIN: f32 = 30.;
 /// From this width on, rows also show the encoded instructions.
 const SPACIOUS: f32 = 560.;
 
@@ -31,6 +33,24 @@ pub fn reveal(scroll: &UniformListScrollHandle, row: usize) {
     }
 }
 
+/// The line of code or the value that was selected last, as text.
+pub fn selected_text(w: &View) -> Option<String> {
+    let line = || {
+        let addr = w.cursor?;
+        let line = w.line_at(addr)?;
+        let raw = format!("{:0w$x}", line.raw, w = usize::from(line.len) * 2);
+        Some(format!("{}: {raw}  {}", w.address(addr), line.asm))
+    };
+    let value = || {
+        let location = w.selection?;
+        Some(w.digits(location, w.value(location)?))
+    };
+    match w.line_is_newer {
+        true => line().or_else(value),
+        false => value().or_else(line),
+    }
+}
+
 impl Studio {
     pub(super) fn code_panel(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
@@ -45,31 +65,46 @@ impl Studio {
                 let Some(w) = &this.workspace.as_ref().map(Workspace::view) else {
                     return vec![];
                 };
+                // Where the next instruction leads if it jumps.
+                let next = w.is_readable().then(|| w.line_at(w.state().pc()));
+                let target = next.flatten().and_then(|line| line.asm.target);
                 let rows = w.listing.rows().get(range).unwrap_or_default();
                 rows.iter()
-                    .map(|&row| this.code_row(w, row, encoded, cx))
+                    .map(|&row| this.code_row(w, row, encoded, target, cx))
                     .collect::<Vec<_>>()
             }),
         )
         .track_scroll(&w.code_scroll)
         .flex_1();
         let function = w.function_at(w.state().pc());
+        let scroll = w.code_scroll.0.borrow().base_handle.clone();
         column()
             .flex_1()
             .bg(rgb(BG))
             .child(
                 header("Code").children(function.map(|f| mono(f.name.clone(), FAINT).truncate())),
             )
-            .child(list)
+            .child(column().relative().flex_1().child(list).child(scrollbar(
+                "code",
+                scroll,
+                self.grip.clone(),
+            )))
     }
 
-    fn code_row(&self, w: &View, row: Row, encoded: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn code_row(
+        &self,
+        w: &View,
+        row: Row,
+        encoded: bool,
+        target: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let addr = row.addr;
         if !row.is_instruction {
             let function = w.function_at(addr);
             return widgets::row()
                 .h(px(ROW))
-                .pl(px(30.))
+                .pl(px(MARGIN))
                 .child(
                     mono(function.map_or(String::new(), |f| f.name.clone()), TEXT)
                         .font_weight(FontWeight::MEDIUM),
@@ -92,14 +127,28 @@ impl Studio {
             _ => (ACCENT, ACCENT_BG),
         };
 
-        // The margin sets breakpoints, as in every debugger.
+        // The margin sets breakpoints, as in every debugger. Beside the place
+        // for one is the place of the machine, so that a line can have both.
+        let slot = || div().w(px(12.)).flex().justify_center();
+        let stop = div().size(px(8.)).rounded_full().map(|dot| match stops {
+            true => dot.bg(rgb(ERROR)),
+            false => dot.group_hover("margin", |s| s.bg(shade(ERROR, 0x60))),
+        });
+        let mark = slot().text_size(px(9.)).map(|mark| {
+            match (next, target == Some(addr)) {
+                (true, _) => mark.text_color(rgb(tone)).child("▶"),
+                // Where the next instruction goes if it jumps.
+                (false, true) => mark.text_color(rgb(MUTED)).child("▷"),
+                (false, false) => mark,
+            }
+        });
         let margin = widgets::row()
             .id(("margin", addr))
             .group("margin")
-            .w(px(28.))
+            .w(px(MARGIN))
             .h_full()
             .flex_shrink_0()
-            .justify_center()
+            .pl(px(4.))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
@@ -108,17 +157,9 @@ impl Studio {
                 }
                 cx.notify();
             }))
-            .child(div().size(px(9.)).rounded_full().map(|dot| {
-                match (stops, next) {
-                    (true, _) => dot.bg(rgb(ERROR)),
-                    (false, true) => dot
-                        .size_auto()
-                        .text_color(rgb(tone))
-                        .text_size(px(9.))
-                        .child("▶"),
-                    (false, false) => dot.group_hover("margin", |s| s.bg(shade(ERROR, 0x60))),
-                }
-            }));
+            .child(slot().child(stop))
+            .child(mark);
+        let leads = line.asm.target;
         widgets::row()
             .id(("code", addr))
             .h(px(ROW))
@@ -135,12 +176,42 @@ impl Studio {
                 this.typing = Typing::Commands;
                 if let Some(w) = &mut this.workspace {
                     w.cursor = Some(addr);
+                    w.line_is_newer = true;
                     if event.click_count() == 2 {
                         this.act(Action::RunToCursor, cx);
                     }
                 }
                 cx.notify();
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.typing = Typing::Commands;
+                    let Some(w) = &mut this.workspace else { return };
+                    // What the menu offers is about this line.
+                    w.cursor = Some(addr);
+                    w.line_is_newer = true;
+                    let address = format!("0x{}", w.address(addr));
+                    let label = leads.map(|to| (w.view().label(to), to));
+                    use Action::*;
+                    let offered = [
+                        (Breakpoint, "Toggle a breakpoint"),
+                        (RunToCursor, "Run to this line"),
+                        (SetPc, "Continue from this line"),
+                        (Copy, "Copy this line"),
+                    ];
+                    let offered = offered.into_iter().filter(|(action, _)| this.can(*action));
+                    let mut items: Vec<_> = offered
+                        .map(|(action, title)| (title.into(), Do::Act(action)))
+                        .collect();
+                    items.push(("Copy its address".into(), Do::Copy(address.into())));
+                    if let Some((label, to)) = label {
+                        items.push((format!("Show {label}").into(), Do::Code(to)));
+                    }
+                    this.open_menu(event.position, items, cx);
+                }),
+            )
             .child(margin)
             .child(
                 text(w.address(addr), if next { TEXT } else { FAINT })
@@ -164,6 +235,7 @@ impl Studio {
             .children(next.then(|| self.effect(w)).flatten())
             .into_any_element()
     }
+
     /// What the next instruction did when it was executed, known in the past.
     fn effect(&self, w: &View) -> Option<Div> {
         let step = w.moment()?.next.as_ref()?;

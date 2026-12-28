@@ -47,6 +47,9 @@ pub enum Action {
     ClearSelection,
     CursorUp,
     CursorDown,
+    PageUp,
+    PageDown,
+    Copy,
     TypeToConsole,
     TypeToScreen,
     LargeScreen,
@@ -133,6 +136,9 @@ table! {
     "Look and change": {
         CursorUp "Select the line above" ["up", "k"];
         CursorDown "Select the line below" ["down", "j"];
+        PageUp "Select a line a page above" ["pageup"];
+        PageDown "Select a line a page below" ["pagedown"];
+        Copy "Copy the selected line or value" ["cmd-c"];
         ShowPc "Show the next instruction" ["."];
         GoTo "Go to a symbol or address" ["g", "/"];
         Change "Change the selected value" ["e"];
@@ -222,6 +228,8 @@ pub fn pretty(key: &str) -> String {
         "home" => "Home".into(),
         "end" => "End".into(),
         "backspace" => "Backspace".into(),
+        "pageup" => "Page Up".into(),
+        "pagedown" => "Page Down".into(),
         single => single.to_uppercase(),
     };
     out
@@ -273,5 +281,7 @@ mod tests {
             assert_eq!(pretty("cmd-o"), "Ctrl O");
             assert_eq!(pretty("shift-f11"), "Shift F11");
         }
+        assert_eq!(pretty("pageup"), "Page Up");
+        assert_eq!(pretty("pagedown"), "Page Down");
     }
 }

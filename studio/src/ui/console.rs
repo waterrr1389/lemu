@@ -18,6 +18,8 @@ const UNREAD: usize = 4 << 10;
 #[derive(Default)]
 pub struct ConsoleView {
     lines: Rc<Vec<SharedString>>,
+    /// The same text before it was broken into lines.
+    text: SharedString,
     /// What was typed and not read yet, continuing the last line.
     unread: Rc<Vec<SharedString>>,
     typed: Vec<u8>,
@@ -74,6 +76,7 @@ impl ConsoleView {
         self.unread = Rc::new(broken(&typed, used, columns));
         self.typed = typed;
         self.lines = Rc::new(lines.into_iter().map(Into::into).collect());
+        self.text = text.into();
         if at_end && self.rows() > 0 {
             self.scroll
                 .scroll_to_item(self.rows() - 1, ScrollStrategy::Bottom);
@@ -112,6 +115,20 @@ fn broken(typed: &[u8], used: usize, columns: usize) -> Vec<SharedString> {
         .chain(rest)
         .map(|line| line.iter().collect::<String>().into())
         .collect()
+}
+
+impl ConsoleView {
+    /// What was printed, as far as it is kept, without colours and in the
+    /// lines that the program made.
+    pub fn printed_text(&self) -> SharedString {
+        lines(&self.text, usize::MAX).join("\n").into()
+    }
+
+    /// How far the lines are scrolled, if there are any. Without lines the
+    /// list is not drawn, and what it knew of its length is out of date.
+    pub fn scrolled(&self) -> Option<ScrollHandle> {
+        (self.rows() > 0).then(|| self.scroll.0.borrow().base_handle.clone())
+    }
 }
 
 impl Studio {
@@ -209,6 +226,22 @@ impl Studio {
         panel
             .relative()
             .child(measure.absolute().size_full())
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    let Some(w) = &this.workspace else { return };
+                    let text = w.console.printed_text();
+                    let mut items = vec![];
+                    if !text.is_empty() {
+                        items.push(("Copy what was printed".into(), Do::Copy(text)));
+                    }
+                    if this.can(Action::TypeToConsole) {
+                        let title = actions::entry(Action::TypeToConsole).title;
+                        items.push((title.into(), Do::Act(Action::TypeToConsole)));
+                    }
+                    this.open_menu(event.position, items, cx);
+                }),
+            )
             .on_click(cx.listener(|this, _, _, cx| {
                 let takes = |w: &Workspace| w.takes_text();
                 let past = this.workspace.as_ref().is_some_and(Workspace::is_past);

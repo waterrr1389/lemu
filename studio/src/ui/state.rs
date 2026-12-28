@@ -10,7 +10,8 @@ impl Studio {
             .flex_1()
             .min_h_0()
             .pt_1()
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&self.scrolls[panel as usize]);
         let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
             return content;
         };
@@ -81,6 +82,10 @@ impl Studio {
         };
         row()
             .id(SharedString::from(format!("register-{label}")))
+            .debug_selector({
+                let label = label.to_owned();
+                move || format!("register-{label}")
+            })
             .h(px(19.))
             .px(px(6.))
             .rounded_sm()
@@ -96,6 +101,13 @@ impl Studio {
                             this.act(Action::Change, cx);
                         }
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.value_menu(location, event.position, cx);
+                        }),
+                    )
             })
             .child(
                 text(label.to_owned(), MUTED)

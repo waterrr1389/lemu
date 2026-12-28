@@ -5,6 +5,7 @@ use super::{
     theme::{rgb, *},
 };
 use gpui::{prelude::*, *};
+use std::{cell::Cell, rc::Rc};
 
 pub fn row() -> Div {
     div().flex().items_center()
@@ -103,6 +104,100 @@ pub fn small_tool(id: impl Into<ElementId>, name: &'static str) -> Stateful<Div>
         .hover(|s| s.bg(rgb(RAISED_HOVER)))
         .active(|s| s.bg(rgb(PRESSED)))
         .child(icon(name, MUTED).size(px(14.)))
+}
+
+/// The bar that is being dragged, and where in it the pointer holds it.
+pub type Grip = Rc<Cell<Option<(&'static str, f32)>>>;
+
+/// A thin bar beside what scrolls, as long as the part in sight is of the
+/// whole. It can be dragged, and a press beside it brings that part into
+/// sight. What scrolls and the bar are children of something `relative`.
+pub fn scrollbar(id: &'static str, handle: ScrollHandle, grip: Grip) -> Div {
+    let scrolls = handle.clone();
+    let bar = canvas(
+        // Only where there is something to scroll: the bar covers the edge
+        // of what is below it.
+        move |bounds, window, _| {
+            (scrolls.max_offset().y > px(0.))
+                .then(|| window.insert_hitbox(bounds, HitboxBehavior::BlockMouseExceptScroll))
+        },
+        move |bounds, hitbox, window, _| {
+            let Some(hitbox) = hitbox else { return };
+            let most = f32::from(handle.max_offset().y);
+            let seen = f32::from(handle.bounds().size.height);
+            let track = f32::from(bounds.size.height);
+            let length = (track * seen / (seen + most)).max(24.).min(track);
+            let free = (track - length).max(1.);
+            let top = free * (f32::from(-handle.offset().y) / most).clamp(0., 1.);
+            let held = grip.get().is_some_and(|(held, _)| held == id);
+            let origin = point(bounds.right() - px(7.), bounds.top() + px(top));
+            let bar = Bounds::new(origin, size(px(4.), px(length)));
+            let strength = if held { 0x70 } else { 0x30 };
+            window.paint_quad(fill(bar, shade(TEXT, strength)).corner_radii(px(2.)));
+            // Puts the upper end of the bar at a height of its track.
+            let place = move |handle: &ScrollHandle, y: f32| {
+                let part = (y / free).clamp(0., 1.);
+                handle.set_offset(point(handle.offset().x, px(-most * part)));
+            };
+            window.on_mouse_event({
+                let (handle, grip) = (handle.clone(), grip.clone());
+                move |event: &MouseDownEvent, phase, window, cx| {
+                    let pressed = phase == DispatchPhase::Bubble
+                        && event.button == MouseButton::Left
+                        && hitbox.is_hovered(window);
+                    if !pressed {
+                        return;
+                    }
+                    let y = f32::from(event.position.y - bounds.top());
+                    let by = match (top..top + length).contains(&y) {
+                        true => y - top,
+                        // Beside the bar: its middle comes to the pointer.
+                        false => {
+                            place(&handle, y - length / 2.);
+                            length / 2.
+                        }
+                    };
+                    grip.set(Some((id, by)));
+                    cx.stop_propagation();
+                    window.refresh();
+                }
+            });
+            window.on_mouse_event({
+                let (handle, grip) = (handle.clone(), grip.clone());
+                move |event: &MouseMoveEvent, phase, window, _| {
+                    let Some((_, by)) = grip.get().filter(|(held, _)| *held == id) else {
+                        return;
+                    };
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    match event.pressed_button {
+                        Some(MouseButton::Left) => {
+                            place(&handle, f32::from(event.position.y - bounds.top()) - by);
+                        }
+                        _ => grip.set(None),
+                    }
+                    window.refresh();
+                }
+            });
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _| {
+                let mine = grip.get().is_some_and(|(held, _)| held == id);
+                if mine && phase == DispatchPhase::Capture {
+                    grip.set(None);
+                    window.refresh();
+                }
+            });
+        },
+    )
+    .size_full();
+    div()
+        .debug_selector(move || format!("bar-{id}"))
+        .absolute()
+        .top_0()
+        .right_0()
+        .bottom_0()
+        .w(px(10.))
+        .child(bar)
 }
 
 /// Holds what opens from a button: against the button, below or above it,

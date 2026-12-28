@@ -153,6 +153,7 @@ impl Studio {
                                     if let Some(w) = &mut this.workspace {
                                         w.leave_mark();
                                         w.selection = Some(location);
+                                        w.line_is_newer = false;
                                         w.go_to_write(location, position, false);
                                     }
                                     cx.notify();
@@ -168,6 +169,7 @@ impl Studio {
                                 if let Some(w) = &mut this.workspace {
                                     w.leave_mark();
                                     w.selection = Some(location);
+                                    w.line_is_newer = false;
                                     w.go_to_write(location, position, false);
                                 }
                                 cx.notify();
@@ -224,6 +226,7 @@ impl Studio {
                 if let Some(w) = &mut this.workspace {
                     w.leave_mark();
                     w.selection = Some(location);
+                    w.line_is_newer = false;
                     w.look_at(position);
                 }
                 cx.notify();
@@ -237,6 +240,7 @@ impl Studio {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.scrolls[Panel::Calls as usize])
             .py_2();
         let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
             return panel;

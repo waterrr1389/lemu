@@ -194,6 +194,8 @@ pub struct Workspace {
     /// The selected line of code.
     pub cursor: Option<u64>,
     pub selection: Option<Location>,
+    /// Whether the line of code was selected after the value.
+    pub line_is_newer: bool,
     pub memory_top: u64,
     pub memory_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub console: console::ConsoleView,
@@ -287,6 +289,7 @@ impl Workspace {
             code_scroll: UniformListScrollHandle::new(),
             cursor: None,
             selection: None,
+            line_is_newer: false,
             memory_top: memory_top & !15,
             memory_bounds: Rc::default(),
             console: Default::default(),
@@ -795,8 +798,40 @@ impl Workspace {
             at = if down { at + 1 } else { at - 1 };
             if row.is_instruction {
                 self.cursor = Some(row.addr);
+                self.line_is_newer = true;
                 return code::reveal(&self.code_scroll, at);
             }
+        }
+    }
+
+    /// Moves the cursor and the code by as many rows as are in sight.
+    pub fn move_page(&mut self, down: bool) {
+        let (top, rows) = {
+            let list = self.code_scroll.0.borrow();
+            let height = list.last_item_size.map_or(px(0.), |size| size.item.height);
+            let top = -list.base_handle.offset().y;
+            (f32::from(top) / code::ROW, f32::from(height) / code::ROW)
+        };
+        // Two rows stay, to tell where this was.
+        let page = (rows as usize).saturating_sub(2).max(1);
+        let Some(from) = self.listing.find(self.line()) else {
+            return;
+        };
+        let mut to = from;
+        while to.abs_diff(from) < page {
+            self.move_cursor(down);
+            let next = self.listing.find(self.line()).unwrap_or(to);
+            if next == to {
+                break;
+            }
+            to = next;
+        }
+        // A cursor that was out of sight is only brought into it.
+        let from = from as f32;
+        if from >= top && from + 1. <= top + rows {
+            let first = (top + to as f32 - from).max(0.).round() as usize;
+            self.code_scroll
+                .scroll_to_item_strict(first, ScrollStrategy::Top);
         }
     }
 

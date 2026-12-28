@@ -1047,3 +1047,217 @@ fn a_step_is_gone_to_by_its_number_and_come_back_from(cx: &mut TestAppContext) {
     press(&mut rig, "escape");
     rig.with(|studio, _| assert!(!studio.workspace().is_past()));
 }
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn what_is_selected_can_be_copied(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 10);
+    let copied = |rig: &mut Rig| rig.cx.read_from_clipboard().and_then(|item| item.text());
+    assert!(!rig.with(|studio, _| studio.can(Action::Copy)));
+    // A line of code, as it is written in the listing.
+    rig.act(Action::CursorDown);
+    rig.act(Action::Copy);
+    assert_eq!(
+        copied(&mut rig).unwrap(),
+        "80000004: ffdff06f  j 0x80000000"
+    );
+    rig.with(|studio, _| assert!(studio.message.as_ref().unwrap().starts_with("Copied")));
+    // A value, from the menu that the other button opens on it.
+    // The line stays selected, but the value was selected after it.
+    {
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        window.run_until_parked();
+        let at = window.debug_bounds("register-t1").unwrap().center();
+        window.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+        window.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+    }
+    rig.with(|studio, _| assert_eq!(studio.workspace().selection, Some(T1)));
+    // Its last write, changing it, then what can be copied of it.
+    click(&mut rig, "context-2");
+    assert_eq!(copied(&mut rig).unwrap(), "5");
+    rig.act(Action::Copy);
+    assert_eq!(copied(&mut rig).unwrap(), "5");
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn a_bar_stands_beside_code_that_is_longer_than_its_room(cx: &mut TestAppContext) {
+    let example = &EXAMPLES[0];
+    let source = Source {
+        name: example.name.into(),
+        bytes: example.file.into(),
+        disk: None,
+        answers: vec![],
+        about: None,
+        names: vec![],
+    };
+    let mut rig = open(cx, source, "nemu");
+    let scrolled = |rig: &mut Rig| {
+        rig.with(|studio, _| {
+            let list = studio.workspace().code_scroll.0.borrow();
+            list.base_handle.offset().y
+        })
+    };
+    rig.with(|_, cx| cx.notify());
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.run_until_parked();
+    let bar = window.debug_bounds("bar-code").unwrap();
+    assert_eq!(scrolled(&mut rig), px(0.));
+    // A press near its lower end shows the end of the code.
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    let at = point(bar.center().x, bar.bottom() - px(4.));
+    window.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    window.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+    window.run_until_parked();
+    let end = scrolled(&mut rig);
+    assert!(end < px(-100.), "{end:?}");
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn no_bar_is_in_the_way_where_nothing_scrolls(cx: &mut TestAppContext) {
+    // The two lines of the counter fit.
+    let mut rig = rig(cx, "nemu", 0);
+    rig.with(|_, cx| cx.notify());
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.run_until_parked();
+    let at = window.debug_bounds("bar-code").unwrap().center();
+    window.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    window.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+    rig.with(|studio, _| assert_eq!(studio.grip.get(), None));
+}
+
+/// The first example, which has names and more code than a window shows.
+fn long_program<'a>(cx: &'a mut TestAppContext) -> Rig<'a> {
+    let example = &EXAMPLES[0];
+    let source = Source {
+        name: example.name.into(),
+        bytes: example.file.into(),
+        disk: None,
+        answers: vec![],
+        about: None,
+        names: vec![],
+    };
+    open(cx, source, "nemu")
+}
+
+#[gpui::test]
+fn a_page_of_code_begins_where_the_one_before_ended(cx: &mut TestAppContext) {
+    let mut rig = long_program(cx);
+    // Where the selected line stands below the first that is in sight.
+    let place = |rig: &mut Rig| {
+        rig.with(|_, cx| cx.notify());
+        rig.cx.run_until_parked();
+        rig.with(|studio, _| {
+            let w = studio.workspace();
+            let top = -w.code_scroll.0.borrow().base_handle.offset().y;
+            let row = w.listing.find(w.line()).unwrap();
+            (row, row as f32 - f32::from(top) / code::ROW)
+        })
+    };
+    let (first, at) = place(&mut rig);
+    let mut before = first;
+    for _ in 0..3 {
+        rig.act(Action::PageDown);
+        let (row, now) = place(&mut rig);
+        // The code moved as far as the line did: nothing was passed unseen.
+        assert!(row > before + 4, "{row} after {before}");
+        assert_eq!(now, at);
+        before = row;
+    }
+    for _ in 0..3 {
+        rig.act(Action::PageUp);
+    }
+    assert_eq!(place(&mut rig), (first, at));
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn an_address_is_copied_as_a_number(cx: &mut TestAppContext) {
+    let mut rig = long_program(cx);
+    let entry = rig.with(|studio, _| {
+        let w = studio.workspace();
+        let entry = w.state().pc();
+        w.change(T1, entry, false);
+        entry
+    });
+    rig.until(|w| w.value(T1) == Some(entry));
+    let number = format!("{entry:#x}");
+    // It is shown by its name, which could not be typed where a value is.
+    rig.with(|studio, _| assert_ne!(studio.workspace().view().shown(T1, entry), number));
+    rig.with(|_, cx| cx.notify());
+    {
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        window.run_until_parked();
+        let at = window.debug_bounds("register-t1").unwrap().center();
+        window.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+        window.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+    }
+    click(&mut rig, "context-2");
+    let copied = |rig: &mut Rig| rig.cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied(&mut rig).unwrap(), number);
+    rig.cx
+        .write_to_clipboard(ClipboardItem::new_string(String::new()));
+    rig.act(Action::Copy);
+    assert_eq!(copied(&mut rig).unwrap(), number);
+}
+
+#[gpui::test]
+fn what_was_copied_is_told_in_one_line(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 0);
+    rig.with(|studio, cx| {
+        studio.copy("\n  \nfirst line\nsecond line\n".into(), cx);
+        assert_eq!(studio.message.as_deref(), Some("Copied first line…"));
+        studio.copy("whole".into(), cx);
+        assert_eq!(studio.message.as_deref(), Some("Copied whole"));
+        // A console that printed nothing has nothing to scroll by.
+        assert!(studio.workspace().console.scrolled().is_none());
+    });
+}
+
+#[gpui::test]
+fn running_on_from_the_past_leaves_a_way_back(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 100);
+    rig.act(Action::StepBack);
+    rig.until(|w| !w.is_asking() && w.state().position() == 99);
+    rig.with(|studio, _| assert!(!studio.can(Action::JumpBack)));
+    rig.act(Action::Run);
+    rig.until(|w| !w.is_past() && w.is_running());
+    rig.act(Action::Run);
+    rig.until(|w| !w.is_running());
+    assert!(rig.with(|studio, _| studio.can(Action::JumpBack)));
+    rig.act(Action::JumpBack);
+    rig.until(|w| !w.is_asking() && w.state().position() == 99);
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn a_menu_stays_in_a_window_that_is_lower_than_it(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 10);
+    let low = px(120.);
+    let window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.simulate_resize(size(px(900.), low));
+    rig.with(|studio, cx| studio.value_menu(T1, point(px(40.), px(100.)), cx));
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.run_until_parked();
+    let menu = window.debug_bounds("context-menu").unwrap();
+    assert!(menu.top() >= px(0.) && menu.bottom() <= low, "{menu:?}");
+    // Its rows are as high as in a window with room for them.
+    let row = window.debug_bounds("context-0").unwrap();
+    assert_eq!(row.size.height, px(26.));
+}

@@ -105,7 +105,14 @@ impl Studio {
                     if event.click_count() == 2 {
                         this.act(Action::Change, cx);
                     }
-                }));
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.value_menu(location, event.position, cx);
+                    }),
+                );
             for byte in at..at + 4 {
                 let value = data[(byte - addr) as usize];
                 let is_selected = selected.contains(&byte);

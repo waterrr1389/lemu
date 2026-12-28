@@ -54,7 +54,8 @@ use std::{
     sync::Arc,
 };
 use text_input::{TextInput, float_text, parse_float, parse_value};
-use workbench::follow_drag;
+use widgets::Grip;
+use workbench::{Do, follow_drag};
 // Named, so that it is this one and not that of gpui.
 use theme::rgb;
 use theme::*;
@@ -126,6 +127,10 @@ pub struct Studio {
     at: Option<WindowId>,
     /// The height that the history can have at most in the window as it is.
     history_limit: f32,
+    /// The bar that is being dragged of those beside what scrolls.
+    grip: Grip,
+    /// How far each panel is scrolled that keeps no account of it elsewhere.
+    scrolls: [ScrollHandle; 9],
     /// Whether the window is drawn again and again because a search goes on.
     search_watched: bool,
     help: bool,
@@ -174,6 +179,8 @@ impl Studio {
             tab_drag: None,
             at: None,
             search_watched: false,
+            grip: Grip::default(),
+            scrolls: Default::default(),
             history_limit: f32::MAX,
             help: false,
             settings: None,
@@ -430,6 +437,7 @@ impl Studio {
             LastWrite | NextWrite => w.selection.is_some(),
             BackToNow => past || w.is_asking(),
             JumpBack | JumpForward => w.can_jump(action == JumpBack),
+            Copy => w.cursor.is_some() || w.selection.is_some(),
             Branch => past || w.frame.generation > 0,
             NextRun | PreviousRun | Compare => w.frame.runs.len() > 1,
             DiscardRun => w.other_run().is_some() && !w.has_branches(),
@@ -494,11 +502,13 @@ impl Studio {
         let layout = self.layout.clone();
         let Some(w) = &mut self.workspace else { return };
         let past = w.is_past();
-        // What leads far away in time leaves a way back.
-        if matches!(
+        // What leads far away in time leaves a way back. From the past,
+        // running does too: it may go as far as the present.
+        let far = matches!(
             action,
             RunBack | LastWrite | NextWrite | ToStart | BackToNow
-        ) {
+        );
+        if far || past && matches!(action, Run | RunToCursor) {
             w.leave_mark();
         }
         match action {
@@ -656,6 +666,12 @@ impl Studio {
                 }
             }
             CursorUp | CursorDown => w.move_cursor(action == CursorDown),
+            PageUp | PageDown => w.move_page(action == PageDown),
+            Copy => {
+                if let Some(text) = code::selected_text(&w.view()) {
+                    self.copy(text, cx);
+                }
+            }
             TypeToConsole => {
                 self.show(Panel::Console, cx);
                 self.typing = Typing::Console;
@@ -717,6 +733,7 @@ impl Studio {
             KeepInputs => "No dropped input is still ahead.",
             RunBack => "Set a breakpoint or a watch to run back to.",
             JumpBack => "No place in time was left with a jump.",
+            Copy => "Select a line of code or a value first.",
             JumpForward => "This is where the last jump back came from.",
             _ => return None,
         })
@@ -743,10 +760,26 @@ impl Studio {
         self.layout.restore();
     }
 
-    fn show_code(&mut self, addr: u64, cx: &mut Context<Self>) {
+    /// Puts a text where it can be pasted from, and says so.
+    pub(super) fn copy(&mut self, text: String, cx: &mut Context<Self>) {
+        // A long one is told by the beginning of its first line with words.
+        let first = text.lines().map(str::trim).find(|line| !line.is_empty());
+        let told: String = first.unwrap_or_default().chars().take(60).collect();
+        let more = if told.len() < text.trim().len() {
+            "…"
+        } else {
+            ""
+        };
+        self.message = Some(format!("Copied {told}{more}").into());
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.notify();
+    }
+
+    pub(super) fn show_code(&mut self, addr: u64, cx: &mut Context<Self>) {
         self.layout.restore();
         if let Some(w) = &mut self.workspace {
             w.cursor = Some(addr);
+            w.line_is_newer = true;
             w.show_code(addr);
             if w.listing.find(addr).is_none() {
                 self.message = Some("There is no code at this address now.".into());
@@ -760,12 +793,58 @@ impl Studio {
         self.typing = Typing::Commands;
         if let Some(w) = &mut self.workspace {
             w.selection = Some(location);
+            w.line_is_newer = false;
             if let Location::Memory { addr, .. } = location {
                 w.reveal_memory(addr);
                 self.show(Panel::Memory, cx);
             }
         }
         cx.notify();
+    }
+
+    /// Selects a value and opens its menu: what its keys would do, and what
+    /// can be copied of it.
+    pub(super) fn value_menu(
+        &mut self,
+        location: Location,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.select(location, cx);
+        let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
+            return;
+        };
+        use Action::*;
+        let watches = &w.frame.stops.places.watches;
+        let watched = matches!(location, Location::Memory { addr, size }
+            if watches.iter().any(|watch| (watch.addr, watch.size) == (addr, u64::from(size))));
+        let offered = [
+            (LastWrite, "Go to its last write"),
+            (NextWrite, "Go to its next write"),
+            (Change, "Change it…"),
+            match watched {
+                true => (Watch, "Do not stop when it is written"),
+                false => (Watch, "Stop when it is written"),
+            },
+        ];
+        // Nothing is written after the present.
+        let offered = offered
+            .into_iter()
+            .filter(|(action, _)| self.can(*action) && (*action != NextWrite || w.is_past()));
+        let mut items: Vec<_> = offered
+            .map(|(action, title)| (title.into(), Do::Act(action)))
+            .collect();
+        if let Some(value) = w.value(location) {
+            let digits = w.digits(location, value);
+            items.push(("Copy its value".into(), Do::Copy(digits.into())));
+            if !w.is_float(location) && w.listing.find(value).is_some() {
+                let title = format!("Show the code at {}", w.label(value));
+                items.push((title.into(), Do::Code(value)));
+            }
+        }
+        let name = w.name(location);
+        items.push(("Copy its name".into(), Do::Copy(name.into())));
+        self.open_menu(at, items, cx);
     }
 
     fn set_speed(&mut self, speed: Speed, cx: &mut Context<Self>) {

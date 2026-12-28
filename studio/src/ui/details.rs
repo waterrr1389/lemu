@@ -16,6 +16,11 @@ pub struct DetailsView {
 }
 
 impl DetailsView {
+    /// How far the selected value and its origin are scrolled.
+    pub fn scrolled(&self) -> ScrollHandle {
+        self.scroll.clone()
+    }
+
     pub fn show_comparison(&self) {
         self.reveals_comparison.set(true);
     }
@@ -144,6 +149,7 @@ impl Studio {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.scrolls[Panel::Stops as usize])
             .py_2();
         let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
             return panel;

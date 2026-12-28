@@ -254,6 +254,14 @@ impl<'a> View<'a> {
         }
     }
 
+    /// The value as it can be typed again: an address as a number.
+    pub fn digits(&self, location: Location, value: u64) -> String {
+        match self.is_float(location) {
+            true => float::text(value),
+            false => readable(value, |_| None),
+        }
+    }
+
     /// The same at another position of some run.
     pub fn shown_at(&self, life: u64, position: u64, location: Location, value: u64) -> String {
         match self.is_float(location) {
