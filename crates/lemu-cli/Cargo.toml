@@ -9,6 +9,8 @@ description = "Run and debug RISC-V programs from the command line, forwards and
 [[bin]]
 name = "lemu"
 path = "src/main.rs"
+# Its pages would replace those of the library, which has the same name.
+doc = false
 
 [dependencies]
 lemu = { package = "lemu-emulator", path = "../lemu" }
