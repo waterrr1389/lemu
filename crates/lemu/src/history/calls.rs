@@ -94,10 +94,14 @@ struct Waiting {
 /// on in one, this is its address space, which tells it apart. `None` in a
 /// kernel, whose threads may run in the address space of any process. A kernel is
 /// always in memory; a process may have to wait for the page it goes on in.
-fn process<C: Computer>(computer: &C) -> Option<u64> {
-    let page = computer.page(computer.pc());
+fn process<C: Computer>(computer: &C, hart: u8) -> Option<u64> {
+    let page = computer.page_of(hart, computer.pc_of(hart));
     let in_kernel = page.is_some_and(|page| !page.user);
-    computer.address_space().filter(|_| !in_kernel)
+    computer.address_space_of(hart).filter(|_| !in_kernel)
+}
+
+fn stack_pointer<C: Computer>(computer: &C, hart: u8) -> u64 {
+    computer.register_of(hart, computer.isa().stack_pointer)
 }
 
 /// Open frames of one thread, indexed so that an unwind of any distance is
@@ -118,6 +122,8 @@ fn innermost(index: &AddressMap<Vec<usize>>, addr: u64) -> Option<usize> {
 
 /// What call structure needs to know about a step.
 pub(super) struct Jump {
+    /// The hart that made it.
+    pub hart: u8,
     pub pc: u64,
     pub len: u8,
     pub next: u64,
@@ -255,7 +261,8 @@ impl Calls {
         if !jump.trap && jump.flow == Flow::Next {
             return;
         }
-        let stack_pointer = computer.register(computer.isa().stack_pointer);
+        let hart = jump.hart;
+        let stack_pointer = stack_pointer(computer, hart);
         let end = position + 1;
         let next = jump.next;
         if jump.trap {
@@ -265,14 +272,14 @@ impl Calls {
                 call: Some(position),
                 returns_to: Some(jump.pc),
                 called_with: None,
-                trapped_at: Some((stack_pointer, computer.address_space())),
+                trapped_at: Some((stack_pointer, computer.address_space_of(hart))),
                 partial: false,
             };
             return self.push(frame);
         }
         match jump.flow {
             Flow::Next => return,
-            Flow::TrapReturn => return self.return_from_trap(end, next, computer),
+            Flow::TrapReturn => return self.return_from_trap(end, next, computer, hart),
             Flow::Call => {
                 let frame = Open {
                     start: end,
@@ -291,7 +298,7 @@ impl Calls {
         let from = symbols.function_at(jump.pc).map(|f| f.addr);
         let to = symbols.function_at(next).map(|f| f.addr);
         if jump.flow == Flow::Return {
-            if self.switch(end, next, computer) {
+            if self.switch(end, next, computer, hart) {
                 return;
             }
             if let Some(depth) = innermost(&self.stack.by_return, next) {
@@ -354,7 +361,7 @@ impl Calls {
 
     /// Follows a return to `next` if it leads to another thread. False if it
     /// stays in this one.
-    fn switch<C: Computer>(&mut self, end: u64, next: u64, computer: &C) -> bool {
+    fn switch<C: Computer>(&mut self, end: u64, next: u64, computer: &C, hart: u8) -> bool {
         // Most that a function takes from the stack for its caller, which some
         // compilers let save the registers.
         const SAVED: u64 = 256;
@@ -362,12 +369,12 @@ impl Calls {
         let (Some(at), Some(key)) = (last.returns_to, last.called_with) else {
             return false;
         };
-        let stack_pointer = computer.register(computer.isa().stack_pointer);
+        let stack_pointer = stack_pointer(computer, hart);
         if key == stack_pointer {
             return false;
         }
         let known = self.switched.get_mut(&stack_pointer).and_then(|waiting| {
-            let process = process(computer);
+            let process = process(computer, hart);
             let fits = |thread: &Waiting| {
                 thread.at == Some(next) && (process.is_none() || thread.space == process)
             };
@@ -386,7 +393,7 @@ impl Calls {
         self.switched.entry(key).or_default().push(Waiting {
             stack,
             at: Some(at),
-            space: computer.address_space(),
+            space: computer.address_space_of(hart),
         });
         if resumed && let Some(depth) = innermost(&self.stack.by_return, next) {
             self.unwind(depth, end);
@@ -394,9 +401,9 @@ impl Calls {
         true
     }
 
-    fn return_from_trap<C: Computer>(&mut self, end: u64, next: u64, computer: &C) {
-        let stack_pointer = computer.register(computer.isa().stack_pointer);
-        let process = process(computer);
+    fn return_from_trap<C: Computer>(&mut self, end: u64, next: u64, computer: &C, hart: u8) {
+        let stack_pointer = stack_pointer(computer, hart);
+        let process = process(computer, hart);
         let is_here = |space| process.is_none() || space == process;
         let open = &self.stack.open;
         let entered_with = |&&depth: &&usize| {
@@ -523,8 +530,9 @@ impl Flows {
 struct Listener {
     calls: Calls,
     flows: Flows,
-    /// The step that is being executed.
+    /// The step that is being executed, and by which hart.
     position: u64,
+    hart: u8,
     pc: u64,
     inst: Option<(u32, u8)>,
     trap: bool,
@@ -532,11 +540,13 @@ struct Listener {
 
 impl Listener {
     fn new<C: Computer>(computer: &C, symbols: &Arc<Symbols>, partial: bool) -> Self {
-        let (position, pc) = (computer.position(), computer.pc());
+        let (position, hart) = (computer.position(), computer.hart());
+        let pc = computer.pc_of(hart);
         Self {
             calls: Calls::new(symbols.clone(), position, pc, partial, false),
             flows: Flows::new(),
             position,
+            hart,
             pc,
             inst: None,
             trap: false,
@@ -545,15 +555,16 @@ impl Listener {
 
     /// Takes note of the step that led to the present state, if there was one.
     fn follow<C: Computer>(&mut self, computer: &C) -> Option<Jump> {
-        let next = computer.pc();
         if computer.position() == self.position {
             // It may have been changed from outside.
-            self.pc = next;
+            self.go_on(computer);
             return None;
         }
+        let next = computer.pc_of(self.hart);
         let (raw, len) = self.inst.take().unwrap_or((0, 0));
         let trap = std::mem::take(&mut self.trap);
         let jump = Jump {
+            hart: self.hart,
             pc: self.pc,
             len,
             next,
@@ -567,8 +578,13 @@ impl Listener {
             self.calls.follow(self.position, &jump, computer);
         }
         self.position = computer.position();
-        self.pc = next;
+        self.go_on(computer);
         Some(jump)
+    }
+
+    fn go_on<C: Computer>(&mut self, computer: &C) {
+        self.hart = computer.hart();
+        self.pc = computer.pc_of(self.hart);
     }
 }
 

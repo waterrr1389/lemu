@@ -953,7 +953,7 @@ fn last(debugger: &mut Debugger, text: &str) -> Result<String, String> {
         WrittenBy::Step(position) => {
             let done = writer.done.ok_or("the step is not in the recording")?;
             let (machine, step) = (&*done.machine, &done.step);
-            let symbols = subject.symbols().scope(machine);
+            let symbols = subject.symbols().scope(machine, machine.hart());
             let line = describe::line(machine, step.pc, &symbols);
             (
                 position,
@@ -1085,7 +1085,7 @@ fn symbols(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     };
     list(subject.symbols(), String::new());
     for program in subject.symbols().programs() {
-        let here = if program.is_in(subject.machine()) {
+        let here = if program.is_in(subject.machine(), subject.machine().hart()) {
             "which this process runs"
         } else {
             "which this process does not run"

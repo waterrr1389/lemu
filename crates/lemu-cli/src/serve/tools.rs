@@ -744,7 +744,7 @@ fn symbols(server: &mut Server, arguments: &Arguments) -> Outcome {
     if !symbols.programs().is_empty() {
         let programs = symbols.programs().iter().map(|program| {
             let names = json!({
-                "in_this_process": program.is_in(subject.machine()),
+                "in_this_process": program.is_in(subject.machine(), subject.machine().hart()),
                 "functions": list(&mut program.symbols().functions()),
                 "objects": list(&mut program.symbols().objects()),
             });

@@ -74,8 +74,8 @@ impl UserProgram {
     /// Whether the present address space holds the program: some of its code is
     /// there, and nothing else is where its code belongs. Parts that are not in
     /// memory do not count.
-    pub fn is_in<C: Computer>(&self, computer: &C) -> bool {
-        self.symbols.code_is_in(computer, false)
+    pub fn is_in<C: Computer>(&self, computer: &C, hart: u8) -> bool {
+        self.symbols.code_is_in(computer, hart, false)
     }
 }
 
@@ -285,21 +285,23 @@ impl Symbols {
         &self.programs
     }
 
-    /// The names that count in the present state of a computer. Making this
-    /// costs nothing; the code of a program is compared when one of its names
-    /// comes into question for the first time.
-    pub fn scope<'a, C: Computer>(&'a self, computer: &'a C) -> Scope<'a, C> {
+    /// The names that count for a hart in the present state of a computer: harts
+    /// may execute different programs. Making this costs nothing; the code of a
+    /// program is compared when one of its names comes into question for the first
+    /// time.
+    pub fn scope<'a, C: Computer>(&'a self, computer: &'a C, hart: u8) -> Scope<'a, C> {
         Scope {
             symbols: self,
             computer,
+            hart,
             is_in: vec![OnceCell::new(); self.programs.len()],
             in_process: OnceCell::new(),
         }
     }
 
-    /// Whether the present address space has some of this code, and nothing
+    /// Whether the address space of a hart has some of this code, and nothing
     /// else in its place. `in_process` looks at the memory of a process only.
-    fn code_is_in<C: Computer>(&self, computer: &C, in_process: bool) -> bool {
+    fn code_is_in<C: Computer>(&self, computer: &C, hart: u8, in_process: bool) -> bool {
         let mut found = false;
         let mut there = [0; PAGE as usize];
         for (start, bytes) in &self.contents {
@@ -308,7 +310,7 @@ impl Symbols {
             while !rest.is_empty() {
                 let size = rest.len().min((PAGE - addr % PAGE) as usize);
                 let (piece, after) = rest.split_at(size);
-                let page = computer.page(addr);
+                let page = computer.page_of(hart, addr);
                 if let Some(page) = page.filter(|page| page.user || !in_process)
                     && computer.read(page.addr, &mut there[..size])
                 {
@@ -389,6 +391,7 @@ impl Symbol {
 pub struct Scope<'a, C> {
     symbols: &'a Symbols,
     computer: &'a C,
+    hart: u8,
     /// For each program, whether the present address space holds it.
     is_in: Vec<OnceCell<bool>>,
     /// Whether the code of `symbols` is in memory of the present process.
@@ -409,7 +412,7 @@ impl<'a, C: Computer> Scope<'a, C> {
         let programs = self.symbols.programs.iter().zip(&self.is_in);
         programs.filter_map(move |(program, is_in)| {
             let found = find(&program.symbols)?;
-            let here = is_in.get_or_init(|| program.is_in(self.computer));
+            let here = is_in.get_or_init(|| program.is_in(self.computer, self.hart));
             here.then_some((program, found))
         })
     }
@@ -449,8 +452,11 @@ impl<'a, C: Computer> Scope<'a, C> {
 
     /// Whether the names that hold everywhere do so at `addr`.
     fn holds_at(&self, addr: u64) -> bool {
-        let of_process = self.computer.page(addr).is_some_and(|page| page.user);
-        let in_process = || self.symbols.code_is_in(self.computer, true);
+        let of_process = self
+            .computer
+            .page_of(self.hart, addr)
+            .is_some_and(|page| page.user);
+        let in_process = || self.symbols.code_is_in(self.computer, self.hart, true);
         !of_process || *self.in_process.get_or_init(in_process)
     }
 }

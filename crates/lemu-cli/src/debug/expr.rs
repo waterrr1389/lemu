@@ -26,7 +26,8 @@ impl Owner {
     /// Whether the program is what the present address space has at `addr`. An
     /// instruction that is not in memory yet will be reached once more.
     pub fn is_at<C: Computer>(&self, computer: &C, addr: u64) -> bool {
-        computer.page(addr).is_some() && self.0.is_in(computer)
+        let hart = computer.hart();
+        computer.page_of(hart, addr).is_some() && self.0.is_in(computer, hart)
     }
 }
 
@@ -138,7 +139,7 @@ impl<'a> Names<'a> {
             controls: computer.controls(),
             word: isa.word,
             here: symbols
-                .scope(computer)
+                .scope(computer, computer.hart())
                 .programs()
                 .map(|program| Owner(Arc::clone(program)))
                 .collect(),
@@ -453,9 +454,15 @@ impl Expr {
             Self::Number(value) | Self::Local(value, _) => {
                 (*value, narrow(*value, false) != *value)
             }
-            Self::Register(index) => (computer.register(*index), computer.isa().is_float(*index)),
-            Self::Control(index) => (computer.control(*index).unwrap_or(0), false),
-            Self::Pc => (computer.pc(), false),
+            Self::Register(index) => (
+                computer.register_of(computer.hart(), *index),
+                computer.isa().is_float(*index),
+            ),
+            Self::Control(index) => (
+                computer.control_of(computer.hart(), *index).unwrap_or(0),
+                false,
+            ),
+            Self::Pc => (computer.pc_of(computer.hart()), false),
             Self::Step => (computer.position(), true),
             Self::Load(addr, size) => {
                 let addr = addr.eval(computer)?;

@@ -18,7 +18,7 @@ pub enum Accesses {
 
 /// A range of addresses whose accesses are looked for. They are physical, so a
 /// range that a program uses under other addresses has to be
-/// [translated](Computer::translate) first, page by page.
+/// [translated](Computer::translate_of) first, page by page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Watch {
     /// First address.
@@ -126,7 +126,7 @@ impl<C: Computer> Observer<C> for Lookout {
         let access = self.access.take().filter(|_| position > self.now);
         let made = self.now;
         self.now = position;
-        let pc = computer.pc();
+        let pc = computer.pc_of(computer.hart());
         let hit = if access.is_some() {
             Some(Hit { step: made, access })
         } else {
@@ -181,7 +181,7 @@ impl<C: Computer> Recording<C> {
         let machine = self.replay(position, end, &mut lookout)?;
         // At the end, the lookout is asked before what arrived there, which may
         // have moved the program counter.
-        let here = position < end && places.code.contains(&machine.pc());
+        let here = position < end && places.code.contains(&machine.pc_of(machine.hart()));
         let here = here.then_some(Hit {
             step: end,
             access: None,

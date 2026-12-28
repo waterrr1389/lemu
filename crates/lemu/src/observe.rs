@@ -156,8 +156,9 @@ impl Step {
     /// Executes one step and tells what it did. If the computer stops instead,
     /// the step has not happened.
     pub fn take<C: Computer>(computer: &mut C) -> Result<Self, Stop<C::Trap>> {
+        let hart = computer.hart();
         let mut step = Self {
-            pc: computer.pc(),
+            pc: computer.pc_of(hart),
             ..Self::default()
         };
         let before = computer.position();
@@ -166,7 +167,7 @@ impl Step {
         if computer.position() == before {
             return Err(stop);
         }
-        step.next = computer.pc();
+        step.next = computer.pc_of(hart);
         Ok(step)
     }
 }

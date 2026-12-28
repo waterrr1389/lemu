@@ -42,7 +42,7 @@ pub fn faulty_inputs() -> Vec<u64> {
 mod tests {
     use super::*;
     use lemu::{
-        Computer, Input, Location, Machine, Program, Stop, Symbols,
+        Input, Location, Machine, Program, Stop, Symbols,
         history::{Execution, WrittenBy},
         riscv::Board,
     };

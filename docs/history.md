@@ -116,9 +116,13 @@ its own, so a page that two snapshots share was not written in between.
 Steps are counted when they complete. An instruction that waits for an answer,
 or that stops the machine with a fault, has not happened.
 
+What a step did belongs to the hart that made it. After the step, the machine may
+be about to go on with another one. So whoever reads the machine to learn what a
+step did remembers the hart from before.
+
 Memory is asked about by physical address, because a program may use a place
-under several others. `Computer::translate` tells what an address means at some
-position. What the machine writes besides the instruction, such as marks in page
+under several others. `Computer::translate_of` tells what an address means to a
+hart at some position. What the machine writes besides the instruction, such as marks in page
 tables or the data of a disk, belongs to the step in which it happens. `Step::disk`
 tells which bytes moved between disk and memory, so that data can be followed
 from one to the other.

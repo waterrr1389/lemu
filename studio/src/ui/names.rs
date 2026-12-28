@@ -123,7 +123,9 @@ fn find_names(
     let mut found = vec![];
     for ((life, position), addrs) in by_state {
         let state = recordings.get(&life).and_then(|r| r.at(position));
-        let scope = state.as_ref().map(|state| symbols.scope(state));
+        let scope = state
+            .as_ref()
+            .map(|state| symbols.scope(state, state.hart()));
         for addr in addrs {
             let name = scope.as_ref().and_then(|scope| scope.label(addr));
             found.push(((life, position, addr), name));
@@ -200,7 +202,7 @@ impl Deref for View<'_> {
 
 impl<'a> View<'a> {
     pub fn new(w: &'a Workspace) -> Self {
-        let scope = w.symbols.scope(w.state());
+        let scope = w.symbols.scope(w.state(), w.state().hart());
         let moves = OnceCell::new();
         Self { w, scope, moves }
     }

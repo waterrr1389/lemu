@@ -17,10 +17,10 @@ pub fn physical<C: Computer>(computer: &C, addr: u64, size: u64) -> Option<u64> 
         return None;
     }
     let last = addr.checked_add(size.saturating_sub(1))?;
-    let start = computer.translate(addr)?;
+    let start = computer.translate_of(computer.hart(), addr)?;
     let together = |page: u64| {
         let next = page * PAGE;
-        computer.translate(next) == start.checked_add(next - addr)
+        computer.translate_of(computer.hart(), next) == start.checked_add(next - addr)
     };
     (addr / PAGE + 1..=last / PAGE)
         .all(together)
@@ -30,13 +30,17 @@ pub fn physical<C: Computer>(computer: &C, addr: u64, size: u64) -> Option<u64> 
 /// Fills `buf` with what the program would load from `addr`. False if any byte
 /// is not memory for it.
 pub fn read<C: Computer>(computer: &C, addr: u64, buf: &mut [u8]) -> bool {
-    read_from(computer, addr, buf, |at| computer.translate(at))
+    read_from(computer, addr, buf, |at| {
+        computer.translate_of(computer.hart(), at)
+    })
 }
 
 /// The same for instructions. Loads may go elsewhere, as those of firmware that
 /// looks into the memory of its caller.
 pub fn read_code<C: Computer>(computer: &C, addr: u64, buf: &mut [u8]) -> bool {
-    read_from(computer, addr, buf, |at| Some(computer.page(at)?.addr))
+    read_from(computer, addr, buf, |at| {
+        Some(computer.page_of(computer.hart(), at)?.addr)
+    })
 }
 
 fn read_from<C: Computer>(

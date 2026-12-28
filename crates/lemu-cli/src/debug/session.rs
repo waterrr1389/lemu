@@ -94,7 +94,7 @@ impl Subject {
 
     /// The names that count at the present position.
     pub fn scope(&self) -> Scope<'_, Machine> {
-        self.symbols().scope(self.machine())
+        self.symbols().scope(self.machine(), self.machine().hart())
     }
 
     pub fn names(&self) -> Names<'_> {
@@ -420,7 +420,7 @@ impl Subject {
         for frame in self.frames(position, interrupted)?.into_iter().rev() {
             // Each in the address space that it ran in.
             let machine = self.timeline.at(position)?;
-            let scope = self.symbols().scope(&machine);
+            let scope = self.symbols().scope(&machine, machine.hart());
             // It was entered at another function if that one ended in a jump to
             // this one, or if a new process began there and returned. A name that
             // is known to be another's is worse than none.
@@ -627,7 +627,7 @@ impl Subject {
                     }
                     Detail::Accessed(access) => {
                         let machine = self.timeline.at(hit.step);
-                        let scope = machine.as_ref().map(|m| self.symbols().scope(m));
+                        let scope = machine.as_ref().map(|m| self.symbols().scope(m, m.hart()));
                         let access = describe::access(access, scope.as_ref());
                         format!("Stopped at {}: {text}: step {} {access}", hit.id, hit.step)
                     }
@@ -672,7 +672,7 @@ impl Session {
             ));
         };
         let functions = added.symbols().functions().count();
-        let here = if added.is_in(subject.machine()) {
+        let here = if added.is_in(subject.machine(), subject.machine().hart()) {
             "this process does"
         } else {
             "this place has something else, or nothing yet"

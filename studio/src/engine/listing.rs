@@ -1,7 +1,7 @@
 //! The program as rows of instructions.
 
 use super::machine::instruction_len;
-use lemu::{Machine, Scope, Symbols};
+use lemu::{Computer, Machine, Scope, Symbols};
 use std::{collections::BTreeSet, ops::Range};
 
 /// Instructions added around code that the program did not declare.
@@ -24,7 +24,7 @@ pub struct Listing {
 impl Listing {
     pub fn new(state: &Machine, symbols: &Symbols) -> Self {
         let mut listing = Self::default();
-        let names = symbols.scope(state);
+        let names = symbols.scope(state, state.hart());
         for range in symbols.code() {
             // Data between functions must not shift the ones after it.
             let mut starts = symbols.functions().map(|f| f.addr).peekable();
@@ -95,7 +95,7 @@ impl Listing {
     /// Some instructions from `addr` on, and where they end.
     fn found(addr: u64, state: &Machine, symbols: &Symbols) -> (Self, u64) {
         let mut found = Self::default();
-        let names = symbols.scope(state);
+        let names = symbols.scope(state, state.hart());
         // As in the whole listing, a function begins where it says.
         let reach = addr..addr.saturating_add(4 * FOUND as u64);
         let programs = names.programs().map(|program| program.symbols());

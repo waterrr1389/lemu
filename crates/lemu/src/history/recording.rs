@@ -44,21 +44,22 @@ impl Edit {
     /// Applies the edit, or changes nothing and tells why it is impossible.
     pub fn apply<C: Computer>(&self, computer: &mut C) -> Result<(), String> {
         let isa = computer.isa();
+        let hart = 0;
         match *self {
             Self::Register(index, value) => {
                 let name = isa
                     .registers
                     .get(usize::from(index))
                     .ok_or_else(|| format!("{} has no register {index}", isa.name))?;
-                let old = computer.register(index);
-                computer.set_register(index, value);
-                if computer.register(index) != value {
-                    computer.set_register(index, old);
+                let old = computer.register_of(hart, index);
+                computer.set_register_of(hart, index, value);
+                if computer.register_of(hart, index) != value {
+                    computer.set_register_of(hart, index, old);
                     return Err(format!("{name} cannot hold {value:#x}"));
                 }
             }
             Self::Control(index, value) => {
-                if !computer.set_control(index, value) {
+                if !computer.set_control_of(hart, index, value) {
                     return Err(format!("there is no control register {index:#x}"));
                 }
             }
@@ -66,7 +67,7 @@ impl Edit {
                 if isa.word < 8 && pc >> (8 * u32::from(isa.word)) != 0 {
                     return Err(format!("{pc:#x} is not an address of {}", isa.name));
                 }
-                computer.set_pc(pc);
+                computer.set_pc_of(hart, pc);
             }
             Self::Memory { addr, ref bytes } => {
                 if !computer.write(addr, bytes) {

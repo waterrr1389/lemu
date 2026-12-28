@@ -100,7 +100,7 @@ fn a_program_has_names_only_in_its_own_processes() {
         assert!(all.machine.set_privilege(level));
         for (satp, counts) in [(all.with, true), (all.partly, true), (all.other, false)] {
             assert!(all.machine.set_control(SATP, satp));
-            let scope = all.symbols.scope(&all.machine);
+            let scope = all.symbols.scope(&all.machine, all.machine.hart());
             assert_eq!(scope.programs().count(), usize::from(counts));
             let label = |addr| scope.label(addr);
             assert_eq!(label(start + 4), counts.then(|| "_start+0x4".into()));
@@ -110,7 +110,12 @@ fn a_program_has_names_only_in_its_own_processes() {
     // Without translation there is nothing at these addresses.
     assert!(all.machine.set_privilege(3));
     assert!(all.machine.set_control(SATP, all.with));
-    assert_eq!(all.symbols.scope(&all.machine).label(start), None);
+    assert_eq!(
+        all.symbols
+            .scope(&all.machine, all.machine.hart())
+            .label(start),
+        None
+    );
 }
 
 #[test]
@@ -126,7 +131,7 @@ fn names_of_the_system_do_not_count_in_the_memory_of_a_process() {
     ] {
         assert!(all.machine.set_control(SATP, satp));
         assert!(all.machine.set_privilege(level));
-        let scope = all.symbols.scope(&all.machine);
+        let scope = all.symbols.scope(&all.machine, all.machine.hart());
         assert_eq!(
             scope.label(RAM_BASE).as_deref(),
             expected,
@@ -138,7 +143,7 @@ fn names_of_the_system_do_not_count_in_the_memory_of_a_process() {
     let satp = space(&mut all.machine, tables, &[(RAM_BASE, code, USER)]);
     assert!(all.machine.set_privilege(0));
     assert!(all.machine.set_control(SATP, satp));
-    let scope = all.symbols.scope(&all.machine);
+    let scope = all.symbols.scope(&all.machine, all.machine.hart());
     assert_eq!(scope.label(RAM_BASE).as_deref(), Some("_start"));
 }
 

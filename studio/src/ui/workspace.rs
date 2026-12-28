@@ -829,7 +829,10 @@ impl Workspace {
             None => &self.frame.state,
         };
         let symbols = &self.symbols;
-        let function = symbols.scope(&**state).function_at(addr).map(|f| f.addr);
+        let function = symbols
+            .scope(&**state, state.hart())
+            .function_at(addr)
+            .map(|f| f.addr);
         for start in function.into_iter().chain([addr]) {
             if !self.listing.fits(start, state, symbols) {
                 Rc::make_mut(&mut self.listing).include(start, state, symbols);

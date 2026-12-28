@@ -145,7 +145,7 @@ pub fn step(done: &Done, symbols: &Symbols) -> String {
         step,
         machine,
     } = done;
-    let symbols = symbols.scope(&**machine);
+    let symbols = symbols.scope(&**machine, machine.hart());
     let asm = step.inst.map_or(String::new(), |(raw, _)| {
         disassemble(raw, step.pc, machine.xlen(), |to| symbols.label(to)).to_string()
     });
@@ -163,7 +163,7 @@ pub fn origin(origin: &Origins, subject: &Subject) -> (String, String, String) {
         Some(done) => (&*done.machine, Some(&done.step)),
         None => (subject.machine(), None),
     };
-    let symbols = subject.symbols().scope(machine);
+    let symbols = subject.symbols().scope(machine, machine.hart());
     (
         location(hop.location, step, machine, &symbols),
         held_at(hop.location, hop.value, machine),
@@ -396,7 +396,7 @@ mod tests {
         };
         let symbols = Symbols::default();
         assert_eq!(
-            effects(&step, &machine, &symbols.scope(&machine)),
+            effects(&step, &machine, &symbols.scope(&machine, machine.hart())),
             "a device wrote 0x1 to 0x80002000 (8 bytes), \
              the disk gave 16 bytes at 0x400 to physical 0x80001000"
         );

@@ -437,3 +437,13 @@ fn code_can_be_replaced_where_the_program_has_stored_before() {
     assert!(matches!(m.run(100), Stop::Halted(_)));
     assert_eq!(m.register(15), 17);
 }
+
+#[test]
+fn a_machine_answers_for_its_harts_only() {
+    let mut machine = Machine::new(Config::default()).unwrap();
+    assert_eq!((machine.harts(), machine.hart()), (1, 0));
+    machine.set_register_of(0, 10, 7);
+    assert_eq!((machine.register_of(0, 10), machine.register(10)), (7, 7));
+    let asked = std::panic::catch_unwind(|| machine.register_of(1, 10));
+    assert!(asked.is_err());
+}

@@ -155,7 +155,7 @@ impl Studio {
             found.extend(symbols.objects().filter_map(|o| object(o, None)));
             for (index, program) in symbols.programs().iter().enumerate() {
                 let name = program.name();
-                let here = program.is_in(w.state());
+                let here = program.is_in(w.state(), w.state().hart());
                 for function in program.symbols().functions() {
                     let Some(at) = score(&function.name, &query) else {
                         continue;

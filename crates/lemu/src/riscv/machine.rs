@@ -612,6 +612,102 @@ impl Machine {
     }
 }
 
+/// Short forms of what [`Computer`] has for each hart. They mean the hart that
+/// makes the next step.
+impl Machine {
+    /// Address of the instruction that executes next.
+    pub fn pc(&self) -> u64 {
+        self.pc
+    }
+
+    /// Lets execution go on at `pc`, also after the program had ended.
+    pub fn set_pc(&mut self, pc: u64) {
+        self.pc = self.narrow(pc) & !1;
+        self.halted = None;
+        self.asleep = false;
+    }
+
+    /// The value of a register, zero-extended: `x0` to `x31`, and from 32 on the
+    /// floating point registers. Panics if there is no such register.
+    pub fn register(&self, index: u8) -> u64 {
+        match index {
+            0..32 => self.regs[usize::from(index)],
+            _ => self.floats[usize::from(index - 32)],
+        }
+    }
+
+    /// Changes a register. Bits it does not have are dropped, and writes to `x0`
+    /// are ignored, as in the ISA.
+    pub fn set_register(&mut self, index: u8, value: u64) {
+        match index {
+            0 => {}
+            1..32 => self.regs[usize::from(index)] = self.narrow(value),
+            _ => self.floats[usize::from(index - 32)] = value,
+        }
+    }
+
+    /// A CSR. `None` if there is none with this number.
+    pub fn control(&self, index: u16) -> Option<u64> {
+        self.csr(index)
+    }
+
+    /// Changes a CSR, which may keep only some of the bits. False if there is
+    /// none with this number.
+    pub fn set_control(&mut self, index: u16, value: u64) -> bool {
+        self.set_csr(index, value)
+    }
+
+    /// The address for [`read`](Computer::read) of what the program would load
+    /// from `addr` now. `None` if it could not.
+    pub fn translate(&self, addr: u64) -> Option<u64> {
+        let addr = self.narrow(addr);
+        let load = self.walk(addr, Use::Load, self.data_mode());
+        // Code may be executable but not readable.
+        let walk = load.or_else(|_| self.walk(addr, Use::Fetch, self.fetch_mode()));
+        walk.ok().map(|walk| walk.phys)
+    }
+
+    /// What the present address space has at `addr`, whether or not the program
+    /// may use it now.
+    pub fn page(&self, addr: u64) -> Option<Page> {
+        let addr = self.narrow(addr);
+        let satp = self.fetch_mode().satp;
+        // As a load that may also read code, by each level that a page can be
+        // for.
+        [USER, SUPERVISOR].into_iter().find_map(|level| {
+            let mode = Mode {
+                satp,
+                level,
+                sum: false,
+                mxr: true,
+                marks: false,
+            };
+            let walk = self.walk(addr, Use::Load, mode).ok()?;
+            Some(Page {
+                addr: walk.phys,
+                user: satp != 0 && level == USER,
+            })
+        })
+    }
+
+    /// Tells the address spaces of processes apart. `None` without translation.
+    pub fn address_space(&self) -> Option<u64> {
+        // Also in machine mode, which does not use it.
+        Some(self.mode(SUPERVISOR, false).satp).filter(|&satp| satp != 0)
+    }
+
+    /// The machine as a hart sees it. Panics if there is none with this number.
+    fn on(&self, hart: u8) -> &Self {
+        assert!(hart < self.harts(), "there is no hart {hart}");
+        self
+    }
+
+    fn on_mut(&mut self, hart: u8) -> &mut Self {
+        assert!(hart < self.harts(), "there is no hart {hart}");
+        self
+    }
+}
+
 impl Computer for Machine {
     type Input = Input;
     type Trap = Exception;
@@ -640,34 +736,23 @@ impl Computer for Machine {
     fn position(&self) -> u64 {
         self.steps
     }
-    fn pc(&self) -> u64 {
-        self.pc
+    fn pc_of(&self, hart: u8) -> u64 {
+        self.on(hart).pc()
     }
-    /// Execution continues at `pc`, also after the program had ended.
-    fn set_pc(&mut self, pc: u64) {
-        self.pc = self.narrow(pc) & !1;
-        self.halted = None;
-        self.asleep = false;
+    fn set_pc_of(&mut self, hart: u8, pc: u64) {
+        self.on_mut(hart).set_pc(pc);
     }
-    fn register(&self, index: u8) -> u64 {
-        match index {
-            0..32 => self.regs[usize::from(index)],
-            _ => self.floats[usize::from(index - 32)],
-        }
+    fn register_of(&self, hart: u8, index: u8) -> u64 {
+        self.on(hart).register(index)
     }
-    /// Writes to `x0` are ignored, as in the ISA.
-    fn set_register(&mut self, index: u8, value: u64) {
-        match index {
-            0 => {}
-            1..32 => self.regs[usize::from(index)] = self.narrow(value),
-            _ => self.floats[usize::from(index - 32)] = value,
-        }
+    fn set_register_of(&mut self, hart: u8, index: u8, value: u64) {
+        self.on_mut(hart).set_register(index, value);
     }
-    fn control(&self, index: u16) -> Option<u64> {
-        self.csr(index)
+    fn control_of(&self, hart: u8, index: u16) -> Option<u64> {
+        self.on(hart).control(index)
     }
-    fn set_control(&mut self, index: u16, value: u64) -> bool {
-        self.set_csr(index, value)
+    fn set_control_of(&mut self, hart: u8, index: u16, value: u64) -> bool {
+        self.on_mut(hart).set_control(index, value)
     }
     fn whole(&self, control: u16) -> u16 {
         match control {
@@ -698,36 +783,14 @@ impl Computer for Machine {
         let place = self.ram.offset(addr, buf.len());
         place.map(|place| self.ram.read(place, buf)).is_some()
     }
-    fn translate(&self, addr: u64) -> Option<u64> {
-        let addr = self.narrow(addr);
-        let load = self.walk(addr, Use::Load, self.data_mode());
-        // Code may be executable but not readable.
-        let walk = load.or_else(|_| self.walk(addr, Use::Fetch, self.fetch_mode()));
-        walk.ok().map(|walk| walk.phys)
+    fn translate_of(&self, hart: u8, addr: u64) -> Option<u64> {
+        self.on(hart).translate(addr)
     }
-    fn page(&self, addr: u64) -> Option<Page> {
-        let addr = self.narrow(addr);
-        let satp = self.fetch_mode().satp;
-        // As a load that may also read code, by each level that a page can be
-        // for.
-        [USER, SUPERVISOR].into_iter().find_map(|level| {
-            let mode = Mode {
-                satp,
-                level,
-                sum: false,
-                mxr: true,
-                marks: false,
-            };
-            let walk = self.walk(addr, Use::Load, mode).ok()?;
-            Some(Page {
-                addr: walk.phys,
-                user: satp != 0 && level == USER,
-            })
-        })
+    fn page_of(&self, hart: u8, addr: u64) -> Option<Page> {
+        self.on(hart).page(addr)
     }
-    fn address_space(&self) -> Option<u64> {
-        // Also in machine mode, which does not use it.
-        Some(self.mode(SUPERVISOR, false).satp).filter(|&satp| satp != 0)
+    fn address_space_of(&self, hart: u8) -> Option<u64> {
+        self.on(hart).address_space()
     }
     fn write(&mut self, addr: u64, bytes: &[u8]) -> bool {
         let Some(place) = self.ram.offset(addr, bytes.len()) else {

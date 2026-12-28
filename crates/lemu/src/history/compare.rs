@@ -38,16 +38,17 @@ pub fn compare_machines<C: Computer>(a: &C, b: &C) -> Difference {
     let pair = |x: u64, y: u64| (x != y).then_some((x, y));
     let registers = a.isa().registers.len().min(b.isa().registers.len()) as u8;
     let controls = a.controls().into_iter();
+    let hart = 0;
     Difference {
         equal: false,
         position: pair(a.position(), b.position()),
-        pc: pair(a.pc(), b.pc()),
+        pc: pair(a.pc_of(hart), b.pc_of(hart)),
         registers: (0..registers)
-            .map(|r| (r, a.register(r), b.register(r)))
+            .map(|r| (r, a.register_of(hart, r), b.register_of(hart, r)))
             .filter(|(_, x, y)| x != y)
             .collect(),
         controls: controls
-            .filter_map(|(c, _)| Some((c, a.control(c)?, b.control(c)?)))
+            .filter_map(|(c, _)| Some((c, a.control_of(hart, c)?, b.control_of(hart, c)?)))
             .filter(|(_, x, y)| x != y)
             .collect(),
         memory: differing_words(a, b),
@@ -142,6 +143,15 @@ pub fn compare<C: Computer>(a: &Recording<C>, b: &Recording<C>) -> Option<Compar
     })
 }
 
+/// The hart that makes the next step, and the address of its instruction.
+fn next<C: Computer>(computer: &C) -> (u8, u64) {
+    let hart = computer.hart();
+    (hart, computer.pc_of(hart))
+}
+
+/// Where a step was made, as [`next`] tells, and a hash of what it did.
+type Digest = ((u8, u64), u64);
+
 /// The first step with another effect and the last one before the paths part,
 /// of the steps from position `from` to `end`. `None` if cancelled.
 fn follow<C: Computer>(
@@ -155,7 +165,7 @@ fn follow<C: Computer>(
     let mut now = from;
     loop {
         let [x, y] = &sides;
-        if x.computer.pc() != y.computer.pc() {
+        if next(&x.computer) != next(&y.computer) {
             // The step before led to different places, unless this is the start
             // of both.
             let split = now
@@ -173,7 +183,7 @@ fn follow<C: Computer>(
         if a.is_cancelled() || b.is_cancelled() {
             return None;
         }
-        let first = |differs: fn(&(u64, u64), &(u64, u64)) -> bool| {
+        let first = |differs: fn(&Digest, &Digest) -> bool| {
             let step = x.iter().zip(&y).position(|(x, y)| differs(x, y))?;
             Some(now + step as u64)
         };
@@ -185,20 +195,20 @@ fn follow<C: Computer>(
     }
 }
 
-/// Collects the address of each step and a hash of what it did.
+/// Collects a digest of each step.
 struct Digests {
-    done: Vec<(u64, u64)>,
+    done: Vec<Digest>,
     end: u64,
-    pc: u64,
+    at: (u8, u64),
     hash: u64,
 }
 
 impl Digests {
-    fn of<C: Computer>(replay: &mut Replay<C>, to: u64) -> Vec<(u64, u64)> {
+    fn of<C: Computer>(replay: &mut Replay<C>, to: u64) -> Vec<Digest> {
         let mut digests = Self {
             done: Vec::with_capacity((to - replay.computer.position()) as usize),
             end: replay.computer.position(),
-            pc: replay.computer.pc(),
+            at: next(&replay.computer),
             hash: 0,
         };
         replay.run(to, &mut digests);
@@ -214,10 +224,10 @@ impl Digests {
 impl<C: Computer> Observer<C> for Digests {
     fn stop(&mut self, computer: &C) -> bool {
         if computer.position() > self.end {
-            self.done.push((self.pc, std::mem::take(&mut self.hash)));
+            self.done.push((self.at, std::mem::take(&mut self.hash)));
             self.end += 1;
         }
-        self.pc = computer.pc();
+        self.at = next(computer);
         false
     }
     fn fetch(&mut self, _: u64, raw: u32, _: u8) {

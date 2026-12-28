@@ -80,7 +80,7 @@ impl Isa {
 pub enum Location {
     /// The register with this number.
     Register(u8),
-    /// The [control register](Computer::control) with this number.
+    /// The [control register](Computer::control_of) with this number.
     Control(u16),
     /// Bytes in memory, the lowest one first.
     Memory {
@@ -170,20 +170,30 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     /// Completed steps since the machine was made. A step executes one
     /// instruction, or takes one interrupt.
     fn position(&self) -> u64;
-    /// Address of the instruction that executes next.
-    fn pc(&self) -> u64;
-    /// Lets execution go on at another address, which is not checked before the
+    /// How many harts it has: processors that share its memory and devices.
+    /// They are numbered from 0. Methods that take the number of one panic if
+    /// there is none.
+    fn harts(&self) -> u8 {
+        1
+    }
+    /// The hart that makes the next step. Each step is one of one hart.
+    fn hart(&self) -> u8 {
+        0
+    }
+    /// Address of the instruction that a hart executes next.
+    fn pc_of(&self, hart: u8) -> u64;
+    /// Lets a hart go on at another address, which is not checked before its
     /// next step.
-    fn set_pc(&mut self, pc: u64);
+    fn set_pc_of(&mut self, hart: u8, pc: u64);
     /// The value of a register, zero-extended. Panics if there is no such
     /// register; [`Isa::registers`] has them all.
-    fn register(&self, index: u8) -> u64;
+    fn register_of(&self, hart: u8, index: u8) -> u64;
     /// Changes a register. Bits it does not have are dropped, and one that is
-    /// always zero stays so. Panics as [`register`](Self::register) does.
-    fn set_register(&mut self, index: u8, value: u64);
-    /// A register that controls the machine. `None` if there is none with this
+    /// always zero stays so. Panics as [`register_of`](Self::register_of) does.
+    fn set_register_of(&mut self, hart: u8, index: u8, value: u64);
+    /// A register that controls a hart. `None` if there is none with this
     /// number.
-    fn control(&self, index: u16) -> Option<u64>;
+    fn control_of(&self, hart: u8, index: u16) -> Option<u64>;
     /// The control register that holds what this one shows. Some are only
     /// another name for a register, or for parts of it, and then a write of one
     /// is a write of the other.
@@ -192,25 +202,29 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     }
     /// Changes a control register, which may keep only some of the bits. False
     /// if there is none with this number.
-    fn set_control(&mut self, index: u16, value: u64) -> bool;
-    /// Numbers and names of the control registers.
+    fn set_control_of(&mut self, hart: u8, index: u16, value: u64) -> bool;
+    /// Numbers and names of the control registers, which all harts have.
     fn controls(&self) -> Vec<(u16, String)>;
     /// Reads memory without side effects. False if any byte is not memory.
     fn read(&self, addr: u64, buf: &mut [u8]) -> bool;
-    /// The address for [`read`](Self::read) of what the program would load from
-    /// `addr` now. `None` if it could not. Without side effects.
-    fn translate(&self, addr: u64) -> Option<u64> {
+    /// The address for [`read`](Self::read) of what a hart would load from `addr`
+    /// now. `None` if it could not. Without side effects.
+    fn translate_of(&self, hart: u8, addr: u64) -> Option<u64> {
+        let _ = hart;
         Some(addr)
     }
-    /// What the present address space has at `addr`, whether or not the program
-    /// may use it now. `None` if it has nothing there. Without side effects.
-    fn page(&self, addr: u64) -> Option<Page> {
+    /// What the address space that a hart uses now has at `addr`, whether or not
+    /// the hart may use it now. `None` if it has nothing there. Without side
+    /// effects.
+    fn page_of(&self, hart: u8, addr: u64) -> Option<Page> {
+        let _ = hart;
         Some(Page { addr, user: false })
     }
-    /// Tells the address spaces of processes apart. What handles a trap from a
-    /// process is still in that of the process at first. `None` if there is only
-    /// one, as without translation.
-    fn address_space(&self) -> Option<u64> {
+    /// Tells the address spaces of processes apart, by the one that a hart uses.
+    /// What handles a trap from a process is still in that of the process at
+    /// first. `None` if there is only one, as without translation.
+    fn address_space_of(&self, hart: u8) -> Option<u64> {
+        let _ = hart;
         None
     }
     /// Changes memory. False, without any change, if any byte is not RAM.

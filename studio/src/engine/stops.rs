@@ -66,7 +66,7 @@ impl Stops {
         let programs = symbols.programs().iter();
         programs
             .filter(|program| owners.contains(program.name()))
-            .any(|program| program.is_in(machine))
+            .any(|program| program.is_in(machine, machine.hart()))
     }
 
     /// Whether a breakpoint that `machine` arrived at is one of another process.

@@ -8,7 +8,7 @@ use crate::{
 };
 use clap::Args;
 use lemu::{
-    Computer, Execution, Machine, Observer, Program, Source,
+    Execution, Machine, Observer, Program, Source,
     riscv::{Board, Xlen, disassemble},
 };
 use std::{

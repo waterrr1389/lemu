@@ -52,7 +52,11 @@ struct Breakpoint {
 
 impl Breakpoint {
     fn is_at(&self, machine: &Machine) -> bool {
-        machine.pc() == self.addr && self.program.as_ref().is_none_or(|p| p.is_in(machine))
+        machine.pc() == self.addr
+            && self
+                .program
+                .as_ref()
+                .is_none_or(|p| p.is_in(machine, machine.hart()))
     }
 }
 
@@ -311,7 +315,9 @@ impl Session {
 
     /// The names that count in the state shown.
     fn scope(&self) -> Scope<'_, Machine> {
-        self.program.symbols.scope(self.machine())
+        self.program
+            .symbols
+            .scope(self.machine(), self.machine().hart())
     }
 
     /// Takes names from another ELF file. Those of a `user` program count only
@@ -677,7 +683,7 @@ impl Session {
             };
             let own = before.as_ref().and_then(entered);
             let machine = own.as_ref().or(before.as_ref()).unwrap_or(self.machine());
-            let symbols = self.program.symbols.scope(machine);
+            let symbols = self.program.symbols.scope(machine, machine.hart());
             let label = name(machine, &symbols, frame.func);
             let call = frame.call.map_or("null".into(), |step| step.to_string());
             named.push(
@@ -709,7 +715,7 @@ impl Session {
         let Some(mut machine) = before.flatten() else {
             return json.end();
         };
-        let symbols = self.program.symbols.scope(&machine);
+        let symbols = self.program.symbols.scope(&machine, machine.hart());
         let json = json.maybe("place", name(&machine, &symbols, machine.pc()).as_deref());
         let decoded = instruction_in(&machine, machine.pc());
         let text = decoded.map(|(raw, _)| {

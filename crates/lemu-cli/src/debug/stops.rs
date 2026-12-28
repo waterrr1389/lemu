@@ -215,7 +215,7 @@ impl<C: Computer> Observer<C> for Lookout<'_> {
         if !self.followed.is_empty() {
             self.follow(computer, last, position);
         }
-        let pc = computer.pc();
+        let pc = computer.pc_of(computer.hart());
         if self.hashes & hash(pc) != 0 && self.counted.contains(&position) {
             for (index, point) in self.points.iter().enumerate() {
                 if let Kind::Code {

@@ -119,8 +119,9 @@ struct Index {
     disk: Vec<(u32, DiskTransfer)>,
     controls: Vec<(u32, u16, u64)>,
     traps: Vec<(u32, Trap)>,
-    /// Steps after which an edit moved the program counter, with the address
-    /// where they continued.
+    /// Steps whose next record does not tell where they continued, because an
+    /// edit moved the program counter or another hart came next, with that
+    /// address.
     moved: Vec<(u32, u64)>,
     /// Values by register, over time.
     register_values: Vec<Vec<(Time, u64)>>,
@@ -136,8 +137,9 @@ struct Index {
     unnamed: Vec<u64>,
     symbols: Arc<Symbols>,
     flows: Flows,
-    /// The step that is being executed, and where its entries in the lists
-    /// start.
+    /// The step that is being executed, by which hart, and where its entries in
+    /// the lists start.
+    hart: u8,
     pc: u64,
     inst: Option<(u32, u8)>,
     trap: Option<Trap>,
@@ -184,7 +186,9 @@ impl Index {
     }
 
     fn new<C: Computer>(computer: &C, symbols: Arc<Symbols>, from_start: bool) -> Self {
-        let (base, pc, isa) = (computer.position(), computer.pc(), computer.isa());
+        let (base, isa) = (computer.position(), computer.isa());
+        let hart = computer.hart();
+        let pc = computer.pc_of(hart);
         let mut index = Self {
             base,
             steps: vec![],
@@ -205,6 +209,7 @@ impl Index {
             unnamed: vec![],
             symbols,
             flows: Flows::new(),
+            hart,
             pc,
             inst: None,
             trap: None,
@@ -213,7 +218,9 @@ impl Index {
             stack_pointer: isa.stack_pointer,
         };
         index.name(pc);
-        index.stacks.jump(computer.register(isa.stack_pointer));
+        index
+            .stacks
+            .jump(computer.register_of(hart, isa.stack_pointer));
         index
     }
 
@@ -254,7 +261,7 @@ impl Index {
         for &(_, control, _) in &self.controls[controls..] {
             let control = computer.whole(control);
             // What it holds now, not what was written, can be recognized later.
-            let value = computer.control(control).unwrap_or(0);
+            let value = computer.control_of(self.hart, control).unwrap_or(0);
             let values = self.control_values.entry(control.into()).or_default();
             if values.last().is_none_or(|last| last.0 != time) {
                 values.push((time, value));
@@ -276,12 +283,13 @@ impl Index {
         if let Some(trap) = trap {
             self.traps.push((step as u32, trap));
         }
-        let next = computer.pc();
+        let next = computer.pc_of(self.hart);
         let flow = match inst {
             Some((raw, _)) if trap.is_none() => self.flows.of(computer, raw),
             _ => Flow::Next,
         };
         let jump = Jump {
+            hart: self.hart,
             pc: self.pc,
             len,
             next,
@@ -289,6 +297,10 @@ impl Index {
             trap: trap.is_some(),
         };
         self.calls.follow(position, &jump, computer);
+        if computer.hart() != self.hart {
+            // The next record is of another hart, so it does not tell.
+            self.moved.push((step as u32, next));
+        }
         if (jump.trap || flow != Flow::Next) && self.symbols.function_at(next).is_none() {
             let frame = self.calls.containing(self.calls.depth(), position + 1);
             self.name(frame.func);
@@ -409,7 +421,7 @@ impl Index {
             }
             Edit::Control(control, _) => {
                 let control = computer.whole(control);
-                let value = computer.control(control).unwrap_or(0);
+                let value = computer.control_of(0, control).unwrap_or(0);
                 let values = self.control_values.entry(control.into()).or_default();
                 values.push((time, value));
             }
@@ -420,7 +432,12 @@ impl Index {
                     .log(addr, size, time, |word| read_word(computer, word));
             }
         }
-        self.pc = computer.pc();
+        self.go_on(computer);
+    }
+
+    fn go_on<C: Computer>(&mut self, computer: &C) {
+        self.hart = computer.hart();
+        self.pc = computer.pc_of(self.hart);
     }
 }
 
@@ -428,7 +445,7 @@ impl<C: Computer> Observer<C> for Index {
     fn stop(&mut self, computer: &C) -> bool {
         if computer.position() > self.end() {
             self.commit(computer);
-            self.pc = computer.pc();
+            self.go_on(computer);
         }
         false
     }
@@ -492,7 +509,7 @@ impl<C: Computer> State<'_, C> {
         let values = &self.trace.index.register_values[usize::from(register)];
         match seen(values, Time::visible(self.at)).checked_sub(1) {
             Some(last) => values[last].1,
-            None => self.trace.start().register(register),
+            None => self.trace.start().register_of(0, register),
         }
     }
 
@@ -658,7 +675,7 @@ impl<C: Computer> Trace<C> {
                 let exists = usize::from(register) < self.index.register_values.len();
                 exists.then(|| state.register(register))
             }
-            Location::Control(control) => self.machine(position)?.control(control),
+            Location::Control(control) => self.machine(position)?.control_of(0, control),
             Location::Memory { addr, size } => {
                 let mut bytes = [0; 8];
                 let buf = bytes.get_mut(..usize::from(size))?;
@@ -817,7 +834,7 @@ impl<C: Computer> Trace<C> {
                 let values = &self.index.control_values[&control.into()];
                 Some(values[seen(values, time).checked_sub(1)?].1)
             });
-            if written.or(self.start().control(control)) != value {
+            if written.or(self.start().control_of(0, control)) != value {
                 return (at, None, Via::Machine, None);
             }
         }
