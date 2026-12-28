@@ -179,6 +179,19 @@ fn writing_the_upper_half_of_a_software_interrupt_keeps_the_lower() {
 }
 
 #[test]
+fn a_quotient_and_its_remainder_make_up_the_number() {
+    // divu a2, a0, a1; remu a3, a0, a1; ebreak
+    let program = [0x02b5_5633, 0x02b5_76b3, EBREAK];
+    for config in [Config::default(), rv64()] {
+        let mut m = machine(config, &program);
+        m.set_register(10, 2034);
+        m.set_register(11, 17);
+        assert_eq!(m.run(3), Stop::Halted(2034));
+        assert_eq!((m.register(12), m.register(13)), (119, 11));
+    }
+}
+
+#[test]
 fn ram_ends_exactly_where_configured() {
     let with = |ram| Config {
         ram,
