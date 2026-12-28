@@ -228,7 +228,8 @@ pub struct Workspace {
     pub view: Viewport,
     /// Whether the timeline keeps showing everything while it grows.
     pub shows_all: bool,
-    pub timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Where time was drawn last, in the main window and in one of its own.
+    pub timeline_bounds: [Rc<Cell<Bounds<Pixels>>>; 2],
     /// The first run in sight in the history, in the order of its tree.
     pub history_top: Cell<usize>,
     /// The run that was the present when the history was drawn last, and how
@@ -331,7 +332,7 @@ impl Workspace {
             comparing: Default::default(),
             view: Viewport::all(0),
             shows_all: true,
-            timeline_bounds: Rc::default(),
+            timeline_bounds: Default::default(),
             history_top: Cell::new(0),
             history_run: Cell::new(None),
             jumps: Default::default(),
@@ -556,7 +557,8 @@ impl Workspace {
 
     /// Scales time around the position shown.
     pub fn zoom(&mut self, factor: f64) {
-        let width = timeline::plot_width(f32::from(self.timeline_bounds.get().size.width));
+        let shown = self.timeline_bounds[timeline::Time::Main as usize].get();
+        let width = timeline::plot_width(f32::from(shown.size.width));
         let x = self.view.x(self.wanted() as f64, width);
         let x = if (0. ..=width).contains(&x) {
             x

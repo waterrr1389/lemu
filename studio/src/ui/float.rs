@@ -1,11 +1,39 @@
-//! A panel in a window of its own, for a second display. It shows the same
-//! machine and takes the same keys; closing it puts the panel back.
+//! A panel or the history in a window of its own, for a second display. It
+//! shows the same machine and takes the same keys; closing it puts what it
+//! shows back.
 
 use super::*;
 
+/// What can have a window of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Away {
+    Panel(Panel),
+    History,
+}
+
+impl Away {
+    fn title(self) -> &'static str {
+        match self {
+            Away::Panel(panel) => panel.title(),
+            Away::History => "History",
+        }
+    }
+
+    /// How large it is when it leaves the main window.
+    fn first_size(self) -> Size<Pixels> {
+        let (width, height) = match self {
+            Away::Panel(Panel::Console | Panel::Screen) => (760., 520.),
+            Away::Panel(Panel::Memory) => (640., 460.),
+            Away::Panel(_) => (500., 440.),
+            Away::History => (1000., 340.),
+        };
+        size(px(width), px(height))
+    }
+}
+
 pub struct Floating {
     studio: Entity<Studio>,
-    panel: Panel,
+    away: Away,
     focus: FocusHandle,
     _watch: Subscription,
 }
@@ -13,7 +41,7 @@ pub struct Floating {
 impl Floating {
     fn new(
         studio: Entity<Studio>,
-        panel: Panel,
+        away: Away,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -34,13 +62,13 @@ impl Floating {
         let owner = studio.downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             owner
-                .update(cx, |studio, cx| studio.take_back(panel, cx))
+                .update(cx, |studio, cx| studio.take_back(away, cx))
                 .ok();
             true
         });
         Self {
             studio,
-            panel,
+            away,
             focus,
             _watch: watch,
         }
@@ -49,40 +77,45 @@ impl Floating {
 
 impl Render for Floating {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (panel, focus) = (self.panel, self.focus.clone());
+        let (away, focus) = (self.away, self.focus.clone());
         let content = self
             .studio
-            .update(cx, |studio, cx| studio.floating(panel, &focus, window, cx));
+            .update(cx, |studio, cx| studio.floating(away, &focus, window, cx));
         frame::frame(content, window)
     }
 }
 
-/// How large a panel is when it leaves the main window.
-fn first_size(panel: Panel) -> Size<Pixels> {
-    let (width, height) = match panel {
-        Panel::Console | Panel::Screen => (760., 520.),
-        Panel::Memory => (640., 460.),
-        _ => (500., 440.),
-    };
-    size(px(width), px(height))
-}
-
 impl Studio {
-    /// Gives a panel a window of its own, at the pointer if the desktop lets
-    /// windows be placed.
+    /// Whether something has a window of its own.
+    pub(super) fn is_away(&self, away: Away) -> bool {
+        match away {
+            Away::Panel(panel) => self.layout.floats(panel),
+            Away::History => self.layout.history_floats(),
+        }
+    }
+
+    fn set_away(&mut self, away: Away, floating: bool) {
+        match away {
+            Away::Panel(panel) => self.layout.float(panel, floating),
+            Away::History => self.layout.float_history(floating),
+        }
+    }
+
+    /// Gives a panel or the history a window of its own, at the pointer if
+    /// the desktop lets windows be placed.
     pub(super) fn float(
         &mut self,
-        panel: Panel,
+        away: Away,
         at: Point<Pixels>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.layout.floats(panel) {
+        if self.is_away(away) {
             return;
         }
-        self.layout.float(panel, true);
+        self.set_away(away, true);
         let pointer = window.bounds().origin + at;
-        let room = first_size(panel);
+        let room = away.first_size();
         let mut origin = pointer - point(px(60.), px(14.));
         // All of it on the display that the pointer is on.
         let displays = cx.displays().into_iter().map(|display| display.bounds());
@@ -95,7 +128,7 @@ impl Studio {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(280.), px(160.))),
             titlebar: Some(TitlebarOptions {
-                title: Some(format!("{} - LeMU Studio", panel.title()).into()),
+                title: Some(format!("{} - LeMU Studio", away.title()).into()),
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(14.), px(8.))),
             }),
@@ -106,14 +139,14 @@ impl Studio {
         };
         let owner = cx.entity();
         let opening = cx.open_window(options, move |window, cx| {
-            cx.new(|cx| Floating::new(owner, panel, window, cx))
+            cx.new(|cx| Floating::new(owner, away, window, cx))
         });
         cx.spawn(async move |studio, cx| {
             let opened = opening.await;
             let note = |studio: &mut Studio, cx: &mut Context<Studio>| {
                 match opened {
-                    Ok(handle) if studio.layout.floats(panel) => {
-                        studio.floats.push((panel, handle.into()));
+                    Ok(handle) if studio.is_away(away) => {
+                        studio.floats.push((away, handle.into()));
                     }
                     // It was put back before its window was there.
                     Ok(handle) => cx.defer(move |cx| {
@@ -122,7 +155,7 @@ impl Studio {
                             .ok();
                     }),
                     Err(error) => {
-                        studio.layout.float(panel, false);
+                        studio.set_away(away, false);
                         studio.message = Some(format!("No window for it: {error:#}").into());
                     }
                 }
@@ -134,32 +167,38 @@ impl Studio {
         cx.notify();
     }
 
-    /// Notes that the window of a panel is closing, and shows the panel in
-    /// its group again.
-    fn take_back(&mut self, panel: Panel, cx: &mut Context<Self>) {
-        // Questions go back to the main window, and the menu of the tab that
-        // goes with its window is no longer one.
-        let gone = |(floating, window): &(Panel, AnyWindowHandle)| {
-            *floating == panel && Some(window.window_id()) == self.at
+    /// Notes that the window of a panel or the history is closing, and shows
+    /// it in the main window again.
+    fn take_back(&mut self, away: Away, cx: &mut Context<Self>) {
+        // Questions go back to the main window, and a menu that goes with its
+        // window is no longer one.
+        let gone = |(floating, window): &(Away, AnyWindowHandle)| {
+            *floating == away && Some(window.window_id()) == self.at
         };
         if self.floats.iter().any(gone) {
             self.at = None;
             self.context = None;
         }
-        self.floats.retain(|(floating, _)| *floating != panel);
-        self.layout.float(panel, false);
-        self.layout.show(panel);
+        self.floats.retain(|(floating, _)| *floating != away);
+        self.set_away(away, false);
+        match away {
+            Away::Panel(panel) => self.layout.show(panel),
+            Away::History => {
+                self.layout.history_open = true;
+                // What was pointed at or dragged there is not here.
+                self.hover = None;
+                self.time_drag = None;
+            }
+        }
         cx.notify();
     }
 
-    /// Puts a panel back into the main window and closes its own.
-    pub(super) fn dock(&mut self, panel: Panel, cx: &mut Context<Self>) {
-        let windows = self
-            .floats
-            .iter()
-            .filter(|(floating, _)| *floating == panel);
+    /// Puts a panel or the history back into the main window and closes its
+    /// own.
+    pub(super) fn dock(&mut self, away: Away, cx: &mut Context<Self>) {
+        let windows = self.floats.iter().filter(|(floating, _)| *floating == away);
         let windows: Vec<_> = windows.map(|(_, window)| *window).collect();
-        self.take_back(panel, cx);
+        self.take_back(away, cx);
         cx.defer(move |cx| {
             for window in windows {
                 window
@@ -169,12 +208,9 @@ impl Studio {
         });
     }
 
-    /// Brings the window of a panel to the front.
-    pub(super) fn raise(&self, panel: Panel, cx: &mut Context<Self>) {
-        let windows = self
-            .floats
-            .iter()
-            .filter(|(floating, _)| *floating == panel);
+    /// Brings the window of a panel or of the history to the front.
+    pub(super) fn raise(&self, away: Away, cx: &mut Context<Self>) {
+        let windows = self.floats.iter().filter(|(floating, _)| *floating == away);
         for window in windows.map(|(_, window)| *window) {
             cx.defer(move |cx| {
                 window
@@ -184,18 +220,18 @@ impl Studio {
         }
     }
 
-    /// Puts every panel back into the main window.
+    /// Puts everything back into the main window.
     pub(super) fn dock_all(&mut self, cx: &mut Context<Self>) {
-        let panels: Vec<_> = self.floats.iter().map(|(panel, _)| *panel).collect();
-        for panel in panels {
-            self.dock(panel, cx);
+        let away: Vec<_> = self.floats.iter().map(|(away, _)| *away).collect();
+        for away in away {
+            self.dock(away, cx);
         }
     }
 
-    /// What the window of a panel shows.
+    /// What the window of a panel or of the history shows.
     fn floating(
         &mut self,
-        panel: Panel,
+        away: Away,
         focus: &FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -203,8 +239,17 @@ impl Studio {
         let here = window.window_handle().window_id();
         let (top, bottom) = frame::rounded_corners(window);
         self.settle(window, cx);
-        let place = workbench::Place::Window { top, bottom };
-        let body = self.framed(vec![panel], panel, place, cx);
+        let body = match away {
+            Away::Panel(panel) => {
+                let place = workbench::Place::Window { top, bottom };
+                self.framed(vec![panel], panel, place, cx)
+            }
+            Away::History => {
+                let height = f32::from(frame::content_size(window).height);
+                self.own_history = (height - workbench::TABS).max(0.);
+                self.history_window(top, cx)
+            }
+        };
         self.page(focus, cx)
             .when(bottom, |s| s.rounded_b(frame::RADIUS))
             .overflow_hidden()

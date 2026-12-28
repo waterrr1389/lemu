@@ -809,7 +809,12 @@ fn a_panel_has_a_window_of_its_own_until_that_is_closed(cx: &mut TestAppContext)
     let mut rig = rig(cx, "nemu", 10);
     let main = rig.window;
     let float = |studio: &mut Studio, window: &mut Window, cx: &mut Context<Studio>| {
-        studio.float(Panel::Control, point(px(40.), px(40.)), window, cx);
+        studio.float(
+            float::Away::Panel(Panel::Control),
+            point(px(40.), px(40.)),
+            window,
+            cx,
+        );
     };
     main.update(rig.cx, float).unwrap();
     rig.cx.run_until_parked();
@@ -849,7 +854,7 @@ fn a_panel_has_a_window_of_its_own_until_that_is_closed(cx: &mut TestAppContext)
     main.update(rig.cx, float).unwrap();
     rig.cx.run_until_parked();
     assert_eq!(rig.cx.windows().len(), before + 1);
-    rig.with(|studio, cx| studio.dock(Panel::Control, cx));
+    rig.with(|studio, cx| studio.dock(float::Away::Panel(Panel::Control), cx));
     rig.cx.run_until_parked();
     rig.with(|studio, _| assert!(studio.floats.is_empty()));
     assert_eq!(rig.cx.windows().len(), before);
@@ -1584,4 +1589,125 @@ fn a_border_pressed_twice_follows_the_window_again(cx: &mut TestAppContext) {
     window.simulate_mouse_move(near, MouseButton::Left, Modifiers::default());
     window.simulate_mouse_up(near, MouseButton::Left, Modifiers::default());
     rig.with(|studio, _| assert!(studio.layout == size));
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn the_history_is_as_high_as_it_is_dragged(cx: &mut TestAppContext) {
+    // One run and no calls: on its own the history is low.
+    let mut rig = rig(cx, "basic", 10);
+    rig.act(Action::ToggleTimeline);
+    let height = |rig: &mut Rig| {
+        rig.with(|_, cx| cx.notify());
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        window.run_until_parked();
+        window.debug_bounds("timeline").unwrap().size.height
+    };
+    let fits = height(&mut rig);
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    let (held, none) = (MouseButton::Left, Modifiers::default());
+    let from = window.debug_bounds("History").unwrap().center();
+    let to = from - point(px(0.), px(150.));
+    window.simulate_mouse_down(from, held, none);
+    window.simulate_mouse_move(from - point(px(0.), px(75.)), held, none);
+    window.simulate_mouse_move(to, held, none);
+    window.simulate_mouse_up(to, held, none);
+    window.simulate_mouse_move(from, None, none);
+    assert_eq!(height(&mut rig), fits + px(150.));
+    // Pressed twice, the border gives the history its own height again.
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.run_until_parked();
+    let at = window.debug_bounds("History").unwrap().center();
+    window.simulate_event(MouseDownEvent {
+        button: held,
+        position: at,
+        modifiers: none,
+        click_count: 2,
+        first_mouse: false,
+    });
+    window.simulate_mouse_up(at, held, none);
+    assert_eq!(height(&mut rig), fits);
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn the_history_can_have_the_window_and_give_it_back(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "basic", 10);
+    rig.act(Action::ToggleTimeline);
+    let places = |rig: &mut Rig| {
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        window.run_until_parked();
+        let time = window.debug_bounds("timeline").unwrap().size.height;
+        (time, window.debug_bounds("Dock").is_some())
+    };
+    let (below, dock) = places(&mut rig);
+    assert!(dock);
+    click(&mut rig, "large-history");
+    let (large, dock) = places(&mut rig);
+    // All between the bars, but the line above it.
+    let room = rig.with(|studio, _| px(studio.history_room - 1.));
+    assert!(large == room && !dock, "{large:?} {room:?} {dock}");
+    click(&mut rig, "large-history");
+    assert_eq!(places(&mut rig), (below, true));
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn the_history_has_a_window_of_its_own_until_it_is_put_back(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "basic", 1000);
+    rig.act(Action::ToggleTimeline);
+    let main = rig.window;
+    let before = rig.cx.windows().len();
+    let float = |studio: &mut Studio, window: &mut Window, cx: &mut Context<Studio>| {
+        studio.float(float::Away::History, point(px(40.), px(40.)), window, cx);
+    };
+    main.update(rig.cx, float).unwrap();
+    rig.cx.run_until_parked();
+    assert_eq!(rig.cx.windows().len(), before + 1);
+    let own = rig.with(|studio, _| {
+        assert!(studio.layout.history_floats());
+        studio.floats[0].1
+    });
+    // The main window keeps the line, and asking for the history there
+    // leaves it where it is.
+    rig.act(Action::ToggleTimeline);
+    let mut window = gpui::VisualTestContext::from_window(main.into(), rig.cx);
+    window.run_until_parked();
+    assert!(window.debug_bounds("timeline").unwrap().size.height <= px(28.));
+    assert!(window.debug_bounds("history-pane").is_none());
+    // In its own window, a press on time goes there.
+    let mut window = gpui::VisualTestContext::from_window(own, rig.cx);
+    window.run_until_parked();
+    assert!(window.debug_bounds("history-pane").is_some());
+    let plot = window.debug_bounds("own-timeline").unwrap();
+    let at = point(plot.left() + plot.size.width / 4., plot.top() + px(40.));
+    window.simulate_click(at, Modifiers::default());
+    rig.until(|w| w.is_past() && w.wanted() < 500);
+    // Put back, it is open below the code, and its window goes.
+    click_in(&mut rig, own, "dock-history");
+    rig.cx.run_until_parked();
+    rig.with(|studio, _| {
+        assert!(studio.floats.is_empty() && !studio.layout.history_floats());
+        assert!(studio.layout.history_open);
+    });
+    assert_eq!(rig.cx.windows().len(), before);
+    let mut window = gpui::VisualTestContext::from_window(main.into(), rig.cx);
+    window.run_until_parked();
+    assert!(window.debug_bounds("history-pane").is_some());
+}
+
+fn click_in(rig: &mut Rig, window: AnyWindowHandle, name: &'static str) {
+    let mut window = gpui::VisualTestContext::from_window(window, rig.cx);
+    window.run_until_parked();
+    let at = window.debug_bounds(name).unwrap().center();
+    window.simulate_click(at, Modifiers::default());
 }

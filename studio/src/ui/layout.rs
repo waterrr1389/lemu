@@ -132,7 +132,8 @@ pub struct Layout {
     side: Option<f32>,
     state: Option<f32>,
     dock: Option<f32>,
-    history: f32,
+    /// Without a chosen height, the history is as high as what it shows.
+    history: Option<f32>,
     place: [Group; 9],
     /// The tab chosen in each group.
     active: [Panel; 3],
@@ -144,6 +145,10 @@ pub struct Layout {
     floating: [bool; 9],
     /// Whether the bar of time shows every run and the calls.
     pub history_open: bool,
+    /// Whether the history has a window of its own.
+    history_floats: bool,
+    /// Whether the history has the main window to itself for now.
+    history_large: bool,
     /// A panel that has the whole window for now.
     maximized: Option<Panel>,
 }
@@ -154,13 +159,15 @@ impl Default for Layout {
             side: None,
             state: None,
             dock: None,
-            history: 232.,
+            history: None,
             place: Panel::ALL.map(Panel::home),
             active: [Panel::Console, Panel::Registers, Panel::Value],
             collapsed: [false; 3],
             absent: [false; 9],
             floating: [false; 9],
             history_open: false,
+            history_floats: false,
+            history_large: false,
             maximized: None,
         }
     }
@@ -233,6 +240,9 @@ impl Layout {
         if self.floats(panel) {
             return self.has(panel);
         }
+        if self.history_large() {
+            return false;
+        }
         match self.maximized() {
             Some(only) => only == panel,
             None => self.is_open(group) && self.active(group) == Some(panel),
@@ -254,6 +264,7 @@ impl Layout {
         if self.maximized.is_some_and(|only| only != panel) {
             self.maximized = None;
         }
+        self.history_large = false;
     }
 
     /// Shows a panel, or folds its group away if the panel is in sight.
@@ -271,6 +282,7 @@ impl Layout {
     pub fn toggle_group(&mut self, group: Group) {
         self.collapsed[group as usize] ^= true;
         self.maximized = None;
+        self.history_large = false;
     }
 
     /// The column beside the code, shown unless both of its groups are away.
@@ -279,6 +291,7 @@ impl Layout {
         self.collapsed[Group::State as usize] = !away;
         self.collapsed[Group::Inspect as usize] = !away;
         self.maximized = None;
+        self.history_large = false;
     }
 
     /// Gives a panel the window, or its place back.
@@ -288,11 +301,45 @@ impl Layout {
             only if self.floats(panel) => only,
             _ => Some(panel),
         };
+        if self.maximized.is_some() {
+            self.history_large = false;
+        }
     }
 
     /// Gives every panel its place back.
     pub fn restore(&mut self) {
         self.maximized = None;
+        self.history_large = false;
+    }
+
+    /// Opens the history below the code, or folds it into one line.
+    pub fn toggle_history(&mut self) {
+        self.history_open ^= true;
+        self.history_large = false;
+    }
+
+    /// Takes the history out of the main window, or puts it back there.
+    pub fn float_history(&mut self, floating: bool) {
+        self.history_floats = floating;
+        self.history_large = false;
+    }
+
+    pub fn history_floats(&self) -> bool {
+        self.history_floats
+    }
+
+    /// Gives the history the main window, or the panels their place back.
+    pub fn maximize_history(&mut self) {
+        self.history_large = !self.history_large();
+        if self.history_large {
+            self.history_open = true;
+            self.maximized = None;
+        }
+    }
+
+    /// Whether the history is open below the code with all the room of it.
+    pub fn history_large(&self) -> bool {
+        self.history_large && self.history_open && !self.history_floats
     }
 
     pub fn move_to(&mut self, panel: Panel, group: Group) {
@@ -346,8 +393,8 @@ impl Layout {
         }
     }
 
-    /// How high the history is wanted when it is open.
-    pub fn history(&self) -> f32 {
+    /// How high the history is wanted when it is open, if somebody chose it.
+    pub fn history(&self) -> Option<f32> {
         self.history
     }
 
@@ -357,7 +404,7 @@ impl Layout {
             Split::Side => self.side = Some(size.clamp(280., 1200.)),
             Split::State => self.state = Some(size.clamp(LEAST, 1600.)),
             Split::Dock => self.dock = Some(size.clamp(LEAST, 1600.)),
-            Split::History => self.history = size.clamp(96., 1200.),
+            Split::History => self.history = Some(size.clamp(96., 1600.)),
         }
     }
 
@@ -367,7 +414,7 @@ impl Layout {
             Split::Side => self.side = None,
             Split::State => self.state = None,
             Split::Dock => self.dock = None,
-            Split::History => self.history = Self::default().history,
+            Split::History => self.history = None,
         }
     }
 
@@ -375,14 +422,12 @@ impl Layout {
     /// from another version loses only what that version does not know. A
     /// size is written only where somebody chose one.
     pub fn to_text(&self) -> String {
-        let mut text = format!(
-            "history {}\nhistory-open {}\n",
-            self.history, self.history_open
-        );
+        let mut text = format!("history-open {}\n", self.history_open);
         let chosen = [
             ("side", self.side),
             ("state", self.state),
             ("dock", self.dock),
+            ("history", self.history),
         ];
         for (name, size) in chosen {
             if let Some(size) = size {
@@ -415,6 +460,8 @@ impl Layout {
                 ["side", _] => size(Split::Side, &mut layout),
                 ["state", _] => size(Split::State, &mut layout),
                 ["dock", _] => size(Split::Dock, &mut layout),
+                // Earlier versions wrote this height where nobody had chosen one.
+                ["history", "232"] => {}
                 ["history", _] => size(Split::History, &mut layout),
                 ["history-open", open] => layout.history_open = open == "true",
                 ["group", name, active, collapsed] => {
@@ -532,6 +579,47 @@ mod tests {
         // What nobody understands changes nothing.
         let odd = "side wide\npanel memory attic\nfuture 3\n";
         assert_eq!(Layout::from_text(odd), Layout::default());
+    }
+
+    #[test]
+    fn the_history_keeps_a_chosen_height_and_gives_the_window_back() {
+        let mut layout = Layout::default();
+        assert_eq!(layout.history(), None);
+        assert!(!layout.to_text().contains("history "));
+        layout.resize(Split::History, 520.);
+        assert_eq!(Layout::from_text(&layout.to_text()).history(), Some(520.));
+        layout.reset(Split::History);
+        assert_eq!(layout.history(), None);
+        // Large opens it, and anything else asked for ends that.
+        layout.maximize_history();
+        assert!(layout.history_open && layout.history_large());
+        layout.maximize(Panel::Memory);
+        assert!(!layout.history_large());
+        layout.maximize_history();
+        assert_eq!(layout.maximized(), None);
+        layout.show(Panel::Console);
+        assert!(!layout.history_large());
+        layout.maximize_history();
+        layout.toggle_history();
+        assert!(!layout.history_open);
+        layout.toggle_history();
+        assert!(!layout.history_large());
+        // In a window of its own it is not large, and the next session has it
+        // below the code again.
+        layout.maximize_history();
+        layout.float_history(true);
+        assert!(layout.history_floats() && !layout.history_large());
+        assert!(!Layout::from_text(&layout.to_text()).history_floats());
+        // While the history has the window, no panel is in sight, and asking for
+        // one gives the panels their place back.
+        let mut layout = Layout::default();
+        layout.show(Panel::Memory);
+        layout.maximize_history();
+        assert!(!layout.shows(Panel::Memory));
+        layout.toggle(Panel::Memory);
+        assert!(layout.shows(Panel::Memory) && !layout.history_large());
+        // Earlier versions wrote this height although nobody had chosen it.
+        assert_eq!(Layout::from_text("history 232\n").history(), None);
     }
 
     #[test]

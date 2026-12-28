@@ -1,8 +1,10 @@
 //! The room between the bars: code, and the groups of panels around it.
 
 use super::{widgets::*, *};
+use float::Away;
 use layout::Group;
 use lemu_studio::engine::session::RunId;
+use timeline::Time;
 
 /// Height of the line of tabs above a group.
 pub const TABS: f32 = 28.;
@@ -19,6 +21,12 @@ pub enum Do {
     Float(Panel),
     Maximize(Panel),
     Fold(Group),
+    /// Gives the history a window of its own.
+    FloatHistory,
+    /// Puts the history back into the main window.
+    DockHistory,
+    /// Gives the history the main window, or the panels their place back.
+    LargeHistory,
     /// A command, as its key would give it.
     Act(Action),
     /// Makes a run the present.
@@ -45,8 +53,11 @@ pub enum Place {
 /// A tab on its way to another group, or out of the window.
 struct DraggedTab(Panel);
 
+/// The history on its way out of the window.
+pub(super) struct DraggedHistory;
+
 /// What follows the pointer meanwhile.
-struct Ghost(Panel);
+pub(super) struct Ghost(pub &'static str);
 
 impl Render for Ghost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -62,7 +73,7 @@ impl Render for Ghost {
             .text_size(px(12.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(TEXT))
-            .child(self.0.title())
+            .child(self.0)
     }
 }
 
@@ -82,7 +93,10 @@ impl Studio {
         let layout = self.layout.clone();
         match what {
             Do::Move(panel, group) => self.move_panel(panel, group, cx),
-            Do::Float(panel) => self.float(panel, at, window, cx),
+            Do::Float(panel) => self.float(Away::Panel(panel), at, window, cx),
+            Do::FloatHistory => self.float(Away::History, at, window, cx),
+            Do::DockHistory => self.dock(Away::History, cx),
+            Do::LargeHistory => self.layout.maximize_history(),
             Do::Maximize(panel) => self.maximize(panel),
             Do::Fold(group) => self.layout.toggle_group(group),
             Do::Act(action) => self.act(action, cx),
@@ -191,7 +205,7 @@ impl Studio {
                         from: e.position,
                         size: match split {
                             // What is shown may be less than what is wanted.
-                            Split::History => this.timeline_height(),
+                            Split::History => this.timeline_height(Time::Main),
                             Split::Side => this.shown.side,
                             Split::State => this.shown.state,
                             Split::Dock => this.shown.dock,
@@ -242,7 +256,7 @@ impl Studio {
     /// Moves a panel to a group, from another one or from its own window.
     fn move_panel(&mut self, panel: Panel, group: Group, cx: &mut Context<Self>) {
         if self.layout.floats(panel) {
-            self.dock(panel, cx);
+            self.dock(Away::Panel(panel), cx);
         }
         self.layout.move_to(panel, group);
     }
@@ -377,7 +391,9 @@ impl Studio {
                     small_tool(("dock", active as usize), "dock")
                         .tooltip(tip("Put the panel back into the main window", ""))
                         .on_mouse_down(MouseButton::Left, press)
-                        .on_click(cx.listener(move |this, _, _, cx| this.dock(active, cx))),
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.dock(Away::Panel(active), cx)),
+                        ),
                 ),
             Place::Large | Place::Group(_) => {
                 let large = place == Place::Large;
@@ -476,7 +492,7 @@ impl Studio {
                         cx.notify();
                     };
                     studio.update(cx, begin).ok();
-                    cx.new(|_| Ghost(panel))
+                    cx.new(|_| Ghost(panel.title()))
                 })
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     this.show_panel(panel, cx);
@@ -519,8 +535,8 @@ impl Studio {
             )
     }
 
-    /// Follows a tab that is being dragged to where it is let go. Outside the
-    /// window, that gives its panel a window of its own.
+    /// Follows a tab or the history that is being dragged to where it is let
+    /// go. Outside the window, that gives it a window of its own.
     pub(super) fn tab_watcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let studio = cx.weak_entity();
         // Always there: a tab can be let go before the window is drawn again.
@@ -532,11 +548,14 @@ impl Studio {
                 let area = Bounds::new(Point::default(), window.viewport_size());
                 let at = event.position;
                 let end = |this: &mut Studio, cx: &mut Context<Studio>| {
-                    let Some(panel) = this.tab_drag.take() else {
-                        return;
+                    let away = match (this.tab_drag.take(), this.history_drag) {
+                        (Some(panel), _) => Away::Panel(panel),
+                        (None, true) => Away::History,
+                        (None, false) => return,
                     };
+                    this.history_drag = false;
                     if !area.contains(&at) {
-                        this.float(panel, at, window, cx);
+                        this.float(away, at, window, cx);
                     }
                     cx.notify();
                 };
@@ -549,7 +568,7 @@ impl Studio {
     /// Brings a panel into sight, with what it needs to have something to show.
     pub(super) fn show_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
         self.layout.show(panel);
-        self.raise(panel, cx);
+        self.raise(Away::Panel(panel), cx);
         if panel == Panel::Screen
             && let Some(w) = &mut self.workspace
         {
@@ -651,10 +670,12 @@ impl Studio {
     pub(super) fn bench(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let area = frame::content_size(window);
         let fixed = toolbar::HEIGHT + toolbar::STATUS_HEIGHT;
-        // However high the history is wanted, the code keeps some room.
-        self.history_limit = f32::from(area.height) - fixed - timeline::REST;
+        // However high the history is wanted, the code keeps some room,
+        // unless the history is given all of it.
+        self.history_room = f32::from(area.height) - fixed;
+        self.history_limit = self.history_room - timeline::REST;
         let time = match self.workspace.is_some() {
-            true => self.timeline_height(),
+            true => self.timeline_height(Time::Main),
             false => 0.,
         };
         let bars = fixed + time;
@@ -663,6 +684,9 @@ impl Studio {
             return div().flex().flex_1().min_h_0().child(self.welcome(cx));
         }
         self.settle(window, cx);
+        if self.layout.history_large() {
+            return div();
+        }
         if let Some(panel) = self.layout.maximized() {
             return div().flex().flex_1().min_h_0().child(self.framed(
                 vec![panel],

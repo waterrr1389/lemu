@@ -4,10 +4,14 @@
 //! window for the present run. Opened, it is the history: every run with its
 //! branches below it, the calls of the present run laid out by depth as far as
 //! they have been surveyed, and what there is to say about the present run.
+//! The history can also have a window of its own; the main window keeps the
+//! line meanwhile.
 
 use super::{
+    float::Away,
     viewport::{Viewport, tick},
     widgets::*,
+    workbench::{DraggedHistory, Ghost},
     *,
 };
 use layout::Split;
@@ -24,14 +28,18 @@ const RIGHT: f32 = 14.;
 const RULER: f32 = 22.;
 const ROW: f32 = 26.;
 const BAR: f32 = 14.;
-/// Height of a call.
+/// Height of a call, and what it has at most where there is room for more.
 const CALL: f32 = 14.;
+const LANE: f32 = 22.;
 /// Height of the line of time while the history is folded away.
 const CLOSED: f32 = 28.;
 /// Room that calls get at least, where there are any.
 const CALLS: f32 = 56.;
 /// Height that an open history has at least.
 const OPEN: f32 = 112.;
+/// Height of the history where nobody has chosen one, if it has that much to
+/// show.
+const HISTORY: f32 = 232.;
 /// Width of what the history says about the present run.
 const PANE: f32 = 300.;
 /// Height that the history leaves to everything above it.
@@ -43,6 +51,15 @@ const SNAP: f32 = 5.;
 
 pub fn plot_width(width: f32) -> f32 {
     (width - RIGHT).max(1.)
+}
+
+/// Where time is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Time {
+    /// Below the code: the line, or the history when it is open there.
+    Main,
+    /// The history in a window of its own.
+    Own,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -61,8 +78,9 @@ struct Rows {
     /// The first run in sight, in the order of the tree, and how many are.
     first: usize,
     shown: usize,
-    /// Room for calls below the runs.
+    /// Room for calls below the runs, and the height of each of them.
     calls: f32,
+    lane: f32,
     /// The height that the history has at least, for what it says beside time.
     least: f32,
 }
@@ -144,21 +162,23 @@ struct Scene {
     rows: Rows,
     /// Steps that write the selected location.
     writes: Vec<u64>,
-    hover: Option<(f32, u64, String)>,
+    /// Where the pointer is over the plot, and what is there.
+    hover: Option<(f32, f32, u64, String)>,
 }
 
 impl Studio {
-    pub(super) fn timeline_height(&self) -> f32 {
-        self.rows().height()
+    pub(super) fn timeline_height(&self, time: Time) -> f32 {
+        self.rows(time).height()
     }
 
-    fn rows(&self) -> Rows {
+    fn rows(&self, time: Time) -> Rows {
         let closed = Rows {
             ruler: 0.,
             row: CLOSED,
             first: 0,
             shown: 1,
             calls: 0.,
+            lane: CALL,
             least: 0.,
         };
         let Some(w) = &self.workspace else {
@@ -167,26 +187,42 @@ impl Studio {
         let order = tree(&w.frame.runs);
         let present = |(run, _): &(&Run, usize)| run.id == w.frame.run;
         let at = order.iter().position(present).unwrap_or(0);
-        if !self.layout.history_open {
+        let open = match time {
+            Time::Main => self.layout.history_open && !self.layout.history_floats(),
+            Time::Own => true,
+        };
+        if !open {
             return Rows {
                 first: at,
                 ..closed
             };
         }
-        let wanted = self.layout.history().min(self.history_limit);
+        // A height that somebody chose, or that the history is given, is the
+        // height it has. Otherwise it is no higher than what it shows.
+        let (wanted, fits) = match time {
+            Time::Own => (self.own_history, false),
+            Time::Main if self.layout.history_large() => (self.history_room, false),
+            Time::Main => match self.layout.history() {
+                Some(chosen) => (chosen.min(self.history_limit), false),
+                None => (HISTORY.min(self.history_limit), true),
+            },
+        };
         let room = wanted - RULER - 6.;
         let deepest = w.any_survey().map_or(0, |survey| survey.trace.max_depth());
         let least = if deepest > 0 { CALLS } else { 0. };
         let shown = (((room - least) / ROW) as usize).clamp(1, order.len());
+        let lanes = (deepest + 1) as f32;
         let calls = match deepest {
             // Programs without calls get no empty room for them.
             0 => 0.,
-            // The deepest call is as much as anybody can want to see.
-            deepest => {
-                let most = ((deepest + 1) as f32 * CALL).max(CALLS);
+            // The deepest call is as much as anybody can want to see. Where
+            // there is more room, calls are higher and easier to read.
+            _ => {
+                let most = (lanes * if fits { CALL } else { LANE }).max(CALLS);
                 (room - ROW * shown as f32).clamp(CALLS, most)
             }
         };
+        let lane = (calls / lanes).clamp(CALL, LANE);
         // Rows stay where they were scrolled to, but the present comes into
         // sight when it is another run or when there is room for another
         // number of rows.
@@ -202,34 +238,92 @@ impl Studio {
             first,
             shown,
             calls,
+            lane,
             // How runs differ takes the height that was asked for. One run
-            // alone has less to say.
-            least: match order.len() {
-                1 => OPEN.min(wanted),
+            // alone has less to say, unless the height was chosen.
+            least: match (fits, order.len()) {
+                (true, 1) => OPEN.min(wanted),
                 _ => wanted,
             },
         }
     }
 
-    pub(super) fn timeline(&self, cx: &mut Context<Self>) -> Option<Div> {
+    /// The window of the history: a line that moves it, and the history.
+    pub(super) fn history_window(&self, round: bool, cx: &mut Context<Self>) -> Div {
+        let press = |_: &MouseDownEvent, _: &mut Window, cx: &mut App| cx.stop_propagation();
+        let strip = row()
+            .h(px(workbench::TABS))
+            .flex_shrink_0()
+            .pl_3()
+            .pr(px(6.))
+            .bg(rgb(PANEL))
+            .when(round, |s| s.rounded_t(frame::RADIUS))
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .on_mouse_down(MouseButton::Left, |event, window, _| {
+                if event.click_count == 2 {
+                    window.zoom_window();
+                } else {
+                    window.start_window_move();
+                }
+            })
+            .child(text("History", TEXT).font_weight(FontWeight::MEDIUM))
+            .child(div().flex_1())
+            .child(
+                small_tool("dock-history", "dock")
+                    .debug_selector(|| "dock-history".into())
+                    .tooltip(tip("Put the history back into the main window", ""))
+                    .on_mouse_down(MouseButton::Left, press)
+                    .on_click(cx.listener(|this, _, _, cx| this.dock(Away::History, cx))),
+            );
+        column()
+            .size_full()
+            .bg(rgb(PANEL))
+            .child(strip)
+            .children(self.timeline(Time::Own, cx))
+    }
+
+    /// What can be done with the history, from its title or its pane.
+    fn history_menu(&self, time: Time) -> Vec<(SharedString, Do)> {
+        match time {
+            Time::Own => vec![("Put it back into the main window".into(), Do::DockHistory)],
+            Time::Main => vec![
+                ("Move to a window of its own".into(), Do::FloatHistory),
+                (
+                    match self.layout.history_large() {
+                        true => "Give it its place back".into(),
+                        false => "Give it the window".into(),
+                    },
+                    Do::LargeHistory,
+                ),
+                (
+                    "Fold the history away".into(),
+                    Do::Act(Action::ToggleTimeline),
+                ),
+            ],
+        }
+    }
+
+    pub(super) fn timeline(&self, time: Time, cx: &mut Context<Self>) -> Option<Div> {
         let w = &self.workspace.as_ref()?.view();
-        let rows = self.rows();
+        let rows = self.rows(time);
         let order = tree(&w.frame.runs);
         let shown: Vec<_> = order.iter().skip(rows.first).take(rows.shown).collect();
         let hover = self
             .hover
-            .filter(|_| self.time_drag.is_none())
-            .and_then(|at| {
-                let x = self.plot_x(w, at);
-                let position = self.position_at(w, x)?;
-                if let Some(call) = self.call_under(w, at, position) {
-                    return Some((x, position, call));
+            .filter(|(at, _)| *at == time && self.time_drag.is_none())
+            .and_then(|(_, at)| {
+                let x = self.plot_x(w, time, at);
+                let position = self.position_at(w, time, x)?;
+                let y = f32::from(at.y - w.timeline_bounds[time as usize].get().origin.y);
+                if let Some(call) = self.call_under(w, time, at, position) {
+                    return Some((x, y, position, call));
                 }
                 // Between two samples, nobody knows without looking.
                 let points = w.run().samples.points();
                 let known = points.binary_search_by_key(&position, |point| point.0);
                 let place = known.map_or(String::new(), |i| w.label_at(position, points[i].1));
-                Some((x, position, place))
+                Some((x, y, position, place))
             });
         let scene = Scene {
             runs: shown.iter().map(|(run, _)| (*run).clone()).collect(),
@@ -248,33 +342,39 @@ impl Studio {
             rows,
             hover,
         };
-        let bounds = w.timeline_bounds.clone();
+        let bounds = w.timeline_bounds[time as usize].clone();
         let studio = cx.weak_entity();
+        let name = match time {
+            Time::Main => "timeline",
+            Time::Own => "own-timeline",
+        };
         let plot = div()
-            .id("timeline")
-            .debug_selector(|| "timeline".into())
+            .id(name)
+            .debug_selector(move || name.into())
             .flex_1()
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::press_time))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e, window, cx| this.press_time(time, e, window, cx)),
+            )
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(|this, e: &MouseDownEvent, _, _| {
-                    this.time_drag = Some(Drag::Pan {
-                        x: f32::from(e.position.x),
-                    });
+                cx.listener(move |this, e: &MouseDownEvent, _, _| {
+                    let x = f32::from(e.position.x);
+                    this.time_drag = Some((time, Drag::Pan { x }));
                 }),
             )
-            .on_scroll(cx.listener(Self::wheel))
-            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
-                if !inside {
+            .on_scroll(cx.listener(move |this, e, _, cx| this.wheel(time, e, cx)))
+            .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                if !inside && this.hover.is_some_and(|(at, _)| at == time) {
                     this.hover = None;
                     cx.notify();
                 }
             }))
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                this.hover = Some(e.position);
+            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                this.hover = Some((time, e.position));
                 cx.notify();
             }))
             .child(
@@ -286,7 +386,10 @@ impl Studio {
                             let studio = studio.clone();
                             move |e: &MouseMoveEvent, phase, _, cx| {
                                 if phase == DispatchPhase::Capture {
-                                    studio.update(cx, |this, cx| this.drag_time(e, cx)).ok();
+                                    let drag = |this: &mut Self, cx: &mut Context<Self>| {
+                                        this.drag_time(time, e, cx);
+                                    };
+                                    studio.update(cx, drag).ok();
                                 }
                             }
                         });
@@ -294,7 +397,8 @@ impl Studio {
                             if phase == DispatchPhase::Capture {
                                 studio
                                     .update(cx, |this, cx| {
-                                        if this.time_drag.take().is_some() {
+                                        if this.time_drag.is_some_and(|(at, _)| at == time) {
+                                            this.time_drag = None;
                                             cx.notify();
                                         }
                                     })
@@ -308,15 +412,14 @@ impl Studio {
             );
         let mut names = column().w(px(GUTTER)).flex_shrink_0().h_full();
         if rows.open() {
-            let title = text("History", FAINT).text_size(px(11.));
-            names = names.child(row().h(px(RULER)).flex_shrink_0().px_3().child(title));
+            names = names.child(self.history_title(time, cx));
         }
         for (run, depth) in &shown {
             names = names.child(self.run_name(w, run, *depth, rows, cx));
         }
         if rows.calls >= CALL {
             let calls = text("Calls", FAINT).text_size(px(11.5));
-            names = names.child(row().h(px(CALL)).pl(px(26.)).child(calls));
+            names = names.child(row().h(px(rows.lane)).pl(px(26.)).child(calls));
         }
         // More runs than rows: the wheel moves through them.
         if rows.open() && order.len() > rows.shown {
@@ -335,9 +438,10 @@ impl Studio {
             }));
         }
         let rest = match rows.open() {
-            true => self.history_pane(w, cx),
-            false => self.time_tail(w, cx).h_full().px_1(),
+            true => self.history_pane(w, time, cx),
+            false => self.time_tail(w, time, cx).h_full().px_1(),
         };
+        let resizable = time == Time::Main && rows.open() && !self.layout.history_large();
         Some(
             div()
                 .relative()
@@ -345,15 +449,45 @@ impl Studio {
                 .flex_shrink_0()
                 .w_full()
                 .h(px(rows.height()))
-                .border_t_1()
+                .when(time == Time::Main, |s| s.border_t_1())
                 .border_color(rgb(LINE))
                 .child(names)
                 .child(plot)
                 .child(rest)
-                .when(rows.open(), |s| {
+                .when(resizable, |s| {
                     s.child(self.split_handle(Split::History, cx))
                 }),
         )
+    }
+
+    /// The title above the names of the runs. It is dragged out of the window
+    /// like a tab, and has the menu of the history.
+    fn history_title(&self, time: Time, cx: &mut Context<Self>) -> Stateful<Div> {
+        let studio = cx.weak_entity();
+        row()
+            .id(("history-title", time as usize))
+            .debug_selector(|| "history-title".into())
+            .h(px(RULER))
+            .flex_shrink_0()
+            .px_3()
+            .child(text("History", FAINT).text_size(px(11.)))
+            .when(time == Time::Main, |s| {
+                s.cursor_grab().on_drag(DraggedHistory, move |_, _, _, cx| {
+                    let begin = |this: &mut Studio, cx: &mut Context<Studio>| {
+                        this.history_drag = true;
+                        cx.notify();
+                    };
+                    studio.update(cx, begin).ok();
+                    cx.new(|_| Ghost("History"))
+                })
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_menu(e.position, this.history_menu(time), cx);
+                }),
+            )
     }
 
     /// The name of a run beside its bar. In the history it makes the run the
@@ -460,8 +594,11 @@ impl Studio {
     }
 
     /// Where time is, and what leads elsewhere in it.
-    fn time_tail(&self, w: &View, cx: &mut Context<Self>) -> Div {
-        let open = self.layout.history_open;
+    fn time_tail(&self, w: &View, time: Time, cx: &mut Context<Self>) -> Div {
+        // In the main window, a button folds or opens the history, or brings
+        // the window of the history to the front.
+        let open = self.layout.history_open && !self.layout.history_floats();
+        let large = self.layout.history_large();
         let (at, now) = (w.state().position(), w.frame.state.position());
         let go = actions::entry(Action::GoToStep);
         let fold = actions::entry(Action::ToggleTimeline);
@@ -487,19 +624,39 @@ impl Studio {
                     .child(text(count(now), MUTED)),
             )
             .child(self.tool(Action::Branch, "branch", cx).size(px(22.)))
-            .child(
-                small_tool("history", if open { "down" } else { "up" })
-                    .debug_selector(|| "history".into())
-                    .tooltip(tip(fold.title, actions::shortcut(Action::ToggleTimeline)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.act(Action::ToggleTimeline, cx);
-                    })),
-            )
+            .when(time == Time::Main && open, |s| {
+                s.child(
+                    small_tool("large-history", if large { "restore" } else { "maximize" })
+                        .debug_selector(|| "large-history".into())
+                        .tooltip(tip(
+                            match large {
+                                true => "Give the panels their place back",
+                                false => "Give the history the window",
+                            },
+                            "",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.layout.maximize_history();
+                            this.keep_layout();
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(time == Time::Main, |s| {
+                s.child(
+                    small_tool("history", if open { "down" } else { "up" })
+                        .debug_selector(|| "history".into())
+                        .tooltip(tip(fold.title, actions::shortcut(Action::ToggleTimeline)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.act(Action::ToggleTimeline, cx);
+                        })),
+                )
+            })
     }
 
     /// What the history says about the present run: how it came about, what
     /// can be done with it, and how it differs from another one.
-    fn history_pane(&self, w: &View, cx: &mut Context<Self>) -> Div {
+    fn history_pane(&self, w: &View, time: Time, cx: &mut Context<Self>) -> Div {
         let run = w.run();
         let how = beginning(w, run);
         let name = row()
@@ -558,7 +715,7 @@ impl Studio {
                     .pr_1()
                     .child(text("This run", MUTED).font_weight(FontWeight::MEDIUM))
                     .child(div().flex_1())
-                    .child(self.time_tail(w, cx)),
+                    .child(self.time_tail(w, time, cx)),
             )
             .child(
                 column()
@@ -583,16 +740,16 @@ impl Studio {
     }
 
     /// The call under the pointer, by name and length.
-    fn call_under(&self, w: &View, at: Point<Pixels>, position: u64) -> Option<String> {
+    fn call_under(&self, w: &View, time: Time, at: Point<Pixels>, position: u64) -> Option<String> {
         let trace = &w.any_survey()?.trace;
-        let rows = self.rows();
-        let top =
-            f32::from(w.timeline_bounds.get().origin.y) + rows.ruler + rows.row * rows.shown as f32;
+        let rows = self.rows(time);
+        let origin = w.timeline_bounds[time as usize].get().origin;
+        let top = f32::from(origin.y) + rows.ruler + rows.row * rows.shown as f32;
         let y = f32::from(at.y) - top;
         if !(0. ..rows.calls).contains(&y) || !(trace.begin()..trace.end()).contains(&position) {
             return None;
         }
-        let depth = outermost(trace, w.view) + (y / CALL) as usize;
+        let depth = outermost(trace, w.view) + (y / rows.lane) as usize;
         let stack = trace.call_stack(position);
         let frame = stack.get(depth)?;
         let steps = count(frame.end - frame.start);
@@ -601,12 +758,12 @@ impl Studio {
         Some(format!("{name}, {steps} steps"))
     }
 
-    fn plot_x(&self, w: &Workspace, at: Point<Pixels>) -> f32 {
-        f32::from(at.x - w.timeline_bounds.get().origin.x)
+    fn plot_x(&self, w: &Workspace, time: Time, at: Point<Pixels>) -> f32 {
+        f32::from(at.x - w.timeline_bounds[time as usize].get().origin.x)
     }
 
-    fn position_at(&self, w: &Workspace, x: f32) -> Option<u64> {
-        let width = plot_width(f32::from(w.timeline_bounds.get().size.width));
+    fn position_at(&self, w: &Workspace, time: Time, x: f32) -> Option<u64> {
+        let width = plot_width(f32::from(w.timeline_bounds[time as usize].get().size.width));
         let at = w.view.at(x, width);
         (0. ..=width)
             .contains(&x)
@@ -615,8 +772,8 @@ impl Studio {
     }
 
     /// The position to show for a pointer, drawn to marks close to it.
-    fn scrub(&self, w: &Workspace, x: f32) -> u64 {
-        let width = plot_width(f32::from(w.timeline_bounds.get().size.width));
+    fn scrub(&self, w: &Workspace, time: Time, x: f32) -> u64 {
+        let width = plot_width(f32::from(w.timeline_bounds[time as usize].get().size.width));
         let at = w.view.at(x.clamp(0., width), width).max(0.).round() as u64;
         let run = w.run();
         if w.view.step_width(width) < SNAP {
@@ -634,14 +791,23 @@ impl Studio {
         at
     }
 
-    fn press_time(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus.focus(window, cx);
+    fn press_time(
+        &mut self,
+        time: Time,
+        e: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The keyboard stays in the window that was pressed in.
+        if time == Time::Main {
+            self.focus.focus(window, cx);
+        }
         self.release_keys();
         self.typing = Typing::Commands;
         self.message = None;
-        let rows = self.rows();
+        let rows = self.rows(time);
         let Some(w) = &mut self.workspace else { return };
-        let origin = w.timeline_bounds.get().origin;
+        let origin = w.timeline_bounds[time as usize].get().origin;
         let y = f32::from(e.position.y - origin.y) - rows.ruler;
         if rows.open() && y >= 0. {
             let order = tree(&w.frame.runs);
@@ -655,15 +821,15 @@ impl Studio {
             }
         }
         w.leave_mark();
-        self.time_drag = Some(Drag::Playhead);
-        self.seek(f32::from(e.position.x - origin.x), cx);
+        self.time_drag = Some((time, Drag::Playhead));
+        self.seek(time, f32::from(e.position.x - origin.x), cx);
     }
 
-    fn seek(&mut self, x: f32, cx: &mut Context<Self>) {
+    fn seek(&mut self, time: Time, x: f32, cx: &mut Context<Self>) {
         let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
             return;
         };
-        let position = self.scrub(w, x);
+        let position = self.scrub(w, time, x);
         if let Some(w) = &mut self.workspace
             && position != w.wanted()
         {
@@ -672,45 +838,49 @@ impl Studio {
         }
     }
 
-    fn drag_time(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(drag) = self.time_drag else { return };
+    fn drag_time(&mut self, time: Time, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some((at, drag)) = self.time_drag else {
+            return;
+        };
+        if at != time {
+            return;
+        }
         if e.pressed_button.is_none() {
             self.time_drag = None;
             return cx.notify();
         }
         let Some(w) = &mut self.workspace else { return };
-        let width = plot_width(f32::from(w.timeline_bounds.get().size.width));
+        let bounds = w.timeline_bounds[time as usize].get();
+        let width = plot_width(f32::from(bounds.size.width));
         match drag {
             Drag::Playhead => {
-                let x = f32::from(e.position.x - w.timeline_bounds.get().origin.x);
+                let x = f32::from(e.position.x - bounds.origin.x);
                 // Dragging past an edge scrolls time under the pointer.
                 let over = if x < 0. { x } else { (x - width).max(0.) };
                 if over != 0. && !w.shows_all {
                     w.set_view(w.view.panned(over * 0.15, width, w.longest()));
                 }
-                self.seek(x, cx);
+                self.seek(time, x, cx);
             }
             Drag::Pan { x: from } => {
                 let x = f32::from(e.position.x);
                 w.set_view(w.view.panned(from - x, width, w.longest()));
-                self.time_drag = Some(Drag::Pan { x });
+                self.time_drag = Some((time, Drag::Pan { x }));
                 cx.notify();
             }
         }
     }
 
-    fn wheel(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn wheel(&mut self, time: Time, e: &ScrollEvent, cx: &mut Context<Self>) {
         let Some(w) = &mut self.workspace else { return };
         let delta = e.delta.pixel_delta(px(40.));
         let (mut dx, mut dy) = (f32::from(delta.x), f32::from(delta.y));
         if e.modifiers.shift && dx == 0. {
             (dx, dy) = (dy, 0.);
         }
-        let x = f32::from(e.position.x - w.timeline_bounds.get().origin.x);
-        let (width, longest) = (
-            plot_width(f32::from(w.timeline_bounds.get().size.width)),
-            w.longest(),
-        );
+        let bounds = w.timeline_bounds[time as usize].get();
+        let x = f32::from(e.position.x - bounds.origin.x);
+        let (width, longest) = (plot_width(f32::from(bounds.size.width)), w.longest());
         // One axis at a time: trackpads rarely move along just one.
         w.set_view(if dx.abs() > dy.abs() {
             w.view.panned(-dx, width, longest)
@@ -1015,7 +1185,10 @@ impl Scene {
     fn paint_calls(&self, survey: &Survey, top: f32, pen: &mut Pen, width: f32) {
         let trace = &survey.trace;
         let first = outermost(trace, self.view);
-        let lanes = (self.rows.calls / CALL) as usize;
+        let lane = self.rows.lane;
+        let lanes = (self.rows.calls / lane) as usize;
+        // Higher calls have room for larger names.
+        let size = (lane - 3.5).clamp(10.5, 12.);
         let x = |at: u64| self.view.x(at as f64, width).clamp(0., width);
         if x(trace.end()) - x(trace.begin()) < 24. {
             if lanes > 0 {
@@ -1025,10 +1198,10 @@ impl Scene {
             return;
         }
         let view = (self.view.start.max(0.) as u64, self.view.end() as u64);
-        for lane in 0..lanes {
-            let y = top + lane as f32 * CALL;
+        for depth in 0..lanes {
+            let y = top + depth as f32 * lane;
             let mut drawn = f32::MIN;
-            for frame in trace.frames(first + lane) {
+            for frame in trace.frames(first + depth) {
                 if frame.end <= view.0 {
                     continue;
                 }
@@ -1047,15 +1220,15 @@ impl Scene {
                 let tint = tint.unwrap_or_else(neutral_tint);
                 // The gap keeps successive calls of one function apart.
                 let extent = (drawn - from - 0.5).max(0.5);
-                pen.fill(from, y, extent, CALL - 1., tint.fill());
+                pen.fill(from, y, extent, lane - 1., tint.fill());
                 let room = to.min(width) - from.max(0.) - 8.;
                 if room > 30. {
-                    let style = label(tint.text(), 10.5, room);
+                    let style = label(tint.text(), size, room);
                     let known = self
                         .names
                         .function(survey.life, frame.entered(), frame.func);
                     let name = known.unwrap_or_else(|| trace.function_name(frame.func));
-                    pen.text(&name, from.max(0.) + 4., y, CALL - 1., style);
+                    pen.text(&name, from.max(0.) + 4., y, lane - 1., style);
                 }
             }
         }
@@ -1104,7 +1277,7 @@ impl Scene {
     }
 
     fn paint_hover(&self, pen: &mut Pen, width: f32, height: f32) {
-        let Some((x, position, place)) = &self.hover else {
+        let Some((x, pointer, position, place)) = &self.hover else {
             return;
         };
         let top = self.rows.ruler;
@@ -1118,15 +1291,28 @@ impl Scene {
             Some(flag) if (flag - x).abs() < 60. => 60.,
             _ => 8.,
         };
-        let at = if x + w + clear > width {
-            x - w - clear
-        } else {
-            x + clear
-        };
         let y = self.rows.flag();
+        let at = beside_pointer(*x, *pointer, y, w, clear, width, pointer_height());
         pen.window.paint_layer(|_| ());
         pen.rounded(at, y, w, 18., 4., rgb(RAISED));
         pen.text(text, at + 7., y, 18., label(rgb(MUTED), 11., w));
+    }
+}
+
+/// Where words `w` wide stand on a line at `y`, `clear` beside a pointer at
+/// `x` and `pointer`. The arrow of the pointer reaches down and to the right
+/// of its tip, `arrow` high: where the words would stand under it, they go to
+/// its left, or far enough to the right where the left has no room.
+fn beside_pointer(x: f32, pointer: f32, y: f32, w: f32, clear: f32, width: f32, arrow: f32) -> f32 {
+    let covered = pointer < y + 18. && y < pointer + arrow;
+    let right = match covered {
+        true => x - w - clear < 0.,
+        false => x + w + clear <= width,
+    };
+    match (right, covered) {
+        (false, _) => x - w - clear,
+        (true, false) => x + clear,
+        (true, true) => x + clear.max(arrow * 0.6),
     }
 }
 
@@ -1143,7 +1329,22 @@ fn short_count(n: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::short_count;
+    use super::{beside_pointer, short_count};
+
+    #[test]
+    fn words_beside_the_pointer_are_not_under_its_arrow() {
+        let (w, clear, width, arrow) = (100., 8., 800., 36.);
+        // Pointed at below the words: they stay to its right.
+        assert_eq!(beside_pointer(300., 60., 2., w, clear, width, arrow), 308.);
+        // On the line of the words: to its left, out of the arrow.
+        let at = beside_pointer(300., 10., 2., w, clear, width, arrow);
+        assert!(at + w <= 300.);
+        // Without room on the left, past the arrow on the right.
+        let at = beside_pointer(50., 10., 2., w, clear, width, arrow);
+        assert!(at >= 50. + arrow * 0.6);
+        // At the right edge, to the left whatever the height.
+        assert!(beside_pointer(750., 60., 2., w, clear, width, arrow) + w <= 750.);
+    }
 
     #[test]
     fn long_positions_are_short_on_the_ruler() {

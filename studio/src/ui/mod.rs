@@ -128,9 +128,10 @@ pub struct Studio {
     opened: usize,
     layout: Layout,
     drag: Option<Drag>,
-    time_drag: Option<timeline::Drag>,
-    /// Pointer over the timeline.
-    hover: Option<Point<Pixels>>,
+    /// What is dragged on time, in which window.
+    time_drag: Option<(timeline::Time, timeline::Drag)>,
+    /// Pointer over time, in which window.
+    hover: Option<(timeline::Time, Point<Pixels>)>,
     typing: Typing,
     /// Whether the past was shown when the machine was last heard of.
     in_past: bool,
@@ -140,15 +141,21 @@ pub struct Studio {
     menu: Option<Menu>,
     /// What can be done with the thing that was clicked with the other button.
     context: Option<workbench::ContextMenu>,
-    /// Panels that have a window of their own.
-    floats: Vec<(Panel, AnyWindowHandle)>,
+    /// What has a window of its own.
+    floats: Vec<(float::Away, AnyWindowHandle)>,
     /// The tab that is being dragged.
     tab_drag: Option<Panel>,
+    /// Whether the history is being dragged out of the window.
+    history_drag: bool,
     /// The window that was used last, where questions are asked. None is the
     /// main one.
     at: Option<WindowId>,
-    /// The height that the history can have at most in the window as it is.
+    /// The height that the history can have at most in the window as it is,
+    /// and all the height between the bars, which it has when it is large.
     history_limit: f32,
+    history_room: f32,
+    /// The height that the history has in a window of its own.
+    own_history: f32,
     /// The bar that is being dragged of those beside what scrolls.
     grip: Grip,
     /// What waits for an answer to whether the runs may be forgotten.
@@ -214,6 +221,7 @@ impl Studio {
             context: None,
             floats: vec![],
             tab_drag: None,
+            history_drag: false,
             at: None,
             search_watched: false,
             grip: Grip::default(),
@@ -226,6 +234,8 @@ impl Studio {
             reveals_choice: Rc::default(),
             scrolls: Default::default(),
             history_limit: f32::MAX,
+            history_room: f32::MAX,
+            own_history: 0.,
             help: false,
             settings: None,
             message: None,
@@ -750,6 +760,7 @@ impl Studio {
             }
             Compare => {
                 self.layout.history_open = true;
+                self.raise(float::Away::History, cx);
                 self.details.show_comparison();
             }
             DropInputs => w.send(Command::DropInputs),
@@ -847,7 +858,11 @@ impl Studio {
                 w.screen.ask_for();
                 self.toggle(Panel::Screen, cx);
             }
-            ToggleTimeline => self.layout.history_open ^= true,
+            // In a window of its own, it is brought to the front instead.
+            ToggleTimeline if self.layout.history_floats() => {
+                self.raise(float::Away::History, cx);
+            }
+            ToggleTimeline => self.layout.toggle_history(),
             ToggleDock => self.layout.toggle_group(layout::Group::Dock),
             ToggleSide => self.layout.toggle_side(),
             ResetLayout => {
@@ -910,12 +925,12 @@ impl Studio {
     /// of its own, which comes to the front.
     fn show(&mut self, panel: Panel, cx: &mut Context<Self>) {
         self.layout.show(panel);
-        self.raise(panel, cx);
+        self.raise(float::Away::Panel(panel), cx);
     }
 
     fn toggle(&mut self, panel: Panel, cx: &mut Context<Self>) {
         self.layout.toggle(panel);
-        self.raise(panel, cx);
+        self.raise(float::Away::Panel(panel), cx);
     }
 
     /// Leaves the program and offers others.
@@ -1267,8 +1282,10 @@ impl Studio {
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 here(this, window, cx);
                 // A tab that is being dragged goes back to where it was.
-                if this.tab_drag.is_some() && event.keystroke.key == "escape" {
+                let dragging = this.tab_drag.is_some() || this.history_drag;
+                if dragging && event.keystroke.key == "escape" {
                     this.tab_drag = None;
+                    this.history_drag = false;
                     cx.stop_active_drag(window);
                     return cx.notify();
                 }
@@ -1305,7 +1322,7 @@ impl Render for Studio {
         self.watch_search(cx);
         let (_, bottom) = frame::rounded_corners(window);
         let bench = self.bench(window, cx);
-        let time = self.timeline(cx);
+        let time = self.timeline(timeline::Time::Main, cx);
         let focus = self.focus.clone();
         let asked_here = self.asked_here(window);
         let content = self
