@@ -222,7 +222,7 @@ fn describe(stop: Option<Stop<Exception>>, machine: &Machine) -> (u8, String) {
             format!("the input ended, and the program reads from {addr:#x}"),
         ),
         Some(Stop::Fault(trap)) => {
-            let hint = load::board_for(&trap)
+            let hint = load::board_for(&trap, machine)
                 .map(|(other, what)| format!(" (--machine {other} has {what})"));
             let off = load::float_is_off(&trap, machine);
             let hint = hint.or_else(|| off.then(|| format!(" ({})", load::FLOAT_IS_OFF)));

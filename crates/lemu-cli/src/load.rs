@@ -4,7 +4,10 @@ use crate::number;
 use clap::Args;
 use lemu::{
     Computer, Edit, Execution, Machine, Program, Saved, Source, Symbols,
-    riscv::{Board, Exception, inst::Inst},
+    riscv::{
+        Board, Exception, Xlen,
+        inst::{Inst, Op, System},
+    },
 };
 use std::{path::PathBuf, sync::Arc};
 
@@ -95,9 +98,9 @@ pub fn boards() -> String {
 }
 
 /// Names a board that has what a program did not find, and says what that is.
-pub fn board_for(trap: &Exception) -> Option<(&'static str, &'static str)> {
+pub fn board_for(trap: &Exception, machine: &Machine) -> Option<(&'static str, &'static str)> {
     match trap.0.cause {
-        2 if needs_supervisor(trap.0.value as u32) => {
+        2 if needs_supervisor(trap.0.value as u32, machine.xlen()) => {
             let has = |board: &&Board| board.config().supervisor;
             return Some((Board::ALL.iter().find(has)?.name, "supervisor mode"));
         }
@@ -141,13 +144,13 @@ pub const FLOAT_IS_OFF: &str = "floating point is off until the program sets FS 
      and 0x2000 in t0";
 
 /// Whether an instruction exists only on a hart with supervisor mode.
-fn needs_supervisor(raw: u32) -> bool {
-    const SRET: u32 = 0x1020_0073;
-    let fence = raw & 0xfe00_7fff == 0x1200_0073; // SFENCE.VMA
-    let accesses_csr = raw & 0x7f == 0x73 && raw >> 12 & 3 != 0;
-    // Those of supervisor mode, medeleg and mideleg.
-    let register = accesses_csr && matches!(raw >> 20, 0x100..=0x1ff | 0x302 | 0x303);
-    raw == SRET || fence || register
+fn needs_supervisor(raw: u32, xlen: Xlen) -> bool {
+    Inst::decode(raw, xlen).is_some_and(|inst| match inst.op {
+        Op::System(System::Sret | System::SfenceVma) => true,
+        // The registers of supervisor mode, medeleg and mideleg.
+        Op::Csr(_) | Op::CsrImm(_) => matches!(inst.imm, 0x100..=0x1ff | 0x302 | 0x303),
+        _ => false,
+    })
 }
 
 /// AM's build leaves this text in a program, in a field of 64 bytes, and

@@ -327,7 +327,7 @@ pub fn stop(stop: &Stop<Exception>, machine: &Machine) -> String {
             format!("the program reads a number of {size} bytes from {addr:#x} and waits for it")
         }
         Stop::Fault(trap) => {
-            let board = load::board_for(trap);
+            let board = load::board_for(trap, machine);
             let hint = board.map(|(board, what)| format!("; the machine `{board}` has {what}"));
             let off = load::float_is_off(trap, machine);
             let hint = hint.or_else(|| off.then(|| format!("; {}", load::FLOAT_IS_OFF)));
