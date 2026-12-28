@@ -9,6 +9,7 @@ pub mod device;
 mod device_tree;
 mod explain;
 pub mod float;
+mod hart;
 pub mod inst;
 mod interpreter;
 mod machine;

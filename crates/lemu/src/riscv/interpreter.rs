@@ -9,8 +9,9 @@ use super::{
     },
     device::{Device, Loaded, Stored},
     float::{Flags, Format, Rounding},
+    hart::Reservation,
     inst::{Alu, CsrOp, Fpu, Inst, System, Test, Width},
-    machine::{Ebreak, Misaligned, Reservation},
+    machine::{Ebreak, Misaligned},
     pmp::Use,
     semantics::{Hart, execute, execute_any},
     virtio::QUEUE,
@@ -95,7 +96,7 @@ impl Machine {
             unreported: vec![],
         };
         // The loop keeps it in a register of the host.
-        let mut pc = hart.machine.pc;
+        let mut pc = hart.machine.hart.pc;
         let stop = loop {
             if hart.observer.stop(hart.machine) {
                 break Stop::Met;
@@ -105,7 +106,7 @@ impl Machine {
                     Ok(false) => {}
                     Ok(true) => {
                         hart.machine.steps += 1;
-                        pc = hart.machine.pc;
+                        pc = hart.machine.hart.pc;
                         continue;
                     }
                     Err(stop) => break *stop,
@@ -118,7 +119,7 @@ impl Machine {
                     break *stop;
                 }
             }
-            hart.machine.pc = pc;
+            hart.machine.hart.pc = pc;
             hart.machine.steps += 1;
         };
         self.caches.tables = Some(tables);
@@ -155,14 +156,14 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         if machine.steps == end {
             return Err(Box::new(Stop::Limit));
         }
-        if machine.asleep {
+        if machine.hart.asleep {
             return Err(Box::new(Stop::Waiting(Wait::Interrupt)));
         }
         let Some(cause) = machine.due_interrupt() else {
             *machine.quiet_until = end.min(*machine.quiet_until);
             return Ok(false);
         };
-        machine.injected &= !(1 << cause);
+        machine.hart.injected &= !(1 << cause);
         let trap = Trap {
             interrupt: true,
             cause: cause.into(),
@@ -247,7 +248,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
             Break::Halt(code) => {
                 self.machine.halted = Some(code);
                 self.machine.reconsider_interrupts();
-                Ok(self.machine.pc)
+                Ok(self.machine.hart.pc)
             }
         }
     }
@@ -258,16 +259,16 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
             return Err(Box::new(Stop::Fault(Exception(trap))));
         }
         self.report_trap(trap);
-        Ok(self.machine.pc)
+        Ok(self.machine.hart.pc)
     }
 
     /// Reports a trap that was entered, and the registers that it wrote.
     #[cold]
     fn report_trap(&mut self, trap: Trap) {
-        self.observer.trap(trap, self.machine.pc);
+        self.observer.trap(trap, self.machine.hart.pc);
         self.report_updates();
-        let c = &self.machine.csrs;
-        let written = match self.machine.privilege {
+        let c = &self.machine.hart.csrs;
+        let written = match self.machine.hart.privilege {
             SUPERVISOR => [(SEPC, c.sepc), (SCAUSE, c.scause), (STVAL, c.stval)],
             _ => [(MEPC, c.mepc), (MCAUSE, c.mcause), (MTVAL, c.mtval)],
         };
@@ -344,7 +345,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
 
     fn fetch_tag(&mut self) -> u64 {
         if self.machine.caches.fetch == 0 {
-            let mode = self.machine.fetch_mode();
+            let mode = self.machine.fetch_mode(&self.machine.hart);
             let tag = self.machine.caches.tag(mode, self.tables);
             self.machine.caches.fetch = tag;
         }
@@ -353,7 +354,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
 
     fn data_tag(&mut self) -> u64 {
         if self.machine.caches.data == 0 {
-            let mode = self.machine.data_mode();
+            let mode = self.machine.data_mode(&self.machine.hart);
             let tag = self.machine.caches.tag(mode, self.tables);
             self.machine.caches.data = tag;
         }
@@ -365,19 +366,23 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
     #[inline(never)]
     fn locate(&mut self, virt: u64, size: u8, usage: Use) -> Result<Spot, Trap> {
         let (mode, tag) = match usage {
-            Use::Fetch => (self.machine.fetch_mode(), self.fetch_tag()),
-            _ => (self.machine.data_mode(), self.data_tag()),
+            Use::Fetch => (
+                self.machine.fetch_mode(&self.machine.hart),
+                self.fetch_tag(),
+            ),
+            _ => (self.machine.data_mode(&self.machine.hart), self.data_tag()),
         };
-        let walk = self.machine.walk(virt, usage, mode);
+        let walk = self.machine.walk(&self.machine.hart, virt, usage, mode);
         let walk = walk.map_err(|cause| trap(cause, virt))?;
         if let Some((addr, place, entry)) = walk.update {
             self.update_entry(addr, place, entry);
         }
         let Machine {
-            ram, csrs, caches, ..
+            ram, hart, caches, ..
         } = &mut *self.machine;
+        let pmp = &hart.csrs.pmp;
         let phys = walk.phys;
-        if !csrs.pmp.allows(phys, size.into(), usage, mode.level) {
+        if !pmp.allows(phys, size.into(), usage, mode.level) {
             return Err(trap(usage.access_fault(), virt));
         }
         for place in walk.entries.into_iter().flatten() {
@@ -387,7 +392,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         let start = phys & !(PAGE as u64 - 1);
         if let Some(page) = place.map(|place| place / PAGE)
             && ram.is_whole(page)
-            && csrs.pmp.is_uniform(start, PAGE as u64)
+            && pmp.is_uniform(start, PAGE as u64)
         {
             let tables = &mut *self.tables;
             let own = match usage {
@@ -744,7 +749,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
                 }
             }
             // It may have written what the hart has reserved.
-            self.machine.reservation = None;
+            self.machine.hart.reservation = None;
         }
     }
 
@@ -777,16 +782,16 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
     /// Notes in `mstatus` that there is something to save.
     #[inline(always)]
     fn floats_changed(&mut self) {
-        let mstatus = self.machine.csrs.mstatus | FS;
-        if mstatus != self.machine.csrs.mstatus {
-            self.machine.csrs.mstatus = mstatus;
+        let mstatus = self.machine.hart.csrs.mstatus | FS;
+        if mstatus != self.machine.hart.csrs.mstatus {
+            self.machine.hart.csrs.mstatus = mstatus;
             self.observer.control(MSTATUS, mstatus);
         }
     }
 
     #[cold]
     fn illegal<T>(&self) -> Result<T, Stopped> {
-        let pc = self.machine.pc;
+        let pc = self.machine.hart.pc;
         let raw = if self.is_decoded(pc) {
             self.tables.current.decoded[pc as usize % PAGE / 2].raw
         } else {
@@ -806,18 +811,18 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
     }
     #[inline(always)]
     fn register(&mut self, index: u8) -> u64 {
-        self.machine.regs[usize::from(index & 31)]
+        self.machine.hart.regs[usize::from(index & 31)]
     }
     #[inline(always)]
     fn set_register(&mut self, index: u8, value: u64) {
         if index != 0 {
-            self.machine.regs[usize::from(index & 31)] = value;
+            self.machine.hart.regs[usize::from(index & 31)] = value;
             self.observer.register(index, value);
         }
     }
     #[inline(always)]
     fn relative(&mut self, offset: i64) -> u64 {
-        Self::canonical(self.machine.pc.wrapping_add_signed(offset))
+        Self::canonical(self.machine.hart.pc.wrapping_add_signed(offset))
     }
     #[inline(always)]
     fn compute(&mut self, f: Alu, width: Width, a: u64, b: u64) -> u64 {
@@ -868,7 +873,7 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
         let place = spot.place.ok_or_else(|| exception(5, addr))?;
         let value = self.get(place, size);
         self.report(spot.phys, addr, value, size, AccessKind::Load);
-        self.machine.reservation = Some(Reservation {
+        self.machine.hart.reservation = Some(Reservation {
             virt: addr,
             place,
             size,
@@ -882,7 +887,7 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
         let Some(place) = spot.place else {
             return Err(exception(7, addr));
         };
-        let reserved = self.machine.reservation.take();
+        let reserved = self.machine.hart.reservation.take();
         let wanted = Reservation {
             virt: addr,
             place,
@@ -933,14 +938,14 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
         if !machine.may_access(csr, change.is_some()) {
             return self.illegal();
         }
-        let Some(old) = machine.csr(csr) else {
+        let Some(old) = machine.csr(&machine.hart, csr) else {
             return self.illegal();
         };
         if let Some((op, operand)) = change {
             let mut kept = old;
             if csr == MIP || csr == SIP {
                 // What a device does with this line is not software's to keep.
-                kept = kept & !SEI | machine.csrs.mip & SEI;
+                kept = kept & !SEI | machine.hart.csrs.mip & SEI;
             }
             let new = match op {
                 CsrOp::Write => operand,
@@ -953,10 +958,10 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
             self.observer.control(csr, new);
             // Registers of supervisor mode that are parts of others.
             let whole = match csr {
-                0x100 => Some((MSTATUS, self.machine.csrs.mstatus)),
-                0x104 => Some((0x304, self.machine.csrs.mie)),
-                SIP => Some((MIP, self.machine.pending())),
-                0x001 | 0x002 => Some((FCSR, self.machine.csrs.fcsr)),
+                0x100 => Some((MSTATUS, self.machine.hart.csrs.mstatus)),
+                0x104 => Some((0x304, self.machine.hart.csrs.mie)),
+                SIP => Some((MIP, self.machine.pending(&self.machine.hart))),
+                0x001 | 0x002 => Some((FCSR, self.machine.hart.csrs.fcsr)),
                 _ => None,
             };
             if let Some((csr, value)) = whole {
@@ -972,19 +977,19 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
     #[inline(always)]
     fn need_floats(&mut self) -> Result<(), Stopped> {
         // Always off if there are none.
-        if self.machine.csrs.mstatus & FS == 0 {
+        if self.machine.hart.csrs.mstatus & FS == 0 {
             return self.illegal();
         }
         Ok(())
     }
     #[inline(always)]
     fn float(&mut self, index: u8) -> u64 {
-        self.machine.floats[usize::from(index & 31)]
+        self.machine.hart.floats[usize::from(index & 31)]
     }
     #[inline(always)]
     fn set_float(&mut self, index: u8, format: Format, value: u64) {
         let value = format.boxed(value);
-        self.machine.floats[usize::from(index & 31)] = value;
+        self.machine.hart.floats[usize::from(index & 31)] = value;
         self.observer.register(32 + (index & 31), value);
         self.floats_changed();
     }
@@ -997,19 +1002,19 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
         operands: [u64; N],
     ) -> Result<u64, Stopped> {
         let mode = match rounding {
-            Some(7) => (self.machine.csrs.fcsr >> 5) as u8,
+            Some(7) => (self.machine.hart.csrs.fcsr >> 5) as u8,
             Some(mode) => mode,
             None => 0,
         };
         let Some(mode) = Rounding::numbered(mode) else {
             return self.illegal();
         };
-        let raised = Flags(self.machine.csrs.fcsr as u8 & 0x1f);
+        let raised = Flags(self.machine.hart.csrs.fcsr as u8 & 0x1f);
         let (value, flags) = f.on(format, mode, raised, &operands);
         // A flag that was already set changes nothing.
-        let fcsr = self.machine.csrs.fcsr | u64::from(flags.0);
-        if fcsr != self.machine.csrs.fcsr {
-            self.machine.csrs.fcsr = fcsr;
+        let fcsr = self.machine.hart.csrs.fcsr | u64::from(flags.0);
+        if fcsr != self.machine.hart.csrs.fcsr {
+            self.machine.hart.csrs.fcsr = fcsr;
             self.observer.control(FCSR, fcsr);
             self.floats_changed();
         }
@@ -1022,8 +1027,8 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
 
     fn system(&mut self, system: System) -> Result<Option<u64>, Stopped> {
         let machine = &mut *self.machine;
-        let level = machine.privilege;
-        let forbids = |bit| machine.csrs.mstatus & bit != 0;
+        let level = machine.hart.privilege;
+        let forbids = |bit| machine.hart.csrs.mstatus & bit != 0;
         let allowed = match system {
             System::Mret => level == MACHINE,
             System::Sret | System::SfenceVma => {
@@ -1047,12 +1052,12 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
             System::Ecall => return Err(exception(8 + u64::from(level), 0)),
             System::Ebreak => {
                 return Err(match machine.ebreak {
-                    Ebreak::Halt => Box::new(Break::Halt(machine.regs[10])),
-                    Ebreak::Trap => exception(3, machine.pc),
+                    Ebreak::Halt => Box::new(Break::Halt(machine.hart.regs[10])),
+                    Ebreak::Trap => exception(3, machine.hart.pc),
                 });
             }
             System::Mret | System::Sret => {
-                let c = &mut machine.csrs;
+                let c = &mut machine.hart.csrs;
                 let (next, to) = if system == System::Mret {
                     let to = (c.mstatus & MPP) >> 11;
                     let enabled = u64::from(c.mstatus & MPIE != 0);
@@ -1068,7 +1073,7 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
                     c.mstatus &= !MPRV;
                 }
                 let mstatus = c.mstatus;
-                machine.privilege = to;
+                machine.hart.privilege = to;
                 machine.caches.forget_mode();
                 machine.reconsider_interrupts();
                 self.observer.control(MSTATUS, mstatus);

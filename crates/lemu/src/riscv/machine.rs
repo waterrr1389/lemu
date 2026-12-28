@@ -9,6 +9,7 @@ use super::{
     },
     device::{Clint, Device, STEPS_PER_TICK},
     device_tree::device_tree,
+    hart::HartState,
     inst::Xlen,
     paging::Mode,
     plic::SOURCES,
@@ -190,42 +191,20 @@ pub struct Machine {
     pub(super) supervisor: bool,
     pub(super) ebreak: Ebreak,
     pub(super) misaligned: Misaligned,
-    pub(super) pc: u64,
-    /// On RV32 the upper halves are zero.
-    pub(super) regs: [u64; 32],
-    /// Narrower numbers have ones above them.
-    pub(super) floats: [u64; 32],
-    pub(super) privilege: u8,
-    pub(super) csrs: Csrs,
-    /// What the last load-reserved has reserved. A trap ends it, so that no
-    /// other context can use it by accident.
-    pub(super) reservation: Option<Reservation>,
+    pub(super) hart: HartState,
     pub(super) ram: Ram,
     pub(super) devices: Vec<(Range<u64>, Device)>,
     /// Values for loads from outside that have not happened yet, `None` for a
     /// bus error.
     pub(super) answers: VecDeque<Option<u64>>,
-    /// Interrupts sent from outside and not taken yet, as bits of `mip`.
-    pub(super) injected: u64,
     pub(super) steps: u64,
     /// The clock less what follows from the step count: sleeping moves it on.
     pub(super) clock: u64,
     pub(super) halted: Option<u64>,
-    /// `WFI` has completed, and only something from outside can wake the hart.
-    pub(super) asleep: bool,
     pub(super) output: Aside<Vec<u8>>,
     /// Step before which no interrupt can be taken unless something changes.
     pub(super) quiet_until: Aside<u64>,
     pub(super) caches: Aside<Caches>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Reservation {
-    /// The address the program used.
-    pub virt: u64,
-    /// Where that is in RAM.
-    pub place: usize,
-    pub size: u8,
 }
 
 impl Machine {
@@ -291,12 +270,7 @@ impl Machine {
             supervisor: config.supervisor,
             ebreak: config.ebreak,
             misaligned: config.misaligned,
-            pc: first.0,
-            regs: [0; 32],
-            floats: [0; 32],
-            privilege: MACHINE,
-            csrs: Csrs::new(config.pmp, config.supervisor),
-            reservation: None,
+            hart: HartState::new(first.0, Csrs::new(config.pmp, config.supervisor)),
             ram: Ram::new(ram),
             devices: config
                 .devices
@@ -304,18 +278,16 @@ impl Machine {
                 .map(|(base, size, device)| (base..base + size, device))
                 .collect(),
             answers: VecDeque::new(),
-            injected: 0,
             steps: 0,
             clock: 0,
             halted: None,
-            asleep: false,
             output: Aside::default(),
             quiet_until: Aside::default(),
             caches: Aside::default(),
         };
         if let Some((addr, tree)) = tree {
             machine.write(addr, &tree);
-            machine.regs[11] = addr;
+            machine.hart.regs[11] = addr;
         }
         Ok(machine)
     }
@@ -328,17 +300,17 @@ impl Machine {
     /// The integer registers, `x0` first. In a 32-bit machine they are
     /// sign-extended.
     pub fn registers(&self) -> &[u64; 32] {
-        &self.regs
+        &self.hart.regs
     }
 
     /// 0 for user mode, 1 for supervisor mode, 3 for machine mode.
     pub fn privilege(&self) -> u8 {
-        self.privilege
+        self.hart.privilege
     }
 
     /// Lets the next store-conditional fail, which a hart may do at any time.
     pub fn cancel_reservation(&mut self) {
-        self.reservation = None;
+        self.hart.reservation = None;
     }
 
     /// False if the hart does not have this level.
@@ -350,7 +322,7 @@ impl Machine {
         if !exists {
             return false;
         }
-        self.privilege = level;
+        self.hart.privilege = level;
         self.caches.forget_mode();
         self.changed();
         true
@@ -414,8 +386,8 @@ impl Machine {
         self.run_with(limit, &mut Until(condition))
     }
 
-    /// Interrupts that are pending, as bits of `mip`.
-    pub(super) fn pending(&self) -> u64 {
+    /// Interrupts that are pending for a hart, as bits of `mip`.
+    pub(super) fn pending(&self, hart: &HartState) -> u64 {
         let time = self.time();
         let devices = self.devices.iter().map(|(_, device)| match device {
             Device::Clint(clint) => {
@@ -425,23 +397,23 @@ impl Machine {
             Device::Plic(plic) => plic.interrupts(),
             _ => 0,
         });
-        let software = match self.csrs.supervisor_timer() {
-            Some(compare) if time >= compare => self.csrs.mip | STI,
-            Some(_) => self.csrs.mip & !STI,
-            None => self.csrs.mip,
+        let software = match hart.csrs.supervisor_timer() {
+            Some(compare) if time >= compare => hart.csrs.mip | STI,
+            Some(_) => hart.csrs.mip & !STI,
+            None => hart.csrs.mip,
         };
-        devices.fold(self.injected | software, |all, bits| all | bits)
+        devices.fold(hart.injected | software, |all, bits| all | bits)
     }
 
-    /// Ticks until a timer goes off that has not yet and that raises one of
-    /// these `interrupts`. The largest number means that a timer is not set.
-    pub(super) fn alarm(&self, interrupts: u64) -> Option<u64> {
+    /// Ticks until a timer of a hart goes off that has not yet and that raises
+    /// one of these `interrupts`. The largest number means that a timer is not set.
+    pub(super) fn alarm(&self, hart: &HartState, interrupts: u64) -> Option<u64> {
         let time = self.time();
         let clints = self.devices.iter().filter_map(|(_, device)| match device {
             Device::Clint(clint) if interrupts & MTI != 0 => Some(clint.compare),
             _ => None,
         });
-        let supervisor = self.csrs.supervisor_timer();
+        let supervisor = hart.csrs.supervisor_timer();
         clints
             .chain(supervisor.filter(|_| interrupts & STI != 0))
             .filter(|&compare| compare > time && compare != u64::MAX)
@@ -477,12 +449,12 @@ impl Machine {
     /// Leaves the hart asleep until an interrupt that it listens to is pending.
     /// If a timer will bring one, the clock moves on to that moment at once.
     pub(super) fn sleep(&mut self) {
-        self.asleep = self.pending() & self.csrs.mie == 0;
-        if self.asleep
-            && let Some(ticks) = self.alarm(self.csrs.mie)
+        self.hart.asleep = self.pending(&self.hart) & self.hart.csrs.mie == 0;
+        if self.hart.asleep
+            && let Some(ticks) = self.alarm(&self.hart, self.hart.csrs.mie)
         {
             self.clock = self.clock.wrapping_add(ticks);
-            self.asleep = false;
+            self.hart.asleep = false;
         }
         self.reconsider_interrupts();
     }
@@ -490,7 +462,7 @@ impl Machine {
     /// To be called when something may have made an interrupt pending or
     /// enabled one.
     pub(super) fn changed(&mut self) {
-        if self.asleep {
+        if self.hart.asleep {
             self.sleep();
         }
         self.reconsider_interrupts();
@@ -498,10 +470,10 @@ impl Machine {
 
     /// The interrupt to take now. Otherwise notes when to look again.
     pub(super) fn due_interrupt(&mut self) -> Option<u8> {
-        let c = &self.csrs;
-        let machine = self.privilege < MACHINE || c.mstatus & MIE != 0;
-        let supervisor =
-            self.privilege < SUPERVISOR || self.privilege == SUPERVISOR && c.mstatus & SIE != 0;
+        let c = &self.hart.csrs;
+        let machine = self.hart.privilege < MACHINE || c.mstatus & MIE != 0;
+        let supervisor = self.hart.privilege < SUPERVISOR
+            || self.hart.privilege == SUPERVISOR && c.mstatus & SIE != 0;
         let mut enabled = 0;
         if machine {
             enabled |= c.mie & !c.mideleg;
@@ -513,16 +485,16 @@ impl Machine {
         if enabled == 0 {
             return None;
         }
-        let due = self.pending() & enabled;
+        let due = self.pending(&self.hart) & enabled;
         if due == 0 {
-            if let Some(ticks) = self.alarm(enabled) {
+            if let Some(ticks) = self.alarm(&self.hart, enabled) {
                 let tick = ticks.saturating_add(self.steps / STEPS_PER_TICK);
                 *self.quiet_until = tick.saturating_mul(STEPS_PER_TICK);
             }
             return None;
         }
         // Those for machine mode come first.
-        let machine = due & !self.csrs.mideleg;
+        let machine = due & !self.hart.csrs.mideleg;
         let due = if machine != 0 { machine } else { due };
         let first = [MEI, MSI, MTI, SEI, SSI, STI];
         let first = first.into_iter().find(|&bit| due & bit != 0)?;
@@ -532,8 +504,8 @@ impl Machine {
     /// The level whose handler a trap from `level` goes to.
     fn handling_level(&self, trap: Trap, level: u8) -> u8 {
         let delegated = match trap.interrupt {
-            true => self.csrs.mideleg,
-            false => self.csrs.medeleg,
+            true => self.hart.csrs.mideleg,
+            false => self.hart.csrs.medeleg,
         };
         if level <= SUPERVISOR && delegated >> trap.cause & 1 == 1 {
             SUPERVISOR
@@ -546,12 +518,12 @@ impl Machine {
     /// the first instruction cannot be fetched, and that exception goes to the
     /// same place, the hart would trap forever.
     fn can_handle(&self, level: u8, base: u64) -> bool {
-        let mode = self.mode(level, false);
+        let mode = self.mode(&self.hart, level, false);
         let usage = Use::Fetch;
-        let cause = match self.walk(base, usage, mode) {
+        let cause = match self.walk(&self.hart, base, usage, mode) {
             Err(cause) => cause,
             Ok(walk) => {
-                let allowed = self.csrs.pmp.allows(walk.phys, 2, usage, level);
+                let allowed = self.hart.csrs.pmp.allows(walk.phys, 2, usage, level);
                 if allowed && self.ram.offset(walk.phys, 2).is_some() {
                     return true;
                 }
@@ -569,10 +541,10 @@ impl Machine {
     /// Enters the handler for `trap`. False, without any change, if none could
     /// run.
     pub(super) fn enter_trap(&mut self, trap: Trap) -> bool {
-        let level = self.handling_level(trap, self.privilege);
+        let level = self.handling_level(trap, self.hart.privilege);
         let vector = match level {
-            SUPERVISOR => self.csrs.stvec,
-            _ => self.csrs.mtvec,
+            SUPERVISOR => self.hart.csrs.stvec,
+            _ => self.hart.csrs.mtvec,
         };
         let base = vector & !3;
         if !trap.interrupt && !self.can_handle(level, base) {
@@ -580,24 +552,24 @@ impl Machine {
         }
         let flag = u64::from(trap.interrupt) << (self.bits() - 1);
         let cause = flag | trap.cause;
-        let from = u64::from(self.privilege);
-        let c = &mut self.csrs;
+        let from = u64::from(self.hart.privilege);
+        let c = &mut self.hart.csrs;
         if level == SUPERVISOR {
-            (c.sepc, c.scause, c.stval) = (self.pc, cause, trap.value);
+            (c.sepc, c.scause, c.stval) = (self.hart.pc, cause, trap.value);
             let enabled = u64::from(c.mstatus & SIE != 0);
             c.mstatus &= !(SIE | SPIE | SPP);
             c.mstatus |= (enabled * SPIE) | (from * SPP);
         } else {
-            (c.mepc, c.mcause, c.mtval) = (self.pc, cause, trap.value);
+            (c.mepc, c.mcause, c.mtval) = (self.hart.pc, cause, trap.value);
             let enabled = u64::from(c.mstatus & MIE != 0);
             c.mstatus &= !(MIE | MPIE | MPP);
             c.mstatus |= (enabled * MPIE) | (from << 11);
         }
         c.instret = c.instret.wrapping_sub(1);
-        self.privilege = level;
-        self.reservation = None;
+        self.hart.privilege = level;
+        self.hart.reservation = None;
         let vectored = trap.interrupt && vector & 1 == 1;
-        self.pc = self.narrow(base.wrapping_add(if vectored { 4 * trap.cause } else { 0 }));
+        self.hart.pc = self.narrow(base.wrapping_add(if vectored { 4 * trap.cause } else { 0 }));
         self.caches.forget_mode();
         self.reconsider_interrupts();
         true
@@ -621,94 +593,63 @@ impl Machine {
 impl Machine {
     /// Address of the instruction that executes next.
     pub fn pc(&self) -> u64 {
-        self.pc
+        self.hart.pc
     }
 
     /// Lets execution go on at `pc`, also after the program had ended.
     pub fn set_pc(&mut self, pc: u64) {
-        self.pc = self.narrow(pc) & !1;
-        self.halted = None;
-        self.asleep = false;
+        self.set_pc_of(self.hart(), pc);
     }
 
     /// The value of a register, zero-extended: `x0` to `x31`, and from 32 on the
     /// floating point registers. Panics if there is no such register.
     pub fn register(&self, index: u8) -> u64 {
-        match index {
-            0..32 => self.regs[usize::from(index)],
-            _ => self.floats[usize::from(index - 32)],
-        }
+        self.hart.register(index)
     }
 
     /// Changes a register. Bits it does not have are dropped, and writes to `x0`
     /// are ignored, as in the ISA.
     pub fn set_register(&mut self, index: u8, value: u64) {
-        match index {
-            0 => {}
-            1..32 => self.regs[usize::from(index)] = self.narrow(value),
-            _ => self.floats[usize::from(index - 32)] = value,
-        }
+        self.set_register_of(self.hart(), index, value);
     }
 
     /// A CSR. `None` if there is none with this number.
     pub fn control(&self, index: u16) -> Option<u64> {
-        self.csr(index)
+        self.control_of(self.hart(), index)
     }
 
     /// Changes a CSR, which may keep only some of the bits. False if there is
     /// none with this number.
     pub fn set_control(&mut self, index: u16, value: u64) -> bool {
-        self.set_csr(index, value)
+        self.set_control_of(self.hart(), index, value)
     }
 
     /// The address for [`read`](Computer::read) of what the program would load
     /// from `addr` now. `None` if it could not.
     pub fn translate(&self, addr: u64) -> Option<u64> {
-        let addr = self.narrow(addr);
-        let load = self.walk(addr, Use::Load, self.data_mode());
-        // Code may be executable but not readable.
-        let walk = load.or_else(|_| self.walk(addr, Use::Fetch, self.fetch_mode()));
-        walk.ok().map(|walk| walk.phys)
+        self.translate_of(self.hart(), addr)
     }
 
     /// What the present address space has at `addr`, whether or not the program
     /// may use it now.
     pub fn page(&self, addr: u64) -> Option<Page> {
-        let addr = self.narrow(addr);
-        let satp = self.fetch_mode().satp;
-        // As a load that may also read code, by each level that a page can be
-        // for.
-        [USER, SUPERVISOR].into_iter().find_map(|level| {
-            let mode = Mode {
-                satp,
-                level,
-                sum: false,
-                mxr: true,
-                marks: false,
-            };
-            let walk = self.walk(addr, Use::Load, mode).ok()?;
-            Some(Page {
-                addr: walk.phys,
-                user: satp != 0 && level == USER,
-            })
-        })
+        self.page_of(self.hart(), addr)
     }
 
     /// Tells the address spaces of processes apart. `None` without translation.
     pub fn address_space(&self) -> Option<u64> {
-        // Also in machine mode, which does not use it.
-        Some(self.mode(SUPERVISOR, false).satp).filter(|&satp| satp != 0)
+        self.address_space_of(self.hart())
     }
 
-    /// The machine as a hart sees it. Panics if there is none with this number.
-    fn on(&self, hart: u8) -> &Self {
+    /// The state of a hart. Panics if there is none with this number.
+    fn state(&self, hart: u8) -> &HartState {
         assert!(hart < self.harts(), "there is no hart {hart}");
-        self
+        &self.hart
     }
 
-    fn on_mut(&mut self, hart: u8) -> &mut Self {
+    fn state_mut(&mut self, hart: u8) -> &mut HartState {
         assert!(hart < self.harts(), "there is no hart {hart}");
-        self
+        &mut self.hart
     }
 }
 
@@ -741,22 +682,33 @@ impl Computer for Machine {
         self.steps
     }
     fn pc_of(&self, hart: u8) -> u64 {
-        self.on(hart).pc()
+        self.state(hart).pc
     }
     fn set_pc_of(&mut self, hart: u8, pc: u64) {
-        self.on_mut(hart).set_pc(pc);
+        let pc = self.narrow(pc) & !1;
+        let state = self.state_mut(hart);
+        state.pc = pc;
+        state.asleep = false;
+        self.halted = None;
     }
     fn register_of(&self, hart: u8, index: u8) -> u64 {
-        self.on(hart).register(index)
+        self.state(hart).register(index)
     }
     fn set_register_of(&mut self, hart: u8, index: u8, value: u64) {
-        self.on_mut(hart).set_register(index, value);
+        let narrow = self.narrow(value);
+        let state = self.state_mut(hart);
+        match index {
+            0 => {}
+            1..32 => state.regs[usize::from(index)] = narrow,
+            _ => state.floats[usize::from(index - 32)] = value,
+        }
     }
     fn control_of(&self, hart: u8, index: u16) -> Option<u64> {
-        self.on(hart).control(index)
+        self.csr(self.state(hart), index)
     }
     fn set_control_of(&mut self, hart: u8, index: u16, value: u64) -> bool {
-        self.on_mut(hart).set_control(index, value)
+        assert!(hart < self.harts(), "there is no hart {hart}");
+        self.set_csr(index, value)
     }
     fn whole(&self, control: u16) -> u16 {
         match control {
@@ -772,14 +724,14 @@ impl Computer for Machine {
     fn controls(&self) -> Vec<(u16, String)> {
         // The read-only ones show other registers or never change, and these
         // are always zero.
-        let entries = u16::from(self.csrs.pmp.count());
+        let entries = u16::from(self.hart.csrs.pmp.count());
         let empty = |csr| match csr {
             0x3a0..=0x3af => (csr - 0x3a0) * 4 >= entries,
             0x3b0..=0x3ef => csr - 0x3b0 >= entries,
             _ => matches!(csr, 0x320..=0x33f | 0x7a0..=0x7af | 0xb03..=0xb1f | 0xb83..=0xb9f),
         };
         (0..0xc00)
-            .filter(|&csr| self.csr(csr).is_some() && !empty(csr))
+            .filter(|&csr| self.csr(&self.hart, csr).is_some() && !empty(csr))
             .filter_map(|csr| Some((csr, csr_name(csr)?)))
             .collect()
     }
@@ -788,13 +740,36 @@ impl Computer for Machine {
         place.map(|place| self.ram.read(place, buf)).is_some()
     }
     fn translate_of(&self, hart: u8, addr: u64) -> Option<u64> {
-        self.on(hart).translate(addr)
+        let (hart, addr) = (self.state(hart), self.narrow(addr));
+        let load = self.walk(hart, addr, Use::Load, self.data_mode(hart));
+        // Code may be executable but not readable.
+        let walk = load.or_else(|_| self.walk(hart, addr, Use::Fetch, self.fetch_mode(hart)));
+        walk.ok().map(|walk| walk.phys)
     }
     fn page_of(&self, hart: u8, addr: u64) -> Option<Page> {
-        self.on(hart).page(addr)
+        let (hart, addr) = (self.state(hart), self.narrow(addr));
+        let satp = self.fetch_mode(hart).satp;
+        // As a load that may also read code, by each level that a page can be
+        // for.
+        [USER, SUPERVISOR].into_iter().find_map(|level| {
+            let mode = Mode {
+                satp,
+                level,
+                sum: false,
+                mxr: true,
+                marks: false,
+            };
+            let walk = self.walk(hart, addr, Use::Load, mode).ok()?;
+            Some(Page {
+                addr: walk.phys,
+                user: satp != 0 && level == USER,
+            })
+        })
     }
     fn address_space_of(&self, hart: u8) -> Option<u64> {
-        self.on(hart).address_space()
+        // Also in machine mode, which does not use it.
+        let mode = self.mode(self.state(hart), SUPERVISOR, false);
+        Some(mode.satp).filter(|&satp| satp != 0)
     }
     fn write(&mut self, addr: u64, bytes: &[u8]) -> bool {
         let Some(place) = self.ram.offset(addr, bytes.len()) else {
@@ -837,7 +812,7 @@ impl Computer for Machine {
             Input::Interrupt { hart, .. } if hart >= harts => false,
             Input::Interrupt { cause, .. } => {
                 let bit = 1u64.checked_shl(cause.into()).unwrap_or(0) & interrupts;
-                self.injected |= bit;
+                self.hart.injected |= bit;
                 bit != 0
             }
         };

@@ -7,6 +7,7 @@
 use super::{
     Machine, Xlen,
     csr::{MACHINE, MPP, MPRV, MXR, SUM, SUPERVISOR, USER},
+    hart::HartState,
     pmp::Use,
 };
 
@@ -67,23 +68,23 @@ pub(super) struct Walk {
 
 impl Machine {
     /// How instructions are fetched.
-    pub(super) fn fetch_mode(&self) -> Mode {
-        self.mode(self.privilege, false)
+    pub(super) fn fetch_mode(&self, hart: &HartState) -> Mode {
+        self.mode(hart, hart.privilege, false)
     }
 
     /// How data is accessed.
-    pub(super) fn data_mode(&self) -> Mode {
-        let mstatus = self.csrs.mstatus;
+    pub(super) fn data_mode(&self, hart: &HartState) -> Mode {
+        let mstatus = hart.csrs.mstatus;
         let level = match mstatus & MPRV {
-            0 => self.privilege,
+            0 => hart.privilege,
             _ => ((mstatus & MPP) >> 11) as u8,
         };
-        self.mode(level, true)
+        self.mode(hart, level, true)
     }
 
-    pub(super) fn mode(&self, level: u8, data: bool) -> Mode {
-        let mstatus = self.csrs.mstatus;
-        let satp = self.csrs.satp;
+    pub(super) fn mode(&self, hart: &HartState, level: u8, data: bool) -> Mode {
+        let mstatus = hart.csrs.mstatus;
+        let satp = hart.csrs.satp;
         let (on, table) = match self.xlen {
             Xlen::Rv32 => (satp >> 31 != 0, satp & 0x3f_ffff),
             Xlen::Rv64 => (satp >> 60 != 0, satp & 0xfff_ffff_ffff),
@@ -113,7 +114,13 @@ impl Machine {
 
     /// The physical address that `virt` stands for, or the exception. Protected
     /// memory counts for the tables but not for the final address.
-    pub(super) fn walk(&self, virt: u64, usage: Use, mode: Mode) -> Result<Walk, u64> {
+    pub(super) fn walk(
+        &self,
+        hart: &HartState,
+        virt: u64,
+        usage: Use,
+        mode: Mode,
+    ) -> Result<Walk, u64> {
         if mode.satp == 0 {
             return Ok(Walk {
                 phys: virt,
@@ -136,7 +143,7 @@ impl Machine {
             let index = virt >> shift & ((1 << scheme.index) - 1);
             let size = u64::from(scheme.entry);
             let addr = table + index * size;
-            let readable = self.csrs.pmp.allows(addr, size, Use::Load, SUPERVISOR);
+            let readable = hart.csrs.pmp.allows(addr, size, Use::Load, SUPERVISOR);
             let Some(place) = self.ram.offset(addr, size as usize).filter(|_| readable) else {
                 return Err(usage.access_fault());
             };
@@ -168,10 +175,10 @@ impl Machine {
                 marked |= DIRTY;
             }
             if mode.marks && marked != entry {
-                if !self.csrs.marks_pages() {
+                if !hart.csrs.marks_pages() {
                     return fault;
                 }
-                if !self.csrs.pmp.allows(addr, size, Use::Store, SUPERVISOR) {
+                if !hart.csrs.pmp.allows(addr, size, Use::Store, SUPERVISOR) {
                     return Err(usage.access_fault());
                 }
                 walk.update = Some((addr, place, marked));

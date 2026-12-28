@@ -1,6 +1,6 @@
 //! Control and status registers.
 
-use super::{Machine, Xlen, pmp::Pmp};
+use super::{Machine, Xlen, hart::HartState, pmp::Pmp};
 
 /// Bits of `mstatus`.
 pub(super) const SIE: u64 = 1 << 1;
@@ -129,8 +129,8 @@ impl Machine {
     }
 
     /// The value of a CSR, or `None` if this hart does not have it.
-    pub(super) fn csr(&self, csr: u16) -> Option<u64> {
-        let c = &self.csrs;
+    pub(super) fn csr(&self, hart: &HartState, csr: u16) -> Option<u64> {
+        let c = &hart.csrs;
         let rv32 = self.xlen == Xlen::Rv32;
         let low = |counter: u64| if rv32 { counter & 0xffff_ffff } else { counter };
         if !self.supervisor && matches!(csr, 0x100..=0x1ff | 0x302 | 0x303) {
@@ -166,7 +166,7 @@ impl Machine {
             0x341 => c.mepc,
             0x342 => c.mcause,
             0x343 => c.mtval,
-            MIP => self.pending(),
+            MIP => self.pending(hart),
 
             0x100 if rv32 => c.mstatus & SSTATUS | dirty,
             0x100 => c.mstatus & SSTATUS | dirty | UXL,
@@ -178,7 +178,7 @@ impl Machine {
             0x141 => c.sepc,
             0x142 => c.scause,
             0x143 => c.stval,
-            SIP => self.pending() & c.mideleg,
+            SIP => self.pending(hart) & c.mideleg,
             0x14d => low(c.stimecmp),
             0x15d if rv32 => c.stimecmp >> 32,
             SATP => c.satp,
@@ -207,8 +207,8 @@ impl Machine {
 
     /// Whether code at the current level may use a CSR, if there is one.
     pub(super) fn may_access(&self, csr: u16, writes: bool) -> bool {
-        let c = &self.csrs;
-        let level = self.privilege;
+        let c = &self.hart.csrs;
+        let level = self.hart.privilege;
         let read_only = csr >> 10 == 3;
         if u16::from(level) < csr >> 8 & 3 || read_only && writes {
             return false;
@@ -243,7 +243,7 @@ impl Machine {
     /// As [`set_csr`](Self::set_csr), for a counter to have the value at the
     /// position `next`.
     pub(super) fn set_csr_at(&mut self, next: u64, csr: u16, value: u64) -> bool {
-        if self.csr(csr).is_none() {
+        if self.csr(&self.hart, csr).is_none() {
             return false;
         }
         let value = self.narrow(value);
@@ -266,7 +266,7 @@ impl Machine {
         let instruction = if self.compressed { !1 } else { !3 };
         // Direct or vectored; the other modes are reserved.
         let vector = value & !2;
-        let c = &mut self.csrs;
+        let c = &mut self.hart.csrs;
         match csr {
             MSTATUS => {
                 let mut kept = MIE | MPIE | MPRV | TW;
@@ -298,7 +298,7 @@ impl Machine {
                     writable &= SSI & c.mideleg;
                 }
                 c.mip = replace(c.mip, writable);
-                self.injected &= value | !writable;
+                self.hart.injected &= value | !writable;
             }
             0x305 => c.mtvec = vector,
             0x105 => c.stvec = vector,
