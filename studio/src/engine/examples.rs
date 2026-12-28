@@ -9,7 +9,7 @@ pub struct Example {
     pub name: &'static str,
     pub file: &'static [u8],
     pub disk: Option<&'static [u8]>,
-    /// Name of the [`Board`](rvbranch::riscv::Board) it runs on.
+    /// Name of the [`Board`](lemu::riscv::Board) it runs on.
     pub board: &'static str,
     /// Numbers it will ask for.
     pub answers: fn() -> Vec<u64>,
@@ -72,7 +72,7 @@ pub const EXAMPLES: &[Example] = &[
 mod tests {
     use super::*;
     use crate::engine::keys::machine_key;
-    use rvbranch::{Computer, Input, Machine, Program, Stop, history::Execution, riscv::Board};
+    use lemu::{Computer, Input, Machine, Program, Stop, history::Execution, riscv::Board};
 
     fn open(name: &str) -> (Execution<Machine>, Program) {
         let example = EXAMPLES.iter().find(|e| e.name == name).unwrap();

@@ -5,7 +5,7 @@
 //! those of callers, their states have to be made first, in the background.
 
 use super::*;
-use rvbranch::{Scope, Symbol, Symbols, history::Recording, riscv::float};
+use lemu::{Scope, Symbol, Symbols, history::Recording, riscv::float};
 use std::{
     cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -301,7 +301,7 @@ impl<'a> View<'a> {
     pub fn name_in(&self, position: u64, step: Option<&Step>, location: Location) -> String {
         let used = step.and_then(|step| {
             let accesses = step.accesses.iter();
-            let of = |access: &&rvbranch::Access| {
+            let of = |access: &&lemu::Access| {
                 matches!(location, Location::Memory { addr, .. } if addr == access.addr)
             };
             accesses.rev().find(of).map(|access| access.virt)

@@ -1,16 +1,16 @@
 //! What the methods return.
 
+use lemu::{AccessKind, Computer, Wait, riscv::Exception};
 use pyo3::{create_exception, exceptions::PyException, prelude::*};
-use rvbranch::{AccessKind, Computer, Wait, riscv::Exception};
 use std::collections::BTreeMap;
 
-create_exception!(rvbranch, Stopped, PyException);
+create_exception!(lemu, Stopped, PyException);
 
 fn hex(value: u64) -> String {
     format!("{value:#x}")
 }
 
-#[pyclass(frozen, get_all, eq, module = "rvbranch")]
+#[pyclass(frozen, get_all, eq, module = "lemu")]
 #[derive(Clone, PartialEq)]
 pub struct Access {
     addr: u64,
@@ -19,8 +19,8 @@ pub struct Access {
     kind: &'static str,
 }
 
-impl From<rvbranch::Access> for Access {
-    fn from(access: rvbranch::Access) -> Self {
+impl From<lemu::Access> for Access {
+    fn from(access: lemu::Access) -> Self {
         Self {
             addr: access.addr,
             size: access.size,
@@ -47,7 +47,7 @@ impl Access {
     }
 }
 
-#[pyclass(frozen, get_all, eq, module = "rvbranch")]
+#[pyclass(frozen, get_all, eq, module = "lemu")]
 #[derive(Clone, PartialEq)]
 pub struct Stop {
     /// What `str` gives.
@@ -60,7 +60,7 @@ pub struct Stop {
 }
 
 impl Stop {
-    pub fn new(stop: rvbranch::Stop<Exception>, position: u64) -> Self {
+    pub fn new(stop: lemu::Stop<Exception>, position: u64) -> Self {
         let plain = |kind, text: &str| Self {
             kind,
             code: None,
@@ -69,16 +69,16 @@ impl Stop {
             text: text.into(),
         };
         match stop {
-            rvbranch::Stop::Met => plain("condition", "the condition holds"),
-            rvbranch::Stop::Limit => plain("limit", "the step limit was reached"),
-            rvbranch::Stop::Halted(code) => Self {
+            lemu::Stop::Met => plain("condition", "the condition holds"),
+            lemu::Stop::Limit => plain("limit", "the step limit was reached"),
+            lemu::Stop::Halted(code) => Self {
                 code: Some(code),
                 ..plain("ended", &format!("the program ended with exit code {code}"))
             },
-            rvbranch::Stop::Waiting(Wait::Interrupt) => {
+            lemu::Stop::Waiting(Wait::Interrupt) => {
                 plain("asleep", "the program sleeps until something arrives")
             }
-            rvbranch::Stop::Waiting(Wait::Answer { addr, size }) => Self {
+            lemu::Stop::Waiting(Wait::Answer { addr, size }) => Self {
                 access: Some(Access {
                     addr,
                     size,
@@ -90,11 +90,11 @@ impl Stop {
                     &format!("the program waits for a value from {addr:#x}"),
                 )
             },
-            rvbranch::Stop::Fault(trap) => plain("fault", &trap.to_string()),
+            lemu::Stop::Fault(trap) => plain("fault", &trap.to_string()),
         }
     }
 
-    pub fn hit(hit: rvbranch::Hit) -> Self {
+    pub fn hit(hit: lemu::Hit) -> Self {
         let kind = if hit.access.is_some() {
             "watch"
         } else {
@@ -120,7 +120,7 @@ impl Stop {
     }
 }
 
-#[pyclass(frozen, get_all, eq, module = "rvbranch")]
+#[pyclass(frozen, get_all, eq, module = "lemu")]
 #[derive(Clone, PartialEq)]
 pub struct Step {
     pub position: u64,
@@ -135,15 +135,15 @@ pub struct Step {
 
 impl Step {
     pub fn new(
-        step: rvbranch::Step,
+        step: lemu::Step,
         position: u64,
         text: Option<String>,
-        machine: &rvbranch::Machine,
+        machine: &lemu::Machine,
     ) -> Self {
         let names = machine.isa().registers;
         let registers = step.registers.iter();
         let controls = step.controls.iter().map(|&(index, value)| {
-            let name = rvbranch::riscv::csr_name(index);
+            let name = lemu::riscv::csr_name(index);
             (name.unwrap_or_else(|| format!("{index:#x}")), value)
         });
         Self {
@@ -176,7 +176,7 @@ impl Step {
     }
 }
 
-#[pyclass(frozen, get_all, eq, module = "rvbranch")]
+#[pyclass(frozen, get_all, eq, module = "lemu")]
 #[derive(Clone, PartialEq)]
 pub struct Write {
     pub kind: &'static str,
@@ -190,7 +190,7 @@ impl Write {
     }
 }
 
-#[pyclass(frozen, get_all, eq, module = "rvbranch")]
+#[pyclass(frozen, get_all, eq, module = "lemu")]
 #[derive(Clone, PartialEq)]
 pub struct Instruction {
     pub addr: u64,
@@ -209,8 +209,8 @@ impl Instruction {
     }
 }
 
-#[pyclass(frozen, module = "rvbranch")]
-pub struct Screen(pub rvbranch::Screen);
+#[pyclass(frozen, module = "lemu")]
+pub struct Screen(pub lemu::Screen);
 
 #[pymethods]
 impl Screen {
@@ -238,7 +238,7 @@ impl Screen {
     }
 }
 
-#[pyclass(frozen, get_all, module = "rvbranch")]
+#[pyclass(frozen, get_all, module = "lemu")]
 pub struct Difference {
     registers: BTreeMap<String, (u64, u64)>,
     controls: BTreeMap<String, (u64, u64)>,
@@ -247,14 +247,14 @@ pub struct Difference {
 }
 
 impl Difference {
-    pub fn between(a: &rvbranch::Machine, b: &rvbranch::Machine) -> Self {
+    pub fn between(a: &lemu::Machine, b: &lemu::Machine) -> Self {
         type Values = Vec<(String, u64)>;
-        let registers = |machine: &rvbranch::Machine| -> Values {
+        let registers = |machine: &lemu::Machine| -> Values {
             let names = machine.isa().registers.iter().map(|&name| name.into());
             let named = names.zip((0..).map(|index| machine.register(index)));
             named.chain([("pc".into(), machine.pc())]).collect()
         };
-        let controls = |machine: &rvbranch::Machine| -> Values {
+        let controls = |machine: &lemu::Machine| -> Values {
             let all = machine.controls().into_iter();
             all.filter_map(|(index, name)| Some((name, machine.control(index)?)))
                 .collect()
@@ -288,8 +288,8 @@ impl Difference {
 /// Narrows a range in which two machines differ down to the bytes that do.
 /// Memory that only one of them has differs as a whole.
 fn differing_bytes(
-    a: &rvbranch::Machine,
-    b: &rvbranch::Machine,
+    a: &lemu::Machine,
+    b: &lemu::Machine,
     range: std::ops::Range<u64>,
 ) -> Vec<(u64, u64)> {
     const PART: u64 = 1 << 16;

@@ -1,4 +1,4 @@
-# RVBranch for Python
+# LeMU for Python
 
 Whole computers as Python values: run them, copy them hundreds of times, change
 them, compare them, and ask what happened in their past.
@@ -8,9 +8,9 @@ pip install ./bindings/python      # needs a Rust toolchain; Python 3.10 or newe
 ```
 
 ```python
-import rvbranch
+import lemu
 
-machine = rvbranch.Machine("web/programs/system-nemu.elf")
+machine = lemu.Machine("web/programs/system-nemu.elf")
 machine.run(1_000_000)
 machine.send_serial("rename 1 primefinder\r")
 stop = machine.run()                              # <Stop ended: ... exit code 1 ...>
@@ -33,7 +33,7 @@ print(machine.compare(other))
 - `save()` gives bytes that `Machine.open()` and the web page open.
 
 All of it is described in
-[`__init__.pyi`](python/rvbranch/__init__.pyi). `examples/fuzz.py` forks 400
+[`__init__.pyi`](python/lemu/__init__.pyi). `examples/fuzz.py` forks 400
 machines from one instant and finds out why some of them panic.
 
 To work on the bindings: `maturin develop` in a virtual environment, then

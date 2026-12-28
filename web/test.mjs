@@ -3,8 +3,8 @@
 //   node web/test.mjs [directory for screenshots]
 //
 // Needs `web/build.sh` to have run. CHROMIUM names the browser if it is not
-// `chromium`. RVBRANCH_LINUX names the output of
-// `crates/rvbranch/tests/linux/build.sh`; without it Linux is left out.
+// `chromium`. LEMU_LINUX names the output of
+// `crates/lemu/tests/linux/build.sh`; without it Linux is left out.
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -31,7 +31,7 @@ const server = createServer(async (request, response) => {
 await new Promise((listening) => server.listen(0, "127.0.0.1", listening));
 const page = `http://127.0.0.1:${server.address().port}/`;
 
-const profile = await mkdtemp(join(tmpdir(), "rvbranch-page-"));
+const profile = await mkdtemp(join(tmpdir(), "lemu-page-"));
 const browser = spawn(process.env.CHROMIUM ?? "chromium", [
   "--headless=new", "--disable-gpu", "--no-first-run", "--remote-debugging-port=0",
   `--user-data-dir=${profile}`, "--window-size=1360,860", "about:blank",
@@ -436,8 +436,8 @@ const scenarios = {
   },
 
   async "Linux is opened from files"() {
-    const folder = process.env.RVBRANCH_LINUX;
-    if (!folder) return "no RVBRANCH_LINUX";
+    const folder = process.env.LEMU_LINUX;
+    if (!folder) return "no LEMU_LINUX";
     await open(page);
     const { root: { nodeId } } = await call("DOM.getDocument");
     const input = await call("DOM.querySelector", { nodeId, selector: "#file" });

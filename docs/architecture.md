@@ -1,6 +1,6 @@
 # Architecture
 
-RVBranch is a library that controls, observes, copies and reproduces a computer
+LeMU is a library that controls, observes, copies and reproduces a computer
 completely. A computer is an ordinary value. The command line, Studio, the
 DiffTest reference, the bindings and agents are all users of this library, and
 none of them has access that the others lack.

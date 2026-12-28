@@ -1,7 +1,7 @@
 //! Driving the machine, and saying what it is doing.
 
 use super::{widgets::*, *};
-use rvbranch_studio::engine::session::Cause;
+use lemu_studio::engine::session::Cause;
 
 pub const HEIGHT: f32 = 42.;
 pub const STATUS_HEIGHT: f32 = 27.;
@@ -91,11 +91,9 @@ impl Studio {
             .child(self.tool(Action::Open, "open", cx))
             .map(|s| match (&self.opening, &self.workspace) {
                 (Some(opening), _) => s.child(text(opening.clone(), ACCENT).truncate()),
-                (None, None) => s.child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("RVBranch Studio"),
-                ),
+                (None, None) => {
+                    s.child(div().font_weight(FontWeight::SEMIBOLD).child("LeMU Studio"))
+                }
                 (None, Some(w)) => s
                     .child(
                         div()

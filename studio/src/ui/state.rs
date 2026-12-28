@@ -1,7 +1,7 @@
 //! Registers, control registers, and below them memory.
 
 use super::{widgets::*, workspace::StateTab, *};
-use rvbranch::riscv::float;
+use lemu::riscv::float;
 
 impl Studio {
     pub(super) fn state_column(&self, registers: f32, cx: &mut Context<Self>) -> Div {

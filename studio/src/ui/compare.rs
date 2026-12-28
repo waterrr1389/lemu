@@ -1,8 +1,8 @@
 //! What became different in another run.
 
 use super::{widgets::*, *};
-use rvbranch::history::{Comparison, Recording, compare};
-use rvbranch_studio::engine::session::{Run, RunId};
+use lemu::history::{Comparison, Recording, compare};
+use lemu_studio::engine::session::{Run, RunId};
 
 /// Differences listed before the rest is only counted.
 const LISTED: usize = 10;

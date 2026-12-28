@@ -1,6 +1,6 @@
 //! Questions a window asks a RISC-V machine.
 
-use rvbranch::{
+use lemu::{
     Computer, Machine,
     riscv::{self, Asm, Board, Device},
 };
@@ -94,7 +94,7 @@ pub fn line(machine: &Machine, addr: u64, label: impl Fn(u64) -> Option<String>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rvbranch::{Config, Program};
+    use lemu::{Config, Program};
 
     #[test]
     fn an_address_leads_to_the_machine_that_has_it() {

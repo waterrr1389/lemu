@@ -1,0 +1,13 @@
+[package]
+name = "lemu-emulator"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.90"
+license.workspace = true
+description = "A programmable instruction set emulator: run, stop, copy, change and replay whole computers as ordinary values"
+
+# The name `lemu` belongs to another package on crates.io.
+[lib]
+name = "lemu"
+
+[dependencies]

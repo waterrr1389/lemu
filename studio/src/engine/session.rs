@@ -11,7 +11,7 @@ use super::{
     samples::Samples,
     stops::Stops,
 };
-use rvbranch::{
+use lemu::{
     Access, Computer, Input, Machine, Observer, Snapshot, Stop, Symbols, Trap, Wait,
     history::{Edit, Event, Execution, Lookout, Recording, Stepper},
 };

@@ -8,8 +8,8 @@ use super::{
     widgets::count,
     *,
 };
-use rvbranch::history::{Event, Frame, Trace};
-use rvbranch_studio::engine::{
+use lemu::history::{Event, Frame, Trace};
+use lemu_studio::engine::{
     past::Survey,
     session::{Run, RunId},
 };
@@ -48,7 +48,7 @@ struct Scene {
     past: Option<u64>,
     view: Viewport,
     tints: Rc<HashMap<u64, Tint>>,
-    symbols: Arc<rvbranch::Symbols>,
+    symbols: Arc<lemu::Symbols>,
     names: Rc<Names>,
     /// Calls that are laid out, and the room for them.
     survey: Option<Arc<Survey>>,

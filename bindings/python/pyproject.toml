@@ -3,7 +3,7 @@ requires = ["maturin>=1.9,<2"]
 build-backend = "maturin"
 
 [project]
-name = "rvbranch"
+name = "lemu"
 version = "0.2.0"
 description = "Run, stop, copy, change and replay whole computers as ordinary values"
 readme = "README.md"
@@ -15,7 +15,7 @@ test = ["mypy", "pytest"]
 
 [tool.maturin]
 python-source = "python"
-module-name = "rvbranch._rvbranch"
+module-name = "lemu._lemu"
 # Also for `maturin develop`: an unoptimized emulator is too slow to be of use.
 profile = "release"
 

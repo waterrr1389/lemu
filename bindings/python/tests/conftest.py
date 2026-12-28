@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-import rvbranch
+import lemu
 
 ROOT = Path(__file__).parents[3]
 SYSTEM = ROOT / "web/programs/system-nemu.elf"
@@ -13,7 +13,7 @@ MONITOR = ROOT / "studio/demo/monitor.elf"
 @pytest.fixture
 def system():
     """A small operating system whose shell waits for a command."""
-    machine = rvbranch.Machine(SYSTEM, board="nemu")
+    machine = lemu.Machine(SYSTEM, board="nemu")
     machine.run_until(lambda m: m.output.endswith(b"> "), limit=100_000)
     return machine
 

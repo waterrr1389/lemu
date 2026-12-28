@@ -1,5 +1,5 @@
 use super::*;
-use rvbranch::{
+use lemu::{
     Config, Program,
     history::{Accesses, Breakpoints, Watch},
     riscv::{Board, RAM_BASE},
@@ -573,7 +573,7 @@ fn a_run_that_is_left_shows_its_whole_past() {
     assert_eq!(shown.end(), back.state.position());
     assert_eq!(
         shown.events().last(),
-        Some(&(shown.end(), rvbranch::history::Event::Input(key)))
+        Some(&(shown.end(), lemu::history::Event::Input(key)))
     );
 }
 

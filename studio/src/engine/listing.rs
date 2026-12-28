@@ -1,7 +1,7 @@
 //! The program as rows of instructions.
 
 use super::machine::instruction_len;
-use rvbranch::{Machine, Scope, Symbols};
+use lemu::{Machine, Scope, Symbols};
 use std::{collections::BTreeSet, ops::Range};
 
 /// Instructions added around code that the program did not declare.
@@ -122,7 +122,7 @@ impl Listing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rvbranch::{Program, Symbol, SymbolKind};
+    use lemu::{Program, Symbol, SymbolKind};
 
     const BASE: u64 = 0x8000_0000;
 

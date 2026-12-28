@@ -28,13 +28,12 @@ mod workspace;
 use actions::Action;
 use gpui::{prelude::*, *};
 use layout::{Layout, Panel, Split};
-use names::{NameFile, Names, SMALL, View};
-use rvbranch::{
+use lemu::{
     AccessKind, Computer, Location, Machine, Program, Step, Symbols, Wait,
     history::{Accesses, Edit, Execution, Progress, Watch},
     riscv::Board,
 };
-use rvbranch_studio::engine::{
+use lemu_studio::engine::{
     keys::{machine_key, terminal_bytes},
     listing::Listing,
     machine::{Line, board_with, has_keyboard, line},
@@ -42,6 +41,7 @@ use rvbranch_studio::engine::{
     past::Question,
     session::{Change, Command, Status},
 };
+use names::{NameFile, Names, SMALL, View};
 use std::{
     cell::Cell,
     path::{Path, PathBuf},
@@ -786,7 +786,7 @@ impl Studio {
             }
             Purpose::Interrupt => {
                 let cause = u8::try_from(parse_value(text, 8)?).map_err(|e| e.to_string())?;
-                w.send(Command::Send(rvbranch::Input::Interrupt(cause)));
+                w.send(Command::Send(lemu::Input::Interrupt(cause)));
             }
             Purpose::Rename => {
                 let name = text.trim();
@@ -970,8 +970,8 @@ fn follow_drag(cx: &mut Context<Studio>) -> impl IntoElement + use<> {
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match &self.workspace {
-            Some(w) => format!("{} - RVBranch Studio", w.source.name),
-            None => "RVBranch Studio".into(),
+            Some(w) => format!("{} - LeMU Studio", w.source.name),
+            None => "LeMU Studio".into(),
         };
         if self.title != title {
             window.set_window_title(&title);

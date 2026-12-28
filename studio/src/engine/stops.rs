@@ -1,6 +1,6 @@
 //! Where machines stop, also in programs that share their addresses.
 
-use rvbranch::{Computer, Machine, Symbols, history::Breakpoints};
+use lemu::{Computer, Machine, Symbols, history::Breakpoints};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Breakpoints and watches. A breakpoint may belong to programs that an

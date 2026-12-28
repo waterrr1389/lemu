@@ -2,7 +2,7 @@
 //! enough for numbers and names; the platform's input methods are not used.
 
 use gpui::{App, KeyDownEvent};
-use rvbranch::riscv::float;
+use lemu::riscv::float;
 
 #[derive(Default)]
 pub struct TextInput {

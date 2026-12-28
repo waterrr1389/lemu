@@ -2922,6 +2922,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
+name = "lemu-emulator"
+version = "0.2.0"
+
+[[package]]
+name = "lemu-studio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "gpui",
+ "gpui_platform",
+ "image",
+ "lemu-emulator",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4640,22 +4656,6 @@ dependencies = [
  "quick-error 1.2.3",
  "tempfile",
  "wait-timeout",
-]
-
-[[package]]
-name = "rvbranch"
-version = "0.2.0"
-
-[[package]]
-name = "rvbranch-studio"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "gpui",
- "gpui_platform",
- "image",
- "rvbranch",
 ]
 
 [[package]]

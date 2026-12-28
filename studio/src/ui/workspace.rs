@@ -1,8 +1,8 @@
 //! An open program: its machine, and how it is being looked at.
 
 use super::{screen::ScreenView, text_input::TextInput, viewport::Viewport, *};
-use rvbranch::{Computer, Input, Isa, Snapshot, Symbols, riscv::Board};
-use rvbranch_studio::engine::{
+use lemu::{Computer, Input, Isa, Snapshot, Symbols, riscv::Board};
+use lemu_studio::engine::{
     listing::Listing,
     machine::{has_console, takes_disk},
     past::{Answer, Moment, Past, Question, Survey, is_edited, writes},

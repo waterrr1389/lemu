@@ -12,19 +12,19 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import rvbranch
+import lemu
 
 SYSTEM = Path(__file__).parents[3] / "web/programs/system-nemu.elf"
 FORKS = 400
 
 
 def main() -> None:
-    machine = rvbranch.Machine(SYSTEM, board="nemu")
+    machine = lemu.Machine(SYSTEM, board="nemu")
     machine.run_until(lambda m: m.output.endswith(b"> "))
     prompt = machine.snapshot()
     print(f"{machine} waits for a command")
 
-    def attempt(number: int) -> tuple[int, rvbranch.Machine, rvbranch.Stop]:
+    def attempt(number: int) -> tuple[int, lemu.Machine, lemu.Stop]:
         length = 1 + number % 20
         fork = prompt.fork()
         # Not all at once: the timer interrupts each of them somewhere else.

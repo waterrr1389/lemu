@@ -4,26 +4,26 @@ use crate::{
     arguments::{self, Address, File, OneOrMany, Range},
     results::{Difference, Instruction, Screen, Step, Stop, Stopped, Write},
 };
+use lemu::{
+    Computer, Edit, Execution, Input, Location, Observer, Program, Saved, Source,
+    riscv::{csr_number, disassemble, nemu::key_code},
+};
 use pyo3::{
     exceptions::{PyIndexError, PyKeyError, PyValueError},
     prelude::*,
     types::{PyBytes, PyString},
-};
-use rvbranch::{
-    Computer, Edit, Execution, Input, Location, Observer, Program, Saved, Source,
-    riscv::{csr_number, disassemble, nemu::key_code},
 };
 use std::sync::Arc;
 
 /// Steps between two looks for signals such as Ctrl-C, some tenths of a second.
 const SLICE: u64 = 1 << 25;
 
-#[pyclass(module = "rvbranch", eq)]
+#[pyclass(module = "lemu", eq)]
 #[derive(Clone)]
 pub struct Machine {
     source: Arc<Source>,
     program: Arc<Program>,
-    run: Execution<rvbranch::Machine>,
+    run: Execution<lemu::Machine>,
 }
 
 impl PartialEq for Machine {
@@ -37,7 +37,7 @@ fn refuse(error: String) -> PyErr {
 }
 
 impl Machine {
-    fn machine(&self) -> &rvbranch::Machine {
+    fn machine(&self) -> &lemu::Machine {
         self.run.machine()
     }
 
@@ -61,14 +61,14 @@ impl Machine {
         &mut self,
         py: Python<'_>,
         limit: Option<u64>,
-        observer: &mut (impl Observer<rvbranch::Machine> + Send),
-    ) -> PyResult<rvbranch::Stop<rvbranch::riscv::Exception>> {
+        observer: &mut (impl Observer<lemu::Machine> + Send),
+    ) -> PyResult<lemu::Stop<lemu::riscv::Exception>> {
         let end = limit.map_or(u64::MAX, |limit| self.run.position().saturating_add(limit));
         loop {
             let left = end - self.run.position();
             let run = &mut self.run;
             let stop = py.detach(|| run.run_with(left.min(SLICE), observer));
-            if stop != rvbranch::Stop::Limit || self.run.position() == end {
+            if stop != lemu::Stop::Limit || self.run.position() == end {
                 return Ok(stop);
             }
             py.check_signals()?;
@@ -99,7 +99,7 @@ impl Machine {
         disassemble(raw, addr, self.machine().xlen(), label).to_string()
     }
 
-    fn describe(&self, step: rvbranch::Step, position: u64) -> Step {
+    fn describe(&self, step: lemu::Step, position: u64) -> Step {
         let text = step.inst.map(|(raw, _)| self.text(raw, step.pc));
         Step::new(step, position, text, self.machine())
     }
@@ -254,12 +254,12 @@ impl Machine {
 
     fn step(&mut self) -> PyResult<Step> {
         let position = self.run.position();
-        let mut step = rvbranch::Step {
+        let mut step = lemu::Step {
             pc: self.machine().pc(),
             ..Default::default()
         };
         match self.run.run_with(1, &mut step) {
-            rvbranch::Stop::Limit => {
+            lemu::Stop::Limit => {
                 step.next = self.machine().pc();
                 Ok(self.describe(step, position))
             }
@@ -303,12 +303,12 @@ impl Machine {
             let run = &mut this.borrow_mut().run;
             let position = run.position();
             let stop = if met {
-                rvbranch::Stop::Met
+                lemu::Stop::Met
             } else if limit.is_some_and(|limit| position.saturating_sub(start) >= limit) {
-                rvbranch::Stop::Limit
+                lemu::Stop::Limit
             } else {
                 match run.run(1) {
-                    rvbranch::Stop::Limit => continue,
+                    lemu::Stop::Limit => continue,
                     stop => stop,
                 }
             };
@@ -399,9 +399,9 @@ impl Machine {
         let recording = self.run.recording();
         let found = py.detach(|| recording.last_write(location, before));
         let (kind, position) = match found {
-            Some(rvbranch::WrittenBy::Step(position)) => ("step", position),
-            Some(rvbranch::WrittenBy::Edit(position)) => ("edit", position),
-            Some(rvbranch::WrittenBy::Initial | rvbranch::WrittenBy::Earlier) | None => {
+            Some(lemu::WrittenBy::Step(position)) => ("step", position),
+            Some(lemu::WrittenBy::Edit(position)) => ("edit", position),
+            Some(lemu::WrittenBy::Initial | lemu::WrittenBy::Earlier) | None => {
                 ("start", recording.start())
             }
         };
@@ -430,7 +430,7 @@ impl Machine {
         let step = (position < recording.end())
             .then(|| py.detach(|| recording.at(position)))
             .flatten()
-            .and_then(|mut machine| rvbranch::Step::take(&mut machine).ok());
+            .and_then(|mut machine| lemu::Step::take(&mut machine).ok());
         step.map(|step| self.describe(step, position))
             .ok_or_else(|| PyIndexError::new_err(format!("no step was made from {position}")))
     }
@@ -530,7 +530,7 @@ impl Machine {
     }
 }
 
-#[pyclass(frozen, module = "rvbranch")]
+#[pyclass(frozen, module = "lemu")]
 pub struct Snapshot(Machine);
 
 #[pymethods]
@@ -548,7 +548,7 @@ impl Snapshot {
 }
 
 /// The registers or the control registers of a machine.
-#[pyclass(frozen, module = "rvbranch")]
+#[pyclass(frozen, module = "lemu")]
 pub struct Registers {
     machine: Py<Machine>,
     controls: bool,

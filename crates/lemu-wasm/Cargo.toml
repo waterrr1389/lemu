@@ -1,0 +1,14 @@
+[package]
+name = "lemu-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "LeMU for web pages, without a binding generator"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+lemu = { package = "lemu-emulator", path = "../lemu" }

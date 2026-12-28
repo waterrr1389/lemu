@@ -1,7 +1,7 @@
 //! What to do before a program is open.
 
 use super::{widgets::*, *};
-use rvbranch_studio::engine::examples::EXAMPLES;
+use lemu_studio::engine::examples::EXAMPLES;
 
 impl Studio {
     pub(super) fn welcome(&self, cx: &mut Context<Self>) -> Div {

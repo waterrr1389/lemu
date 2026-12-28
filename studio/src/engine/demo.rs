@@ -41,7 +41,7 @@ pub fn faulty_inputs() -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rvbranch::{
+    use lemu::{
         Computer, Input, Location, Machine, Program, Stop, Symbols,
         history::{Execution, WrittenBy},
         riscv::Board,

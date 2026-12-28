@@ -10,7 +10,7 @@ pytest.importorskip("mypy")
 PACKAGE = Path(__file__).parents[1]
 
 
-@pytest.mark.parametrize("command", [["mypy.stubtest", "rvbranch"], ["mypy", "--strict", "examples"]])
+@pytest.mark.parametrize("command", [["mypy.stubtest", "lemu"], ["mypy", "--strict", "examples"]])
 def test_type_hints(command):
     done = subprocess.run(
         [sys.executable, "-m", *command], cwd=PACKAGE, capture_output=True, text=True, check=False

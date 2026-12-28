@@ -3,8 +3,8 @@
 use super::*;
 use core::prelude::v1::test;
 use gpui::TestAppContext;
-use rvbranch::{Input, history::Event};
-use rvbranch_studio::engine::{examples::EXAMPLES, session::Cause};
+use lemu::{Input, history::Event};
+use lemu_studio::engine::{examples::EXAMPLES, session::Cause};
 use std::time::{Duration, Instant};
 
 /// Counts in t1 forever.
@@ -297,7 +297,7 @@ fn borders_between_panels_can_be_dragged(cx: &mut TestAppContext) {
 
 #[test]
 fn a_program_and_its_disk_are_told_apart() {
-    let dir = std::env::temp_dir().join(format!("rvbranch-studio-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("lemu-studio-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = |name: &str, bytes: &[u8]| {
         let path = dir.join(name);

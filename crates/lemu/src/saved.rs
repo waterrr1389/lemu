@@ -1,0 +1,583 @@
+//! An execution as bytes, to be kept in a file or sent to somebody.
+//!
+//! Because a machine is deterministic, the program and what arrived from
+//! outside are enough. Whoever opens them executes everything again and has
+//! the whole past, not only its last state.
+//!
+//! The format begins with `LEMU` and a version. After that, numbers are
+//! LEB128 (seven bits per byte, the low ones first) and texts and byte strings
+//! have their length in front:
+//!
+//! ```text
+//! name  file  board  rv64 (0 or 1)  memory (0: the board's)
+//! disk (0: none, 1: its contents follow)
+//! number of events, then for each:
+//!     steps since the event before, kind, and depending on the kind:
+//!     0 answer: value       1 serial: byte       2 key down: code
+//!     3 key up: code        4 interrupt: cause
+//!     5 register: number, value     6 control register: number, value
+//!     7 pc: value                   8 memory: address, bytes
+//!     9 bus error: 0
+//! end  position
+//! number of inputs that had not arrived yet, then each like an event;
+//!     answers kept until a read asks for them are at 2^64 - 1
+//! digest (8 bytes, little-endian)
+//! ```
+//!
+//! Version 1 has no inputs that had not arrived, and version 2 no disk.
+
+use crate::{
+    Computer, Edit, Event, Execution, Input, Machine, Program, Repeat,
+    riscv::{Board, Xlen},
+};
+
+const MAGIC: &[u8] = b"LEMU";
+const VERSION: u64 = 3;
+/// The most RAM a machine is given. Even untouched memory costs a little.
+const MEMORY_LIMIT: u64 = 64 << 30;
+
+/// What a machine is made from: a program file and the board it runs on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    /// Name of the program file.
+    pub name: String,
+    /// Its contents.
+    pub file: Vec<u8>,
+    /// Name of a [`Board`].
+    pub board: String,
+    /// Whether a flat image is a 64-bit program. ELF files tell.
+    pub rv64: bool,
+    /// Bytes of RAM, if not as many as the board has.
+    pub memory: Option<u64>,
+    /// What the disk contains at the start, for a board that has a place for
+    /// one.
+    pub disk: Option<Vec<u8>>,
+}
+
+impl Source {
+    /// The program, and a new machine about to execute it.
+    pub fn machine(&self) -> Result<(Program, Machine), String> {
+        let program = Program::load(&self.name, &self.file)?;
+        let board = Board::find(&self.board)
+            .ok_or_else(|| format!("there is no board called {}", self.board))?;
+        let mut config = program.adapt(board.config());
+        if self.rv64 {
+            config.xlen = Xlen::Rv64;
+        }
+        if let Some(memory) = self.memory {
+            if memory > MEMORY_LIMIT {
+                return Err(format!("{memory} bytes of RAM are too many"));
+            }
+            config.ram[0].1 = memory;
+        }
+        if let Some(disk) = &self.disk
+            && !config.insert_disk(disk)
+        {
+            return Err(format!("the board {} has no place for a disk", self.board));
+        }
+        let machine = program.machine_with(config)?;
+        Ok((program, machine))
+    }
+}
+
+/// An execution and a position in it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Saved {
+    /// What the machine was made from.
+    pub source: Source,
+    /// What happened to the machine, by position.
+    pub events: Vec<(u64, Event<Input>)>,
+    /// How far it ran.
+    pub end: u64,
+    /// The instant that somebody wanted to show.
+    pub position: u64,
+    /// What will arrive when it runs on from there, as in
+    /// [`Execution::scheduled`].
+    pub scheduled: Vec<(u64, Input)>,
+    /// Follows from the state at the end, to find out if another version
+    /// executes the program differently.
+    digest: u64,
+}
+
+impl Saved {
+    /// `execution` must have started with a new machine of `source`.
+    pub fn new(source: Source, execution: &Execution<Machine>, position: u64) -> Self {
+        Self {
+            source,
+            events: execution.recording().events().to_vec(),
+            end: execution.position(),
+            position,
+            scheduled: execution.scheduled().cloned().collect(),
+            digest: digest(execution),
+        }
+    }
+
+    /// Executes everything again, which takes as long as it did the first
+    /// time. More than `limit` steps are refused.
+    pub fn open(&self, limit: u64) -> Result<(Program, Execution<Machine>), String> {
+        let mut opening = self.opening(limit)?;
+        while !opening.run(u64::MAX)? {}
+        opening.finish()
+    }
+
+    /// Prepares to do what [`open`](Self::open) does in parts.
+    pub fn opening(&self, limit: u64) -> Result<Opening, String> {
+        if self.end > limit {
+            return Err(format!(
+                "the execution has {} steps, more than the {limit} allowed",
+                self.end
+            ));
+        }
+        let (program, machine) = self.source.machine()?;
+        Ok(Opening {
+            program,
+            repeat: Repeat::new(machine, self.events.iter().cloned(), self.end),
+            scheduled: self.scheduled.clone(),
+            digest: self.digest,
+        })
+    }
+
+    /// The contents of a file, for [`from_bytes`](Self::from_bytes). They include
+    /// the program.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Writer(MAGIC.to_vec());
+        out.number(VERSION);
+        out.bytes(self.source.name.as_bytes());
+        out.bytes(&self.source.file);
+        out.bytes(self.source.board.as_bytes());
+        out.number(self.source.rv64.into());
+        out.number(self.source.memory.unwrap_or(0));
+        out.number(self.source.disk.is_some().into());
+        if let Some(disk) = &self.source.disk {
+            out.bytes(disk);
+        }
+        out.events(&self.events);
+        out.number(self.end);
+        out.number(self.position);
+        let scheduled = self.scheduled.iter().cloned();
+        let scheduled: Vec<_> = scheduled.map(|(at, i)| (at, Event::Input(i))).collect();
+        out.events(&scheduled);
+        out.0.extend(self.digest.to_le_bytes());
+        out.0
+    }
+
+    /// Reads what [`to_bytes`](Self::to_bytes) wrote. The bytes may come from
+    /// anybody.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let rest = bytes
+            .strip_prefix(MAGIC)
+            .ok_or("this is not a saved execution")?;
+        let mut from = Reader(rest);
+        let version = from.number().ok_or(DAMAGED)?;
+        if version > VERSION {
+            return Err(format!("format {version} is newer than this version"));
+        }
+        from.saved(version).ok_or_else(|| DAMAGED.into())
+    }
+}
+
+const DAMAGED: &str = "the saved execution is damaged or incomplete";
+
+/// A saved execution that is being opened in parts. [`Saved::opening`] makes
+/// one.
+pub struct Opening {
+    program: Program,
+    repeat: Repeat<Machine>,
+    scheduled: Vec<(u64, Input)>,
+    digest: u64,
+}
+
+impl Opening {
+    /// Executes at most `steps` steps. True once all of them are done.
+    pub fn run(&mut self, steps: u64) -> Result<bool, String> {
+        self.repeat.run(steps)
+    }
+
+    /// How many steps are left.
+    pub fn left(&self) -> u64 {
+        self.repeat.left()
+    }
+
+    /// The program and its execution. An error if that is not what was saved,
+    /// or not all of it was executed.
+    pub fn finish(self) -> Result<(Program, Execution<Machine>), String> {
+        let mut execution = self.repeat.finish();
+        if digest(&execution) != self.digest {
+            return Err(
+                "this version executes the program differently from the one that saved it".into(),
+            );
+        }
+        for (position, input) in self.scheduled {
+            if !execution.schedule(position, input) {
+                return Err(format!("this machine cannot take {input:?}"));
+            }
+        }
+        Ok((self.program, execution))
+    }
+}
+
+/// FNV-1a over what a difference in execution would soon show up in.
+fn digest(execution: &Execution<Machine>) -> u64 {
+    let machine = execution.machine();
+    let recording = execution.recording();
+    let numbers = [
+        machine.position(),
+        machine.time(),
+        machine.pc(),
+        recording.printed(),
+    ];
+    let registers = (0..machine.isa().registers.len() as u8).map(|r| machine.register(r));
+    let numbers = numbers.into_iter().chain(registers);
+    let output = recording.output_tail();
+    let bytes = numbers.flat_map(|n| n.to_le_bytes());
+    bytes
+        .chain(output.iter().copied())
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        })
+}
+
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn number(&mut self, mut value: u64) {
+        while value >= 0x80 {
+            self.0.push(value as u8 | 0x80);
+            value >>= 7;
+        }
+        self.0.push(value as u8);
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.number(bytes.len() as u64);
+        self.0.extend(bytes);
+    }
+
+    fn events(&mut self, events: &[(u64, Event<Input>)]) {
+        self.number(events.len() as u64);
+        let mut last = 0;
+        for (position, event) in events {
+            self.number(position - last);
+            last = *position;
+            self.event(event);
+        }
+    }
+
+    fn event(&mut self, event: &Event<Input>) {
+        let (kind, first, second) = match *event {
+            Event::Input(Input::Answer(value)) => (0, value, None),
+            Event::Input(Input::BusError) => (9, 0, None),
+            Event::Input(Input::Serial(byte)) => (1, byte.into(), None),
+            Event::Input(Input::Key { code, down: true }) => (2, code.into(), None),
+            Event::Input(Input::Key { code, down: false }) => (3, code.into(), None),
+            Event::Input(Input::Interrupt(cause)) => (4, cause.into(), None),
+            Event::Edit(Edit::Register(index, value)) => (5, index.into(), Some(value)),
+            Event::Edit(Edit::Control(index, value)) => (6, index.into(), Some(value)),
+            Event::Edit(Edit::Pc(pc)) => (7, pc, None),
+            Event::Edit(Edit::Memory { addr, .. }) => (8, addr, None),
+        };
+        self.0.push(kind);
+        self.number(first);
+        if let Some(second) = second {
+            self.number(second);
+        }
+        if let Event::Edit(Edit::Memory { bytes, .. }) = event {
+            self.bytes(bytes);
+        }
+    }
+}
+
+/// Every method gives `None` at the end of the bytes or if they make no sense.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, count: u64) -> Option<&'a [u8]> {
+        let (taken, rest) = self.0.split_at_checked(usize::try_from(count).ok()?)?;
+        self.0 = rest;
+        Some(taken)
+    }
+
+    fn number(&mut self) -> Option<u64> {
+        let mut value = 0;
+        for shift in (0..64).step_by(7) {
+            let byte = self.take(1)?[0];
+            let bits = u64::from(byte & 0x7f);
+            if bits << shift >> shift != bits {
+                return None;
+            }
+            value |= bits << shift;
+            if byte < 0x80 {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    fn small<T: TryFrom<u64>>(&mut self) -> Option<T> {
+        self.number()?.try_into().ok()
+    }
+
+    fn bytes(&mut self) -> Option<&'a [u8]> {
+        let count = self.number()?;
+        self.take(count)
+    }
+
+    fn text(&mut self) -> Option<String> {
+        String::from_utf8(self.bytes()?.into()).ok()
+    }
+
+    fn events(&mut self) -> Option<Vec<(u64, Event<Input>)>> {
+        let mut events = vec![];
+        let mut position = 0u64;
+        for _ in 0..self.number()? {
+            position = position.checked_add(self.number()?)?;
+            events.push((position, self.event()?));
+        }
+        Some(events)
+    }
+
+    fn event(&mut self) -> Option<Event<Input>> {
+        let input = match self.take(1)?[0] {
+            0 => Input::Answer(self.number()?),
+            1 => Input::Serial(self.small()?),
+            kind @ (2 | 3) => Input::Key {
+                code: self.small()?,
+                down: kind == 2,
+            },
+            4 => Input::Interrupt(self.small()?),
+            9 => match self.number()? {
+                0 => Input::BusError,
+                _ => return None,
+            },
+            kind => {
+                return Some(Event::Edit(match kind {
+                    5 => Edit::Register(self.small()?, self.number()?),
+                    6 => Edit::Control(self.small()?, self.number()?),
+                    7 => Edit::Pc(self.number()?),
+                    8 => Edit::Memory {
+                        addr: self.number()?,
+                        bytes: self.bytes()?.into(),
+                    },
+                    _ => return None,
+                }));
+            }
+        };
+        Some(Event::Input(input))
+    }
+
+    fn saved(&mut self, version: u64) -> Option<Saved> {
+        let source = Source {
+            name: self.text()?,
+            file: self.bytes()?.into(),
+            board: self.text()?,
+            rv64: match self.number()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+            memory: Some(self.number()?).filter(|&size| size > 0),
+            disk: match if version >= 3 { self.number()? } else { 0 } {
+                0 => None,
+                1 => Some(self.bytes()?.into()),
+                _ => return None,
+            },
+        };
+        let events = self.events()?;
+        let end = self.number()?;
+        let position = self.number()?;
+        let scheduled = if version >= 2 { self.events()? } else { vec![] };
+        // Edits cannot be scheduled.
+        let scheduled = scheduled.into_iter().map(|(at, event)| match event {
+            Event::Input(input) => Some((at, input)),
+            Event::Edit(_) => None,
+        });
+        let last = events.last().map_or(0, |event| event.0);
+        let saved = Saved {
+            source,
+            events,
+            end,
+            position,
+            scheduled: scheduled.collect::<Option<_>>()?,
+            digest: u64::from_le_bytes(self.take(8)?.try_into().ok()?),
+        };
+        let complete = self.0.is_empty() && last <= end && position <= end;
+        complete.then_some(saved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::riscv::Device;
+
+    /// Reads two numbers, prints the character with their sum, and ends.
+    const PROGRAM: [u32; 6] = [
+        0x1000_02b7, // lui t0, 0x10000
+        0x0002_a303, // lw t1, 0(t0)
+        0x0002_a383, // lw t2, 0(t0)
+        0x0073_0533, // add a0, t1, t2
+        0x00a2_8023, // sb a0, 0(t0)
+        0x0010_0073, // ebreak
+    ];
+
+    fn example() -> (Execution<Machine>, Saved) {
+        let source = Source {
+            name: "sum".into(),
+            file: PROGRAM.iter().flat_map(|i| i.to_le_bytes()).collect(),
+            board: "basic".into(),
+            rv64: true,
+            memory: Some(1 << 20),
+            disk: None,
+        };
+        let (_, machine) = source.machine().unwrap();
+        let mut run = Execution::new(machine);
+        assert!(run.provide(Input::Answer(40)));
+        assert!(run.provide(Input::Answer(u64::MAX)));
+        run.run(3);
+        run.edit(Edit::Register(7, 1 << 40 | 30)).unwrap();
+        run.edit(Edit::Memory {
+            addr: 0x8000_1000,
+            bytes: vec![1, 2, 3],
+        })
+        .unwrap();
+        run.run(100);
+        let saved = Saved::new(source, &run, 3);
+        (run, saved)
+    }
+
+    #[test]
+    fn opens_with_the_same_past() {
+        let (run, saved) = example();
+        let read = Saved::from_bytes(&saved.to_bytes()).unwrap();
+        assert_eq!(read, saved);
+        let (_, opened) = read.open(1000).unwrap();
+        assert!(opened.machine() == run.machine());
+        assert_eq!(opened.recording().output(), b"F");
+        assert!(opened.recording().at(3) == run.recording().at(3));
+        assert!(read.open(3).is_err());
+
+        let mut opening = read.opening(1000).unwrap();
+        let mut left = vec![opening.left()];
+        while !opening.run(1).unwrap() {
+            left.push(opening.left());
+        }
+        assert!(left.is_sorted_by(|a, b| a > b), "{left:?}");
+        assert_eq!(opening.left(), 0);
+        assert!(opening.finish().unwrap().1.machine() == run.machine());
+    }
+
+    #[test]
+    fn what_has_not_arrived_yet_still_arrives() {
+        let source = example().1.source;
+        let mut run = Execution::new(source.machine().unwrap().1);
+        assert!(run.schedule(2, Input::Answer(40)));
+        assert!(run.schedule(4, Input::Interrupt(7)));
+        assert!(run.provide(Input::Answer(30)));
+        run.run(1);
+        let saved = Saved::new(source, &run, 1);
+        assert_eq!(saved.scheduled.len(), 3);
+
+        let read = Saved::from_bytes(&saved.to_bytes()).unwrap();
+        assert_eq!(read, saved);
+        let (_, mut opened) = read.open(1000).unwrap();
+        assert!(opened.scheduled().eq(run.scheduled()));
+        assert_eq!(opened.run(100), run.run(100));
+        assert!(opened.machine() == run.machine());
+        assert_eq!(opened.recording().output(), b"F");
+    }
+
+    #[test]
+    fn earlier_versions_are_still_read() {
+        let (_, saved) = example();
+        let mut bytes = saved.to_bytes();
+        bytes[MAGIC.len()] = VERSION as u8 + 1;
+        assert!(Saved::from_bytes(&bytes).unwrap_err().contains("newer"));
+        // That there is no disk is a zero after the memory, 2^20 in LEB128.
+        let memory = bytes.windows(4).position(|at| at == [0x80, 0x80, 0x40, 0]);
+        bytes.remove(memory.unwrap() + 3);
+        bytes[MAGIC.len()] = 2;
+        assert_eq!(Saved::from_bytes(&bytes).unwrap(), saved);
+        // That nothing was to arrive is a zero in front of the digest.
+        assert_eq!(bytes.remove(bytes.len() - 9), 0);
+        bytes[MAGIC.len()] = 1;
+        assert_eq!(Saved::from_bytes(&bytes).unwrap(), saved);
+    }
+
+    #[test]
+    fn a_disk_is_part_of_the_origin() {
+        let mut source = example().1.source;
+        source.disk = Some(vec![7; 1000]);
+        assert!(source.machine().is_err());
+        source.board = "virt".into();
+        source.memory = None;
+        let saved = Saved::new(
+            source.clone(),
+            &Execution::new(source.machine().unwrap().1),
+            0,
+        );
+        let read = Saved::from_bytes(&saved.to_bytes()).unwrap();
+        assert_eq!(read, saved);
+        let (_, opened) = read.open(0).unwrap();
+        let mut devices = opened.machine().devices();
+        let disk = devices.find_map(|(_, device)| match device {
+            Device::Disk(disk) => Some(disk),
+            _ => None,
+        });
+        assert_eq!(disk.unwrap().size(), Some(1024));
+    }
+
+    #[test]
+    fn every_event_survives() {
+        let mut saved = example().1;
+        saved.events = [
+            Event::Input(Input::Answer(u64::MAX)),
+            Event::Input(Input::BusError),
+            Event::Input(Input::Serial(255)),
+            Event::Input(Input::Key {
+                code: 1,
+                down: true,
+            }),
+            Event::Input(Input::Key {
+                code: 82,
+                down: false,
+            }),
+            Event::Input(Input::Interrupt(11)),
+            Event::Edit(Edit::Register(31, 1 << 63)),
+            Event::Edit(Edit::Control(0xfff, 0)),
+            Event::Edit(Edit::Pc(0x8000_0000)),
+            Event::Edit(Edit::Memory {
+                addr: 0,
+                bytes: vec![],
+            }),
+        ]
+        .into_iter()
+        .zip(0..)
+        .map(|(event, position)| (position / 2, event))
+        .collect();
+        assert_eq!(Saved::from_bytes(&saved.to_bytes()).unwrap(), saved);
+    }
+
+    #[test]
+    fn damaged_bytes_are_refused() {
+        let bytes = example().1.to_bytes();
+        for end in 0..bytes.len() {
+            assert!(Saved::from_bytes(&bytes[..end]).is_err(), "{end} bytes");
+        }
+        let longer = [&bytes[..], &[0]].concat();
+        assert!(Saved::from_bytes(&longer).is_err());
+        // Whatever a changed byte does, nothing panics, and nothing opens that
+        // did not run as saved.
+        for at in 0..bytes.len() {
+            let mut changed = bytes.clone();
+            changed[at] ^= 0x11;
+            if let Ok(saved) = Saved::from_bytes(&changed) {
+                let _ = saved.open(1000);
+            }
+        }
+        let mut other = Saved::from_bytes(&bytes).unwrap();
+        other.digest ^= 1;
+        assert!(other.open(1000).is_err());
+        other.source.memory = Some(u64::MAX);
+        assert!(other.open(1000).is_err());
+    }
+}

@@ -2,7 +2,7 @@
 
 use super::{widgets::*, *};
 use image::{Frame, RgbaImage};
-use rvbranch::Screen;
+use lemu::Screen;
 
 #[derive(Default)]
 pub struct ScreenView {

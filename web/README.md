@@ -1,4 +1,4 @@
-# RVBranch in a browser
+# LeMU in a browser
 
 A page that runs RISC-V programs, goes back in their past, and shares an
 instant as a link. Nothing is sent to a server; the link holds the program and
@@ -27,7 +27,7 @@ a second file together are a program and what its disk contains.
   click a pixel to find the instruction that drew it.
 - **Sensor monitor** waits for numbers. Its source is in `studio/demo`.
 
-Linux runs here too. It is not included; `crates/rvbranch/tests/linux` says how
+Linux runs here too. It is not included; `crates/lemu/tests/linux` says how
 to build one. Open `linux.elf` and `disk.img` together, with `kernel/vmlinux` and
 `init` for the names, and press *Run*.
 
@@ -55,6 +55,6 @@ together with the rest.
 While the console or the screen has the focus, keys go to the program.
 
 `node web/test.mjs` checks the page in a headless Chromium, with Linux too if
-`RVBRANCH_LINUX` names the folder in which it was built. The programs' sources
+`LEMU_LINUX` names the folder in which it was built. The programs' sources
 and the Makefile that builds them are in `programs/`, except those of xv6:
 `programs/xv6/build.sh` fetches and builds it.

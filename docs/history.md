@@ -1,7 +1,7 @@
 # History
 
 How a run is recorded, searched and continued differently, and what the answers
-mean. The code is in `crates/rvbranch/src/history`; it is written against
+mean. The code is in `crates/lemu/src/history`; it is written against
 `Computer` and knows no instruction set. The rules in
 [architecture.md](architecture.md) come first.
 

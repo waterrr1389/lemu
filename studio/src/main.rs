@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use ui::{Files, Studio};
 
 const USAGE: &str = "\
-Usage: rvbranch-studio [PROGRAM [DISK]] [--symbols FILE]... [--user-symbols FILE]...
+Usage: lemu-studio [PROGRAM [DISK]] [--symbols FILE]... [--user-symbols FILE]...
 
   --symbols FILE       names of a kernel or firmware that the program loads
   --user-symbols FILE  names of a program that runs in processes";
@@ -36,20 +36,20 @@ fn main() -> ExitCode {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(820.), px(560.))),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("RVBranch Studio".into()),
+                        title: Some("LeMU Studio".into()),
                         appears_transparent: true,
                         traffic_light_position: Some(point(px(14.), px(14.))),
                     }),
                     window_decorations: Some(WindowDecorations::Client),
                     window_background: WindowBackgroundAppearance::Transparent,
-                    app_id: Some("rvbranch-studio".into()),
+                    app_id: Some("lemu-studio".into()),
                     ..Default::default()
                 },
                 move |window, cx| cx.new(|cx| Studio::new(files, window, cx)),
             );
             cx.spawn(async move |_| {
                 if let Err(error) = opening.await {
-                    eprintln!("Cannot open RVBranch Studio: {error:#}");
+                    eprintln!("Cannot open LeMU Studio: {error:#}");
                     std::process::exit(1);
                 }
             })

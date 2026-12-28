@@ -1,4 +1,4 @@
-//! The Python module. `python/rvbranch/__init__.pyi` documents what it offers.
+//! The Python module. `python/lemu/__init__.pyi` documents what it offers.
 
 mod arguments;
 mod machine;
@@ -7,8 +7,8 @@ mod results;
 use pyo3::prelude::*;
 
 #[pymodule]
-fn _rvbranch(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    let boards = rvbranch::riscv::Board::ALL;
+fn _lemu(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    let boards = lemu::riscv::Board::ALL;
     let boards: std::collections::BTreeMap<_, _> = boards
         .iter()
         .map(|board| (board.name, board.about))

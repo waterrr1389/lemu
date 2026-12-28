@@ -1,0 +1,288 @@
+//! `lemu run` as a user calls it.
+
+use std::{
+    io::Write,
+    path::PathBuf,
+    process::{Command, Output, Stdio},
+};
+
+/// Prints the characters it receives, until a `.`, and ends with code 3.
+const ECHO: [u32; 9] = [
+    0x1000_02b7, // lui t0, 0x10000
+    0x02e0_0313, // li t1, '.'
+    0x0052_c383, // wait: lbu t2, 5(t0)
+    0x0013_f393, // andi t2, t2, 1
+    0xfe03_8ce3, // beqz t2, wait
+    0x0002_c503, // lbu a0, 0(t0)
+    0x00a2_8023, // sb a0, 0(t0)
+    0xfe65_16e3, // bne a0, t1, wait
+    0x0000_0000,
+];
+
+/// Writes a program that ends with `li a0, code; ebreak`, and returns its path.
+fn program(name: &str, body: &[u32], code: u32) -> PathBuf {
+    let end = [code << 20 | 0x513, 0x0010_0073];
+    let image = body.iter().chain(&end).flat_map(|word| word.to_le_bytes());
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::write(&path, image.collect::<Vec<_>>()).unwrap();
+    path
+}
+
+fn run(path: &PathBuf, options: &[&str], input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lemu"))
+        .arg("run")
+        .arg(path)
+        .args(options)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A program that ends early closes the pipe.
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    child.wait_with_output().unwrap()
+}
+
+/// Runs a program with this file as its standard input.
+fn run_from(arguments: &[&str], program: &PathBuf, input: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_lemu"))
+        .args(arguments)
+        .arg(program)
+        .stdin(std::fs::File::open(input).unwrap())
+        .output()
+        .unwrap()
+}
+
+fn text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn the_serial_line_is_the_terminal_and_the_exit_code_is_passed_on() {
+    let path = program("echo-npc.bin", &ECHO[..8], 3);
+    let output = run(&path, &[], "hello.");
+    assert_eq!(text(&output.stdout), "hello.");
+    assert_eq!(text(&output.stderr), "");
+    assert_eq!(output.status.code(), Some(3));
+
+    let input = path.with_extension("txt");
+    std::fs::write(&input, "from a file.").unwrap();
+    let output = run(&path, &["--input", input.to_str().unwrap()], "");
+    assert_eq!(text(&output.stdout), "from a file.");
+}
+
+#[test]
+fn a_limit_ends_a_program_that_waits_forever() {
+    let path = program("wait-npc.bin", &ECHO[..8], 0);
+    let output = run(&path, &["--limit", "10K"], "no end");
+    assert_eq!(output.status.code(), Some(124));
+    assert!(text(&output.stderr).contains("after 10,000 steps"));
+}
+
+#[test]
+fn an_error_names_the_machine_that_would_work() {
+    // lui t0, 0xa0000; sb t0, 0x3f8(t0)
+    let path = program("serial.bin", &[0xa000_02b7, 0x3e52_8c23], 0);
+    let output = run(&path, &[], "");
+    assert_eq!(output.status.code(), Some(125));
+    let error = text(&output.stderr);
+    assert!(
+        error.contains("0xa00003f8") && error.contains("--machine nemu"),
+        "{error}"
+    );
+    let output = run(&path, &["--machine", "nemu"], "");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn numbers_answer_the_port() {
+    // lui t0, 0x10000; lw a1, 0(t0); lw a2, 0(t0); add a0, a1, a2; ebreak
+    let body = [
+        0x1000_02b7,
+        0x0002_a583,
+        0x0002_a603,
+        0x00c5_8533,
+        0x0010_0073,
+    ];
+    let output = run(&program("add.bin", &body, 0), &[], "40\n0x2");
+    assert_eq!(output.status.code(), Some(42), "{}", text(&output.stderr));
+}
+
+#[test]
+fn a_file_that_cannot_run_is_explained() {
+    let missing = run(&PathBuf::from("missing.elf"), &[], "");
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(text(&missing.stderr).starts_with("lemu: missing.elf: "));
+}
+
+#[test]
+fn nemu_scripts_get_what_they_expect() {
+    let path = program("quit-nemu.bin", &[], 7);
+    let log = path.with_extension("log");
+    let nemu = |code| {
+        let path = program("quit-nemu.bin", &[], code);
+        let log = format!("--log={}", log.display());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lemu"));
+        command
+            .args(["nemu", "-b", &log])
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    let good = nemu(0);
+    assert_eq!(good.status.code(), Some(0));
+    assert!(text(&good.stdout).contains("HIT GOOD TRAP"));
+    let bad = nemu(7);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(text(&bad.stdout).contains("HIT BAD TRAP"));
+    let log = std::fs::read_to_string(log).unwrap();
+    assert_eq!(
+        log,
+        "0x80000000: 00 70 05 13 li a0, 7\n0x80000004: 00 10 00 73 ebreak\n"
+    );
+}
+
+/// Sleeps three times for 100 ms with WFI, or as often as `s0` is set to.
+const SLEEP: [u32; 13] = [
+    0x0200_42b7, // lui t0, 0x2004
+    0x0200_c337, // lui t1, 0x200c
+    0x0800_0393, // li t2, 0x80
+    0x3043_9073, // csrw mie, t2
+    0x0030_0413, // li s0, 3
+    0x0002_a223, // sw zero, 4(t0)
+    0xff83_2583, // again: lw a1, -8(t1)
+    0x000f_4637, // lui a2, 0xf4
+    0x00c5_85b3, // add a1, a1, a2
+    0x00b2_a023, // sw a1, 0(t0)
+    0x1050_0073, // wfi
+    0xfff4_0413, // addi s0, s0, -1
+    0xfe04_14e3, // bnez s0, again
+];
+
+#[test]
+fn real_time_also_holds_for_a_program_that_sleeps() {
+    let path = program("sleep.bin", &SLEEP, 0);
+    let timed = |options: &[&str]| {
+        let started = std::time::Instant::now();
+        assert_eq!(run(&path, options, "").status.code(), Some(0));
+        started.elapsed().as_millis()
+    };
+    assert!(timed(&["--realtime"]) >= 290);
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_ends_a_long_pause() {
+    let mut body = SLEEP;
+    body[4] = 0x7ff0_0413; // li s0, 2047
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lemu"))
+        .args(["run", "--realtime"])
+        .arg(program("sleep-long.bin", &body, 0))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let interrupt = |id: u32| {
+        Command::new("kill")
+            .args(["-INT", &id.to_string()])
+            .status()
+    };
+    assert!(interrupt(child.id()).unwrap().success());
+    let started = std::time::Instant::now();
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert!(started.elapsed().as_secs() < 5);
+}
+
+#[test]
+fn logging_does_not_change_when_input_arrives() {
+    // Ends with 0 if a character is there at once:
+    // lui t0, 0xa0000; lbu a0, 0x3fd(t0); andi a0, a0, 1; xori a0, a0, 1; ebreak
+    let body = [
+        0xa000_02b7,
+        0x3fd2_c503,
+        0x0015_7513,
+        0x0015_4513,
+        0x0010_0073,
+    ];
+    let path = program("ready-nemu.bin", &body, 0);
+    let input = path.with_extension("txt");
+    std::fs::write(&input, "x").unwrap();
+    let input = input.to_str().unwrap();
+    let log = format!("--log={}", path.with_extension("log").display());
+    for arguments in [&["nemu", "-b"][..], &["nemu", "-b", &log]] {
+        let output = run_from(arguments, &path, input);
+        assert_eq!(output.status.code(), Some(0), "{arguments:?}");
+    }
+}
+
+#[test]
+fn text_for_a_program_that_reads_numbers_is_refused() {
+    // lui t0, 0x10000; lw a0, 0(t0); ebreak
+    let path = program("number.bin", &[0x1000_02b7, 0x0002_a503, 0x0010_0073], 0);
+    let output = run(&path, &[], "five 5\n");
+    assert_eq!(output.status.code(), Some(5));
+    assert!(text(&output.stderr).contains("`five` is not a number"));
+}
+
+#[test]
+fn an_elf_file_keeps_its_width() {
+    // The headers of a 32-bit program with one segment, which holds an EBREAK.
+    let mut elf = b"\x7fELF\x01\x01\x01".to_vec();
+    elf.resize(16, 0);
+    elf.extend([2u8, 0, 243, 0]);
+    let header = [1, 0x8000_0000u32, 52, 0, 0, 52 | 32 << 16, 1 | 40 << 16, 0];
+    let segment = [1u32, 84, 0x8000_0000, 0x8000_0000, 4, 4, 5, 4, 0x0010_0073];
+    elf.extend(
+        header
+            .iter()
+            .chain(&segment)
+            .flat_map(|word| word.to_le_bytes()),
+    );
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("width.elf");
+    std::fs::write(&path, elf).unwrap();
+    assert_eq!(run(&path, &[], "").status.code(), Some(0));
+    let output = run(&path, &["--rv64"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("--rv64 is for flat images"));
+}
+
+#[test]
+fn a_machine_that_has_what_is_missing_is_named() {
+    let on_basic = |name: &str, instruction| {
+        let ended = run(&program(name, &[instruction], 0), &["-m", "basic"], "");
+        assert_eq!(ended.status.code(), Some(125));
+        text(&ended.stderr).to_owned()
+    };
+    // csrw satp, x15; sret; sfence.vma
+    for instruction in [0x1807_9073, 0x1020_0073, 0x1200_0073] {
+        let said = on_basic("needs-supervisor.bin", instruction);
+        assert!(
+            said.contains("--machine virt has supervisor mode"),
+            "{said}"
+        );
+    }
+    // An instruction that no machine has, and a register that none has.
+    for instruction in [0xffff_ffff, 0x7c07_9073] {
+        let said = on_basic("needs-nothing.bin", instruction);
+        assert!(!said.contains("--machine"), "{said}");
+    }
+}
+
+#[test]
+fn floating_point_that_was_not_turned_on_is_explained() {
+    // fadd.d fa0, fa0, fa1; csrr t0, fcsr
+    for instruction in [0x02b5_7553, 0x0030_22f3] {
+        let ended = run(
+            &program("float-off.bin", &[instruction], 0),
+            &["-m", "virt"],
+            "",
+        );
+        let said = text(&ended.stderr);
+        assert!(said.contains("floating point is off"), "{said}");
+    }
+    // Turned on, but there is no such instruction.
+    let code = [0x0000_22b7, 0x3002_a073, 0xffff_ffff];
+    let ended = run(&program("float-on.bin", &code, 0), &["-m", "virt"], "");
+    assert!(!text(&ended.stderr).contains("floating point"));
+}

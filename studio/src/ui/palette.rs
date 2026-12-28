@@ -1,7 +1,7 @@
 //! Every command, symbol and address, found by typing a part of it.
 
 use super::{widgets::*, *};
-use rvbranch::Symbol;
+use lemu::Symbol;
 
 const SHOWN: usize = 12;
 

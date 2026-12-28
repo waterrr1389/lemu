@@ -29,7 +29,7 @@ const DISK_ROWS = 64;
 const HIDDEN = "What runs here sees no memory at this address.";
 
 const $ = (id) => document.getElementById(id);
-let engine = await Engine.load("rvbranch.wasm");
+let engine = await Engine.load("lemu.wasm");
 
 let state = null;
 let registers = [];       // their names
@@ -166,7 +166,7 @@ function fail(error) {
 }
 
 const begins = (bytes, text) => new TextDecoder().decode(bytes.subarray(0, text.length)) === text;
-const isSaved = (bytes) => begins(bytes, "RVBRANCH");
+const isSaved = (bytes) => begins(bytes, "LEMU");
 const isElf = (bytes) => begins(bytes, "\x7fELF");
 
 async function openIncluded({ name, at = "", disk, board }) {
@@ -294,7 +294,7 @@ async function openLink() {
 function saveFile() {
   const link = document.createElement("a");
   link.href = URL.createObjectURL(new Blob([engine.save()]));
-  link.download = `${state.name.replace(/\.\w+$/, "")}-${state.position}.rvbranch`;
+  link.download = `${state.name.replace(/\.\w+$/, "")}-${state.position}.lemu`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
   notify("Saved");

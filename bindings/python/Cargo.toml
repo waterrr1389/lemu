@@ -1,20 +1,20 @@
 [package]
-name = "rvbranch-python"
+name = "lemu-python"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "Python bindings of RVBranch"
+description = "Python bindings of LeMU"
 
 [lib]
-name = "_rvbranch"
+name = "_lemu"
 crate-type = ["cdylib"]
 
 [dependencies]
 # One build serves every Python from 3.10 on.
 pyo3 = { version = "0.30", features = ["abi3-py310"] }
-rvbranch = { path = "../../crates/rvbranch" }
+lemu = { package = "lemu-emulator", path = "../../crates/lemu" }
 
 # Python packages have dependencies and a lock file of their own.
 [workspace]

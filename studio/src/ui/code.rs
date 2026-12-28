@@ -1,7 +1,7 @@
 //! The program, with the next instruction in it.
 
 use super::{widgets::*, *};
-use rvbranch_studio::engine::listing::Row;
+use lemu_studio::engine::listing::Row;
 
 pub const ROW: f32 = 20.;
 /// From this width on, rows also show the encoded instructions.

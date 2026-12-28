@@ -36,13 +36,13 @@ The past:
 
 Its users:
 
-- `rvbranch run`, and `rvbranch debug`, which goes backwards too.
-- `rvbranch nemu`, which takes NEMU's place in an AM workbench (`workbench/`).
-- `rvbranch serve`, for programs and agents: lines of JSON, or the Model Context
+- `lemu run`, and `lemu debug`, which goes backwards too.
+- `lemu nemu`, which takes NEMU's place in an AM workbench (`workbench/`).
+- `lemu serve`, for programs and agents: lines of JSON, or the Model Context
   Protocol.
 - A reference for differential testing that takes a design's device reads and
   interrupts as inputs instead of skipping them, and checks floating point
-  (`crates/rvbranch-difftest`). It can also stand in for NEMU or Spike.
+  (`crates/lemu-difftest`). It can also stand in for NEMU or Spike.
 - A web page that runs programs and operating systems, goes back in their past,
   finds what wrote a register, a word, a pixel or a place on the disk, and shares
   an instant as a link (`web/`).

@@ -1,8 +1,8 @@
 //! What the machine printed, and what is typed to it.
 
 use super::{widgets::*, *};
-use rvbranch::riscv::Device;
-use rvbranch_studio::engine::{
+use lemu::riscv::Device;
+use lemu_studio::engine::{
     console::{Console, lines},
     session::Command,
 };
@@ -250,7 +250,7 @@ impl Studio {
             match parse_value(w.answer.text(), 8 * u32::from(w.isa.word)) {
                 Ok(value) => {
                     w.answer = TextInput::default();
-                    w.send(Command::Send(rvbranch::Input::Answer(value)));
+                    w.send(Command::Send(lemu::Input::Answer(value)));
                 }
                 Err(problem) => w.console.problem = Some(problem),
             }
@@ -268,7 +268,7 @@ impl Studio {
             terminal_bytes(&keystroke.key, keystroke.key_char.as_deref(), control)
         };
         for byte in bytes {
-            w.send(Command::Send(rvbranch::Input::Serial(byte)));
+            w.send(Command::Send(lemu::Input::Serial(byte)));
         }
     }
 }

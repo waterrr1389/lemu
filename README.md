@@ -1,4 +1,4 @@
-# RVBranch
+# LeMU
 
 A programmable instruction set emulator. A computer is an ordinary value: run
 it, stop it anywhere, copy it, change it, let the copies run on, and compare
@@ -43,20 +43,20 @@ are kept. [More about the page](web/README.md).
 ## Run a program
 
 ```sh
-cargo install --path crates/rvbranch-cli      # Rust 1.95 or newer
-rvbranch run program.elf
+cargo install --path crates/lemu-cli      # Rust 1.95 or newer
+lemu run program.elf
 ```
 
 The terminal is the machine's console, and the exit code is the program's. The
 machine follows from the file; `--machine` chooses another one, and
-`rvbranch run --help` lists them.
+`lemu run --help` lists them.
 
 Programs for [Abstract Machine](https://github.com/NJU-ProjectN/abstract-machine)
 run as they are, with keyboard and screen in the terminal:
 
 ```sh
-rvbranch run snake-riscv32-nemu.elf --screen
-rvbranch run litenes-riscv32-nemu.elf --limit 400M --screenshot litenes.png
+lemu run snake-riscv32-nemu.elf --screen
+lemu run litenes-riscv32-nemu.elf --limit 400M --screenshot litenes.png
 ```
 
 Operating systems run on `virt`, a machine with the devices and addresses of
@@ -64,27 +64,27 @@ QEMU's. [xv6](https://github.com/mit-pdos/xv6-riscv) is included and is at its
 shell in about a second:
 
 ```sh
-rvbranch run web/programs/xv6/kernel --disk web/programs/xv6/fs.img
+lemu run web/programs/xv6/kernel --disk web/programs/xv6/fs.img
 ```
 
 The disk belongs to the machine, so the file never changes, and every fork and
 every position in the past has a disk of its own.
 
-Linux runs too, up to a distribution: [Alpine](crates/rvbranch/tests/alpine/README.md)
+Linux runs too, up to a distribution: [Alpine](crates/lemu/tests/alpine/README.md)
 with its own packages, such as Python and SQLite. A script builds the kernel and
 the disk, since they are not in this repository.
 
-`rvbranch nemu` takes the options of NEMU, so that AM's Makefiles can call it
+`lemu nemu` takes the options of NEMU, so that AM's Makefiles can call it
 in NEMU's place.
 
 ## Find out what happened
 
-`rvbranch debug` runs a program under commands, with Ctrl+C to pause it. Every
+`lemu debug` runs a program under commands, with Ctrl+C to pause it. Every
 run is recorded, so it goes backwards as well as forwards. The bug of the small
 system on the web page, found and repaired without starting again:
 
 ```text
-$ rvbranch debug web/programs/system-nemu.elf
+$ lemu debug web/programs/system-nemu.elf
 (main at 0) continue 1M
 (main at 1,000,000) print *(tasks+0x101c)          the pointer to the next task
 0x80003028 = 2147495976 = -2147471320 <tasks+0x2028>
@@ -102,15 +102,15 @@ This is another future now. The one before the change is `main.2`.
 
 `stack` shows the calls that led somewhere, `origin` where a value came from,
 copy by copy, and `save FILE` keeps the whole run for later or for others.
-`help` lists the commands. `rvbranch run --debug` opens the debugger when the
-program has ended, and `rvbranch run --save FILE` keeps the run for it. Without
-`--batch`, `rvbranch nemu` opens it too, and it knows the commands of NEMU's
+`help` lists the commands. `lemu run --debug` opens the debugger when the
+program has ended, and `lemu run --save FILE` keeps the run for it. Without
+`--batch`, `lemu nemu` opens it too, and it knows the commands of NEMU's
 debugger.
 
 An operating system and its programs have their names in further files:
 
 ```sh
-rvbranch debug linux.elf --disk disk.img --symbols vmlinux --user-symbols init
+lemu debug linux.elf --disk disk.img --symbols vmlinux --user-symbols init
 ```
 
 Then `break start_kernel` and `break init:main` work, and `stack` leads from the
@@ -121,7 +121,7 @@ more.
 
 ## Let a program or an agent do it
 
-`rvbranch serve` offers the same things to programs: load, run, stop, inspect,
+`lemu serve` offers the same things to programs: load, run, stop, inspect,
 change, go back, fork, compare. It reads requests as lines of JSON and answers
 each with one line:
 
@@ -136,7 +136,7 @@ The method `help` describes all others. It is also a server of the
 tools when its configuration names the command:
 
 ```json
-{"mcpServers": {"rvbranch": {"command": "rvbranch", "args": ["serve"]}}}
+{"mcpServers": {"lemu": {"command": "lemu", "args": ["serve"]}}}
 ```
 
 ## Use it from Python
@@ -152,16 +152,16 @@ names the instruction behind those that panic, in about a second.
 
 ## Check a RISC-V design
 
-`crates/rvbranch-difftest` is a reference to run beside a design in simulation.
+`crates/lemu-difftest` is a reference to run beside a design in simulation.
 It can replace the shared library of NEMU or Spike. Through its own interface it
 takes the design's device reads and interrupts as inputs and still executes and
 checks every instruction, where others skip.
-[More about differential testing](crates/rvbranch-difftest/README.md).
+[More about differential testing](crates/lemu-difftest/README.md).
 
 ## Use it as a library
 
 ```rust,no_run
-use rvbranch::{Computer, Input, Program, Stop};
+use lemu::{Computer, Input, Program, Stop};
 
 let program = Program::load("kernel.elf", &std::fs::read("kernel.elf")?)?;
 let schedule = program.symbols.find("schedule").ok_or("no such symbol")?.addr;
@@ -207,7 +207,7 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 ## What is not there yet
 
-- Vectors, which some Linux distributions want. [Alpine](crates/rvbranch/tests/alpine/README.md)
+- Vectors, which some Linux distributions want. [Alpine](crates/lemu/tests/alpine/README.md)
   does without and runs from its own packages.
 - A network card.
 - More than one hart.

@@ -4,7 +4,7 @@ import threading
 from pathlib import Path
 
 import pytest
-import rvbranch
+import lemu
 from conftest import MONITOR, SNAKE, SYSTEM, assemble
 
 BASE = 0x8000_0000
@@ -25,25 +25,25 @@ ILLEGAL = assemble(0xFFFF_FFFF)
 
 
 def test_a_program_comes_from_a_path_or_from_bytes():
-    from_path = rvbranch.Machine(SYSTEM, board="nemu")
-    from_text = rvbranch.Machine(str(SYSTEM), board="nemu")
-    from_bytes = rvbranch.Machine(SYSTEM.read_bytes(), board="nemu", name="other")
+    from_path = lemu.Machine(SYSTEM, board="nemu")
+    from_text = lemu.Machine(str(SYSTEM), board="nemu")
+    from_bytes = lemu.Machine(SYSTEM.read_bytes(), board="nemu", name="other")
     assert from_path == from_text == from_bytes
     assert (from_path.name, from_bytes.name) == ("system-nemu.elf", "other")
-    assert set(rvbranch.BOARDS) >= {"basic", "nemu", "npc"}
+    assert set(lemu.BOARDS) >= {"basic", "nemu", "npc"}
 
 
 def test_what_cannot_be_loaded_is_refused():
     with pytest.raises(OSError, match="nowhere"):
-        rvbranch.Machine("/nowhere.elf")
+        lemu.Machine("/nowhere.elf")
     with pytest.raises(ValueError, match="empty"):
-        rvbranch.Machine(b"")
+        lemu.Machine(b"")
     with pytest.raises(ValueError, match="toaster"):
-        rvbranch.Machine(COUNT, board="toaster")
+        lemu.Machine(COUNT, board="toaster")
 
 
 def test_registers_are_a_mapping():
-    machine = rvbranch.Machine(COUNT)
+    machine = lemu.Machine(COUNT)
     machine.registers["a0"] = -1
     assert machine.registers["a0"] == 0xFFFF_FFFF
     assert dict(machine.registers)["a0"] == 0xFFFF_FFFF
@@ -60,14 +60,14 @@ def test_registers_are_a_mapping():
 
 
 def test_64_bit_registers():
-    machine = rvbranch.Machine(COUNT, rv64=True)
+    machine = lemu.Machine(COUNT, rv64=True)
     machine.registers["a0"] = (1 << 64) - 1
     assert machine.bits == 64
     assert machine.registers["a0"] == (1 << 64) - 1
 
 
 def test_memory():
-    machine = rvbranch.Machine(COUNT)
+    machine = lemu.Machine(COUNT)
     assert machine.read(BASE, len(COUNT)) == COUNT
     machine.write(BASE + 0x100, b"abc")
     assert machine.read_int(BASE + 0x100, 2) == 0x6261
@@ -96,7 +96,7 @@ def test_a_step_tells_what_it_did(system):
 
 
 def test_why_a_run_ends():
-    machine = rvbranch.Machine(COUNT)
+    machine = lemu.Machine(COUNT)
     assert machine.run(10).kind == "limit"
     assert machine.position == 10
     assert machine.run(code=BASE + 4).kind == "breakpoint"
@@ -105,15 +105,15 @@ def test_why_a_run_ends():
     machine.run(code=BASE + 4)
     assert machine.position == before + 2
 
-    stop = rvbranch.Machine(ILLEGAL).run(100)
+    stop = lemu.Machine(ILLEGAL).run(100)
     assert stop.kind == "fault" and "illegal instruction" in str(stop)
-    with pytest.raises(rvbranch.Stopped) as stopped:
-        rvbranch.Machine(ILLEGAL).step()
+    with pytest.raises(lemu.Stopped) as stopped:
+        lemu.Machine(ILLEGAL).step()
     assert stopped.value.args[0].kind == "fault"
 
 
 def test_answers_go_to_reads_in_order():
-    machine = rvbranch.Machine(SUM)
+    machine = lemu.Machine(SUM)
     stop = machine.run()
     assert (stop.kind, stop.access.addr, stop.access.size) == ("answer", 0x1000_0000, 4)
     machine.answer(40, 2)
@@ -122,7 +122,7 @@ def test_answers_go_to_reads_in_order():
 
 
 def test_a_condition_may_look_at_the_machine():
-    machine = rvbranch.Machine(COUNT)
+    machine = lemu.Machine(COUNT)
     assert machine.run_until(lambda m: m.registers["a0"] == 7).kind == "condition"
     assert machine.registers["a0"] == 7
     assert machine.run_until(lambda m: False, limit=5).kind == "limit"
@@ -136,11 +136,11 @@ def test_a_condition_may_look_at_the_machine():
 
 
 def test_input_the_machine_cannot_take_is_refused():
-    machine = rvbranch.Machine(COUNT, board="basic")
+    machine = lemu.Machine(COUNT, board="basic")
     with pytest.raises(ValueError, match="basic"):
         machine.send_serial("x")
     with pytest.raises(ValueError, match="no key"):
-        rvbranch.Machine(SNAKE, board="nemu").send_key("ANY")
+        lemu.Machine(SNAKE, board="nemu").send_key("ANY")
 
 
 def test_forks_are_independent(system):
@@ -233,7 +233,7 @@ def test_comparison(system):
     difference = a.compare(b)
     assert difference and difference.other
     with pytest.raises(ValueError):
-        a.compare(rvbranch.Machine(COUNT, rv64=True))
+        a.compare(lemu.Machine(COUNT, rv64=True))
 
 
 def test_saved_executions(system):
@@ -241,27 +241,27 @@ def test_saved_executions(system):
     system.send_serial("ps\r")
     system.run(20_000)
     data = system.save(position=here)
-    opened = rvbranch.Machine.open(data)
+    opened = lemu.Machine.open(data)
     assert opened == system.fork(at=here)
     opened.run(system.position - here)
     assert opened == system
     with pytest.raises(ValueError):
-        rvbranch.Machine.open(data[:-1])
+        lemu.Machine.open(data[:-1])
     with pytest.raises(ValueError, match="steps"):
-        rvbranch.Machine.open(data, limit=10)
+        lemu.Machine.open(data, limit=10)
 
 
 def test_saving_keeps_what_has_not_arrived():
-    machine = rvbranch.Machine(SUM)
+    machine = lemu.Machine(SUM)
     machine.answer(40, 2)
     machine.run(1)
-    opened = rvbranch.Machine.open(machine.save())
+    opened = lemu.Machine.open(machine.save())
     assert opened.run().code == 42
 
 
 def test_a_disk():
     programs = Path(__file__).parents[3] / "web" / "programs" / "xv6"
-    machine = rvbranch.Machine(programs / "kernel", disk=programs / "fs.img")
+    machine = lemu.Machine(programs / "kernel", disk=programs / "fs.img")
     assert machine.board == "virt"
     machine.run(60_000_000)
     machine.send_serial("cat README\n")
@@ -272,11 +272,11 @@ def test_a_disk():
     assert main is not None and machine.translate(main) == main
     assert machine.translate(0x4000_0000) is None
     with pytest.raises(ValueError, match="disk"):
-        rvbranch.Machine(SUM, board="basic", disk=b"x")
+        lemu.Machine(SUM, board="basic", disk=b"x")
 
 
 def test_the_screen():
-    machine = rvbranch.Machine(SNAKE, board="nemu")
+    machine = lemu.Machine(SNAKE, board="nemu")
     while machine.screen().frames < 2:
         machine.run(100_000)
     screen = machine.screen()
@@ -287,11 +287,11 @@ def test_the_screen():
     before = screen.pixels
     machine.run(200_000)
     assert machine.screen().pixels != before
-    assert rvbranch.Machine(COUNT, board="basic").screen() is None
+    assert lemu.Machine(COUNT, board="basic").screen() is None
 
 
 def test_disassembly():
-    machine = rvbranch.Machine(MONITOR)
+    machine = lemu.Machine(MONITOR)
     [first, second] = machine.disassemble("read_input", 2)
     assert (first.text, first.size) == ("lui a0, 0x10000", 4)
     assert second.addr == first.addr + 4
@@ -303,7 +303,7 @@ def test_disassembly():
 
 
 def test_machines_run_in_parallel_threads():
-    machines = [rvbranch.Machine(COUNT) for _ in range(4)]
+    machines = [lemu.Machine(COUNT) for _ in range(4)]
     threads = [threading.Thread(target=m.run, args=(3_000_000,)) for m in machines]
     for thread in threads:
         thread.start()
@@ -317,7 +317,7 @@ def test_an_endless_run_can_be_interrupted():
     def interrupt(*_):
         raise KeyboardInterrupt
 
-    machine = rvbranch.Machine(COUNT)
+    machine = lemu.Machine(COUNT)
     old = signal.signal(signal.SIGALRM, interrupt)
     signal.setitimer(signal.ITIMER_REAL, 0.2)
     try:
@@ -340,7 +340,7 @@ def test_every_result_can_be_printed(system):
 
 
 def test_floating_point_registers_have_64_bits_on_every_machine():
-    machine = rvbranch.Machine(MONITOR, board="virt")
+    machine = lemu.Machine(MONITOR, board="virt")
     assert machine.bits == 32
     machine.registers["fa0"] = 0x3FF8_0000_0000_0000
     assert machine.registers["fa0"] == 0x3FF8_0000_0000_0000
@@ -349,8 +349,8 @@ def test_floating_point_registers_have_64_bits_on_every_machine():
 
 
 def test_machines_with_different_registers_are_compared_by_name():
-    virt = rvbranch.Machine(MONITOR, board="virt")
-    basic = rvbranch.Machine(MONITOR, board="basic")
+    virt = lemu.Machine(MONITOR, board="virt")
+    basic = lemu.Machine(MONITOR, board="basic")
     virt.registers["s1"] = basic.registers["s1"] + 1
     virt.controls["mscratch"] = 5
     virt.pc = virt.pc + 4
@@ -364,7 +364,7 @@ def test_machines_with_different_registers_are_compared_by_name():
 
 
 def test_the_next_instruction_is_found_under_virtual_memory():
-    machine = rvbranch.Machine(assemble(0x3020_0073), board="virt", rv64=True)  # mret
+    machine = lemu.Machine(assemble(0x3020_0073), board="virt", rv64=True)  # mret
     large_page = (BASE >> 12 << 10 | 0xCF).to_bytes(8, "little")
     machine.write(BASE + 0x1000 + 8, large_page)
     # c.nop, and li a0, 5 in two pages
@@ -387,11 +387,11 @@ def test_the_next_instruction_is_found_under_virtual_memory():
 def test_a_stop_tells_where_the_machine_is():
     # lui t0, 0x100; li t1, 0x5555; sw t1, 0(t0), which switches the machine off
     program = assemble(0x0010_02B7, 0x0000_5337, 0x5553_0313, 0x0062_A023)
-    runs = [rvbranch.Machine(program, board="virt") for _ in range(3)]
+    runs = [lemu.Machine(program, board="virt") for _ in range(3)]
     by_condition = runs[0].run_until(lambda _: False)
     assert (by_condition.kind, by_condition.position) == ("ended", runs[0].position)
     assert runs[1].run() == by_condition
     runs[2].run(3)
-    with pytest.raises(rvbranch.Stopped) as stopped:
+    with pytest.raises(lemu.Stopped) as stopped:
         runs[2].step()
     assert stopped.value.args[0] == by_condition

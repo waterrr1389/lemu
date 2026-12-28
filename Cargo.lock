@@ -230,6 +230,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "lemu-cli"
+version = "0.2.0"
+dependencies = [
+ "clap",
+ "lemu-emulator",
+ "png",
+ "rustix",
+ "rustyline",
+ "serde_json",
+ "signal-hook",
+]
+
+[[package]]
+name = "lemu-difftest"
+version = "0.2.0"
+dependencies = [
+ "lemu-emulator",
+]
+
+[[package]]
+name = "lemu-emulator"
+version = "0.2.0"
+
+[[package]]
+name = "lemu-wasm"
+version = "0.2.0"
+dependencies = [
+ "lemu-emulator",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -363,37 +394,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
-]
-
-[[package]]
-name = "rvbranch"
-version = "0.2.0"
-
-[[package]]
-name = "rvbranch-cli"
-version = "0.2.0"
-dependencies = [
- "clap",
- "png",
- "rustix",
- "rustyline",
- "rvbranch",
- "serde_json",
- "signal-hook",
-]
-
-[[package]]
-name = "rvbranch-difftest"
-version = "0.2.0"
-dependencies = [
- "rvbranch",
-]
-
-[[package]]
-name = "rvbranch-wasm"
-version = "0.2.0"
-dependencies = [
- "rvbranch",
 ]
 
 [[package]]

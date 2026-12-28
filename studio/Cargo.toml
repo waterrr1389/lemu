@@ -1,5 +1,5 @@
 [package]
-name = "rvbranch-studio"
+name = "lemu-studio"
 version = "0.1.0"
 edition = "2024"
 
@@ -9,7 +9,7 @@ async-channel = "2"
 gpui = "0.3"
 image = { version = "0.25", default-features = false }
 gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
-rvbranch = { path = "../crates/rvbranch" }
+lemu = { package = "lemu-emulator", path = "../crates/lemu" }
 
 # The window is tested without a display.
 [dev-dependencies]
@@ -23,8 +23,8 @@ debug = 0
 
 # Machines stay fast in every build. The interpreter is generic, so a part of it
 # is compiled with Studio itself.
-[profile.dev.package.rvbranch-studio]
+[profile.dev.package.lemu-studio]
 opt-level = 2
 
-[profile.dev.package.rvbranch]
+[profile.dev.package.lemu-emulator]
 opt-level = 3

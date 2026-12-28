@@ -6,7 +6,7 @@
 //! are now. In between it surveys the steps around the place looked at.
 
 use super::{console::Console, session::Change, stops::Stops};
-use rvbranch::{
+use lemu::{
     Access, AccessKind, Computer, Location, Machine, Observer, Snapshot, Step, Symbols, Trap,
     history::{Edit, Event, Hit, Progress, Recording, Stepper, Trace, WrittenBy},
 };
@@ -604,8 +604,8 @@ fn moment(recording: &Recording<Machine>, position: u64) -> Option<Moment> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rvbranch::history::Breakpoints;
-    use rvbranch::{Input, Program, history::Execution};
+    use lemu::history::Breakpoints;
+    use lemu::{Input, Program, history::Execution};
     use std::{
         sync::mpsc::{Receiver, channel},
         time::Duration,
@@ -712,7 +712,7 @@ mod tests {
         const SSTATUS: Location = Location::Control(0x100);
         let image: Vec<u8> = PROGRAM.iter().flat_map(|i| i.to_le_bytes()).collect();
         let program = Program::flat("test", &image, BASE).unwrap();
-        let board = rvbranch::riscv::Board::find("virt").unwrap();
+        let board = lemu::riscv::Board::find("virt").unwrap();
         let mut run = Execution::new(program.machine_with(board.config()).unwrap());
         run.run(10);
         let past = past();

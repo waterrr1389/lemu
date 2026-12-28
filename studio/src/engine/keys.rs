@@ -1,6 +1,6 @@
 //! From the keys of a window to those of a machine.
 
-use rvbranch::riscv::nemu::key_code;
+use lemu::riscv::nemu::key_code;
 
 /// The machine's code for a key that the window calls `key`.
 pub fn machine_key(key: &str) -> Option<u8> {

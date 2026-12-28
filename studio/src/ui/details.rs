@@ -1,8 +1,8 @@
 //! The selected value, and where the machine stops.
 
 use super::{widgets::*, *};
-use rvbranch::riscv::{Device, float};
-use rvbranch_studio::engine::session::Run;
+use lemu::riscv::{Device, float};
+use lemu_studio::engine::session::Run;
 
 #[derive(Default)]
 pub struct DetailsView {
