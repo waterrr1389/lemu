@@ -36,7 +36,7 @@ fn hundreds_of_forks_take_different_interrupts() {
                     let mut vm = past.fork();
                     vm.run(i);
                     let cause = [3, 7, 11][i as usize % 3];
-                    assert!(vm.send(Input::Interrupt(cause)));
+                    assert!(vm.send(Input::Interrupt { hart: 0, cause }));
                     (cause, vm.run(1000))
                 })
             })

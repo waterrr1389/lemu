@@ -851,7 +851,10 @@ fn change(server: &mut Server, arguments: &Arguments) -> Outcome {
     }
     if let Some(cause) = arguments.count("interrupt")? {
         let cause = u8::try_from(cause).map_err(|_| "`interrupt` is 3, 7 or 11")?;
-        inputs.push(Input::Interrupt(cause));
+        inputs.push(Input::Interrupt {
+            hart: subject.machine().hart(),
+            cause,
+        });
     }
     if edits.is_empty() && inputs.is_empty() {
         return Err(

@@ -1031,7 +1031,7 @@ fn an_interrupt_does_not_end_a_step() {
         value: 0x1808,
     })
     .unwrap();
-    assert!(run.send(Input::Interrupt(11)));
+    assert!(run.send(Input::Interrupt { hart: 0, cause: 11 }));
     assert_eq!(run.step_over(100, &Arc::default()), Stop::Met);
     // The interrupt, two instructions of the handler, and the one meant.
     assert_eq!(run.position(), 8);

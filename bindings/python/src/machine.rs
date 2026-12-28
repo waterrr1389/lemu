@@ -337,7 +337,13 @@ impl Machine {
 
     #[pyo3(signature = (cause, *, at=None))]
     fn send_interrupt(&mut self, cause: u8, at: Option<u64>) -> PyResult<()> {
-        self.send(Input::Interrupt(cause), at)
+        self.send(
+            Input::Interrupt {
+                hart: self.machine().hart(),
+                cause,
+            },
+            at,
+        )
     }
 
     #[pyo3(signature = (*values))]

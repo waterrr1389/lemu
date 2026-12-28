@@ -82,13 +82,17 @@ fn input_that_nothing_takes_is_refused() {
             code: 1,
             down: true,
         },
-        Input::Interrupt(5),
-        Input::Interrupt(200),
+        Input::Interrupt { hart: 0, cause: 5 },
+        Input::Interrupt {
+            hart: 0,
+            cause: 200,
+        },
+        Input::Interrupt { hart: 1, cause: 3 },
     ] {
         assert!(!m.send(input), "{input:?}");
     }
     assert!(m == before);
-    assert!(m.send(Input::Interrupt(3)));
+    assert!(m.send(Input::Interrupt { hart: 0, cause: 3 }));
 }
 
 #[test]
@@ -101,17 +105,17 @@ fn sleep_ends_with_a_timer_or_something_from_outside() {
         assert_eq!((m.position(), m.pc()), (1, RAM_BASE + 4));
     }
     let asleep = m.clone();
-    assert!(m.send(Input::Interrupt(3)));
+    assert!(m.send(Input::Interrupt { hart: 0, cause: 3 }));
     assert_eq!(
         m.run(9),
         Stop::Waiting(Wait::Interrupt),
         "it is not enabled"
     );
-    assert!(m.send(Input::Interrupt(11)));
+    assert!(m.send(Input::Interrupt { hart: 0, cause: 11 }));
     assert_eq!(m.run(9), Stop::Halted(0));
     // Changing what the hart listens to can wake it too.
     let mut m = asleep;
-    assert!(m.send(Input::Interrupt(3)) && m.set_control(0x304, 1 << 3));
+    assert!(m.send(Input::Interrupt { hart: 0, cause: 3 }) && m.set_control(0x304, 1 << 3));
     assert_eq!(m.run(9), Stop::Halted(0));
 }
 

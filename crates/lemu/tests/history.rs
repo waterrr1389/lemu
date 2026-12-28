@@ -141,7 +141,7 @@ fn what_comes_next_wakes_a_program_that_sleeps() {
     })
     .unwrap();
     for at in [1_000_000, 2_000_000, 3_000_000] {
-        assert!(run.schedule(at, Input::Interrupt(11)));
+        assert!(run.schedule(at, Input::Interrupt { hart: 0, cause: 11 }));
     }
     // The program cannot reach these positions while it sleeps.
     assert_eq!(run.run(1000), Stop::Waiting(Wait::Interrupt));
@@ -255,8 +255,8 @@ fn an_observer_is_asked_once_at_each_position() {
     }
     let mut run = echo(&[65, 66]);
     // Splits the run, once at a position where it also ends.
-    assert!(run.schedule(4, Input::Interrupt(3)));
-    assert!(run.schedule(7, Input::Interrupt(3)));
+    assert!(run.schedule(4, Input::Interrupt { hart: 0, cause: 3 }));
+    assert!(run.schedule(7, Input::Interrupt { hart: 0, cause: 3 }));
     let mut asked = Asked(vec![]);
     assert_eq!(run.run_with(100, &mut asked), Stop::Halted(65));
     assert_eq!(asked.0, (0..=7).collect::<Vec<_>>());
@@ -267,8 +267,8 @@ fn an_input_that_is_scheduled_late_is_repeated_by_a_fork() {
     let mut run = execution(&[0x0015_0513, 0xffdf_f06f]); // addi a0, a0, 1; j .-4
     run.run(100);
     // Both arrive now; the second must not come before the first in a fork.
-    assert!(run.schedule(80, Input::Interrupt(3)));
-    assert!(run.schedule(60, Input::Interrupt(7)));
+    assert!(run.schedule(80, Input::Interrupt { hart: 0, cause: 3 }));
+    assert!(run.schedule(60, Input::Interrupt { hart: 0, cause: 7 }));
     let fork = run.fork_at(50).unwrap();
     let arrivals = |run: &Execution<Machine>| -> Vec<_> {
         let events = run.recording().events().iter();

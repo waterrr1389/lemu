@@ -337,7 +337,8 @@ impl Reference {
     fn interrupt(&mut self, cause: u64) -> Result<Step, (Vec<Field>, String)> {
         // Tried on a copy, because a refused interrupt must leave no trace.
         let mut machine = self.machine.snapshot().fork();
-        let known = u8::try_from(cause).is_ok_and(|cause| machine.send(Input::Interrupt(cause)));
+        let known = u8::try_from(cause)
+            .is_ok_and(|cause| machine.send(Input::Interrupt { hart: 0, cause }));
         if known
             && let Ok(step) = Step::take(&mut machine)
             && step

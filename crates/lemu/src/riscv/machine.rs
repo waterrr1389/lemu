@@ -118,10 +118,14 @@ pub enum Input {
         /// Whether it was pressed.
         down: bool,
     },
-    /// Makes an interrupt pending until the hart takes it. The number is its
-    /// cause: 3, 7 or 11 for the software, timer or external interrupt of
-    /// machine mode, 1, 5 or 9 for those of supervisor mode.
-    Interrupt(u8),
+    /// Makes an interrupt pending until a hart takes it.
+    Interrupt {
+        /// The hart that it is for.
+        hart: u8,
+        /// 3, 7 or 11 for the software, timer or external interrupt of machine
+        /// mode, 1, 5 or 9 for those of supervisor mode.
+        cause: u8,
+    },
 }
 
 /// A [`Trap`] of this machine, described in words.
@@ -803,7 +807,7 @@ impl Computer for Machine {
         true
     }
     fn send(&mut self, input: Input) -> bool {
-        let interrupts = self.interrupts();
+        let (harts, interrupts) = (self.harts(), self.interrupts());
         let mut devices = self.devices.iter_mut().map(|(_, device)| device);
         let taken = match input {
             Input::Answer(_) | Input::BusError => {
@@ -830,7 +834,8 @@ impl Computer for Machine {
                 })
                 .map(|events| events.push_back(u16::from(code) | u16::from(down) << 15))
                 .is_some(),
-            Input::Interrupt(cause) => {
+            Input::Interrupt { hart, .. } if hart >= harts => false,
+            Input::Interrupt { cause, .. } => {
                 let bit = 1u64.checked_shl(cause.into()).unwrap_or(0) & interrupts;
                 self.injected |= bit;
                 bit != 0

@@ -272,7 +272,7 @@ impl Writer {
             Event::Input(Input::Serial(byte)) => (1, byte.into(), None),
             Event::Input(Input::Key { code, down: true }) => (2, code.into(), None),
             Event::Input(Input::Key { code, down: false }) => (3, code.into(), None),
-            Event::Input(Input::Interrupt(cause)) => (4, cause.into(), None),
+            Event::Input(Input::Interrupt { cause, .. }) => (4, cause.into(), None),
             Event::Edit(Edit::Register { index, value, .. }) => (5, index.into(), Some(value)),
             Event::Edit(Edit::Control { index, value, .. }) => (6, index.into(), Some(value)),
             Event::Edit(Edit::Pc { value: pc, .. }) => (7, pc, None),
@@ -346,7 +346,10 @@ impl<'a> Reader<'a> {
                 code: self.small()?,
                 down: kind == 2,
             },
-            4 => Input::Interrupt(self.small()?),
+            4 => Input::Interrupt {
+                hart: 0,
+                cause: self.small()?,
+            },
             9 => match self.number()? {
                 0 => Input::BusError,
                 _ => return None,
@@ -489,7 +492,7 @@ mod tests {
         let source = example().1.source;
         let mut run = Execution::new(source.machine().unwrap().1);
         assert!(run.schedule(2, Input::Answer(40)));
-        assert!(run.schedule(4, Input::Interrupt(7)));
+        assert!(run.schedule(4, Input::Interrupt { hart: 0, cause: 7 }));
         assert!(run.provide(Input::Answer(30)));
         run.run(1);
         let saved = Saved::new(source, &run, 1);
@@ -559,7 +562,7 @@ mod tests {
                 code: 82,
                 down: false,
             }),
-            Event::Input(Input::Interrupt(11)),
+            Event::Input(Input::Interrupt { hart: 0, cause: 11 }),
             Event::Edit(Edit::Register {
                 hart: 0,
                 index: 31,

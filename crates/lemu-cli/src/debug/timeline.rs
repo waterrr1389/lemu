@@ -659,7 +659,7 @@ fn refused(input: &Input) -> String {
         Input::Answer(_) | Input::BusError => "nothing in this machine asks for numbers".into(),
         Input::Serial(_) => "this machine has no serial line".into(),
         Input::Key { .. } => "this machine has no keyboard".into(),
-        Input::Interrupt(cause) => {
+        Input::Interrupt { cause, .. } => {
             format!("interrupt {cause} does not exist; there are 3, 7 and 11")
         }
     }
@@ -1056,7 +1056,9 @@ mod tests {
     #[test]
     fn a_step_goes_past_the_handler_of_an_interrupt() {
         let mut timeline = interruptible();
-        timeline.send(vec![Input::Interrupt(3)]).unwrap();
+        timeline
+            .send(vec![Input::Interrupt { hart: 0, cause: 3 }])
+            .unwrap();
         // While it runs live, and again in the past.
         for _ in 0..2 {
             timeline.go_to(5).unwrap();
@@ -1081,7 +1083,9 @@ mod tests {
         let mut timeline = interruptible();
         timeline.forward(STEPS, &[], &quiet(), |_| {});
         // Its handler is among the steps that are gone back over.
-        timeline.send(vec![Input::Interrupt(3)]).unwrap();
+        timeline
+            .send(vec![Input::Interrupt { hart: 0, cause: 3 }])
+            .unwrap();
         timeline.forward(500, &[], &quiet(), |_| {});
         let replayed = |timeline: &Timeline| timeline.recording().replayed();
         let step = |timeline: &mut Timeline| {
@@ -1135,10 +1139,14 @@ mod tests {
         let stack = |timeline: &Timeline| timeline.machine().register(2);
         let (first, before) = (stack(&timeline), timeline.position());
         // The other thread runs for longer than what is indexed at once.
-        timeline.send(vec![Input::Interrupt(3)]).unwrap();
+        timeline
+            .send(vec![Input::Interrupt { hart: 0, cause: 3 }])
+            .unwrap();
         timeline.forward(1_500_000, &[], &quiet(), |_| {});
         assert_ne!(stack(&timeline), first);
-        timeline.send(vec![Input::Interrupt(3)]).unwrap();
+        timeline
+            .send(vec![Input::Interrupt { hart: 0, cause: 3 }])
+            .unwrap();
         // The interrupt and its handler, and nothing of the thread yet.
         timeline.forward(8, &[], &quiet(), |_| {});
         assert_eq!(stack(&timeline), first);
@@ -1178,7 +1186,9 @@ mod tests {
     #[test]
     fn a_step_stops_at_a_breakpoint_in_a_handler() {
         let mut timeline = interruptible();
-        timeline.send(vec![Input::Interrupt(3)]).unwrap();
+        timeline
+            .send(vec![Input::Interrupt { hart: 0, cause: 3 }])
+            .unwrap();
         let handler = Kind::Code {
             addr: HANDLER,
             condition: None,

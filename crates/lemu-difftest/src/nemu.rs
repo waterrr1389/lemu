@@ -263,7 +263,8 @@ pub extern "C" fn difftest_raise_intr(number: u64) {
         // On a copy, because an interrupt that is not enabled must not stay
         // pending: the harness could not take it back.
         let mut taken = machine.snapshot().fork();
-        let known = u8::try_from(cause).is_ok_and(|cause| taken.send(Input::Interrupt(cause)));
+        let known =
+            u8::try_from(cause).is_ok_and(|cause| taken.send(Input::Interrupt { hart: 0, cause }));
         match step(&mut taken) {
             Ok(step) if known && step.trap.is_some_and(|trap| trap.interrupt) => *machine = taken,
             _ => complain(&format!("interrupt {cause} is not enabled")),

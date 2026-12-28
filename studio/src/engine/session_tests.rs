@@ -272,7 +272,11 @@ fn what_a_machine_cannot_receive_is_refused() {
         code: 1,
         down: true,
     };
-    for input in [Input::Serial(b'a'), key, Input::Interrupt(5)] {
+    for input in [
+        Input::Serial(b'a'),
+        key,
+        Input::Interrupt { hart: 0, cause: 5 },
+    ] {
         let rig = rig(basic(), &COUNT);
         rig.send([Command::Send(input)]);
         rig.until(|f| f.refusal.is_some());
@@ -437,7 +441,10 @@ fn typing_in_a_branch_is_not_mixed_with_what_was_typed_later() {
     );
     rig.send([Command::Step(100)]);
     rig.until(|f| f.state.position() == 100);
-    rig.send([Command::Send(a), Command::Send(Input::Interrupt(11))]);
+    rig.send([
+        Command::Send(a),
+        Command::Send(Input::Interrupt { hart: 0, cause: 11 }),
+    ]);
     rig.until(|f| inputs(f, 0).len() == 2);
     let interrupt = inputs(&rig.session.frame(), 0)[1];
     rig.send([Command::Step(100)]);
@@ -580,7 +587,7 @@ fn a_run_that_is_left_shows_its_whole_past() {
     let rig = rig(basic(), &COUNT);
     rig.send([Command::Run]);
     let now = rig.until(|f| f.state.position() > 1000).state.position();
-    let key = Input::Interrupt(11);
+    let key = Input::Interrupt { hart: 0, cause: 11 };
     rig.send([
         Command::Send(key),
         Command::Branch {

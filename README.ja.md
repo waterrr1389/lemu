@@ -151,8 +151,8 @@ let past = machine.snapshot();
 
 // Two futures of the same past.
 let (mut timer, mut external) = (past.fork(), past.fork());
-assert!(timer.send(Input::Interrupt(7)));
-assert!(external.send(Input::Interrupt(11)));
+assert!(timer.send(Input::Interrupt { hart: 0, cause: 7 }));
+assert!(external.send(Input::Interrupt { hart: 0, cause: 11 }));
 timer.run(1_000_000);
 external.run(1_000_000);
 println!("{:#x} {:#x}", timer.pc(), external.pc());

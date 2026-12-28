@@ -199,7 +199,10 @@ struct Sample {
 fn random_input(random: &mut Random) -> Input {
     match random.below(3) {
         0 => Input::Answer(random.below(1 << 32)),
-        _ => Input::Interrupt(random.pick(&[3, 7, 11])),
+        _ => Input::Interrupt {
+            hart: 0,
+            cause: random.pick(&[3, 7, 11]),
+        },
     }
 }
 
@@ -250,7 +253,10 @@ fn sample(random: &mut Random) -> Sample {
             }
             Stop::Waiting(Wait::Interrupt) => {
                 sleeps += 1;
-                let interrupt = Input::Interrupt(random.pick(&[3, 7, 11]));
+                let interrupt = Input::Interrupt {
+                    hart: 0,
+                    cause: random.pick(&[3, 7, 11]),
+                };
                 assert!(direct.send(interrupt));
                 assert!(run.send(interrupt));
             }

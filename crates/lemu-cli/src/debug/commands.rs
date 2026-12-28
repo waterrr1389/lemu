@@ -1198,7 +1198,10 @@ fn interrupt(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     let cause = text
         .parse()
         .map_err(|_| "give a cause: 3 software, 7 timer, 11 external")?;
-    debugger.send(vec![Input::Interrupt(cause)])
+    debugger.send(vec![Input::Interrupt {
+        hart: debugger.subject().machine().hart(),
+        cause,
+    }])
 }
 
 fn fork(debugger: &mut Debugger, name: &str) -> Result<String, String> {

@@ -1239,7 +1239,8 @@ impl Studio {
             }
             Purpose::Interrupt => {
                 let cause = u8::try_from(parse_value(text, 8)?).map_err(|e| e.to_string())?;
-                w.send(Command::Send(lemu::Input::Interrupt(cause)));
+                let hart = w.state().hart();
+                w.send(Command::Send(lemu::Input::Interrupt { hart, cause }));
             }
             Purpose::Step => {
                 let digits = text.chars().filter(|c| !matches!(c, ',' | '_' | ' '));
