@@ -337,3 +337,12 @@ def test_every_result_can_be_printed(system):
     results += [system.compare(system), system.controls]
     for result in results:
         assert "object at 0x" not in repr(result)
+
+
+def test_floating_point_registers_have_64_bits_on_every_machine():
+    machine = rvbranch.Machine(MONITOR, board="virt")
+    assert machine.bits == 32
+    machine.registers["fa0"] = 0x3FF8_0000_0000_0000
+    assert machine.registers["fa0"] == 0x3FF8_0000_0000_0000
+    machine.registers["fa0"] = -1
+    assert machine.registers["fa0"] == (1 << 64) - 1

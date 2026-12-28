@@ -561,7 +561,12 @@ impl Registers {
 
     fn __setitem__(&self, py: Python<'_>, name: &str, value: i128) -> PyResult<()> {
         let mut this = self.machine.borrow_mut(py);
-        let size = this.machine().bits() as usize / 8;
+        let is_float = |index| this.machine().isa().is_float(index);
+        let size = match this.register(name).filter(|_| !self.controls) {
+            // As wide on every machine.
+            Some(index) if is_float(index) => 8,
+            _ => this.machine().bits() as usize / 8,
+        };
         let mut bytes = arguments::number_bytes(value, size)?;
         bytes.resize(8, 0);
         let value = u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
