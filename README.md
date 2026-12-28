@@ -239,5 +239,8 @@ On Linux it needs a Vulkan driver. It has not been tried on macOS.
 - [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
 
+The name is that of the underwater park in the visual novel *Ever17*, with which
+this project has no other connection.
+
 Licensed under either [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at
 your option.
