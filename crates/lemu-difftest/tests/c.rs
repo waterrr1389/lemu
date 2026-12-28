@@ -12,16 +12,18 @@ fn check(output: Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-/// The library next to this test, where cargo has built it.
+/// The shared library. Where cargo puts it differs between versions, so cargo
+/// is asked, which has built it for the tests already.
 fn library() -> PathBuf {
     use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
-    let test = std::env::current_exe().unwrap();
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo.args(["build", "--lib", "--locked", "--message-format=json"]);
+    cargo.current_dir(env!("CARGO_MANIFEST_DIR"));
+    let messages = check(cargo.output().unwrap());
     let name = format!("{DLL_PREFIX}lemu_difftest{DLL_SUFFIX}");
-    let found = test
-        .ancestors()
-        .map(|dir| dir.join(&name))
-        .find(|p| p.exists());
-    found.expect("cargo builds the shared library with the tests")
+    let mut texts = messages.split('"');
+    let found = texts.find(|text| Path::new(text).file_name() == Some(name.as_ref()));
+    found.expect("cargo names what it builds").into()
 }
 
 #[test]
