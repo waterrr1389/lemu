@@ -48,6 +48,8 @@ pub const REST: f32 = 200.;
 const SPEAKS: f32 = 3.;
 /// Marks attract the playhead within this distance.
 const SNAP: f32 = 5.;
+/// The wheel zooms around an edge of time within this distance.
+const EDGE: f32 = 32.;
 
 pub fn plot_width(width: f32) -> f32 {
     (width - RIGHT).max(1.)
@@ -886,7 +888,11 @@ impl Studio {
             w.view.panned(-dx, width, longest)
         } else {
             let factor = (-f64::from(dy) * 0.006).exp();
-            w.view.zoomed(factor, x.clamp(0., width), width, longest)
+            // The beginning and the present are where time is zoomed into
+            // most, and the pointer rarely meets them to the pixel.
+            let edges = [0, w.frame.state.position()];
+            let x = w.view.anchor(x.clamp(0., width), width, &edges, EDGE);
+            w.view.zoomed(factor, x, width, longest)
         });
         cx.notify();
     }

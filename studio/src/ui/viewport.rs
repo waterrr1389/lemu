@@ -59,6 +59,18 @@ impl Viewport {
         .clamped(longest)
     }
 
+    /// Where to zoom around for a pointer at `x`: an edge of time in sight
+    /// within `reach` pixels of it, such as the beginning, which is hard to point at
+    /// exactly, or else the pointer itself.
+    pub fn anchor(&self, x: f32, width: f32, edges: &[u64], reach: f32) -> f32 {
+        let near = edges
+            .iter()
+            .map(|&edge| self.x(edge as f64, width))
+            .filter(|edge| (0. ..=width).contains(edge) && (edge - x).abs() <= reach)
+            .min_by(|a, b| (a - x).abs().total_cmp(&(b - x).abs()));
+        near.unwrap_or(x)
+    }
+
     pub fn panned(self, dx: f32, width: f32, longest: u64) -> Self {
         Self {
             start: self.start + f64::from(dx) / f64::from(width.max(1.)) * self.span,
@@ -115,6 +127,35 @@ mod tests {
             view = view.zoomed(2., 990., 1000., 10_000);
         }
         assert_eq!(view, Viewport::all(10_000));
+    }
+
+    #[test]
+    fn zooming_near_the_beginning_keeps_it_in_place() {
+        let longest = 65_000_000;
+        let mut view = Viewport::all(longest);
+        let edges = [0, longest];
+        // A pointer a little right of where time begins.
+        for _ in 0..20 {
+            let x = view.anchor(20., 1000., &edges, 32.);
+            view = view.zoomed(0.5, x, 1000., longest);
+            assert_eq!(view.start, 0.);
+        }
+        assert!(view.span < 100.);
+        // Elsewhere, around the pointer.
+        let view = Viewport::all(longest);
+        assert_eq!(view.anchor(500., 1000., &edges, 32.), 500.);
+        // The nearer of two edges in reach.
+        let view = Viewport {
+            start: 0.,
+            span: 10.,
+        };
+        assert_eq!(view.anchor(60., 1000., &[0, 1], 200.), 100.);
+        // An edge out of sight does not draw the pointer to it.
+        let view = Viewport {
+            start: 2_000.,
+            span: 100_000.,
+        };
+        assert_eq!(view.anchor(5., 1000., &[0], 32.), 5.);
     }
 
     #[test]
