@@ -1,6 +1,10 @@
 //! Executes random programs on this machine and on QEMU, and compares the two
 //! after every step.
 //!
+//! With several harts, our machine decides whose turn it is, and QEMU follows.
+//! `WFI` is left out: a sleeping QEMU does not answer, and when a hart wakes is
+//! ours to decide.
+//!
 //! `LEMU_ROUNDS` sets how many programs run, `LEMU_SEED` which.
 //! Older versions of QEMU differ from the manual where 11.1 does not;
 //! `lockstep/build-qemu.sh` builds that one.
@@ -10,19 +14,23 @@
 mod qemu;
 
 use lemu::{
-    Access, AccessKind, Computer, Config, Machine, Observer, Stop, Trap,
+    Access, AccessKind, Computer, Config, Input, Machine, Observer, Stop, Trap,
     riscv::{
-        RAM_BASE, Xlen, csr_name, disassemble,
+        RAM_BASE, Turns, Xlen, csr_name, disassemble,
         float::Format,
         inst::{Inst, Op, System, TABLE},
     },
 };
 use qemu::Qemu;
+use std::ops::Range;
 
 const MEGABYTES: usize = 16;
+/// For each hart.
 const STEPS: usize = 400;
 
 // Where the parts of a program are, from the start of RAM.
+/// Each hart has its own start and its own values for it.
+const START_SIZE: u64 = 0x400;
 const CODE: u64 = 0x1000;
 const CODE_SIZE: u64 = 0x2000;
 const TABLES: u64 = 0x3000;
@@ -120,9 +128,11 @@ impl Random {
     }
 }
 
-/// What the two harts are.
+/// What the harts of both machines are.
 #[derive(Clone, Copy)]
 struct Hart {
+    /// How many there are, at most four.
+    harts: u8,
     xlen: Xlen,
     compressed: bool,
     float: bool,
@@ -154,6 +164,7 @@ impl Hart {
 
     fn config(self) -> Config {
         Config {
+            harts: self.harts,
             xlen: self.xlen,
             compressed: self.compressed,
             float: self.float,
@@ -176,7 +187,7 @@ impl Hart {
         let cpu = format!(
             "rv{bits}i,m=on,a=on,f={float},d={float},c={compressed},zicsr=on,zifencei=on,zicntr=on,u=on,{supervisor}"
         );
-        Qemu::start(bits, &cpu, self.float, MEGABYTES)
+        Qemu::start(bits, &cpu, self.float, MEGABYTES, self.harts)
     }
 
     fn csrs(self) -> Vec<u16> {
@@ -426,8 +437,66 @@ impl Hart {
         raw
     }
 
-    /// An image of RAM. It starts with instructions that set up all registers
-    /// and enter random code, perhaps in a lower privilege.
+    /// Where data is that instructions reach through a pointer. Several harts
+    /// mostly meet at a few places.
+    fn data(self, random: &mut Random) -> u64 {
+        if self.harts > 1 && !random.one_in(4) {
+            return RAM_BASE + DATA + 0x400 + 8 * random.below(4);
+        }
+        random.data()
+    }
+
+    /// Instructions for `at` that concern other harts, which random ones seldom
+    /// do.
+    fn shared(self, at: u64, random: &mut Random) -> Vec<u32> {
+        let noise = random.next() as u32;
+        // Another register than the pointers, and not zero.
+        let register = 16 + (noise & 15);
+        let value = noise >> 4 & 0x1f;
+        if random.one_in(4) {
+            // lui register, 0x2000, and sw value, 4 * hart(register): start or
+            // end a software interrupt.
+            let hart = random.below(self.harts.into()) as u32;
+            return vec![
+                0x0200_0037 | register << 7,
+                value << 20 | register << 15 | 2 << 12 | (4 * hart) << 7 | 0x23,
+            ];
+        }
+        // auipc register, and addi register, register: one of two places.
+        let place = DATA + 0x400 + 8 * random.below(2);
+        let upper = (DATA - (at & !0xfff)) as u32;
+        let lower = (place - DATA) as u32;
+        let page_offset = (at & 0xfff) as u32;
+        let mut code = vec![
+            upper | register << 7 | 0x17,
+            lower.wrapping_sub(page_offset) << 20 | register << 15 | register << 7 | 0x13,
+        ];
+        let size = if self.bits() == 32 {
+            2
+        } else {
+            2 + (noise >> 9 & 1)
+        };
+        let access = register << 15 | size << 12 | (noise >> 10 & 0x1f) << 7;
+        match random.below(4) {
+            // A store, or amoadd.
+            0 => code.push(value << 20 | register << 15 | size << 12 | 0x23),
+            1 => code.push(value << 20 | access | 0x2f),
+            _ => {
+                let (load, store) = (2 << 27 | 0x2f, 3 << 27 | 0x2f);
+                let result = (noise >> 15 & 15) << 7;
+                code.push(load | register << 15 | size << 12 | result);
+                if random.one_in(2) {
+                    let between = self.instruction(random);
+                    code.extend((between & 3 == 3).then_some(between));
+                }
+                code.push(store | value << 20 | access);
+            }
+        }
+        code
+    }
+
+    /// An image of RAM. It starts with instructions for each hart that set up
+    /// all its registers and enter random code, perhaps in a lower privilege.
     /// Also returns how many instructions that takes.
     fn program(self, random: &mut Random) -> (Vec<u8>, usize) {
         let mut image = vec![0; SIZE];
@@ -436,74 +505,93 @@ impl Hart {
         };
         let load = if self.bits() == 32 { 0x2003 } else { 0x3003 };
         let load = |rd: u32, slot: u32| (slot * 8) << 20 | 5 << 15 | rd << 7 | load;
-        let mut start = vec![
-            0x3000_1073,                      // csrw mstatus, zero
-            0xfff0_0313,                      // li t1, -1
-            0x0200_42b7,                      // lui t0, 0x2004
-            0x0062_a023,                      // sw t1, 0(t0): the timer is not set
-            0x0062_a223,                      // sw t1, 4(t0)
-            0x0200_02b7,                      // lui t0, 0x2000
-            0x0002_a023,                      // sw zero, 0(t0): no software interrupt
-            TABLES as u32 | 5 << 7 | 0x17,    // auipc t0, TABLES
-            (-28i32 as u32) << 20 | 0x2_8293, // addi t0, t0, -28
-        ];
-        let mut slots = 0;
-        if self.float {
-            start.push(0x0000_6337); // lui t1, 6
-            start.push(0x3003_1073); // csrw mstatus, t1: floating point is on
-            for register in 0..32 {
-                put(TABLES + 8 * slots, &random.float().to_le_bytes());
-                // fld register, slot(t0)
-                start.push((slots as u32 * 8) << 20 | 5 << 15 | 3 << 12 | register << 7 | 0x07);
+        let mut setup = 0;
+        for hart in 0..u32::from(self.harts) {
+            let first = START_SIZE * u64::from(hart);
+            let tables = TABLES + first;
+            let mut start = vec![
+                0x3000_1073,                      // csrw mstatus, zero
+                0xfff0_0313,                      // li t1, -1
+                0x0200_42b7,                      // lui t0, 0x2004
+                0x0062_a023 | (8 * hart) << 7,    // sw t1, 8 * hart(t0): the timer is not set
+                0x0062_a223 | (8 * hart) << 7,    // sw t1, 8 * hart + 4(t0)
+                0x0200_02b7,                      // lui t0, 0x2000
+                0x0002_a023 | (4 * hart) << 7,    // sw zero, 4 * hart(t0): no software interrupt
+                TABLES as u32 | 5 << 7 | 0x17,    // auipc t0, TABLES
+                (-28i32 as u32) << 20 | 0x2_8293, // addi t0, t0, -28
+            ];
+            let mut slots = 0;
+            if self.float {
+                start.push(0x0000_6337); // lui t1, 6
+                start.push(0x3003_1073); // csrw mstatus, t1: floating point is on
+                for register in 0..32 {
+                    put(tables + 8 * slots, &random.float().to_le_bytes());
+                    // fld register, slot(t0)
+                    start.push((slots as u32 * 8) << 20 | 5 << 15 | 3 << 12 | register << 7 | 0x07);
+                    slots += 1;
+                }
+                // Any flags and a mode, seldom one that does not exist.
+                let mode = if random.one_in(12) {
+                    5 + random.below(3)
+                } else {
+                    random.below(5)
+                };
+                let state = mode << 5 | random.pick(&[0, 0, 0, 0x1f, 0x10]);
+                put(tables + 8 * slots, &state.to_le_bytes());
+                start.push(load(6, slots as u32));
+                start.push(0x0033_1073); // csrw fcsr, t1
                 slots += 1;
             }
-            // Any flags and a mode, seldom one that does not exist.
-            let mode = if random.one_in(12) {
-                5 + random.below(3)
-            } else {
-                random.below(5)
-            };
-            let state = mode << 5 | random.pick(&[0, 0, 0, 0x1f, 0x10]);
-            put(TABLES + 8 * slots, &state.to_le_bytes());
-            start.push(load(6, slots as u32));
-            start.push(0x0033_1073); // csrw fcsr, t1
-            slots += 1;
+            for csr in self.csrs() {
+                put(
+                    tables + 8 * slots,
+                    &self.csr_value(csr, random).to_le_bytes(),
+                );
+                start.push(load(6, slots as u32));
+                start.push(u32::from(csr) << 20 | 6 << 15 | 0x1073); // csrw csr, t1
+                slots += 1;
+            }
+            // Forget a reservation of the program before: sc.w zero, zero, (t0)
+            start.push(0x1802_a02f);
+            for register in (1..32).filter(|&r| r != 5).chain([5]) {
+                let value = if POINTERS.contains(&(register as u8)) {
+                    self.data(random) & !(if random.one_in(4) { 0 } else { 7 })
+                } else {
+                    match random.below(6) {
+                        0 => self.data(random),
+                        1 => random.code(),
+                        _ => random.value(),
+                    }
+                };
+                put(tables + 8 * slots, &value.to_le_bytes());
+                start.push(load(register, slots as u32));
+                slots += 1;
+            }
+            start.push(0x3020_0073); // mret
+            setup = start.len();
+            let start: Vec<u8> = start.iter().flat_map(|raw| raw.to_le_bytes()).collect();
+            assert!(start.len() as u64 <= START_SIZE);
+            put(first, &start);
         }
-        for csr in self.csrs() {
-            put(
-                TABLES + 8 * slots,
-                &self.csr_value(csr, random).to_le_bytes(),
-            );
-            start.push(load(6, slots as u32));
-            start.push(u32::from(csr) << 20 | 6 << 15 | 0x1073); // csrw csr, t1
-            slots += 1;
-        }
-        // Forget a reservation of the program before: sc.w zero, zero, (t0)
-        start.push(0x1802_a02f);
-        for register in (1..32).filter(|&r| r != 5).chain([5]) {
-            let value = if POINTERS.contains(&(register as u8)) {
-                random.data() & !(if random.one_in(4) { 0 } else { 7 })
-            } else {
-                match random.below(6) {
-                    0 => random.data(),
-                    1 => random.code(),
-                    _ => random.value(),
-                }
-            };
-            put(TABLES + 8 * slots, &value.to_le_bytes());
-            start.push(load(register, slots as u32));
-            slots += 1;
-        }
-        start.push(0x3020_0073); // mret
-        let setup = start.len();
-        let start: Vec<u8> = start.iter().flat_map(|raw| raw.to_le_bytes()).collect();
-        put(0, &start);
 
         if self.supervisor {
             put(PAGING, &self.page_tables(random));
         }
+        // One in how many instructions concerns other harts.
+        let shared = if self.harts > 1 {
+            random.pick(&[2, 8])
+        } else {
+            0
+        };
         let mut at = CODE;
         while at < CODE + CODE_SIZE {
+            if shared > 0 && random.one_in(shared) && at + 20 <= CODE + CODE_SIZE {
+                for raw in self.shared(at, random) {
+                    put(at, &raw.to_le_bytes());
+                    at += 4;
+                }
+                continue;
+            }
             let raw = self.instruction(random);
             let len = if raw & 3 == 3 && at + 4 <= CODE + CODE_SIZE {
                 4
@@ -537,7 +625,7 @@ struct Last {
     outside: bool,
     /// Where it loaded and stored, if it did.
     loaded: Option<u64>,
-    stored: Option<std::ops::Range<u64>>,
+    stored: Option<Range<u64>>,
     /// The floating point register it wrote and the value.
     float: Option<(u8, u64)>,
     /// Whether it changed fcsr.
@@ -617,7 +705,7 @@ impl Last {
 
 /// Whether QEMU has found memory protected where the manual also allows what we
 /// did, or demands it. `elsewhere` is whether it goes on at another place.
-fn protected_there(last: &Last, elsewhere: bool, qemu: &mut Qemu) -> bool {
+fn protected_there(hart: u8, last: &Last, elsewhere: bool, qemu: &mut Qemu) -> bool {
     // A page fault for an atomic access to a page that may not be written comes
     // before what is wrong with the memory. QEMU tries to read first.
     let page_fault = last.marks_differ() && last.trap.is_some_and(|trap| trap.cause == 15);
@@ -628,188 +716,302 @@ fn protected_there(last: &Last, elsewhere: bool, qemu: &mut Qemu) -> bool {
     if !page_fault && !completed {
         return false;
     }
-    let (cause, value) = match qemu.privilege() {
+    let (cause, value) = match qemu.privilege(hart) {
         3 => (0x342, 0x343),
         _ => (0x142, 0x143),
     };
-    let refused = matches!(qemu.csr(cause), Some(5 | 7));
-    let crossing = qemu.csr(value).is_some_and(|addr| addr % 4096 > 4088);
+    let refused = matches!(qemu.csr(hart, cause), Some(5 | 7));
+    let crossing = qemu.csr(hart, value).is_some_and(|addr| addr % 4096 > 4088);
     refused && (page_fault || crossing)
 }
 
 /// Whether we refused an access of 8 bytes that has an entry of 4 bytes in its
 /// middle. The manual says so, but QEMU looks only at both ends of an access.
-fn protected_inside(machine: &Machine, last: &Last) -> bool {
+fn protected_inside(hart: u8, machine: &Machine, last: &Last) -> bool {
     let Some(trap) = last.trap.filter(|trap| matches!(trap.cause, 5 | 7)) else {
         return false;
     };
     // Pages keep the lower part of an address.
     let from = trap.value & 0xfff;
-    let modes = machine.control(0x3a0).unwrap();
+    let modes = machine.control_of(hart, 0x3a0).unwrap();
     (0..4u16).any(|entry| {
-        let at = machine.control(0x3b0 + entry).unwrap() << 2 & 0xfff;
+        let at = machine.control_of(hart, 0x3b0 + entry).unwrap() << 2 & 0xfff;
         let four_bytes = modes >> (8 * entry + 3) & 3 == 2;
         four_bytes && from < at && at + 4 < from + 8
     })
 }
 
+/// A reservation, as far as QEMU and the manual may disagree about it.
+#[derive(Clone, Copy)]
+struct Reserved {
+    addr: u64,
+    /// As in the instruction.
+    size: u32,
+    /// What the hart has loaded.
+    value: u64,
+    /// Whether the hart itself has stored to the place since.
+    overwritten: bool,
+    /// Whether another hart has.
+    foreign: bool,
+}
+
+impl Reserved {
+    fn meets(&self, stored: &Range<u64>) -> bool {
+        stored.start < self.addr + (1 << self.size) && self.addr < stored.end
+    }
+}
+
+fn number(machine: &Machine, addr: u64, size: u32) -> u64 {
+    let mut bytes = [0; 8];
+    machine.read(addr, &mut bytes[..1 << size]);
+    u64::from_le_bytes(bytes)
+}
+
 /// Runs one program. Returns how many steps were compared.
-fn round(hart: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
+fn round(kind: Hart, qemu: &mut Qemu, seed: u64) -> Result<usize, String> {
     let mut random = Random(seed);
-    let (image, setup) = hart.program(&mut random);
-    let mut machine = Machine::new(hart.config()).unwrap();
+    let (image, setup) = kind.program(&mut random);
+    let mean = random.pick(&[1, 2, 5, 30]);
+    let turns = Turns {
+        mean: mean as u32,
+        seed: Some(seed),
+    };
+    let config = Config {
+        turns,
+        ..kind.config()
+    };
+    let mut machine = Machine::new(config).unwrap();
     assert!(machine.write(RAM_BASE, &image));
-    qemu.restart(RAM_BASE);
+    let harts = 0..kind.harts;
+    for hart in harts.clone() {
+        let start = RAM_BASE + START_SIZE * u64::from(hart);
+        machine.set_pc_of(hart, start);
+        machine.set_register_of(hart, 10, 0);
+        qemu.restart(hart, start);
+    }
     qemu.write(RAM_BASE, &image);
 
+    let limit = STEPS * harts.len();
     let mut history = vec![];
     let mut steps = 0;
-    let mut reserved = None;
+    let mut made = vec![0; harts.len()];
+    // Harts whose next step is one that the two make differently for a reason
+    // we know. They stay before it, and the others go on.
+    let mut left: Vec<u8> = harts.clone().collect();
+    let mut reserved: Vec<Option<Reserved>> = vec![None; harts.len()];
+    let mut meeting = false;
     let mut different = vec![];
-    while steps < STEPS && different.is_empty() {
+    while steps < limit && different.is_empty() {
+        // Between a load-reserved and its store-conditional, others often go on
+        // for long enough to store there, too.
+        let interfere = meeting && random.one_in(2);
+        meeting = false;
+        if interfere || !left.contains(&machine.hart()) {
+            let hart = random.pick(&left);
+            let steps = 1 + random.below(if interfere { 60 } else { 2 * mean });
+            assert!(machine.send(Input::Turn { hart, steps }));
+        }
+        let hart = machine.hart();
+        let before = (left.len() > 1).then(|| machine.clone());
+        let of_hart = usize::from(hart);
         let mut last = Last::default();
-        let waiting = machine.control(0x344).unwrap() & machine.control(0x304).unwrap();
+        let waiting =
+            machine.control_of(hart, 0x344).unwrap() & machine.control_of(hart, 0x304).unwrap();
+        // Whether the value that the hart has reserved is there, perhaps again.
+        let restored = reserved[of_hart]
+            .is_some_and(|it| it.foreign && number(&machine, it.addr, it.size) == it.value);
         let stop = machine.run_with(1, &mut last);
         let text = match last.raw {
             0 => String::new(),
-            raw => disassemble(raw, last.pc, hart.xlen, |_| None).to_string(),
+            raw => disassemble(raw, last.pc, kind.xlen, |_| None).to_string(),
         };
-        // A handler that cannot run ends the program: QEMU traps on forever.
-        if stop != Stop::Limit {
-            break;
-        }
         // QEMU stores and yet reports a failure if the sizes differ. It also
         // compares values, and so fails when the hart itself has stored to the
-        // place since. The manual allows both, success and failure.
+        // place since. The manual allows both, success and failure. For the same
+        // reason it succeeds, against the manual, when another hart has stored
+        // to the place and the value is the same.
         let size = last.raw >> 12 & 7;
-        let mixed = match last.raw & 0xf800_007f {
-            0x1000_002f => {
-                reserved = last.loaded.map(|addr| (size, addr, false));
-                false
-            }
-            0x1800_002f => reserved
-                .take()
-                .is_some_and(|(reserved, _, overwritten)| reserved != size || overwritten),
-            _ => {
-                if let (Some((size, addr, overwritten)), Some(stored)) =
-                    (&mut reserved, &last.stored)
-                {
-                    *overwritten |= stored.start < *addr + (1 << *size) && *addr < stored.end;
-                }
-                false
-            }
-        };
+        let conditional = last.raw & 0xf800_007f == 0x1800_002f;
+        let mixed = conditional
+            && reserved[of_hart].is_some_and(|it| it.size != size || it.overwritten || restored);
+        // Where QEMU cannot tell, the manual does: a store of another hart ends the
+        // reservation, whatever it stores.
+        let result = last.raw >> 7 & 31;
+        if conditional
+            && last.trap.is_none()
+            && result != 0
+            && reserved[of_hart].is_some_and(|it| it.foreign)
+            && machine.register_of(hart, result as u8) == 0
+        {
+            different.push(format!("{hart} stored in spite of another hart"));
+        }
         // Without the extension for more interrupts, QEMU takes the one with the
         // lowest number first and not the one that the manual says.
         let interrupted = last.trap.is_some_and(|trap| trap.interrupt);
         let order = interrupted && waiting.count_ones() > 1;
         // Lower levels are as wide as the hart. QEMU can make them narrower, but
         // ignores a width of zero.
-        let narrower = |value: u64| matches!(value >> 32 & 3, 1 | 3) && hart.xlen == Xlen::Rv64;
+        let narrower = |value: u64| matches!(value >> 32 & 3, 1 | 3) && kind.xlen == Xlen::Rv64;
         let width = matches!(last.control, Some((0x100 | 0x300, value)) if narrower(value))
             && last.trap.is_none();
-        if last.differs() || mixed || order || width {
-            break;
+        // Each hart of QEMU remembers translations until it is told to forget
+        // them. Ours all see a new page table at once.
+        let tables = RAM_BASE + PAGING..RAM_BASE + SIZE as u64;
+        let remapped = kind.harts > 1
+            && (last.stored.as_ref())
+                .is_some_and(|it| it.start < tables.end && tables.start < it.end);
+        // QEMU traps on forever if a handler cannot run.
+        let stuck = stop != Stop::Limit;
+        let known = stuck || last.differs() || mixed || order || width || remapped;
+        if known && different.is_empty() {
+            // The step may have changed memory, so without the others, there is
+            // nothing left to compare.
+            let Some(before) = before else {
+                return Ok(steps);
+            };
+            machine = before;
+            left.retain(|&other| other != hart);
+            continue;
+        }
+        if conditional {
+            reserved[of_hart] = None;
+        }
+        if last.raw & 0xf800_007f == 0x1000_002f {
+            meeting = left.len() > 1;
+            reserved[of_hart] = last.loaded.map(|addr| Reserved {
+                addr,
+                size,
+                value: number(&machine, addr, size),
+                overwritten: false,
+                foreign: false,
+            });
+        }
+        if let Some(stored) = &last.stored {
+            for (other, it) in reserved.iter_mut().enumerate() {
+                if let Some(it) = it.as_mut().filter(|it| it.meets(stored)) {
+                    it.overwritten |= other == of_hart;
+                    it.foreign |= other != of_hart;
+                }
+            }
         }
         steps += 1;
+        made[of_hart] += 1;
         history.push(format!(
-            "{:#x}: {:08x} {text:32} {:?}",
+            "{hart} {:#x}: {:08x} {text:32} {:?}",
             last.pc, last.raw, last.trap
         ));
-        qemu.step();
-        let theirs = qemu.registers();
-        let elsewhere = theirs[32] != machine.pc();
-        if hart.supervisor
-            && (protected_there(&last, elsewhere, qemu)
-                || elsewhere && protected_inside(&machine, &last))
+        qemu.step(hart);
+        let all: Vec<_> = harts.clone().map(|hart| qemu.registers(hart)).collect();
+        let elsewhere = all[of_hart][32] != machine.pc_of(hart);
+        if kind.supervisor
+            && (protected_there(hart, &last, elsewhere, qemu)
+                || elsewhere && protected_inside(hart, &machine, &last))
         {
             return Ok(steps - 1);
         }
-        for (i, &theirs) in theirs[..32].iter().enumerate() {
-            let ours = machine.register(i as u8);
-            if ours != theirs {
-                different.push(format!("x{i}: {ours:#x}, QEMU {theirs:#x}"));
+        for (hart, theirs) in harts.clone().zip(all) {
+            for (i, &theirs) in theirs[..32].iter().enumerate() {
+                let ours = machine.register_of(hart, i as u8);
+                if ours != theirs {
+                    different.push(format!("{hart} x{i}: {ours:#x}, QEMU {theirs:#x}"));
+                }
+            }
+            let ours = machine.pc_of(hart);
+            if ours != theirs[32] {
+                different.push(format!("{hart} pc: {ours:#x}, QEMU {:#x}", theirs[32]));
             }
         }
         if let Some((register, ours)) = last.float {
-            let theirs = qemu.float(register.into());
+            let theirs = qemu.float(hart, register.into());
             if ours != theirs {
-                different.push(format!("f{register}: {ours:#x}, QEMU {theirs:#x}"));
+                different.push(format!("{hart} f{register}: {ours:#x}, QEMU {theirs:#x}"));
             }
         }
-        if hart.float && last.raw & 0x7f == 0x53 {
-            let ours = machine.control(0x003).unwrap();
+        if let Some(stored) = last.stored.as_ref().filter(|it| it.start >= RAM_BASE) {
+            different.extend(memory(&machine, qemu, stored.clone()));
+        }
+        if kind.float && last.raw & 0x7f == 0x53 {
+            let ours = machine.control_of(hart, 0x003).unwrap();
             // It cannot be read while floating point is off.
-            let theirs = qemu.csr(0x003).unwrap_or(ours);
+            let theirs = qemu.csr(hart, 0x003).unwrap_or(ours);
             if ours != theirs {
-                different.push(format!("fcsr: {ours:#x}, QEMU {theirs:#x}"));
+                different.push(format!("{hart} fcsr: {ours:#x}, QEMU {theirs:#x}"));
             }
-        }
-        if machine.pc() != theirs[32] {
-            let ours = machine.pc();
-            different.push(format!("pc: {ours:#x}, QEMU {:#x}", theirs[32]));
         }
         // QEMU may take floating point for changed although fcsr is the same,
         // since it tells more kinds of exceptions apart. The manual allows that.
         let same = last.float.is_none() && !last.flags;
-        if hart.float && last.raw & 0x7f == 0x53 && same && different.is_empty() {
+        if kind.float && last.raw & 0x7f == 0x53 && same && different.is_empty() {
             let state = |mstatus: Option<u64>| mstatus.unwrap() >> 13 & 3;
-            if state(machine.control(0x300)) != 3 && state(qemu.csr(0x300)) == 3 {
-                break;
+            if state(machine.control_of(hart, 0x300)) != 3 && state(qemu.csr(hart, 0x300)) == 3 {
+                return Ok(steps);
             }
         }
         let interesting = last.trap.is_some() || last.raw & 0x7f == 0x73;
-        if steps >= setup && (interesting || steps == STEPS || !different.is_empty()) {
-            for csr in hart.csrs() {
-                let mask = hart.comparable(csr);
-                let ours = machine.control(csr).unwrap();
-                let theirs = qemu.csr(csr).unwrap_or(ours);
-                let (ours, theirs) = (ours & mask, theirs & mask);
-                if ours != theirs {
-                    let name = csr_name(csr).unwrap();
-                    different.push(format!("{name}: {ours:#x}, QEMU {theirs:#x}"));
-                }
-            }
-            let (ours, theirs) = (u64::from(machine.privilege()), qemu.privilege());
-            if ours != theirs {
-                different.push(format!("privilege: {ours}, QEMU {theirs}"));
+        let end = steps == limit || !different.is_empty();
+        for other in harts.clone() {
+            let ready = made[usize::from(other)] >= setup;
+            if ready && (end || interesting && other == hart) {
+                different.extend(controls(kind, other, &machine, qemu));
             }
         }
         if different.is_empty() && last.marks_differ() {
             return Ok(steps);
         }
     }
-    // A step that QEMU did not make may have changed memory.
-    if steps < STEPS && different.is_empty() {
-        return Ok(steps);
-    }
-    if hart.float {
+    for hart in harts.filter(|_| kind.float) {
         for i in 0..32 {
-            let (ours, theirs) = (machine.register(32 + i), qemu.float(i.into()));
+            let ours = machine.register_of(hart, 32 + i);
+            let theirs = qemu.float(hart, i.into());
             if ours != theirs {
-                different.push(format!("f{i}: {ours:#x}, QEMU {theirs:#x}"));
+                different.push(format!("{hart} f{i}: {ours:#x}, QEMU {theirs:#x}"));
             }
         }
     }
-    let mut ours = vec![0; SIZE];
-    assert!(machine.read(RAM_BASE, &mut ours));
-    let theirs = qemu.read(RAM_BASE, SIZE);
-    for at in (0..SIZE).filter(|&at| ours[at] != theirs[at]).take(8) {
-        let addr = RAM_BASE + at as u64;
-        different.push(format!(
-            "[{addr:#x}]: {:#x}, QEMU {:#x}",
-            ours[at], theirs[at]
-        ));
-    }
+    different.extend(memory(&machine, qemu, RAM_BASE..RAM_BASE + SIZE as u64));
     if different.is_empty() {
         return Ok(steps);
     }
-    let recent = history.len().saturating_sub(12);
+    let recent = history.len().saturating_sub(12 * usize::from(kind.harts));
     Err(format!(
         "seed {seed}, step {steps}:\n  {}\n  {}",
         history[recent..].join("\n  "),
         different.join("\n  ")
     ))
+}
+
+/// The first bytes that differ.
+fn memory(machine: &Machine, qemu: &mut Qemu, range: Range<u64>) -> Vec<String> {
+    let mut ours = vec![0; (range.end - range.start) as usize];
+    assert!(machine.read(range.start, &mut ours));
+    let theirs = qemu.read(range.start, ours.len());
+    let bytes = range.zip(ours.into_iter().zip(theirs));
+    bytes
+        .filter(|(_, (ours, theirs))| ours != theirs)
+        .take(8)
+        .map(|(addr, (ours, theirs))| format!("[{addr:#x}]: {ours:#x}, QEMU {theirs:#x}"))
+        .collect()
+}
+
+/// The CSRs that differ, and the privilege if it does.
+fn controls(kind: Hart, hart: u8, machine: &Machine, qemu: &mut Qemu) -> Vec<String> {
+    let mut different = vec![];
+    for csr in kind.csrs() {
+        let mask = kind.comparable(csr);
+        let ours = machine.control_of(hart, csr).unwrap();
+        let theirs = qemu.csr(hart, csr).unwrap_or(ours);
+        let (ours, theirs) = (ours & mask, theirs & mask);
+        if ours != theirs {
+            let name = csr_name(csr).unwrap();
+            different.push(format!("{hart} {name}: {ours:#x}, QEMU {theirs:#x}"));
+        }
+    }
+    let ours = u64::from(machine.privilege_of(hart));
+    let theirs = qemu.privilege(hart);
+    if ours != theirs {
+        different.push(format!("{hart} privilege: {ours}, QEMU {theirs}"));
+    }
+    different
 }
 
 fn compare(hart: Hart) {
@@ -844,6 +1046,7 @@ fn compare(hart: Hart) {
 #[ignore = "needs qemu-system-riscv32"]
 fn rv32() {
     compare(Hart {
+        harts: 1,
         xlen: Xlen::Rv32,
         compressed: true,
         float: false,
@@ -855,6 +1058,7 @@ fn rv32() {
 #[ignore = "needs qemu-system-riscv32"]
 fn rv32_without_compressed_instructions() {
     compare(Hart {
+        harts: 1,
         xlen: Xlen::Rv32,
         compressed: false,
         float: false,
@@ -866,6 +1070,7 @@ fn rv32_without_compressed_instructions() {
 #[ignore = "needs qemu-system-riscv64"]
 fn rv64() {
     compare(Hart {
+        harts: 1,
         xlen: Xlen::Rv64,
         compressed: true,
         float: false,
@@ -877,6 +1082,7 @@ fn rv64() {
 #[ignore = "needs qemu-system-riscv32"]
 fn rv32_with_supervisor_mode() {
     compare(Hart {
+        harts: 1,
         xlen: Xlen::Rv32,
         compressed: true,
         float: false,
@@ -888,6 +1094,7 @@ fn rv32_with_supervisor_mode() {
 #[ignore = "needs qemu-system-riscv64"]
 fn rv64_with_supervisor_mode() {
     compare(Hart {
+        harts: 1,
         xlen: Xlen::Rv64,
         compressed: true,
         float: false,
@@ -899,6 +1106,7 @@ fn rv64_with_supervisor_mode() {
 #[ignore = "needs qemu-system-riscv32"]
 fn rv32_with_floating_point() {
     compare(Hart {
+        harts: 1,
         xlen: Xlen::Rv32,
         compressed: true,
         float: true,
@@ -910,6 +1118,7 @@ fn rv32_with_floating_point() {
 #[ignore = "needs qemu-system-riscv32"]
 fn rv32_with_floating_point_and_supervisor_mode() {
     compare(Hart {
+        harts: 1,
         xlen: Xlen::Rv32,
         compressed: true,
         float: true,
@@ -921,6 +1130,7 @@ fn rv32_with_floating_point_and_supervisor_mode() {
 #[ignore = "needs qemu-system-riscv64"]
 fn rv64_with_floating_point() {
     compare(Hart {
+        harts: 1,
         xlen: Xlen::Rv64,
         compressed: true,
         float: true,
@@ -932,6 +1142,31 @@ fn rv64_with_floating_point() {
 #[ignore = "needs qemu-system-riscv64"]
 fn rv64_with_floating_point_and_supervisor_mode() {
     compare(Hart {
+        harts: 1,
+        xlen: Xlen::Rv64,
+        compressed: true,
+        float: true,
+        supervisor: true,
+    });
+}
+
+#[test]
+#[ignore = "needs qemu-system-riscv32"]
+fn three_harts_of_rv32() {
+    compare(Hart {
+        harts: 3,
+        xlen: Xlen::Rv32,
+        compressed: true,
+        float: true,
+        supervisor: true,
+    });
+}
+
+#[test]
+#[ignore = "needs qemu-system-riscv64"]
+fn three_harts_of_rv64() {
+    compare(Hart {
+        harts: 3,
         xlen: Xlen::Rv64,
         compressed: true,
         float: true,
@@ -967,6 +1202,7 @@ impl Observer<Machine> for Log {
 fn every_step_is_the_same_for_a_fresh_copy() {
     for seed in 0..60 {
         let hart = Hart {
+            harts: 1,
             xlen: if seed % 2 == 0 {
                 Xlen::Rv32
             } else {
