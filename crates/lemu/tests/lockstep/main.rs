@@ -2,6 +2,8 @@
 //! after every step.
 //!
 //! `LEMU_ROUNDS` sets how many programs run, `LEMU_SEED` which.
+//! Older versions of QEMU differ from the manual where 11.1 does not;
+//! `lockstep/build-qemu.sh` builds that one.
 
 #![cfg(unix)]
 

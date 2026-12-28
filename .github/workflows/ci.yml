@@ -59,7 +59,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y qemu-system-riscv
+      - uses: actions/cache@v4
+        id: qemu
+        with:
+          path: target/qemu
+          key: qemu-${{ runner.arch }}-${{ hashFiles('crates/lemu/tests/lockstep/build-qemu.sh') }}
+      - if: steps.qemu.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update && sudo apt-get install -y libglib2.0-dev ninja-build python3-venv
+          crates/lemu/tests/lockstep/build-qemu.sh target/qemu
+      - run: echo "$PWD/target/qemu" >> "$GITHUB_PATH"
       - run: cargo test --release --test lockstep --test devices --locked -- --ignored
       - run: cargo test --release --test xv6 --locked
 
