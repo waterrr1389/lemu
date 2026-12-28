@@ -26,8 +26,15 @@ everything. No code below the public API reads the host's clock, files, random
 numbers or environment. Time inside a machine follows from the step count.
 
 **Position is the step count.** A step executes one instruction or takes one
-interrupt. Position *p* is the state after *p* steps. Inputs and edits happen
-at a position, before the step that follows it.
+interrupt of one hart. Position *p* is the state after *p* steps, of all harts
+together. Inputs and edits happen at a position, before the step that follows it.
+
+**Harts take turns, and the order is state.** `Computer::hart` tells which one
+makes the next step. How long its turn lasts and who comes next follow from the
+state of the machine, random lengths included, and an `Input` can give the turn to
+a hart. So a run is repeated exactly, whatever the interleaving. This is settled at
+every position: `Machine::settle` runs after each change from outside, and doing it
+twice changes nothing.
 
 **Everything from outside is an `Input`.** What a device has received is state
 and is copied by a fork. What has not arrived yet belongs to the environment.
@@ -58,6 +65,15 @@ an instruction means by default.
 - The clock runs at 10 MHz, one tick for ten steps. `WFI` moves it on to the
   next timer interrupt instead of spending steps. Without one it completes, and
   the machine stops with `Waiting` until something arrives.
+- Memory is sequentially consistent: each step sees every earlier one of every
+  hart. RVWMO allows this, so programs that are right stay right, but one that
+  forgets a `fence` may show no mistake. The same holds for `fence.i` and
+  `sfence.vma`: new code and new page tables count for all harts at once.
+- A hart that sleeps gets no turns. An interrupt from another hart or a timer wakes
+  it when turns change, so up to one turn late. One that is gone by then does not
+  wake it. The clock moves on only if all harts sleep.
 - Misaligned loads and stores succeed in RAM.
 - An exception whose handler cannot be fetched stops the machine with `Fault`.
   The architecture would trap forever at that point.
+- `EBREAK` as the end of a program, a fault, and a read that waits for an answer
+  stop the machine with all its harts.

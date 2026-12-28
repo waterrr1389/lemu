@@ -140,7 +140,8 @@ impl Saved {
     }
 
     /// The contents of a file, for [`from_bytes`](Self::from_bytes). They include
-    /// the program.
+    /// the program. Panics if an event is about the turns of several harts, which
+    /// the format does not have yet.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Writer(MAGIC.to_vec());
         out.number(VERSION);
@@ -273,6 +274,9 @@ impl Writer {
             Event::Input(Input::Key { code, down: true }) => (2, code.into(), None),
             Event::Input(Input::Key { code, down: false }) => (3, code.into(), None),
             Event::Input(Input::Interrupt { cause, .. }) => (4, cause.into(), None),
+            Event::Input(Input::Turn { .. } | Input::Turns(_)) => {
+                panic!("the format has no harts")
+            }
             Event::Edit(Edit::Register { index, value, .. }) => (5, index.into(), Some(value)),
             Event::Edit(Edit::Control { index, value, .. }) => (6, index.into(), Some(value)),
             Event::Edit(Edit::Pc { value: pc, .. }) => (7, pc, None),

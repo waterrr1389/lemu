@@ -195,7 +195,9 @@ impl Program {
                 self.entry
             ));
         }
-        machine.set_pc(self.entry);
+        for hart in 0..machine.harts() {
+            machine.set_pc_of(hart, self.entry);
+        }
         Ok(machine)
     }
 }

@@ -12,6 +12,7 @@ use super::{
     hart::Reservation,
     inst::{Alu, CsrOp, Fpu, Inst, System, Test, Width},
     machine::{Ebreak, Misaligned},
+    paging::Mode,
     pmp::Use,
     semantics::{Hart, execute, execute_any},
     virtio::QUEUE,
@@ -71,6 +72,8 @@ struct Active<'a, O, const RV64: bool> {
     /// restored.
     updated: Vec<(usize, u64)>,
     updated_at: u64,
+    /// The reservations that this ended, with their harts.
+    ended: Vec<(u8, Reservation)>,
     /// Such changes that the observer has not heard of.
     unreported: Vec<Access>,
 }
@@ -86,6 +89,11 @@ impl Machine {
         let mut tables = tables.unwrap_or_else(|| Tables::new(self.ram.pages()));
         let end = self.steps.saturating_add(limit);
         self.reconsider_interrupts();
+        // A copy of a machine has the reservations but no guards.
+        let reserved: Vec<_> = self.parked_reservations().collect();
+        for (_, reservation) in reserved {
+            tables.reserve(reservation.place, &mut self.ram);
+        }
         let mut hart = Active::<O, RV64> {
             machine: self,
             tables: &mut tables,
@@ -93,15 +101,25 @@ impl Machine {
             raw: 0,
             updated: vec![],
             updated_at: 0,
+            ended: vec![],
             unreported: vec![],
         };
         // The loop keeps it in a register of the host.
         let mut pc = hart.machine.hart.pc;
         let stop = loop {
-            if hart.observer.stop(hart.machine) {
-                break Stop::Met;
-            }
-            if hart.machine.steps >= *hart.machine.quiet_until {
+            if hart.machine.steps < *hart.machine.quiet_until {
+                if hart.observer.stop(hart.machine) {
+                    break Stop::Met;
+                }
+            } else {
+                // Before the observer looks, so that it sees who steps next.
+                if hart.machine.turn_is_over() {
+                    hart.change_turns();
+                    pc = hart.machine.hart.pc;
+                }
+                if hart.observer.stop(hart.machine) {
+                    break Stop::Met;
+                }
                 match hart.attend(end) {
                     Ok(false) => {}
                     Ok(true) => {
@@ -146,6 +164,20 @@ fn low(value: u64, size: u8) -> u64 {
 }
 
 impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
+    /// Lets another hart go on if this turn is over.
+    #[cold]
+    #[inline(never)]
+    fn change_turns(&mut self) {
+        let (hart, reserved) = (self.machine.hart.id, self.machine.hart.reservation);
+        self.machine.settle();
+        if self.machine.hart.id != hart
+            && let Some(reservation) = reserved
+        {
+            self.tables
+                .reserve(reservation.place, &mut self.machine.ram);
+        }
+    }
+
     /// Does what is not part of every step. True if an interrupt was taken.
     #[cold]
     fn attend(&mut self, end: u64) -> Result<bool, Ended> {
@@ -160,7 +192,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
             return Err(Box::new(Stop::Waiting(Wait::Interrupt)));
         }
         let Some(cause) = machine.due_interrupt() else {
-            *machine.quiet_until = end.min(*machine.quiet_until);
+            *machine.quiet_until = end.min(*machine.quiet_until).min(machine.turn_end);
             return Ok(false);
         };
         machine.hart.injected &= !(1 << cause);
@@ -293,6 +325,13 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         for (place, entry) in std::mem::take(&mut self.updated).into_iter().rev() {
             self.set_entry(place, entry);
         }
+        for (hart, reservation) in std::mem::take(&mut self.ended) {
+            if let Some(hart) = &mut self.machine.parked[usize::from(hart)] {
+                hart.reservation = Some(reservation);
+            }
+            self.tables
+                .reserve(reservation.place, &mut self.machine.ram);
+        }
         self.machine.caches.forget_rights();
     }
 
@@ -300,7 +339,35 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
     fn set_entry(&mut self, place: usize, entry: u64) {
         let size = usize::from(self.machine.entry_size());
         if self.machine.ram.write(place, &entry.to_le_bytes()[..size]) {
+            self.end_reservations(place, size);
             self.tables.forget_code(place, size);
+        }
+    }
+
+    /// To be called when bytes in guarded pages have changed.
+    #[inline]
+    fn changed(&mut self, place: usize, len: usize) {
+        self.end_reservations(place, len);
+        let Machine { ram, caches, .. } = &mut *self.machine;
+        self.tables.changed(place, len, ram, caches);
+    }
+
+    /// Ends what the other harts have reserved of these bytes.
+    #[inline]
+    fn end_reservations(&mut self, place: usize, len: usize) {
+        if !self.machine.parked.is_empty() {
+            self.end_parked_reservations(place, len);
+        }
+    }
+
+    #[inline(never)]
+    fn end_parked_reservations(&mut self, place: usize, len: usize) {
+        self.machine.end_parked_reservations(place, len);
+        for page in place / PAGE..=(place + len - 1) / PAGE {
+            let mut reserved = self.machine.parked_reservations();
+            if !reserved.any(|(_, reservation)| reservation.place / PAGE == page) {
+                self.tables.unreserve(page);
+            }
         }
     }
 
@@ -346,8 +413,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
     fn fetch_tag(&mut self) -> u64 {
         if self.machine.caches.fetch == 0 {
             let mode = self.machine.fetch_mode(&self.machine.hart);
-            let tag = self.machine.caches.tag(mode, self.tables);
-            self.machine.caches.fetch = tag;
+            self.machine.caches.fetch = self.tag(mode);
         }
         self.machine.caches.fetch
     }
@@ -355,10 +421,15 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
     fn data_tag(&mut self) -> u64 {
         if self.machine.caches.data == 0 {
             let mode = self.machine.data_mode(&self.machine.hart);
-            let tag = self.machine.caches.tag(mode, self.tables);
-            self.machine.caches.data = tag;
+            self.machine.caches.data = self.tag(mode);
         }
         self.machine.caches.data
+    }
+
+    #[inline(never)]
+    fn tag(&mut self, mode: Mode) -> u64 {
+        let protection = self.machine.protection();
+        self.machine.caches.tag(mode, protection, self.tables)
     }
 
     /// Translates the address of an access within one page, and checks whether
@@ -420,9 +491,14 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         self.machine.ram.read(place, &mut old[..size.into()]);
         if self.updated_at != self.machine.steps {
             self.updated.clear();
+            self.ended.clear();
             self.updated_at = self.machine.steps;
         }
         self.updated.push((place, u64::from_le_bytes(old)));
+        let reserved = self.machine.parked_reservations();
+        let len = usize::from(size);
+        self.ended
+            .extend(reserved.filter(|(_, r)| r.overlaps(place, len)));
         self.set_entry(place, entry);
         self.unreported.push(Access {
             addr,
@@ -484,8 +560,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
             _ => ram.set(place, value.to_le_bytes()),
         };
         if guarded {
-            let Machine { ram, caches, .. } = &mut *self.machine;
-            self.tables.changed(place, size.into(), ram, caches);
+            self.changed(place, size.into());
         }
     }
 
@@ -677,10 +752,9 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
 
     /// Writes any number of bytes, up to 8, in one page.
     fn put_bytes(&mut self, place: usize, count: u8, value: u64) {
-        let Machine { ram, caches, .. } = &mut *self.machine;
         let count = usize::from(count);
-        if ram.write(place, &value.to_le_bytes()[..count]) {
-            self.tables.changed(place, count, ram, caches);
+        if self.machine.ram.write(place, &value.to_le_bytes()[..count]) {
+            self.changed(place, count);
         }
     }
 
@@ -748,8 +822,11 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
                     });
                 }
             }
-            // It may have written what the hart has reserved.
+            // It may have written what a hart has reserved.
             self.machine.hart.reservation = None;
+            for hart in self.machine.parked.iter_mut().flatten() {
+                hart.reservation = None;
+            }
         }
     }
 

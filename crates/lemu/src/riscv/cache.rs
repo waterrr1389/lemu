@@ -6,7 +6,7 @@
 //! guarding the pages in [`Ram`], and an instruction such as `SFENCE.VMA` has
 //! nothing to do.
 
-use super::{inst::Inst, paging::Mode};
+use super::{Machine, inst::Inst, paging::Mode, pmp::Pmp};
 use crate::memory::{NOT_OWN, PAGE, Ram};
 
 /// Entries of each table of translations.
@@ -26,8 +26,12 @@ pub(super) struct Caches {
     pub fetch: u64,
     /// The virtual page that is being executed, plus one if there is none.
     pub here: u64,
-    /// Modes that have a number: their place, from 1.
-    modes: Vec<Mode>,
+    /// Modes that have a number: their place, from 1. With each is the number of
+    /// the protected memory that it was used with.
+    modes: Vec<(Mode, u8)>,
+    /// How memory is protected for one hart or several, at the place of its
+    /// number, from 1.
+    protections: Vec<Pmp>,
     /// The number of the first of them, less 1.
     before: u64,
     pub tables: Option<Box<Tables>>,
@@ -41,6 +45,7 @@ impl Default for Caches {
             fetch: 0,
             here: 1,
             modes: vec![],
+            protections: vec![],
             before: 0,
             tables: None,
         }
@@ -62,8 +67,9 @@ impl Caches {
         self.modes.clear();
     }
 
-    /// The tag for a mode.
-    pub fn tag(&mut self, mode: Mode, tables: &mut Tables) -> u64 {
+    /// The tag for a mode with a [protection](Machine::protection).
+    pub fn tag(&mut self, mode: Mode, protection: u8, tables: &mut Tables) -> u64 {
+        let mode = (mode, protection);
         let known = self.modes.iter().position(|&known| known == mode);
         let place = known.unwrap_or_else(|| {
             if self.before + self.modes.len() as u64 >= MODES {
@@ -79,6 +85,35 @@ impl Caches {
             self.modes.len() - 1
         });
         (self.before + place as u64 + 1) << MODE
+    }
+}
+
+impl Machine {
+    /// The number of the protected memory of the hart that steps. Harts for which
+    /// it is the same have the same number, so that they share translations.
+    #[inline]
+    pub(super) fn protection(&mut self) -> u8 {
+        if *self.hart.protection == 0 {
+            let pmp = &self.hart.csrs.pmp;
+            let known = &mut self.caches.protections;
+            let place = known.iter().position(|known| known == pmp);
+            let place = place.unwrap_or_else(|| {
+                known.push(pmp.clone());
+                known.len() - 1
+            });
+            *self.hart.protection = place as u8 + 1;
+        }
+        *self.hart.protection
+    }
+
+    /// To be called when the protected memory of a hart has changed.
+    pub(super) fn protection_changed(&mut self) {
+        self.caches.forget_rights();
+        self.caches.protections.clear();
+        *self.hart.protection = 0;
+        for hart in self.parked.iter_mut().flatten() {
+            *hart.protection = 0;
+        }
     }
 }
 
@@ -135,6 +170,8 @@ impl Code {
 /// What a guarded page of RAM is.
 const CODE: u8 = 1;
 const PAGE_TABLE: u8 = 2;
+/// A parked hart has reserved something there.
+const RESERVED: u8 = 4;
 
 pub(super) struct Tables {
     pub fetch: [Translation; TRANSLATIONS],
@@ -217,6 +254,21 @@ impl Tables {
             self.walked.push(page as u32);
             self.guard(page, ram);
         }
+    }
+
+    /// Notes that a parked hart has reserved bytes at `place`.
+    pub fn reserve(&mut self, place: usize, ram: &mut Ram) {
+        let page = place / PAGE;
+        if self.roles[page] & RESERVED == 0 {
+            self.roles[page] |= RESERVED;
+            self.guard(page, ram);
+        }
+    }
+
+    /// Notes that no parked hart has reserved anything in a page. It stays
+    /// guarded until the next store to it.
+    pub fn unreserve(&mut self, page: usize) {
+        self.roles[page] &= !RESERVED;
     }
 
     fn guard(&mut self, page: usize, ram: &mut Ram) {

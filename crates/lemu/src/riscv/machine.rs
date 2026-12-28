@@ -9,7 +9,7 @@ use super::{
     },
     device::{Clint, Device, STEPS_PER_TICK},
     device_tree::device_tree,
-    hart::HartState,
+    hart::{HARTS, HartState, Turns},
     inst::Xlen,
     paging::Mode,
     plic::SOURCES,
@@ -52,6 +52,11 @@ pub enum Misaligned {
 /// What a machine is made of.
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// How many harts share the memory and the devices, from 1 to 8. All of them
+    /// begin at the same address, with their number in `a0` and `mhartid`.
+    pub harts: u8,
+    /// How they take turns.
+    pub turns: Turns,
     /// Width of registers and addresses.
     pub xlen: Xlen,
     /// Whether the hart has compressed instructions. Without them, a jump to
@@ -83,6 +88,8 @@ impl Default for Config {
     /// 128 MiB of RAM, a port for numbers and characters, and a timer.
     fn default() -> Self {
         Self {
+            harts: 1,
+            turns: Turns::default(),
             xlen: Xlen::Rv32,
             compressed: true,
             float: false,
@@ -127,6 +134,18 @@ pub enum Input {
         /// mode, 1, 5 or 9 for those of supervisor mode.
         cause: u8,
     },
+    /// Gives the turn to a hart. After it, the turns go on with the hart that
+    /// comes next. For one that sleeps this has no effect. A machine with one
+    /// hart does not take it, nor the following one.
+    Turn {
+        /// Which hart.
+        hart: u8,
+        /// How many steps it makes, unless it sleeps before.
+        steps: u64,
+    },
+    /// Lets the harts take turns in another way from now on, beginning with a
+    /// new turn of the present one.
+    Turns(Turns),
 }
 
 /// A [`Trap`] of this machine, described in words.
@@ -181,7 +200,7 @@ impl<T> DerefMut for Aside<T> {
     }
 }
 
-/// One computer: a hart, its memory, its devices, and its position in time.
+/// One computer: its harts, memory, devices, and its position in time.
 /// Any number of them can exist, and copies share nothing observable.
 #[derive(Clone, PartialEq)]
 pub struct Machine {
@@ -191,7 +210,16 @@ pub struct Machine {
     pub(super) supervisor: bool,
     pub(super) ebreak: Ebreak,
     pub(super) misaligned: Misaligned,
+    /// The hart that makes the next step.
     pub(super) hart: HartState,
+    /// The others by number, with nothing in the place of that one. Empty if
+    /// there is only one hart.
+    pub(super) parked: Vec<Option<Box<HartState>>>,
+    pub(super) turns: Turns,
+    /// Decides about the lengths of the turns to come.
+    pub(super) random: u64,
+    /// The position before which the present turn does not end by itself.
+    pub(super) turn_end: u64,
     pub(super) ram: Ram,
     pub(super) devices: Vec<(Range<u64>, Device)>,
     /// Values for loads from outside that have not happened yet, `None` for a
@@ -230,6 +258,12 @@ impl Machine {
         if let Some(pair) = ranges.windows(2).find(|pair| pair[0].end > pair[1].start) {
             return Err(format!("two ranges overlap at {:#x}", pair[1].start));
         }
+        if !(1..=HARTS).contains(&config.harts) {
+            return Err(format!("a machine has 1 to {HARTS} harts"));
+        }
+        if config.turns.mean == 0 {
+            return Err("a turn has at least one step".into());
+        }
         if ![0, 16, 64].contains(&config.pmp) {
             return Err("a hart has 0, 16 or 64 PMP entries".into());
         }
@@ -263,6 +297,9 @@ impl Machine {
         });
         let program = ram.iter().rposition(|r| r.0 <= first.0).expect("a RAM");
         ram.swap(0, program);
+        let csrs = Csrs::new(config.pmp, config.supervisor);
+        let hart = |id| HartState::new(id, first.0, csrs.clone());
+        let others = if config.harts > 1 { config.harts } else { 0 };
         let mut machine = Self {
             xlen: config.xlen,
             compressed: config.compressed,
@@ -270,12 +307,21 @@ impl Machine {
             supervisor: config.supervisor,
             ebreak: config.ebreak,
             misaligned: config.misaligned,
-            hart: HartState::new(first.0, Csrs::new(config.pmp, config.supervisor)),
+            hart: hart(0),
+            parked: (0..others)
+                .map(|id| (id > 0).then(|| Box::new(hart(id))))
+                .collect(),
+            turns: config.turns,
+            random: 0,
+            turn_end: u64::MAX,
             ram: Ram::new(ram),
             devices: config
                 .devices
                 .into_iter()
-                .map(|(base, size, device)| (base..base + size, device))
+                .map(|(base, size, mut device)| {
+                    device.connect(config.harts);
+                    (base..base + size, device)
+                })
                 .collect(),
             answers: VecDeque::new(),
             steps: 0,
@@ -287,8 +333,11 @@ impl Machine {
         };
         if let Some((addr, tree)) = tree {
             machine.write(addr, &tree);
-            machine.hart.regs[11] = addr;
+            for hart in 0..config.harts {
+                machine.set_register_of(hart, 11, addr);
+            }
         }
+        machine.set_turns(config.turns);
         Ok(machine)
     }
 
@@ -303,18 +352,31 @@ impl Machine {
         &self.hart.regs
     }
 
-    /// 0 for user mode, 1 for supervisor mode, 3 for machine mode.
+    /// The mode of the hart that makes the next step: 0 for user mode, 1 for
+    /// supervisor mode, 3 for machine mode.
     pub fn privilege(&self) -> u8 {
         self.hart.privilege
     }
 
-    /// Lets the next store-conditional fail, which a hart may do at any time.
+    /// The same for any hart. Panics if there is none with this number.
+    pub fn privilege_of(&self, hart: u8) -> u8 {
+        self.state(hart).privilege
+    }
+
+    /// Lets the next store-conditional of the hart that makes the next step fail,
+    /// which a hart may do at any time.
     pub fn cancel_reservation(&mut self) {
         self.hart.reservation = None;
     }
 
-    /// False if the hart does not have this level.
+    /// Changes the mode of the hart that makes the next step. False if it does
+    /// not have this one.
     pub fn set_privilege(&mut self, level: u8) -> bool {
+        self.set_privilege_of(self.hart(), level)
+    }
+
+    /// The same for any hart. Panics if there is none with this number.
+    pub fn set_privilege_of(&mut self, hart: u8, level: u8) -> bool {
         let exists = match level {
             SUPERVISOR => self.supervisor,
             level => level == USER || level == MACHINE,
@@ -322,9 +384,11 @@ impl Machine {
         if !exists {
             return false;
         }
-        self.hart.privilege = level;
-        self.caches.forget_mode();
-        self.changed();
+        self.change(hart, |machine| {
+            machine.hart.privilege = level;
+            machine.caches.forget_mode();
+            machine.reconsider_interrupts();
+        });
         true
     }
 
@@ -387,38 +451,52 @@ impl Machine {
     }
 
     /// Interrupts that are pending for a hart, as bits of `mip`.
+    #[inline(always)]
     pub(super) fn pending(&self, hart: &HartState) -> u64 {
         let time = self.time();
-        let devices = self.devices.iter().map(|(_, device)| match device {
-            Device::Clint(clint) => {
-                let timer = if time >= clint.compare { MTI } else { 0 };
-                timer | if clint.software { MSI } else { 0 }
-            }
-            Device::Plic(plic) => plic.interrupts(),
-            _ => 0,
-        });
         let software = match hart.csrs.supervisor_timer() {
             Some(compare) if time >= compare => hart.csrs.mip | STI,
             Some(_) => hart.csrs.mip & !STI,
             None => hart.csrs.mip,
         };
-        devices.fold(hart.injected | software, |all, bits| all | bits)
+        let mut pending = hart.injected | software;
+        for (_, device) in &self.devices {
+            match device {
+                Device::Clint(clint) => {
+                    let lines = &clint.harts[usize::from(hart.id)];
+                    pending |= if time >= lines.compare { MTI } else { 0 };
+                    pending |= if lines.software { MSI } else { 0 };
+                }
+                Device::Plic(plic) => pending |= plic.interrupts(hart.id),
+                _ => {}
+            }
+        }
+        pending
     }
 
     /// Ticks until a timer of a hart goes off that has not yet and that raises
     /// one of these `interrupts`. The largest number means that a timer is not set.
     pub(super) fn alarm(&self, hart: &HartState, interrupts: u64) -> Option<u64> {
         let time = self.time();
-        let clints = self.devices.iter().filter_map(|(_, device)| match device {
-            Device::Clint(clint) if interrupts & MTI != 0 => Some(clint.compare),
-            _ => None,
-        });
-        let supervisor = hart.csrs.supervisor_timer();
-        clints
-            .chain(supervisor.filter(|_| interrupts & STI != 0))
-            .filter(|&compare| compare > time && compare != u64::MAX)
-            .map(|compare| compare - time)
-            .min()
+        let mut first = u64::MAX;
+        let mut set = |compare: u64| {
+            if compare > time {
+                first = first.min(compare);
+            }
+        };
+        for (_, device) in &self.devices {
+            if let Device::Clint(clint) = device
+                && interrupts & MTI != 0
+            {
+                set(clint.harts[usize::from(hart.id)].compare);
+            }
+        }
+        if let Some(compare) = hart.csrs.supervisor_timer()
+            && interrupts & STI != 0
+        {
+            set(compare);
+        }
+        (first != u64::MAX).then(|| first - time)
     }
 
     /// To be called when a device has changed: those that want an interrupt
@@ -444,28 +522,6 @@ impl Machine {
     /// To be called when anything that decides about interrupts has changed.
     pub(super) fn reconsider_interrupts(&mut self) {
         *self.quiet_until = 0;
-    }
-
-    /// Leaves the hart asleep until an interrupt that it listens to is pending.
-    /// If a timer will bring one, the clock moves on to that moment at once.
-    pub(super) fn sleep(&mut self) {
-        self.hart.asleep = self.pending(&self.hart) & self.hart.csrs.mie == 0;
-        if self.hart.asleep
-            && let Some(ticks) = self.alarm(&self.hart, self.hart.csrs.mie)
-        {
-            self.clock = self.clock.wrapping_add(ticks);
-            self.hart.asleep = false;
-        }
-        self.reconsider_interrupts();
-    }
-
-    /// To be called when something may have made an interrupt pending or
-    /// enabled one.
-    pub(super) fn changed(&mut self) {
-        if self.hart.asleep {
-            self.sleep();
-        }
-        self.reconsider_interrupts();
     }
 
     /// The interrupt to take now. Otherwise notes when to look again.
@@ -640,17 +696,6 @@ impl Machine {
     pub fn address_space(&self) -> Option<u64> {
         self.address_space_of(self.hart())
     }
-
-    /// The state of a hart. Panics if there is none with this number.
-    fn state(&self, hart: u8) -> &HartState {
-        assert!(hart < self.harts(), "there is no hart {hart}");
-        &self.hart
-    }
-
-    fn state_mut(&mut self, hart: u8) -> &mut HartState {
-        assert!(hart < self.harts(), "there is no hart {hart}");
-        &mut self.hart
-    }
 }
 
 impl Computer for Machine {
@@ -681,34 +726,39 @@ impl Computer for Machine {
     fn position(&self) -> u64 {
         self.steps
     }
+    fn harts(&self) -> u8 {
+        self.parked.len().max(1) as u8
+    }
+    fn hart(&self) -> u8 {
+        self.hart.id
+    }
     fn pc_of(&self, hart: u8) -> u64 {
         self.state(hart).pc
     }
     fn set_pc_of(&mut self, hart: u8, pc: u64) {
         let pc = self.narrow(pc) & !1;
-        let state = self.state_mut(hart);
-        state.pc = pc;
-        state.asleep = false;
-        self.halted = None;
+        self.change(hart, |machine| {
+            machine.hart.pc = pc;
+            machine.hart.asleep = false;
+            machine.halted = None;
+        });
     }
     fn register_of(&self, hart: u8, index: u8) -> u64 {
         self.state(hart).register(index)
     }
     fn set_register_of(&mut self, hart: u8, index: u8, value: u64) {
         let narrow = self.narrow(value);
-        let state = self.state_mut(hart);
-        match index {
+        self.change(hart, |machine| match index {
             0 => {}
-            1..32 => state.regs[usize::from(index)] = narrow,
-            _ => state.floats[usize::from(index - 32)] = value,
-        }
+            1..32 => machine.hart.regs[usize::from(index)] = narrow,
+            _ => machine.hart.floats[usize::from(index - 32)] = value,
+        });
     }
     fn control_of(&self, hart: u8, index: u16) -> Option<u64> {
         self.csr(self.state(hart), index)
     }
     fn set_control_of(&mut self, hart: u8, index: u16, value: u64) -> bool {
-        assert!(hart < self.harts(), "there is no hart {hart}");
-        self.set_csr(index, value)
+        self.change(hart, |machine| machine.set_csr(index, value))
     }
     fn whole(&self, control: u16) -> u16 {
         match control {
@@ -775,6 +825,10 @@ impl Computer for Machine {
         let Some(place) = self.ram.offset(addr, bytes.len()) else {
             return false;
         };
+        // Whoever writes this is not one of the harts.
+        self.end_parked_reservations(place, bytes.len());
+        let reservation = &mut self.hart.reservation;
+        reservation.take_if(|r| r.overlaps(place, bytes.len()));
         if self.ram.write(place, bytes) {
             self.caches.tables = None;
             self.caches.forget_rights();
@@ -810,14 +864,22 @@ impl Computer for Machine {
                 .map(|events| events.push_back(u16::from(code) | u16::from(down) << 15))
                 .is_some(),
             Input::Interrupt { hart, .. } if hart >= harts => false,
-            Input::Interrupt { cause, .. } => {
+            Input::Interrupt { hart, cause } => {
                 let bit = 1u64.checked_shl(cause.into()).unwrap_or(0) & interrupts;
-                self.hart.injected |= bit;
+                self.change(hart, |machine| machine.hart.injected |= bit);
                 bit != 0
+            }
+            Input::Turn { hart, steps } => self.turn_to(hart, steps),
+            Input::Turns(turns) => {
+                let possible = harts > 1 && turns.mean > 0;
+                if possible {
+                    self.set_turns(turns);
+                }
+                possible
             }
         };
         self.devices_changed();
-        self.changed();
+        self.settle();
         taken
     }
     fn is_answer(input: &Input) -> bool {
@@ -900,6 +962,7 @@ impl Computer for Machine {
             (Device::Disk(a), Device::Disk(b)) => a.unshared(b),
             _ => 0,
         });
-        size_of::<Self>() as u64 + self.ram.unshared(&other.ram) + disks.sum::<u64>()
+        let harts = self.parked.iter().flatten().count() * size_of::<HartState>();
+        (size_of::<Self>() + harts) as u64 + self.ram.unshared(&other.ram) + disks.sum::<u64>()
     }
 }

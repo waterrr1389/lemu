@@ -82,7 +82,8 @@ pub(super) struct Csrs {
     pub menvcfg: u64,
     /// `mcycle` less the step count.
     pub cycle: u64,
-    /// `minstret` less the step count; steps that trap do not count.
+    /// `minstret`, for the hart that steps less the step count; steps that trap do
+    /// not count.
     pub instret: u64,
     pub stvec: u64,
     pub sepc: u64,
@@ -133,6 +134,13 @@ impl Machine {
         let c = &hart.csrs;
         let rv32 = self.xlen == Xlen::Rv32;
         let low = |counter: u64| if rv32 { counter & 0xffff_ffff } else { counter };
+        // That of a parked hart does not go on.
+        let own_steps = if hart.id == self.hart.id {
+            self.steps
+        } else {
+            0
+        };
+        let completed = own_steps.wrapping_add(c.instret);
         if !self.supervisor && matches!(csr, 0x100..=0x1ff | 0x302 | 0x303) {
             return None;
         }
@@ -187,15 +195,16 @@ impl Machine {
             0x3b0..=0x3ef => c.pmp.address(csr - 0x3b0)?,
 
             0xb00 | 0xc00 => low(self.steps.wrapping_add(c.cycle)),
-            0xb02 | 0xc02 => low(self.steps.wrapping_add(c.instret)),
+            0xb02 | 0xc02 => low(completed),
             0xc01 => low(self.time()),
             0xb80 | 0xc80 if rv32 => self.steps.wrapping_add(c.cycle) >> 32,
-            0xb82 | 0xc82 if rv32 => self.steps.wrapping_add(c.instret) >> 32,
+            0xb82 | 0xc82 if rv32 => completed >> 32,
             0xc81 if rv32 => self.time() >> 32,
             // Event counters and their selectors count nothing.
             0x320 | 0x323..=0x33f | 0xb03..=0xb1f => 0,
             0xb83..=0xb9f if rv32 => 0,
-            // Vendor, architecture, implementation, hart and configuration.
+            0xf14 => hart.id.into(),
+            // Vendor, architecture, implementation and configuration.
             0xf11..=0xf15 => 0,
             // The selected debug trigger, which is of type 0: there is none.
             0x7a0..=0x7a3 => 0,
@@ -334,11 +343,11 @@ impl Machine {
             _ => {}
         }
         match csr {
-            0x3a0..=0x3ef => self.caches.forget_rights(),
+            0x3a0..=0x3ef => self.protection_changed(),
             MSTATUS | 0x100 | SATP => self.caches.forget_mode(),
             _ => {}
         }
-        self.changed();
+        self.reconsider_interrupts();
         true
     }
 }

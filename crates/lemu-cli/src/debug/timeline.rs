@@ -627,7 +627,7 @@ impl Timeline {
             }
             for input in inputs {
                 if !run.send(input) {
-                    return Err(refused(&input));
+                    return Err(refused(&input, run.machine().harts()));
                 }
             }
             Ok(())
@@ -654,14 +654,20 @@ impl Timeline {
 }
 
 /// Explains why a machine did not take an input.
-fn refused(input: &Input) -> String {
+fn refused(input: &Input, harts: u8) -> String {
     match input {
         Input::Answer(_) | Input::BusError => "nothing in this machine asks for numbers".into(),
         Input::Serial(_) => "this machine has no serial line".into(),
         Input::Key { .. } => "this machine has no keyboard".into(),
+        Input::Interrupt { hart, .. } if *hart >= harts => format!("there is no hart {hart}"),
         Input::Interrupt { cause, .. } => {
             format!("interrupt {cause} does not exist; there are 3, 7 and 11")
         }
+        Input::Turn { .. } | Input::Turns(_) if harts == 1 => {
+            "this machine has only one hart".into()
+        }
+        Input::Turn { hart, .. } => format!("there is no hart {hart}"),
+        Input::Turns(_) => "a turn has at least one step".into(),
     }
 }
 

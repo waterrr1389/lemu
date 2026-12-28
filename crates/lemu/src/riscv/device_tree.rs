@@ -13,10 +13,23 @@ const END_NODE: u32 = 2;
 const PROPERTY: u32 = 3;
 const END: u32 = 9;
 
-/// Numbers by which nodes refer to each other.
-const HART_INTERRUPTS: u32 = 1;
+/// Numbers by which nodes refer to each other. Those for the interrupts of each
+/// hart are in [`hart_interrupts`].
 const PLIC: u32 = 2;
 const FINISHER: u32 = 3;
+
+fn hart_interrupts(hart: u8) -> u32 {
+    match hart {
+        0 => 1,
+        _ => FINISHER + u32::from(hart),
+    }
+}
+
+/// Two interrupts of each hart, for a device that raises them.
+fn interrupts_of_harts(harts: u8, numbers: [u32; 2]) -> Vec<u32> {
+    let of_hart = |hart| numbers.map(|number| [hart_interrupts(hart), number]);
+    (0..harts).flat_map(of_hart).flatten().collect()
+}
 
 #[derive(Default)]
 struct Tree {
@@ -116,7 +129,7 @@ fn extensions(config: &Config) -> Vec<&'static str> {
     names
 }
 
-fn hart(tree: &mut Tree, config: &Config) {
+fn hart(tree: &mut Tree, config: &Config, number: u8) {
     let (base, paging) = match config.xlen {
         Xlen::Rv32 => ("rv32i", "riscv,sv32"),
         Xlen::Rv64 => ("rv64i", "riscv,sv39"),
@@ -130,7 +143,7 @@ fn hart(tree: &mut Tree, config: &Config) {
         isa.push_str(name);
     }
     tree.texts("device_type", &["cpu"]);
-    tree.numbers("reg", &[0]);
+    tree.numbers("reg", &[number.into()]);
     tree.texts("status", &["okay"]);
     tree.texts("compatible", &["riscv"]);
     // The one text is the older form of the other two properties.
@@ -144,40 +157,41 @@ fn hart(tree: &mut Tree, config: &Config) {
         tree.numbers("#interrupt-cells", &[1]);
         tree.property("interrupt-controller", &[]);
         tree.texts("compatible", &["riscv,cpu-intc"]);
-        tree.numbers("phandle", &[HART_INTERRUPTS]);
+        tree.numbers("phandle", &[hart_interrupts(number)]);
     });
 }
 
-type Properties = fn(&mut Tree);
+/// Given the number of harts.
+type Properties = fn(&mut Tree, u8);
 
 /// What a device is called here, and its properties besides the address. `None`
 /// if operating systems have no driver for it.
 fn describe(device: &Device) -> Option<(&'static str, Properties)> {
     Some(match device {
-        Device::Clint(_) => ("clint", |tree| {
+        Device::Clint(_) => ("clint", |tree, harts| {
             tree.texts("compatible", &["sifive,clint0", "riscv,clint0"]);
-            let interrupts = [HART_INTERRUPTS, 3, HART_INTERRUPTS, 7];
+            let interrupts = interrupts_of_harts(harts, [3, 7]);
             tree.numbers("interrupts-extended", &interrupts);
         }),
-        Device::Plic(_) => ("interrupt-controller", |tree| {
+        Device::Plic(_) => ("interrupt-controller", |tree, harts| {
             tree.texts("compatible", &["sifive,plic-1.0.0", "riscv,plic0"]);
             tree.numbers("#address-cells", &[0]);
             tree.numbers("#interrupt-cells", &[1]);
             tree.property("interrupt-controller", &[]);
-            let interrupts = [HART_INTERRUPTS, 11, HART_INTERRUPTS, 9];
+            let interrupts = interrupts_of_harts(harts, [11, 9]);
             tree.numbers("interrupts-extended", &interrupts);
             tree.numbers("riscv,ndev", &[super::plic::SOURCES as u32 - 1]);
             tree.numbers("phandle", &[PLIC]);
         }),
-        Device::Uart(_) => ("serial", |tree| {
+        Device::Uart(_) => ("serial", |tree, _| {
             tree.texts("compatible", &["ns16550a"]);
             // Any will do: sending takes no time, whatever the divisor.
             tree.numbers("clock-frequency", &[3_686_400]);
         }),
-        Device::Disk(_) => ("virtio_mmio", |tree| {
+        Device::Disk(_) => ("virtio_mmio", |tree, _| {
             tree.texts("compatible", &["virtio,mmio"]);
         }),
-        Device::Finisher => ("test", |tree| {
+        Device::Finisher => ("test", |tree, _| {
             tree.texts("compatible", &["sifive,test1", "sifive,test0", "syscon"]);
             tree.numbers("phandle", &[FINISHER]);
         }),
@@ -219,7 +233,9 @@ pub(super) fn device_tree(config: &Config) -> Vec<u8> {
             tree.numbers("#address-cells", &[1]);
             tree.numbers("#size-cells", &[0]);
             tree.numbers("timebase-frequency", &[super::device::TICKS_PER_SECOND]);
-            tree.node("cpu@0", |tree| hart(tree, config));
+            for number in 0..config.harts {
+                tree.node(&format!("cpu@{number}"), |tree| hart(tree, config, number));
+            }
         });
         if has(|device| matches!(device, Device::Finisher)).is_some() {
             tree.node("poweroff", |tree| {
@@ -240,7 +256,7 @@ pub(super) fn device_tree(config: &Config) -> Vec<u8> {
                 };
                 tree.node(&format!("{name}@{addr:x}"), |tree| {
                     tree.range(*addr, *size);
-                    contents(tree);
+                    contents(tree, config.harts);
                     if let Some((source, _)) = wires.iter().find(|wire| wire.1 == *addr) {
                         tree.numbers("interrupt-parent", &[PLIC]);
                         tree.numbers("interrupts", &[u32::from(*source)]);
@@ -325,6 +341,23 @@ mod tests {
             assert_eq!(found.get(path), Some(&value), "{path}");
         }
         assert!(!found.contains_key("/soc/clint@2000000/interrupts"));
+
+        config.harts = 3;
+        let found = properties(&device_tree(&config));
+        for hart in 0..3 {
+            let own = |name: &str| &found[&format!("/cpus/cpu@{hart}/{name}")];
+            assert_eq!(own("reg"), &numbers(&[hart]));
+            // Machine mode first, by which drivers count the contexts.
+            let handle = own("interrupt-controller/phandle");
+            let lines = &found["/soc/interrupt-controller@c000000/interrupts-extended"];
+            let lines = &lines[hart as usize * 16..][..16];
+            let expected = [&handle[..], &numbers(&[11]), handle, &numbers(&[9])];
+            assert_eq!(lines, expected.concat());
+        }
+        let handles = found.iter().filter(|(path, _)| path.ends_with("/phandle"));
+        let handles: std::collections::BTreeSet<_> = handles.map(|(_, handle)| handle).collect();
+        assert_eq!(handles.len(), 5);
+        assert!(!found.contains_key("/cpus/cpu@3/reg"));
 
         let small = Config {
             device_tree: true,

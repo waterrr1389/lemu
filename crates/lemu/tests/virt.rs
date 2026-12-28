@@ -4,7 +4,7 @@ use lemu::{
     Computer, Config, DiskTransfer, Edit, Event, Execution, Input, Location, Machine, Observer,
     Program, Sought, Step, Stop, Trap, Wait, WrittenBy,
     history::{Trace, Via},
-    riscv::{Device, Ebreak, RAM_BASE, Xlen, csr_number, device::Disk},
+    riscv::{Device, Ebreak, RAM_BASE, Turns, Xlen, csr_number, device::Disk},
 };
 
 const PLIC: u64 = 0xc00_0000;
@@ -26,9 +26,13 @@ fn image() -> Vec<u8> {
 
 /// A machine with these instructions at the start of RAM. EBREAK ends the run.
 fn machine(program: &[u32]) -> Machine {
+    machine_with(program, Config::virt())
+}
+
+fn machine_with(program: &[u32], config: Config) -> Machine {
     let mut config = Config {
         ebreak: Ebreak::Halt,
-        ..Config::virt()
+        ..config
     };
     assert!(config.insert_disk(&image()));
     let mut machine = Machine::new(config).unwrap();
@@ -409,6 +413,44 @@ fn requests_that_ask_for_more_requests_do_not_hold_up_a_step() {
     let mut served = [0; 2];
     assert!(run.machine().read(USED + 2, &mut served));
     assert_eq!(u16::from_le_bytes(served), 256);
+}
+
+#[test]
+fn a_disk_ends_the_reservation_of_a_hart_that_waits() {
+    const DATA: u64 = RAM_BASE + 0x4000;
+    let config = Config {
+        harts: 2,
+        turns: Turns {
+            mean: 1 << 30,
+            seed: None,
+        },
+        ..Config::virt()
+    };
+    // lr.w t0, (a0); sc.w t1, zero, (a0)
+    let machine = machine_with(&[0x1005_22af, 0x1805_232f], config);
+    let mut run = Execution::new(machine);
+    start_disk(&mut run);
+    run.edit(Edit::Register {
+        hart: 1,
+        index: A0,
+        value: DATA,
+    })
+    .unwrap();
+    for (transfers, failed) in [(false, 0), (true, 1)] {
+        let mut run = run.clone();
+        for (steps, hart) in [(1, 1), (1 << 30, 0)] {
+            assert!(run.send(Input::Turn { hart, steps }));
+            if hart == 1 {
+                assert_eq!(run.run(1), Stop::Limit);
+            }
+        }
+        if transfers {
+            transfer(&mut run, 1, 3, DATA, false);
+        }
+        assert!(run.send(Input::Turn { hart: 1, steps: 1 }));
+        assert_eq!(run.run(1), Stop::Limit);
+        assert_eq!(run.machine().register_of(1, 6), failed);
+    }
 }
 
 #[test]

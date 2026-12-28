@@ -26,5 +26,6 @@ pub use assembly::{Asm, FLOAT_REGISTERS, REGISTERS, disassemble};
 pub use board::Board;
 pub use csr::{csr_name, csr_number};
 pub use device::Device;
+pub use hart::Turns;
 pub use inst::Xlen;
 pub use machine::{Config, Ebreak, Exception, Input, Machine, Misaligned, RAM_BASE};

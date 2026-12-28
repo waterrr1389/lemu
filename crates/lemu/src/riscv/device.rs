@@ -23,7 +23,7 @@ pub enum Device {
     Clint(Clint),
     /// A 16550 serial line.
     Uart(Uart),
-    /// Brings the interrupts of other devices to the hart.
+    /// Brings the interrupts of other devices to the harts.
     Plic(Plic),
     /// A virtio block device, connected by virtio-mmio.
     Disk(Disk),
@@ -40,20 +40,96 @@ pub enum Device {
 }
 
 /// The part of a CLINT that can be set. Its clock is [`Machine::time`](super::Machine::time).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Clint {
-    /// Whether a software interrupt is pending.
+    /// What it has for each hart. A new machine gives it as many as there are
+    /// harts.
+    pub harts: Vec<ClintHart>,
+}
+
+/// The registers of a [`Clint`] for one hart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClintHart {
+    /// `msip`: whether a software interrupt is pending.
     pub software: bool,
     /// `mtimecmp`: a timer interrupt is pending from this time on.
     pub compare: u64,
 }
 
-impl Default for Clint {
+impl Default for ClintHart {
     fn default() -> Self {
         Self {
             software: false,
             compare: u64::MAX,
         }
+    }
+}
+
+impl Clint {
+    /// Offsets of the first `msip`, the first `mtimecmp`, and `mtime`.
+    const SOFTWARE: u64 = 0;
+    const COMPARE: u64 = 0x4000;
+    const TIME: u64 = 0xbff8;
+
+    /// The harts whose `msip` are in the doubleword at `offset`. There are none if
+    /// a hart that would have the first of them does not exist.
+    fn pair(&mut self, offset: u64) -> &mut [ClintHart] {
+        let first = (offset - Self::SOFTWARE) / 4;
+        let first = self.harts.len().min(first as usize);
+        let last = self.harts.len().min(first + 2);
+        &mut self.harts[first..last]
+    }
+
+    #[inline]
+    fn load(&mut self, offset: u64, size: u8, time: u64) -> Loaded {
+        let start = offset & !7;
+        let hart = start.wrapping_sub(Self::COMPARE) / 8;
+        let register = if let Some(hart) = self.harts.get(hart as usize) {
+            hart.compare
+        } else if start == Self::TIME {
+            time
+        } else {
+            match self.pair(start) {
+                [] => return Loaded::Fault,
+                [one] => one.software.into(),
+                [low, high, ..] => u64::from(low.software) | u64::from(high.software) << 32,
+            }
+        };
+        match (size, offset % 8) {
+            (8, 0) => Loaded::Value(register),
+            (4, at @ (0 | 4)) => Loaded::Value(register >> (8 * at) & 0xffff_ffff),
+            _ => Loaded::Fault,
+        }
+    }
+
+    #[inline]
+    fn store(&mut self, offset: u64, size: u8, value: u64, time: u64) -> Stored {
+        // Which bits are written, and the value at their place.
+        let (mask, value) = match (size, offset % 8) {
+            (8, 0) => (u64::MAX, value),
+            (4, 0) => (0xffff_ffff, value),
+            (4, 4) => (0xffff_ffff << 32, value << 32),
+            _ => return Stored::Fault,
+        };
+        let start = offset & !7;
+        let hart = start.wrapping_sub(Self::COMPARE) / 8;
+        if let Some(hart) = self.harts.get_mut(hart as usize) {
+            hart.compare = hart.compare & !mask | value;
+            return Stored::Done;
+        }
+        if start == Self::TIME {
+            return Stored::SetTime(time & !mask | value);
+        }
+        let pair = self.pair(start);
+        if pair.is_empty() {
+            return Stored::Fault;
+        }
+        for (i, hart) in pair.iter_mut().enumerate() {
+            if mask >> (32 * i) & 1 == 1 {
+                hart.software = value >> (32 * i) & 1 == 1;
+            }
+        }
+        Stored::Done
     }
 }
 
@@ -114,6 +190,15 @@ pub(super) enum Stored {
 }
 
 impl Device {
+    /// Gives it a line to each of the harts of a new machine.
+    pub(super) fn connect(&mut self, harts: u8) {
+        match self {
+            Self::Clint(clint) => clint.harts.resize(harts.into(), ClintHart::default()),
+            Self::Plic(plic) => plic.connect(harts),
+            _ => {}
+        }
+    }
+
     /// Whether atomic instructions work on it. The others would lose what a
     /// load took from them when they refuse the store.
     pub(super) fn has_atomics(&self) -> bool {
@@ -134,19 +219,7 @@ impl Device {
         match self {
             Self::External => Loaded::Ask,
             Self::Port if (offset, size) == (0, 4) => Loaded::Ask,
-            Self::Clint(clint) => {
-                let register = match offset & !7 {
-                    0 => clint.software.into(),
-                    0x4000 => clint.compare,
-                    0xbff8 => time,
-                    _ => return Loaded::Fault,
-                };
-                match (size, offset % 8) {
-                    (8, 0) => Loaded::Value(register),
-                    (4, at @ (0 | 4)) => Loaded::Value(register >> (8 * at) & 0xffff_ffff),
-                    _ => Loaded::Fault,
-                }
-            }
+            Self::Clint(clint) => clint.load(offset, size, time),
             Self::Uart(uart) if size == 1 => uart
                 .load(offset)
                 .map_or(Loaded::Fault, |value| Loaded::Value(value.into())),
@@ -173,27 +246,7 @@ impl Device {
         match self {
             Self::External => Stored::Done,
             Self::Port if (offset, size) == (0, 1) => Stored::Print(value as u8),
-            Self::Clint(clint) => {
-                let merge = |old: u64| match (size, offset % 8) {
-                    (8, 0) => Some(value),
-                    (4, 0) => Some(old >> 32 << 32 | value),
-                    (4, 4) => Some(old & 0xffff_ffff | value << 32),
-                    _ => None,
-                };
-                match offset & !7 {
-                    0 => match merge(clint.software.into()) {
-                        Some(value) => clint.software = value & 1 == 1,
-                        None => return Stored::Fault,
-                    },
-                    0x4000 => match merge(clint.compare) {
-                        Some(value) => clint.compare = value,
-                        None => return Stored::Fault,
-                    },
-                    0xbff8 => return merge(time).map_or(Stored::Fault, Stored::SetTime),
-                    _ => return Stored::Fault,
-                }
-                Stored::Done
-            }
+            Self::Clint(clint) => clint.store(offset, size, value, time),
             Self::Uart(uart) if size == 1 => uart.store(offset, value as u8),
             Self::Plic(plic) if (offset % 4, size) == (0, 4) => {
                 plic.store(offset, value as u32);

@@ -1,7 +1,10 @@
 //! An operating system that uses paging, interrupts and a disk: xv6, as the web
 //! page includes it.
 
-use lemu::{Computer, Execution, Input, Machine, Saved, Source, Stop};
+use lemu::{
+    Computer, Config, Execution, Input, Machine, Program, Saved, Source, Stop,
+    riscv::{Turns, Xlen},
+};
 
 fn source() -> Source {
     let read = |name: &str| {
@@ -25,7 +28,8 @@ fn enter(run: &mut Execution<Machine>, line: &str) -> String {
         assert!(run.send(Input::Serial(byte)));
     }
     let mut output = String::new();
-    for _ in 0..1000 {
+    // While one hart prepares the machine, the others wait and take turns.
+    for _ in 0..1000 * u64::from(run.machine().harts()) {
         assert_eq!(run.run(200_000), Stop::Limit);
         output += &String::from_utf8(run.take_output()).unwrap();
         if output.ends_with("\n$ ") {
@@ -58,6 +62,40 @@ fn it_boots_and_every_future_has_its_own_files() {
     let output = enter(&mut opened, "cat note\n");
     assert!(output.contains("init: starting sh"));
     assert!(output.ends_with("$ cat note\ntwo\n$ cat note\ntwo\n$ "));
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "takes a minute without optimization")]
+fn it_boots_on_several_harts() {
+    let source = source();
+    let program = Program::load(&source.name, &source.file).unwrap();
+    for (harts, mean, seed) in [
+        (3, 1000, Some(0)),
+        (2, 50, Some(1)),
+        (8, 300, Some(2)),
+        (3, 1000, None),
+    ] {
+        let mut config = program.adapt(Config {
+            harts,
+            turns: Turns { mean, seed },
+            ..Config::virt()
+        });
+        assert_eq!(config.xlen, Xlen::Rv64);
+        assert!(config.insert_disk(source.disk.as_ref().unwrap()));
+        let mut run = Execution::new(program.machine_with(config).unwrap());
+        let output = enter(&mut run, "");
+        for hart in 1..harts {
+            assert!(
+                output.contains(&format!("hart {hart} starting")),
+                "{output}"
+            );
+        }
+        let output = enter(&mut run, "forktest\n");
+        assert!(output.contains("fork test OK"), "{output}");
+        // The whole run follows from the state at the start.
+        let again = run.recording().at(run.position()).unwrap();
+        assert!(again == *run.machine());
+    }
 }
 
 /// Names of the functions of the kernel that wait for each other, the innermost

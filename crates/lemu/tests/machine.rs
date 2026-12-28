@@ -4,7 +4,7 @@ use lemu::{
     Access, AccessKind, Computer, Config, Input, Machine, Observer, Step, Stop, Trap, Wait,
     riscv::{
         Device, Ebreak, Misaligned, RAM_BASE, Xlen,
-        device::{Clint, STEPS_PER_TICK},
+        device::{Clint, ClintHart, STEPS_PER_TICK},
     },
 };
 
@@ -122,10 +122,11 @@ fn sleep_ends_with_a_timer_or_something_from_outside() {
 #[test]
 fn sleep_moves_the_clock_to_the_timer() {
     let set = |compare| {
-        let clint = Clint {
+        let hart = ClintHart {
             compare,
-            ..Clint::default()
+            ..ClintHart::default()
         };
+        let clint = Clint { harts: vec![hart] };
         Config {
             devices: vec![(0x0200_0000, 0x1_0000, Device::Clint(clint))],
             ..rv64()
