@@ -3,7 +3,7 @@
 use crate::number;
 use clap::Args;
 use lemu::{
-    Computer, Edit, Execution, Machine, Program, Saved, Source, Symbols,
+    Computer, Config, Edit, Execution, Machine, Program, Saved, Source, Symbols,
     riscv::{
         Board, Exception, Xlen,
         inst::{Inst, Op, System},
@@ -197,13 +197,24 @@ pub struct Loaded {
 const SAVED_LIMIT: u64 = 100_000_000_000;
 
 pub fn load(options: &Options) -> Result<Loaded, String> {
+    load_with(options, 1)
+}
+
+/// As [`load`], for a machine with so many harts.
+pub fn load_with(options: &Options, harts: u8) -> Result<Loaded, String> {
     let path = options.program.display();
     let file = std::fs::read(&options.program).map_err(|e| format!("{path}: {e}"))?;
     let disk = options.disk.as_ref();
     let disk = disk.map(|path| std::fs::read(path).map_err(|e| format!("{}: {e}", path.display())));
     let name = options.program.file_name().unwrap_or_default();
-    let mut loaded = read(&name.to_string_lossy(), file, disk.transpose()?, options)
-        .map_err(|e| format!("{path}: {e}"))?;
+    let mut loaded = read(
+        &name.to_string_lossy(),
+        file,
+        disk.transpose()?,
+        options,
+        harts,
+    )
+    .map_err(|e| format!("{path}: {e}"))?;
     let files = options.symbols.iter().map(|file| (file, false));
     for (file, user) in files.chain(options.user_symbols.iter().map(|file| (file, true))) {
         file.add_to(Arc::make_mut(&mut loaded.program.symbols), user)?;
@@ -216,12 +227,14 @@ fn read(
     file: Vec<u8>,
     disk: Option<Vec<u8>>,
     options: &Options,
+    harts: u8,
 ) -> Result<Loaded, String> {
     if let Ok(saved) = Saved::from_bytes(&file) {
         if options.machine.is_some()
             || options.memory.is_some()
             || options.args.is_some()
             || disk.is_some()
+            || harts > 1
         {
             return Err("a saved execution has its machine and arguments already".into());
         }
@@ -250,7 +263,8 @@ fn read(
         memory: options.memory,
         disk,
     };
-    let (program, machine) = source.machine()?;
+    let (program, config) = source.config()?;
+    let machine = program.machine_with(Config { harts, ..config })?;
     let mut run = Execution::new(machine);
     if let Some(edit) = set_args(&program, options.args.as_deref())? {
         run.edit(edit)?;

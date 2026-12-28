@@ -27,7 +27,7 @@
 //! Version 1 has no inputs that had not arrived, and version 2 no disk.
 
 use crate::{
-    Computer, Edit, Event, Execution, Input, Machine, Program, Repeat,
+    Computer, Config, Edit, Event, Execution, Input, Machine, Program, Repeat,
     riscv::{Board, Xlen},
 };
 
@@ -57,6 +57,13 @@ pub struct Source {
 impl Source {
     /// The program, and a new machine about to execute it.
     pub fn machine(&self) -> Result<(Program, Machine), String> {
+        let (program, config) = self.config()?;
+        let machine = program.machine_with(config)?;
+        Ok((program, machine))
+    }
+
+    /// The program, and what the machine for it is made of.
+    pub fn config(&self) -> Result<(Program, Config), String> {
         let program = Program::load(&self.name, &self.file)?;
         let board = Board::find(&self.board)
             .ok_or_else(|| format!("there is no board called {}", self.board))?;
@@ -75,8 +82,7 @@ impl Source {
         {
             return Err(format!("the board {} has no place for a disk", self.board));
         }
-        let machine = program.machine_with(config)?;
-        Ok((program, machine))
+        Ok((program, config))
     }
 }
 

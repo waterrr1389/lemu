@@ -34,6 +34,11 @@ pub struct Options {
     load: load::Options,
     #[command(flatten)]
     console: ConsoleOptions,
+    /// How many harts the machine has, from 1 to 8. They take turns of about 1000
+    /// steps
+    #[arg(long, value_name = "COUNT", default_value_t = 1, hide_default_value = true,
+        value_parser = clap::value_parser!(u8).range(1..=8))]
+    harts: u8,
     /// Open the debugger at the end, with everything that happened
     #[arg(short, long)]
     debug: bool,
@@ -103,7 +108,10 @@ const PAUSE: u32 = 100;
 const KEY_HELD: Duration = Duration::from_millis(80);
 
 pub fn run(options: &Options) -> Result<ExitCode, String> {
-    let mut loaded = load::load(&options.load)?;
+    if options.harts > 1 && (options.debug || options.save.is_some()) {
+        return Err("--debug and --save work only for a machine with one hart yet".into());
+    }
+    let mut loaded = load::load_with(&options.load, options.harts)?;
     let run = &mut loaded.run;
     let start = run.position();
     let ended = follow(run, &options.console, |_| Ok(()))?;

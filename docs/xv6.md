@@ -37,7 +37,7 @@ ignores `~/.gdbinit`.
 From here on everything is GDB: `break`, `continue`, `backtrace`, `print *p`,
 `layout src`. A few things differ from QEMU:
 
-- LeMU has one hart, as QEMU has with `make CPUS=1 qemu-gdb`. `CPUS` is only for
+- `lemu gdb` has one hart, as QEMU has with `make CPUS=1 qemu-gdb`. `CPUS` is only for
   QEMU; the kernel is the same. A bug that needs two harts does not show here.
 - `fs.img` is never changed. Files that xv6 writes are gone with the machine.
 - However GDB leaves, by `quit`, `detach` or even `kill`, the machine stays where
@@ -64,7 +64,8 @@ them out, without solutions. They work, except for two:
   the first test of `kalloctest` says OK before anything is solved, and
   `rwlktest` waits for harts that are not there. QEMU does the same with
   `CPUS=1`, so use QEMU with several harts to judge a solution. xv6 itself runs
-  here, and GDB works with it.
+  here, and GDB works with it. `lemu run --harts 3` runs xv6 on three harts,
+  without a debugger.
 
 `make grade` starts QEMU itself, on the same port as here. End `lemu gdb` first,
 or it says that QEMU appears to be running already. It also begins with
@@ -226,5 +227,5 @@ runs, only that of the program.
   interrupt instead.
 - Ctrl+C does not end a `monitor` command. `monitor stack` may look through the
   whole past.
-- A machine has one hart and no network card; see [the labs](#the-labs).
+- A machine under GDB has one hart, and none has a network card; see [the labs](#the-labs).
 - Only one GDB can be connected at a time.

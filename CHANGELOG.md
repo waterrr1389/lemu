@@ -16,6 +16,8 @@ The machine:
   supervisor and user mode, Sv32 and Sv39, physical memory protection, traps,
   interrupts, and a clock that follows the step count. Floating point has the
   results and flags of IEEE 754 on every host.
+- Up to eight harts, which take turns in an order that is part of the state, so
+  that every interleaving can be repeated.
 - Cheap snapshots and forks, and observers of everything that an instruction or
   a device does.
 - Ready machines: `nemu` and `npc` for programs built for AM, and `virt` for

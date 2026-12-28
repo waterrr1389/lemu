@@ -242,7 +242,8 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 - No vector extension.
 - No network device.
-- One hart per machine.
+- Several harts only in `lemu run --harts` and the library's `Config::harts`.
+  Debugging, traces and saved executions know one.
 - RISC-V only. AArch64 is planned.
 - On Windows, `lemu run` takes input from a file or a pipe, not from the terminal.
 

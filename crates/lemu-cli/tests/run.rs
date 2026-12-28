@@ -286,3 +286,61 @@ fn floating_point_that_was_not_turned_on_is_explained() {
     let ended = run(&program("float-on.bin", &code, 0), &["-m", "virt"], "");
     assert!(!text(&ended.stderr).contains("floating point"));
 }
+
+/// Each hart prints its number. Hart 0 ends the program once all three have.
+#[rustfmt::skip]
+const HARTS: [u32; 10] = [
+    0x1000_02b7, // lui t0, 0x10000
+    0x0305_0313, // addi t1, a0, 48
+    0x0062_8023, // sb t1, 0(t0)
+    0x8000_13b7, // lui t2, 0x80001
+    0x0010_0e13, // li t3, 1
+    0x01c3_a02f, // amoadd.w zero, t3, (t2)
+    0x0030_0e93, // li t4, 3
+    0x0005_1063, // 1: bnez a0, 1b
+    0x0003_ae03, // lw t3, 0(t2)
+    0xffde_1ce3, // bne t3, t4, 1b
+];
+
+#[test]
+fn several_harts_share_a_machine() {
+    let program = program("harts.bin", &HARTS, 0);
+    // Also where the clock of the machine follows the real one.
+    for options in [&["--harts", "3"][..], &["--harts", "3", "--realtime"]] {
+        let output = run(&program, options, "");
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+        assert_eq!(text(&output.stdout), "012");
+    }
+    // One alone waits for the others in vain.
+    let output = run(&program, &["--limit", "10000"], "");
+    assert_eq!(
+        (output.status.code(), text(&output.stdout)),
+        (Some(124), "0")
+    );
+
+    for refused in [
+        &["--harts", "0"][..],
+        &["--harts", "9"],
+        &["--harts", "2", "--save", "harts.lemu"],
+        &["--harts", "2", "--debug"],
+    ] {
+        let output = run(&program, refused, "");
+        assert_ne!(output.status.code(), Some(0), "{refused:?}");
+        assert!(text(&output.stderr).contains("hart"), "{refused:?}");
+    }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "takes minutes without optimization")]
+fn xv6_boots_on_three_harts() {
+    let xv6 = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/programs/xv6");
+    let kernel = PathBuf::from(format!("{xv6}/kernel"));
+    let disk = format!("{xv6}/fs.img");
+    let options = ["--machine", "virt", "--disk", &disk, "--harts", "3"];
+    let options = [&options[..], &["--limit", "1G"]].concat();
+    let output = run(&kernel, &options, "echo from the shell\n");
+    let printed = text(&output.stdout);
+    for expected in ["hart 1 starting", "hart 2 starting", "$ from the shell\n$ "] {
+        assert!(printed.contains(expected), "{printed}");
+    }
+}
