@@ -56,6 +56,11 @@ impl Server {
             _errors: errors,
         }
     }
+
+    fn enter(&mut self, text: &str) {
+        let input = self.child.stdin.as_mut().unwrap();
+        input.write_all(text.as_bytes()).unwrap();
+    }
 }
 
 impl Drop for Server {
@@ -116,6 +121,21 @@ impl Client {
         self.send(data);
         self.packet()
     }
+
+    /// The report of a stop, and what the user is told before it.
+    fn go(&mut self, data: &str) -> (String, String) {
+        self.send(data);
+        let mut told = String::new();
+        loop {
+            let packet = self.packet();
+            let Some(digits) = packet.strip_prefix('O') else {
+                return (packet, told);
+            };
+            let bytes = digits.as_bytes().chunks(2);
+            let bytes = bytes.map(|pair| std::str::from_utf8(pair).unwrap());
+            told.extend(bytes.map(|pair| char::from(u8::from_str_radix(pair, 16).unwrap())));
+        }
+    }
 }
 
 #[test]
@@ -145,7 +165,23 @@ fn what_is_not_there_is_refused_or_unknown() {
     for unknown in ["", "vMustReplyEmpty", "qNothing", "Z9,0,0", "!"] {
         assert_eq!(client.ask(unknown), "", "{unknown}");
     }
-    for wrong in ["p", "p99999999999", "p2000", "mxyz,1", "m80000000"] {
+    for wrong in [
+        "p",
+        "p99999999999",
+        "p2000",
+        "P0=01000000",
+        "P1=00",
+        "G00",
+        "M80000000,4:00",
+        "M0,1:00",
+        "mxyz,1",
+        "m80000000",
+        "Z0,80000000",
+        "Z2,0,ffffffffffffffff",
+        "vCont;x",
+        "vCont;r1",
+        "c80000000",
+    ] {
         let answer = client.ask(wrong);
         assert!(answer.starts_with('E'), "{wrong}: {answer}");
     }
@@ -165,6 +201,24 @@ fn a_read_ends_where_the_memory_does() {
     // The RAM has 128 MiB.
     assert_eq!(client.ask("m87fffffe,4"), "0000");
     assert!(client.ask("m88000000,4").starts_with('E'));
+}
+
+#[test]
+fn registers_and_memory_change_in_the_order_of_their_bytes() {
+    let server = Server::start(&program("changing.bin"));
+    let mut client = Client::plainly(&server);
+    assert_eq!(client.ask("Pa=78563412"), "OK");
+    assert_eq!(client.ask("pa"), "78563412");
+    let all = client.ask("g");
+    assert_eq!(all.len(), 33 * 8);
+    assert_eq!(&all[80..88], "78563412");
+    let changed = format!("{}01000000{}", &all[..80], &all[88..]);
+    assert_eq!(client.ask(&format!("G{changed}")), "OK");
+    assert_eq!(client.ask("g"), changed);
+    assert_eq!(client.ask("M80001000,3:010203"), "OK");
+    // `}` hides the character after it.
+    assert_eq!(client.ask("X80001003,2:}\u{3}a"), "OK");
+    assert_eq!(client.ask("m80001000,5"), "0102032361");
 }
 
 #[test]
@@ -197,13 +251,163 @@ fn the_description_has_every_register_that_can_be_read() {
 }
 
 #[test]
-fn a_client_leaves_nothing_but_the_machine_and_can_end_it() {
-    let mut server = Server::start(&program("leaving.bin"));
+fn a_program_waits_for_its_console_and_ends_without_leaving() {
+    let mut server = Server::start(&program("console.bin"));
+    server.enter("3\n");
     let mut client = Client::plainly(&server);
+    client.ask("qSupported:swbreak+");
+    assert_eq!(client.ask("Z0,8000000c,4"), "OK");
+    let (stop, _) = client.go("vCont;c");
+    assert!(stop.starts_with("T05swbreak:;"), "{stop}");
+    assert_eq!(client.ask("pa"), "06000000");
+    let (stop, told) = client.go("vCont;s:1");
+    assert!(stop.contains("20:10000080;"), "{stop}");
+    assert_eq!(told, "");
+    let (stop, told) = client.go("vCont;c");
+    assert!(stop.starts_with("T00"), "{stop}");
+    assert_eq!(told, "lemu: the program ended with exit code 12\n");
+    assert_eq!(client.ask("pa"), "0c000000");
+    let mut printed = [0];
+    let output = server.child.stdout.as_mut().unwrap();
+    output.read_exact(&mut printed).unwrap();
+    assert_eq!(printed, *b"A");
+}
+
+#[test]
+fn a_breakpoint_counts_where_the_program_counter_was_set() {
+    let server = Server::start(&program("jump.bin"));
+    let mut client = Client::plainly(&server);
+    client.ask("qSupported:swbreak+");
+    assert_eq!(client.ask("Z0,80000010,4"), "OK");
+    assert_eq!(client.ask("P20=10000080"), "OK");
+    let (stop, _) = client.go("vCont;c");
+    assert!(stop.starts_with("T05swbreak:;20:10000080;"), "{stop}");
+    // To get past it, GDB steps, or takes it away.
+    let (stop, _) = client.go("vCont;s");
+    assert!(stop.contains("20:14000080;"), "{stop}");
+}
+
+#[test]
+fn a_second_client_is_told_that_there_is_one() {
+    let mut server = Server::start(&program("second.bin"));
+    let mut first = Client::plainly(&server);
+    // The machine waits for its console, and the server for the machine.
+    first.send("vCont;c");
+    let mut second = Client::connect(&server);
+    for packet in ["qSupported:swbreak+", "vMustReplyEmpty"] {
+        second.send(packet);
+        assert_eq!(second.bytes(1), "+");
+        let answer = second.packet();
+        assert!(answer.starts_with("E.another GDB"), "{packet}: {answer}");
+    }
+    drop(second);
+    // The first one has noticed nothing.
+    first.write("\u{3}");
+    let stop = first.packet();
+    assert!(stop.starts_with("T02"), "{stop}");
+    assert_eq!(first.ask("D"), "OK");
+    let mut next = Client::plainly(&server);
+    server.enter("7\n");
+    let (stop, _) = next.go("vCont;c");
+    assert!(stop.starts_with("T00"), "{stop}");
+}
+
+#[test]
+fn a_client_may_come_while_the_one_before_leaves() {
+    let server = Server::start(&program("handover.bin"));
+    let mut first = Client::plainly(&server);
+    let mut second = Client::connect(&server);
+    second.send("p20");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(first.ask("Pa=07000000"), "OK");
+    assert_eq!(first.ask("D"), "OK");
+    assert_eq!(second.bytes(1), "+");
+    assert_eq!(second.packet(), "00000080");
+    second.send("pa");
+    assert_eq!(second.bytes(1), "+");
+    assert_eq!(second.packet(), "07000000");
+}
+
+#[test]
+fn an_interrupt_ends_a_wait() {
+    let mut server = Server::start(&program("waiting.bin"));
+    let mut client = Client::plainly(&server);
+    client.send("vCont;c");
+    client.write("\u{3}");
+    let stop = client.packet();
+    assert!(stop.starts_with("T02"), "{stop}");
+    // Only that one.
+    server.enter("7\n");
+    client.go("vCont;s");
+    let (stop, _) = client.go("vCont;c");
+    assert!(stop.starts_with("T00"), "{stop}");
+}
+
+#[test]
+fn a_change_in_the_past_keeps_the_future_that_was() {
+    let path = program("past.bin");
+    let saved = path.with_extension("lemu");
+    let commands = format!("answer 5\ncontinue\ngoto 3\nsave {}\n", saved.display());
+    let mut debugger = Command::new(env!("CARGO_BIN_EXE_lemu"))
+        .arg("debug")
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = debugger.stdin.take().unwrap();
+    input.write_all(commands.as_bytes()).unwrap();
+    drop(input);
+    assert!(debugger.wait().unwrap().success());
+
+    let server = Server::start(&saved);
+    let mut client = Client::plainly(&server);
+    assert_eq!(client.ask("pa"), "0a000000");
+    // What is there already is no change.
+    assert_eq!(client.ask("Pa=0a000000"), "OK");
+    let (stop, told) = client.go("vCont;s");
+    assert_eq!((stop.starts_with("T05"), told.as_str()), (true, ""));
+    assert_eq!(client.ask("pa"), "14000000");
+    assert_eq!(client.ask("Pa=64000000"), "OK");
+    let (stop, told) = client.go("vCont;c");
+    assert!(stop.starts_with("T00"), "{stop}");
+    assert!(told.contains("another future now"), "{told}");
+    assert!(told.contains("`main.2`"), "{told}");
+    assert!(told.contains("exit code 100"), "{told}");
+}
+
+#[test]
+fn a_client_leaves_nothing_but_the_machine_even_if_it_kills() {
+    let mut server = Server::start(&program("leaving.bin"));
+    server.enter("1\n");
+    let mut client = Client::plainly(&server);
+    assert_eq!(client.ask("Z0,80000004,4"), "OK");
+    client.go("vCont;s");
+    assert_eq!(client.ask("Z0,8000000c,4"), "OK");
     assert_eq!(client.ask("D"), "OK");
     let mut client = Client::plainly(&server);
-    assert_eq!(client.ask("p20"), "00000080");
+    assert_eq!(client.ask("p20"), "04000080");
+    let (stop, _) = client.go("vCont;c");
+    assert!(stop.starts_with("T00"), "{stop}");
+    // VS Code kills when a session is stopped, and GDB when it connects again.
+    assert_eq!(client.ask("vKill;a410"), "OK");
+    let mut client = Client::plainly(&server);
+    assert_eq!(client.ask("p20"), "18000080");
     client.send("k");
-    Client::plainly(&server);
-    assert!(server.child.try_wait().unwrap().is_none());
+    let mut client = Client::plainly(&server);
+    assert_eq!(client.ask("p20"), "18000080");
+}
+
+#[test]
+fn an_interrupt_of_a_stopped_machine_is_none() {
+    let mut server = Server::start(&program("late.bin"));
+    server.enter("7\n");
+    let mut client = Client::plainly(&server);
+    client.write("\u{3}");
+    let (stop, _) = client.go("vCont;s");
+    assert!(stop.starts_with("T05"), "{stop}");
+    client.write("\u{3}");
+    assert_eq!(client.ask("Z0,80000008,4"), "OK");
+    let (stop, _) = client.go("vCont;c");
+    assert!(stop.starts_with("T05"), "{stop}");
 }

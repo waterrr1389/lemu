@@ -1,12 +1,28 @@
-//! What GDB can ask for.
+//! What GDB can ask for, and what it means for a machine with a past.
 
 use super::{
     memory,
-    packet::{LARGEST, escape, hex},
+    packet::{LARGEST, escape, hex, unescape, unhex},
     registers,
 };
-use crate::{debug::session::Subject, load::Loaded};
-use lemu::Machine;
+use crate::{
+    debug::{
+        describe,
+        session::{Session, Subject},
+        stops::{self, Detail, Hit, Kind, Point},
+        timeline::{Live, Reason},
+    },
+    load::Loaded,
+    run::{BURST, Console, Run},
+};
+use lemu::{Accesses, Computer, Edit, Machine, Stop, Watch, riscv::Exception};
+use std::{
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+};
 
 /// What becomes of the connection after an answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,13 +33,87 @@ pub enum After {
     Killed,
 }
 
+/// Numbers that GDB gives to signals on every system.
+mod signal {
+    pub const NONE: u8 = 0;
+    pub const INTERRUPT: u8 = 2;
+    pub const ILLEGAL: u8 = 4;
+    pub const TRAP: u8 = 5;
+    pub const BUS: u8 = 10;
+    pub const SEGMENT: u8 = 11;
+}
+
+/// A breakpoint or watchpoint, as GDB names it.
+struct Mark {
+    /// The digit after `Z`.
+    kind: u8,
+    addr: u64,
+    size: u64,
+    /// For a watchpoint, where that is in memory.
+    places: Vec<(u64, u64)>,
+}
+
+impl Mark {
+    fn is(&self, (kind, addr, size): (u8, u64, u64)) -> bool {
+        (self.kind, self.addr, self.size) == (kind, addr, size)
+    }
+
+    fn kinds(&self) -> Vec<Kind> {
+        let accesses = match self.kind {
+            0 | 1 => {
+                return vec![Kind::Code {
+                    addr: self.addr,
+                    condition: None,
+                    owner: None,
+                }];
+            }
+            2 => Accesses::Writes,
+            3 => Accesses::Reads,
+            _ => Accesses::All,
+        };
+        let watch = |&(addr, size)| {
+            Kind::Access(Watch {
+                addr,
+                size,
+                accesses,
+            })
+        };
+        self.places.iter().map(watch).collect()
+    }
+}
+
 type Failure = String;
 type Send<'a> = &'a mut dyn FnMut(&[u8]);
 
 pub struct Server {
-    subject: Subject,
+    session: Session,
+    /// Index of the machine that GDB sees.
+    current: usize,
+    console: Console,
+    interrupted: Arc<AtomicBool>,
+    marks: Vec<Mark>,
+    /// Watchpoints that were taken away since the machine was continued. GDB
+    /// does that at every stop, and puts them back in whatever address space is
+    /// the present one then.
+    removed: Vec<Mark>,
     /// Features that the connected GDB has.
     features: Vec<String>,
+    /// What to tell the user as soon as GDB listens to that, which it does only
+    /// while the machine runs.
+    notices: Vec<String>,
+}
+
+impl Live for &mut Console {
+    fn exchange(&mut self, run: &mut Run) {
+        // GDB goes on without a reader of the console.
+        let _ = self.print(run);
+    }
+    fn go_on(&mut self, run: &mut Run, waiting: bool) -> bool {
+        self.listen_or_rest(run, waiting)
+    }
+    fn part(&self) -> (u64, Option<u64>) {
+        (BURST, self.due())
+    }
 }
 
 fn number(digits: &[u8]) -> Result<u64, Failure> {
@@ -53,20 +143,38 @@ fn error(text: &str) -> Vec<u8> {
     format!("E.{text}").into()
 }
 
+/// Text for the user of GDB.
+fn console_output(text: &str) -> Vec<u8> {
+    format!("O{}", hex(format!("lemu: {text}\n").as_bytes())).into()
+}
+
 impl Server {
-    pub fn new(loaded: Loaded) -> Result<Self, String> {
+    pub fn new(
+        loaded: Loaded,
+        console: Console,
+        interrupted: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        let subjects = vec![Subject::new("main", loaded)?];
         Ok(Self {
-            subject: Subject::new("main", loaded)?,
+            session: Session { subjects },
+            current: 0,
+            console,
+            interrupted,
+            marks: vec![],
+            removed: vec![],
             features: vec![],
+            notices: vec![],
         })
     }
 
     fn machine(&self) -> &Machine {
-        self.subject.machine()
+        self.session.subjects[self.current].machine()
     }
 
     /// Forgets what a GDB has set up that is gone.
     pub fn forget_client(&mut self) {
+        self.marks.clear();
+        self.removed.clear();
         self.features.clear();
     }
 
@@ -84,7 +192,7 @@ impl Server {
             }
             _ => {}
         }
-        match self.reply(packet) {
+        match self.reply(packet, send) {
             Ok(reply) => send(&reply),
             Err(text) => {
                 // Older ones take the text for the bytes that they asked for.
@@ -100,17 +208,28 @@ impl Server {
     }
 
     /// The answer to a packet. An empty one says that there is no such request.
-    fn reply(&mut self, packet: &[u8]) -> Result<Vec<u8>, Failure> {
+    fn reply(&mut self, packet: &[u8], send: Send) -> Result<Vec<u8>, Failure> {
         let (&first, rest) = packet.split_first().unwrap_or((&0, b""));
         let reply = match first {
-            b'?' => self.stopped(),
+            b'?' => self.stopped(signal::TRAP, ""),
             // There is one thread, whichever is meant.
             b'H' | b'T' => b"OK".into(),
             b'g' => hex(&registers::read_general(self.machine())).into(),
+            b'G' => {
+                let bytes = unhex(rest).ok_or("the registers are no digits")?;
+                self.change(registers::write_general(self.machine(), &bytes)?)?
+            }
             b'p' => {
                 let register = u32::try_from(number(rest)?).ok();
                 let value = register.and_then(|register| registers::read(self.machine(), register));
                 hex(&value.ok_or("there is no such register")?).into()
+            }
+            b'P' => {
+                let (register, value) = split(rest, b'=')?;
+                let register = u32::try_from(number(register)?).unwrap_or(u32::MAX);
+                let bytes = unhex(value).ok_or("the value is no digits")?;
+                let edit = registers::write(self.machine(), register, &bytes)?;
+                self.change(edit.into_iter().collect())?
             }
             b'm' => {
                 let (addr, size) = range(rest)?;
@@ -120,10 +239,60 @@ impl Server {
                 }
                 hex(&bytes).into()
             }
+            b'M' | b'X' => {
+                let (place, data) = split(rest, b':')?;
+                let (addr, size) = range(place)?;
+                let bytes = if first == b'M' {
+                    unhex(data)
+                } else {
+                    unescape(data)
+                };
+                let bytes = bytes.filter(|bytes| bytes.len() as u64 == size);
+                let bytes = bytes.ok_or("the data has another length than it says")?;
+                self.change(memory::write(self.machine(), addr, &bytes)?)?
+            }
+            b'Z' | b'z' => self.mark(first == b'Z', rest)?,
+            b'c' | b'C' | b's' | b'S' => {
+                // What follows a signal is an address, too. GDB sets the program
+                // counter itself.
+                let address = match first {
+                    b'c' | b's' => !rest.is_empty(),
+                    _ => rest.contains(&b';'),
+                };
+                if address {
+                    return Err("set the program counter first".into());
+                }
+                let range = matches!(first, b's' | b'S').then_some(0..0);
+                self.go_on(range, send)
+            }
+            b'v' => self.long(packet, send)?,
             b'q' => self.query(packet)?,
             _ => vec![],
         };
         Ok(reply)
+    }
+
+    fn long(&mut self, packet: &[u8], send: Send) -> Result<Vec<u8>, Failure> {
+        if packet == b"vCont?" {
+            return Ok(b"vCont;c;C;s;S;r".into());
+        }
+        let Some(actions) = packet.strip_prefix(b"vCont;") else {
+            return Ok(vec![]);
+        };
+        // The first one that is for a thread counts, and there is only one.
+        let end = actions.iter().position(|byte| b";:".contains(byte));
+        let action = &actions[..end.unwrap_or(actions.len())];
+        // The program knows nothing of signals.
+        let range = match action.split_first() {
+            Some((b'c' | b'C', _)) => None,
+            Some((b's' | b'S', _)) => Some(0..0),
+            Some((b'r', range)) => {
+                let (start, end) = split(range, b',')?;
+                Some(number(start)?..number(end)?)
+            }
+            _ => return Err("there is no such action".into()),
+        };
+        Ok(self.go_on(range, send))
     }
 
     fn query(&mut self, packet: &[u8]) -> Result<Vec<u8>, Failure> {
@@ -142,7 +311,8 @@ impl Server {
             let features = packet.splitn(2, |byte| *byte == b':').nth(1);
             let features = String::from_utf8_lossy(features.unwrap_or_default());
             self.features = features.split(';').map(Into::into).collect();
-            let ours = "QStartNoAckMode+;qXfer:features:read+;error-message+";
+            let ours = "QStartNoAckMode+;qXfer:features:read+;swbreak+;hwbreak+;\
+                        vContSupported+;error-message+";
             return Ok(format!("PacketSize={LARGEST:x};{ours}").into());
         }
         Ok(match packet {
@@ -155,12 +325,189 @@ impl Server {
         })
     }
 
+    /// `KIND,ADDRESS,SIZE`
+    fn mark(&mut self, insert: bool, text: &[u8]) -> Result<Vec<u8>, Failure> {
+        let (kind, place) = split(text, b',')?;
+        let &[kind @ b'0'..=b'4'] = kind else {
+            return Ok(vec![]);
+        };
+        let kind = kind - b'0';
+        // Conditions are not asked for, so nothing else follows.
+        let (addr, size) = range(place)?;
+        let name = (kind, addr, size);
+        let at = self.marks.iter().position(|mark| mark.is(name));
+        match (insert, at) {
+            (true, None) => {
+                let removed = self.removed.iter().position(|mark| mark.is(name));
+                let mark = match removed {
+                    Some(at) => self.removed.swap_remove(at),
+                    None => self.new_mark(name)?,
+                };
+                self.marks.push(mark);
+            }
+            (false, Some(at)) => {
+                let mark = self.marks.swap_remove(at);
+                if kind >= 2 {
+                    self.removed.push(mark);
+                }
+            }
+            _ => {}
+        }
+        Ok(b"OK".into())
+    }
+
+    fn new_mark(&self, (kind, addr, size): (u8, u64, u64)) -> Result<Mark, Failure> {
+        let places = if kind < 2 {
+            vec![]
+        } else {
+            memory::whole(self.machine(), addr, size)
+                .ok_or_else(|| format!("{size} bytes at {addr:x} are not all in memory now"))?
+        };
+        Ok(Mark {
+            kind,
+            addr,
+            size,
+            places,
+        })
+    }
+
+    /// Changes the machine. In the past that begins another future, as in every
+    /// debugger of LeMU, and the old one is kept.
+    fn change(&mut self, edits: Vec<Edit>) -> Result<Vec<u8>, Failure> {
+        if !edits.is_empty() {
+            let kept = self
+                .session
+                .change(self.current, |timeline| timeline.change_all(edits, vec![]))?;
+            self.notices.extend(kept.map(|kept| {
+                format!(
+                    "This is another future now. The one before the change is kept as `{kept}`."
+                )
+            }));
+        }
+        Ok(b"OK".into())
+    }
+
+    /// Lets the machine run until something stops it, or with a `range` until an
+    /// instruction has led out of that. Returns the report of the stop.
+    fn go_on(&mut self, range: Option<Range<u64>>, send: Send) -> Vec<u8> {
+        for notice in self.notices.drain(..) {
+            send(&console_output(&notice));
+        }
+        // A step may be one over a breakpoint, for which GDB takes others away.
+        if range.is_none() {
+            self.removed.clear();
+        }
+        let points: Vec<Point> = (0..)
+            .zip(&self.marks)
+            .flat_map(|(id, mark)| mark.kinds().into_iter().map(move |kind| (id, kind)))
+            .map(|(id, kind)| Point {
+                id,
+                text: String::new(),
+                kind,
+            })
+            .collect();
+        let timeline = &mut self.session.subjects[self.current].timeline;
+        // GDB takes a breakpoint away that it wants to get past. So one that is
+        // here counts, as after the program counter was set to it.
+        let here = timeline.machine().pc();
+        let at = |point: &&Point| matches!(point.kind, Kind::Code { addr, .. } if addr == here);
+        if range.is_none()
+            && let Some(point) = points.iter().find(at)
+        {
+            let hit = Hit {
+                id: point.id,
+                step: timeline.position(),
+                detail: Detail::Reached,
+            };
+            return self.report(&Reason::Hit(hit), send);
+        }
+        self.console.keep_time(timeline.execution());
+        let reason = timeline.go_on(range, &points, &self.interrupted, &mut self.console);
+        // GDB expects a RISC-V hart to stop before an access that is watched. It
+        // executes that instruction itself then, to see what became of the value.
+        if let Reason::Hit(hit) = &reason
+            && let Detail::Accessed(_) = hit.detail
+        {
+            timeline
+                .go_to(hit.step)
+                .expect("the step has just been executed");
+        }
+        self.report(&reason, send)
+    }
+
+    fn report(&mut self, reason: &Reason, send: Send) -> Vec<u8> {
+        // A step may end by itself before anybody looks at the request.
+        let interrupted = self.interrupted.swap(false, Relaxed);
+        match reason {
+            Reason::Hit(hit) => self.stopped(signal::TRAP, &self.cause(hit)),
+            Reason::Limit | Reason::Start if !interrupted => self.stopped(signal::TRAP, ""),
+            Reason::Limit | Reason::Start | Reason::Interrupted => {
+                self.stopped(signal::INTERRUPT, "")
+            }
+            Reason::Stopped(stop) => {
+                let text = describe::stop(stop, self.machine());
+                send(&console_output(&text));
+                self.stopped(signal_of(stop), "")
+            }
+        }
+    }
+
+    /// The marks that a hit is for, in the words of the protocol.
+    fn cause(&self, hit: &Hit) -> String {
+        let Detail::Accessed(access) = &hit.detail else {
+            let kind = self.marks.get(hit.id as usize).map(|mark| mark.kind);
+            let name = if kind == Some(1) {
+                "hwbreak"
+            } else {
+                "swbreak"
+            };
+            let known = self.has(&format!("{name}+"));
+            return if known {
+                format!("{name}:;")
+            } else {
+                String::new()
+            };
+        };
+        // Those that share the access are found by looking at all.
+        let hits = self.marks.iter().filter(|mark| {
+            let kinds = mark.kinds();
+            let mut watches = kinds.iter().filter_map(|kind| match kind {
+                Kind::Access(watch) => Some(watch),
+                _ => None,
+            });
+            watches.any(|watch| stops::matches(watch, access))
+        });
+        let causes = hits.map(|mark| {
+            let name = match mark.kind {
+                2 => "watch",
+                3 => "rwatch",
+                _ => "awatch",
+            };
+            format!("{name}:{:x};", mark.addr)
+        });
+        let several = self.has("multi-wp-addr+");
+        causes.take(if several { usize::MAX } else { 1 }).collect()
+    }
+
     /// The report of a stop, with the registers that are asked for next.
-    fn stopped(&self) -> Vec<u8> {
-        const TRAP: u8 = 5;
+    fn stopped(&self, signal: u8, cause: &str) -> Vec<u8> {
         let registers = registers::expedited(self.machine());
         let registers = registers.map(|(number, value)| format!("{number:x}:{};", hex(&value)));
         let registers: String = registers.collect();
-        format!("T{TRAP:02x}{registers}thread:1;").into()
+        format!("T{signal:02x}{cause}{registers}thread:1;").into()
+    }
+}
+
+/// What a stop is for GDB. A program that has ended has no exit there: GDB would
+/// drop the connection, and with it the way back.
+fn signal_of(stop: &Stop<Exception>) -> u8 {
+    match stop {
+        Stop::Fault(trap) => match trap.0.cause {
+            2 => signal::ILLEGAL,
+            3 => signal::TRAP,
+            0 | 4 | 6 => signal::BUS,
+            _ => signal::SEGMENT,
+        },
+        _ => signal::NONE,
     }
 }

@@ -1,7 +1,7 @@
 //! The registers as GDB numbers and describes them: the feature names and the
 //! registers in each are those that its manual asks for.
 
-use lemu::{Computer, Machine, riscv::csr_name};
+use lemu::{Computer, Edit, Machine, riscv::csr_name};
 use std::fmt::Write;
 
 const PC: u32 = 32;
@@ -82,6 +82,41 @@ pub fn expedited(machine: &Machine) -> impl Iterator<Item = (u32, Vec<u8>)> {
     [PC, STACK, FRAME]
         .into_iter()
         .filter_map(|number| Some((number, read(machine, number)?)))
+}
+
+/// The edit that gives a register a value, or none if it has that already.
+pub fn write(machine: &Machine, number: u32, bytes: &[u8]) -> Result<Option<Edit>, String> {
+    let place = place(machine, number).ok_or("there is no such register")?;
+    if bytes.len() != size(machine, place) {
+        return Err("the value has another size than the register".into());
+    }
+    let mut wide = [0; 8];
+    wide[..bytes.len()].copy_from_slice(bytes);
+    let new = u64::from_le_bytes(wide);
+    if new == value(machine, place) {
+        return Ok(None);
+    }
+    match place {
+        Place::Register(register) => Ok(Some(Edit::Register(register, new))),
+        Place::Pc => Ok(Some(Edit::Pc(new))),
+        // The upper two bits of the number say that nobody can write it.
+        Place::Control(control) if control >> 10 == 3 => {
+            Err("this control register cannot be written".into())
+        }
+        Place::Control(control) => Ok(Some(Edit::Control(control, new))),
+        Place::Privilege => Err("the privilege level cannot be changed from here".into()),
+    }
+}
+
+/// The same for all in the packet of [`read_general`].
+pub fn write_general(machine: &Machine, bytes: &[u8]) -> Result<Vec<Edit>, String> {
+    let mut parts = bytes.chunks(machine.isa().word.into());
+    let mut edits = vec![];
+    for number in GENERAL {
+        let part = parts.next().ok_or("registers are missing")?;
+        edits.extend(write(machine, number, part)?);
+    }
+    Ok(edits)
 }
 
 /// Control registers that show something and cannot be written, which

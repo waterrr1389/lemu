@@ -6,6 +6,7 @@ use lemu::{
     Trap, history::Stepper, riscv::Exception,
 };
 use std::{
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -24,24 +25,137 @@ pub struct Timeline {
     past: Option<Box<Machine>>,
 }
 
-/// Listens to a run for points, and for the end of a step over or out.
+/// How a machine that runs live is connected with the outside, between parts of
+/// its run.
+pub trait Live {
+    /// Takes the output of the last part, and may send something.
+    fn exchange(&mut self, run: &mut Execution<Machine>);
+    /// Called before the machine goes on, and also if it is `waiting` for
+    /// something from outside. False if that will not come.
+    fn go_on(&mut self, run: &mut Execution<Machine>, waiting: bool) -> bool {
+        let _ = run;
+        !waiting
+    }
+    /// The most steps of the next part, and the time of the machine's clock at
+    /// which it ends early.
+    fn part(&self) -> (u64, Option<u64>) {
+        (SLICE, None)
+    }
+}
+
+/// Only exchanges input and output.
+struct Exchange<F>(F);
+
+impl<F: FnMut(&mut Execution<Machine>)> Live for Exchange<F> {
+    fn exchange(&mut self, run: &mut Execution<Machine>) {
+        (self.0)(run);
+    }
+}
+
+/// What a movement ends at besides points.
+enum Goal {
+    Nothing,
+    /// The end of a step over or out.
+    Step(Stepper),
+    Leave(Leaving),
+}
+
+/// Ends once an instruction has led out of a range of addresses. The handler of
+/// an interrupt that comes in between is no such instruction, wherever it is.
+struct Leaving {
+    range: Range<u64>,
+    /// Where the machine was when asked last, and its position.
+    here: Option<(Context, u64)>,
+    interrupt: bool,
+    /// What an interrupt handler will return to.
+    away: Option<Context>,
+}
+
+/// The place in a program and the thread that is there: other threads have
+/// another stack or address space.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Context {
+    pc: u64,
+    stack: u64,
+    space: Option<u64>,
+    privilege: u8,
+}
+
+impl Leaving {
+    fn new(range: Range<u64>) -> Self {
+        Self {
+            range,
+            here: None,
+            interrupt: false,
+            away: None,
+        }
+    }
+
+    fn arrived(&mut self, machine: &Machine) -> bool {
+        let position = machine.position();
+        let context = Context {
+            pc: machine.pc(),
+            stack: machine.register(machine.isa().stack_pointer),
+            space: machine.address_space(),
+            privilege: machine.privilege(),
+        };
+        let last = self.here.replace((context, position));
+        let interrupt = std::mem::take(&mut self.interrupt);
+        // Two parts of a run ask twice where they meet.
+        let Some((last, _)) = last.filter(|last| last.1 != position) else {
+            return false;
+        };
+        if let Some(away) = self.away {
+            // Then the interrupted instruction is still to come.
+            if away == context {
+                self.away = None;
+            }
+            return false;
+        }
+        if interrupt {
+            self.away = Some(last);
+            return false;
+        }
+        !self.range.contains(&context.pc)
+    }
+}
+
+/// Listens to a run for points, for its goal, and for the time.
 struct Listener<'a> {
     lookout: Lookout<'a>,
-    stepper: Option<Stepper>,
+    goal: Goal,
     arrived: bool,
+    due: Option<u64>,
+    /// Whether there is a goal or a time, so that runs with only points ask
+    /// once before each step.
+    more: bool,
+}
+
+impl Listener<'_> {
+    fn arrived_or_due(&mut self, machine: &Machine) -> bool {
+        self.arrived |= match &mut self.goal {
+            Goal::Nothing => false,
+            Goal::Step(stepper) => stepper.stop(machine),
+            Goal::Leave(leaving) => leaving.arrived(machine),
+        };
+        self.arrived || self.due.is_some_and(|due| machine.time() > due)
+    }
+
+    fn set_due(&mut self, due: Option<u64>) {
+        self.due = due;
+        self.more = due.is_some() || !matches!(self.goal, Goal::Nothing);
+    }
 }
 
 impl Observer<Machine> for Listener<'_> {
     #[inline]
     fn stop(&mut self, machine: &Machine) -> bool {
-        if let Some(stepper) = &mut self.stepper {
-            self.arrived |= stepper.stop(machine);
-        }
-        self.lookout.stop(machine) || self.arrived
+        let more = self.more && self.arrived_or_due(machine);
+        self.lookout.stop(machine) || more
     }
     #[inline]
     fn fetch(&mut self, pc: u64, raw: u32, len: u8) {
-        if let Some(stepper) = &mut self.stepper {
+        if let Goal::Step(stepper) = &mut self.goal {
             Observer::<Machine>::fetch(stepper, pc, raw, len);
         }
     }
@@ -59,8 +173,10 @@ impl Observer<Machine> for Listener<'_> {
     }
     #[inline]
     fn trap(&mut self, trap: Trap, to: u64) {
-        if let Some(stepper) = &mut self.stepper {
-            Observer::<Machine>::trap(stepper, trap, to);
+        match &mut self.goal {
+            Goal::Nothing => {}
+            Goal::Step(stepper) => Observer::<Machine>::trap(stepper, trap, to),
+            Goal::Leave(leaving) => leaving.interrupt = trap.interrupt,
         }
     }
 }
@@ -168,7 +284,7 @@ impl Timeline {
         interrupted: &AtomicBool,
         live: impl FnMut(&mut Execution<Machine>),
     ) -> Reason {
-        self.follow(limit, points, None, interrupted, live)
+        self.follow(limit, points, Goal::Nothing, interrupted, Exchange(live))
     }
 
     /// The same, but also ends where a stepper does.
@@ -179,24 +295,43 @@ impl Timeline {
         interrupted: &AtomicBool,
         live: impl FnMut(&mut Execution<Machine>),
     ) -> Reason {
-        self.follow(u64::MAX, points, Some(stepper), interrupted, live)
+        let (goal, live) = (Goal::Step(stepper), Exchange(live));
+        self.follow(u64::MAX, points, goal, interrupted, live)
+    }
+
+    /// Runs forward to the first point, connected with the outside by `live`.
+    /// With a `range`, it executes one instruction and goes on while the next
+    /// is in there. Handlers of interrupts do not count for that, but points in
+    /// them do.
+    pub fn go_on(
+        &mut self,
+        range: Option<Range<u64>>,
+        points: &[Point],
+        interrupted: &AtomicBool,
+        live: impl Live,
+    ) -> Reason {
+        let goal = range.map_or(Goal::Nothing, |range| Goal::Leave(Leaving::new(range)));
+        self.follow(u64::MAX, points, goal, interrupted, live)
     }
 
     fn follow(
         &mut self,
         limit: u64,
         points: &[Point],
-        stepper: Option<Stepper>,
+        goal: Goal,
         interrupted: &AtomicBool,
-        mut live: impl FnMut(&mut Execution<Machine>),
+        mut live: impl Live,
     ) -> Reason {
         let start = self.position();
         let target = start.saturating_add(limit);
         let mut listener = Listener {
             lookout: Lookout::first(points, start, self.edits()),
-            stepper,
+            goal,
             arrived: false,
+            due: None,
+            more: false,
         };
+        listener.set_due(None);
         if self.is_past() {
             let to = target.min(self.end());
             let machine = cancellable(interrupted, |progress| {
@@ -215,23 +350,30 @@ impl Timeline {
             }
         }
         loop {
-            let left = target - self.end();
-            let stop = if points.is_empty() && listener.stepper.is_none() {
-                self.run.run(left.min(SLICE))
-            } else {
-                self.run.run_with(left.min(SLICE), &mut listener)
+            let (part, due) = live.part();
+            let steps = part.min(target - self.end());
+            listener.set_due(due);
+            let plain = points.is_empty() && matches!(listener.goal, Goal::Nothing);
+            let stop = match due {
+                None if plain => self.run.run(steps),
+                Some(due) if plain => self.run.run_until(steps, |machine| machine.time() > due),
+                _ => self.run.run_with(steps, &mut listener),
             };
-            live(&mut self.run);
+            live.exchange(&mut self.run);
             if let Some(hit) = listener.lookout.hit {
                 return Reason::Hit(hit);
             }
             if listener.arrived {
                 return Reason::Limit;
             }
-            match stop {
+            let waiting = match stop {
                 Stop::Limit if self.end() == target => return Reason::Limit,
-                Stop::Limit | Stop::Met => {}
+                Stop::Limit | Stop::Met => false,
+                Stop::Waiting(_) => true,
                 stop => return Reason::Stopped(stop),
+            };
+            if !live.go_on(&mut self.run, waiting) {
+                return Reason::Stopped(stop);
             }
             if interrupted.load(Relaxed) {
                 return Reason::Interrupted;
@@ -267,7 +409,7 @@ impl Timeline {
     /// means that the search was interrupted.
     fn search_back(
         &self,
-        range: std::ops::Range<u64>,
+        range: Range<u64>,
         points: &[Point],
         interrupted: &AtomicBool,
     ) -> Result<Option<Hit>, ()> {
@@ -674,5 +816,74 @@ mod tests {
             down: true,
         }]);
         assert_eq!(refused.err().unwrap(), "this machine has no keyboard");
+    }
+
+    /// Only runs.
+    struct Alone;
+
+    impl Live for Alone {
+        fn exchange(&mut self, _: &mut Execution<Machine>) {}
+    }
+
+    /// Counts in a0 for ever, and in a1 the interrupts that it handles.
+    fn interruptible() -> Timeline {
+        let image = [
+            0x0000_0297_u32, // auipc t0, 0
+            0x01c2_8293,     // addi t0, t0, 28
+            0x3052_9073,     // csrw mtvec, t0
+            0x3044_5073,     // csrwi mie, 8
+            0x3004_5073,     // csrwi mstatus, 8
+            0x0015_0513,     // loop: addi a0, a0, 1
+            0xffdf_f06f,     // j loop
+            0x0015_8593,     // handler: addi a1, a1, 1
+            0x3020_0073,     // mret
+        ];
+        let image: Vec<u8> = image.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let program = Program::load("interruptible", &image).unwrap();
+        let machine = program.machine_with(Config::default()).unwrap();
+        let mut timeline = Timeline::new(Execution::new(machine));
+        timeline.forward(5, &[], &quiet(), |_| {});
+        assert_eq!(timeline.machine().pc(), LOOP);
+        timeline
+    }
+
+    const LOOP: u64 = BASE + 0x14;
+    const HANDLER: u64 = BASE + 0x1c;
+
+    #[test]
+    fn a_step_goes_past_the_handler_of_an_interrupt() {
+        let mut timeline = interruptible();
+        timeline.send(vec![Input::Interrupt(3)]).unwrap();
+        // While it runs live, and again in the past.
+        for _ in 0..2 {
+            timeline.go_to(5).unwrap();
+            let step = |timeline: &mut Timeline, range| {
+                let reason = timeline.go_on(Some(range), &[], &quiet(), Alone);
+                assert_eq!(reason, Reason::Limit);
+                let machine = timeline.machine();
+                let registers = [10, 11].map(|register| machine.register(register));
+                (machine.position(), machine.pc(), registers)
+            };
+            // The interrupt, its handler and `mret` come before the instruction.
+            assert_eq!(step(&mut timeline, 0..0), (9, LOOP + 4, [1, 1]));
+            assert_eq!(step(&mut timeline, 0..0), (10, LOOP, [1, 1]));
+            timeline.go_to(5).unwrap();
+            assert_eq!(step(&mut timeline, LOOP..LOOP + 4), (9, LOOP + 4, [1, 1]));
+        }
+    }
+
+    #[test]
+    fn a_step_stops_at_a_breakpoint_in_a_handler() {
+        let mut timeline = interruptible();
+        timeline.send(vec![Input::Interrupt(3)]).unwrap();
+        let handler = Kind::Code {
+            addr: HANDLER,
+            condition: None,
+            owner: None,
+        };
+        let points = [point(1, handler)];
+        let reason = timeline.go_on(Some(0..0), &points, &quiet(), Alone);
+        assert!(matches!(reason, Reason::Hit(_)), "{reason:?}");
+        assert_eq!(timeline.machine().pc(), HANDLER);
     }
 }

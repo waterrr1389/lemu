@@ -57,6 +57,8 @@ fn pass_on(
                     return Ok(());
                 };
                 let intact = unhex(&[high, low]).is_some_and(|sum| sum == [checksum(&data)]);
+                // What came before was for a machine that had stopped already.
+                interrupted.store(false, Relaxed);
                 arrivals.send(Arrival::Packet(data, intact)).map_err(gone)?;
             }
             // Acknowledgements, and whatever is no packet.
@@ -89,6 +91,19 @@ pub fn escape(data: &[u8]) -> Vec<u8> {
         }
     }
     escaped
+}
+
+/// The binary data that was escaped. `None` if it ends within a character.
+pub fn unescape(data: &[u8]) -> Option<Vec<u8>> {
+    let mut plain = Vec::with_capacity(data.len());
+    let mut data = data.iter();
+    while let Some(&byte) = data.next() {
+        plain.push(match byte {
+            b'}' => data.next()? ^ 0x20,
+            _ => byte,
+        });
+    }
+    Some(plain)
 }
 
 /// Two digits for each byte.
@@ -173,6 +188,8 @@ mod tests {
         assert!(!escaped.contains(&b'#') && !escaped.contains(&b'$') && !escaped.contains(&b'*'));
         // The manual's example.
         assert_eq!(escape(b"}"), [0x7d, 0x5d]);
+        assert_eq!(unescape(&escaped).unwrap(), all);
+        assert_eq!(unescape(b"a}"), None);
         assert_eq!(unhex(hex(&all).as_bytes()).unwrap(), all);
         assert_eq!(unhex(b"0"), None);
         assert_eq!(unhex(b"0g"), None);

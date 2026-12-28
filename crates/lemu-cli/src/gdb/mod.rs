@@ -6,7 +6,11 @@ mod peers;
 mod registers;
 mod server;
 
-use crate::{exit, load, terminal};
+use crate::{
+    exit, load,
+    run::{Console, ConsoleOptions},
+    terminal,
+};
 use clap::Args;
 use packet::Arrival;
 use peers::Peers;
@@ -23,10 +27,11 @@ use std::{
     time::Duration,
 };
 
-/// Let GDB look at a program that is stopped at the start
+/// Let GDB debug a program, which it finds stopped at the start
 ///
-/// GDB connects with `target remote :PORT`, one at a time. When it leaves, the
-/// machine stays where it is, for the next one, even after `kill`.
+/// The terminal is the console of the program, as with `lemu run`; Ctrl+C there
+/// ends everything. GDB connects with `target remote :PORT`, one at a time. When
+/// it leaves, the machine stays where it is, for the next one, even after `kill`.
 #[derive(Args)]
 #[command(after_help = format!("{}\nExamples:
   lemu gdb prog.elf
@@ -43,9 +48,13 @@ pub struct Options {
 const GLANCE: Duration = Duration::from_millis(50);
 
 pub fn run(options: &Options) -> Result<ExitCode, String> {
-    let mut server = Server::new(load::load(&options.load)?)?;
-    let ended = terminal::interruption_or_end();
-    let interrupted = Arc::default();
+    let mut loaded = load::load(&options.load)?;
+    // What a saved execution has printed is not news.
+    loaded.run.take_output();
+    let console = Console::new(&ConsoleOptions::default(), &mut loaded.run)?;
+    let ended = Arc::clone(&console.interrupted);
+    let interrupted = terminal::interruption_or_end();
+    let mut server = Server::new(loaded, console, Arc::clone(&interrupted))?;
 
     let refused = |e: io::Error| format!("cannot wait on port {}: {e}", options.port);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, options.port)).map_err(refused)?;
@@ -125,6 +134,10 @@ fn converse(
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return Ok(After::Close),
         };
+        // The reader may have taken back the interrupt that came with this.
+        if ended.load(Relaxed) {
+            return Ok(After::Close);
+        }
         if acknowledge {
             stream.write_all(b"+")?;
         }

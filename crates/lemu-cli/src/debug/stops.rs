@@ -92,7 +92,8 @@ fn hash(addr: u64) -> u64 {
     1 << (addr >> 1 & 63)
 }
 
-fn matches(watch: &Watch, access: &Access) -> bool {
+/// Whether a watch is for this access.
+pub fn matches(watch: &Watch, access: &Access) -> bool {
     let wanted = match watch.accesses {
         Accesses::Reads => !access.kind.writes(),
         Accesses::Writes => access.kind.writes(),
