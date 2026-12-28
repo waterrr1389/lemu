@@ -24,6 +24,28 @@ pub fn rounded_corners(window: &Window) -> (bool, bool) {
     }
 }
 
+/// Where content begins in the window.
+pub fn content_origin(window: &Window) -> Point<Pixels> {
+    match window.window_decorations() {
+        Decorations::Client { tiling } => point(
+            if tiling.left { px(0.) } else { MARGIN },
+            if tiling.top { px(0.) } else { MARGIN },
+        ),
+        Decorations::Server => Point::default(),
+    }
+}
+
+/// The room for content: the window without the margin around a frame of ours.
+pub fn content_size(window: &Window) -> Size<Pixels> {
+    let mut size = window.viewport_size();
+    if let Decorations::Client { tiling } = window.window_decorations() {
+        let edges = |a: bool, b: bool| f32::from(u8::from(!a) + u8::from(!b));
+        size.width -= MARGIN * edges(tiling.left, tiling.right);
+        size.height -= MARGIN * edges(tiling.top, tiling.bottom);
+    }
+    size
+}
+
 pub fn frame(content: Div, window: &mut Window) -> Div {
     let Decorations::Client { tiling } = window.window_decorations() else {
         return div().size_full().child(content);

@@ -48,7 +48,11 @@ impl ConsoleView {
 
     /// Takes over new text, and stays at the end if the end was shown.
     pub fn follow(&mut self, console: &Console, state: &Machine) {
-        let columns = self.columns.get();
+        let columns = match self.columns.get() {
+            // Not painted yet. The lines are broken again once it is.
+            0 => 80,
+            columns => columns,
+        };
         let typed = unread(state);
         let known = (self.printed, self.broken, &self.typed);
         if known == (console.printed(), columns, &typed) {
@@ -111,20 +115,15 @@ fn broken(typed: &[u8], used: usize, columns: usize) -> Vec<SharedString> {
 }
 
 impl Studio {
-    pub(super) fn console_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let panel = column()
-            .id("console")
-            .debug_selector(|| "console".into())
-            .size_full()
-            .bg(rgb(BG));
+    /// Says where the keyboard goes, or how to give it to the console.
+    pub(super) fn console_hint(&self, cx: &mut Context<Self>) -> Div {
         let Some(w) = &self.workspace else {
-            return panel;
+            return row();
         };
         let typing = self.typing == Typing::Console;
         let asks = w.waits_for_number() && !w.is_past();
-        let past = w.is_past();
-        let hint = match (typing, w.takes_text()) {
-            (_, true) if past => self.past_choices(Typing::Console, cx),
+        match (typing, w.takes_text()) {
+            (_, true) if w.is_past() => self.past_choices(Typing::Console, cx),
             (true, _) => row()
                 .gap_2()
                 .child(text(
@@ -142,7 +141,22 @@ impl Studio {
                 .child(key_hint(actions::shortcut(Action::TypeToConsole)))
                 .child(text("to type", FAINT)),
             (false, false) => row(),
+        }
+    }
+
+    pub(super) fn console_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let panel = column()
+            .id("console")
+            .debug_selector(|| "console".into())
+            .flex_1()
+            .min_h_0()
+            .pt_1();
+        let Some(w) = &self.workspace else {
+            return panel;
         };
+        let typing = self.typing == Typing::Console;
+        let asks = w.waits_for_number() && !w.is_past();
+        let past = w.is_past();
         let all = w.console.lines.clone();
         let unread = w.console.unread.clone();
         let rows = w.console.rows();
@@ -204,7 +218,6 @@ impl Studio {
                     cx.notify();
                 }
             }))
-            .child(header("Console").child(div().flex_1()).child(hint))
             .when(!empty, |s| s.child(list))
             .when(empty, |s| {
                 s.child(

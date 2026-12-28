@@ -71,11 +71,7 @@ impl Studio {
     }
 
     fn calls_height(&self) -> f32 {
-        if self.has_calls() {
-            self.layout.wanted(Split::Calls)
-        } else {
-            0.
-        }
+        if self.has_calls() { 56. } else { 0. }
     }
 
     pub(super) fn timeline(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
@@ -235,7 +231,8 @@ impl Studio {
 
     fn press_time(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
-        self.stop_typing(cx);
+        self.release_keys();
+        self.typing = Typing::Commands;
         self.message = None;
         let Some(w) = &mut self.workspace else { return };
         let y = f32::from(e.position.y - w.timeline_bounds.get().origin.y) - RULER;

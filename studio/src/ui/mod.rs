@@ -12,7 +12,9 @@ mod memory;
 mod names;
 mod origin;
 mod palette;
+mod prompt;
 mod screen;
+mod settings;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -23,6 +25,7 @@ mod toolbar;
 mod viewport;
 mod welcome;
 mod widgets;
+mod workbench;
 mod workspace;
 
 use actions::Action;
@@ -42,6 +45,7 @@ use lemu_studio::engine::{
     session::{Change, Command, Status},
 };
 use names::{NameFile, Names, SMALL, View};
+pub use settings::folder as settings_folder;
 use std::{
     cell::Cell,
     path::{Path, PathBuf},
@@ -49,6 +53,7 @@ use std::{
     sync::Arc,
 };
 use text_input::{TextInput, float_text, parse_float, parse_value};
+use workbench::follow_drag;
 // Named, so that it is this one and not that of gpui.
 use theme::rgb;
 use theme::*;
@@ -107,9 +112,12 @@ pub struct Studio {
     field: Option<Field>,
     palette: Option<palette::Palette>,
     menu: Option<Menu>,
+    /// What can be done with the thing that was clicked with the other button.
+    context: Option<workbench::ContextMenu>,
     help: bool,
-    /// The screen fills the window.
-    large_screen: bool,
+    /// The folder that keeps the layout between sessions. Without one,
+    /// nothing is kept.
+    settings: Option<PathBuf>,
     message: Option<SharedString>,
     /// Why the first screen is still there although something was to be opened.
     failed: Option<SharedString>,
@@ -147,8 +155,9 @@ impl Studio {
             field: None,
             palette: None,
             menu: None,
+            context: None,
             help: false,
-            large_screen: false,
+            settings: None,
             message: None,
             failed: None,
             title: String::new(),
@@ -158,6 +167,14 @@ impl Studio {
             studio.open(files, cx);
         }
         studio
+    }
+
+    /// Takes up the layout of the last session, and keeps later ones there.
+    pub fn remember_in(&mut self, folder: PathBuf) {
+        if let Some(text) = settings::read(&folder, "layout") {
+            self.layout = Layout::from_text(&text);
+        }
+        self.settings = Some(folder);
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -319,7 +336,8 @@ impl Studio {
                         this.typing = Typing::Commands;
                         this.field = None;
                         this.palette = None;
-                        this.large_screen = false;
+                        this.context = None;
+                        this.layout.restore();
                     }
                     Err(problem) if this.workspace.is_none() => this.failed = Some(problem.into()),
                     Err(problem) => this.message = Some(problem.into()),
@@ -374,6 +392,7 @@ impl Studio {
             TypeToConsole => w.takes_text() && !past,
             TypeToScreen => w.screen.is_present() && has_keyboard(&w.frame.state) && !past,
             LargeScreen | ToggleScreen => w.screen.is_present(),
+            ToggleFloat => self.layout.has(Panel::Float),
             _ => true,
         }
     }
@@ -389,6 +408,7 @@ impl Studio {
         use Action::*;
         self.palette = None;
         self.menu = None;
+        self.context = None;
         if action != ClearSelection {
             self.message = None;
         }
@@ -415,6 +435,7 @@ impl Studio {
             }
             return;
         }
+        let layout = self.layout.clone();
         let Some(w) = &mut self.workspace else { return };
         let past = w.is_past();
         match action {
@@ -492,7 +513,6 @@ impl Studio {
                     input: TextInput::selected(w.run().name.clone()),
                     problem: None,
                 });
-                self.layout.show(Panel::Details);
             }
             DiscardRun => {
                 if let Some(other) = w.other_run() {
@@ -502,7 +522,7 @@ impl Studio {
                 }
             }
             Compare => {
-                self.layout.show(Panel::Details);
+                self.layout.show(Panel::Value);
                 self.details.show_comparison();
             }
             DropInputs => w.send(Command::DropInputs),
@@ -536,7 +556,6 @@ impl Studio {
                         }),
                         problem: None,
                     });
-                    self.layout.show(Panel::Details);
                 }
             }
             SetPc => {
@@ -549,9 +568,9 @@ impl Studio {
                     input: TextInput::selected("11".into()),
                     problem: None,
                 });
-                self.layout.show(Panel::Details);
             }
             ShowPc => {
+                self.layout.restore();
                 w.cursor = None;
                 w.follow_pc();
             }
@@ -570,33 +589,34 @@ impl Studio {
                 self.typing = Typing::Console;
             }
             TypeToScreen => {
-                w.screen.ask_for();
-                self.layout.show(Panel::Screen);
+                self.show_panel(Panel::Screen);
                 self.typing = Typing::Screen;
             }
-            LargeScreen => {
-                w.screen.ask_for();
-                self.large_screen ^= true;
-                if self.large_screen && has_keyboard(&w.frame.state) {
-                    self.typing = Typing::Screen;
-                }
-            }
+            LargeScreen => self.maximize(Panel::Screen),
             ChooseMachine => self.menu = Some(Menu::Machine),
             ChooseSpeed => self.menu = Some(Menu::Speed),
             Welcome => self.close(),
             ToggleRegisters => self.layout.toggle(Panel::Registers),
+            ToggleFloat => self.layout.toggle(Panel::Float),
+            ToggleControl => self.layout.toggle(Panel::Control),
             ToggleMemory => self.layout.toggle(Panel::Memory),
             ToggleConsole => self.layout.toggle(Panel::Console),
-            ToggleDetails => self.layout.toggle(Panel::Details),
-            ToggleScreen if !w.screen.is_used() => {
+            ToggleValue => self.layout.toggle(Panel::Value),
+            ToggleCalls => self.layout.toggle(Panel::Calls),
+            ToggleStops => self.layout.toggle(Panel::Stops),
+            ToggleScreen => {
                 w.screen.ask_for();
-                self.layout.show(Panel::Screen);
+                self.layout.toggle(Panel::Screen);
             }
-            ToggleScreen => self.layout.toggle(Panel::Screen),
-            ToggleTimeline => self.layout.toggle(Panel::Timeline),
+            ToggleTimeline => self.layout.history_open ^= true,
+            ToggleDock => self.layout.toggle_group(layout::Group::Dock),
+            ToggleSide => self.layout.toggle_side(),
             ResetLayout => self.layout = Layout::default(),
             Open | AddNames | AddProgramNames | Palette | GoTo | Help | Quit => {}
             DarkTheme | LightTheme => {}
+        }
+        if self.layout != layout {
+            self.keep_layout();
         }
     }
 
@@ -627,10 +647,12 @@ impl Studio {
         self.workspace = None;
         self.typing = Typing::Commands;
         self.field = None;
-        self.large_screen = false;
+        self.context = None;
+        self.layout.restore();
     }
 
     fn show_code(&mut self, addr: u64, cx: &mut Context<Self>) {
+        self.layout.restore();
         if let Some(w) = &mut self.workspace {
             w.cursor = Some(addr);
             w.show_code(addr);
@@ -648,6 +670,7 @@ impl Studio {
             w.selection = Some(location);
             if let Location::Memory { addr, .. } = location {
                 w.reveal_memory(addr);
+                self.layout.show(Panel::Memory);
             }
         }
         cx.notify();
@@ -672,9 +695,10 @@ impl Studio {
         if self.field.is_some() {
             return self.field_key(event, cx);
         }
-        if self.help || self.menu.is_some() {
+        if self.help || self.menu.is_some() || self.context.is_some() {
             self.help = false;
             self.menu = None;
+            self.context = None;
             return cx.notify();
         }
         if self.typing != Typing::Commands && key == "escape" && keystroke.modifiers.shift {
@@ -762,7 +786,10 @@ impl Studio {
     fn stop_typing(&mut self, cx: &mut Context<Self>) {
         self.release_keys();
         self.typing = Typing::Commands;
-        self.large_screen = false;
+        // A screen that had the window gives it back with the keyboard.
+        if self.layout.maximized() == Some(Panel::Screen) {
+            self.layout.maximize(Panel::Screen);
+        }
         cx.notify();
     }
 
@@ -816,173 +843,6 @@ impl Studio {
         }
         Ok(())
     }
-
-    // Panels
-
-    fn split_handle(&self, split: Split, cx: &mut Context<Self>) -> Stateful<Div> {
-        let vertical = matches!(split, Split::State | Split::Details);
-        let handle = div()
-            .id(("split", split as usize))
-            .debug_selector(|| format!("{split:?}"))
-            .absolute()
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    if e.click_count == 2 {
-                        this.layout.resize(split, Layout::default().wanted(split));
-                        cx.notify();
-                    }
-                    this.drag = Some(Drag {
-                        split,
-                        from: e.position,
-                        size: this.layout.wanted(split),
-                    });
-                    cx.notify();
-                }),
-            );
-        let active = self.drag.as_ref().is_some_and(|d| d.split == split);
-        let line = div().bg(rgb(if active { ACCENT } else { LINE }));
-        // The line is thin, the part that can be grabbed is not.
-        if vertical {
-            handle
-                .left(px(-3.))
-                .top_0()
-                .h_full()
-                .w(px(7.))
-                .cursor(CursorStyle::ResizeLeftRight)
-                .child(line.ml(px(3.)).w(px(1.)).h_full())
-        } else {
-            handle
-                .left_0()
-                .top(px(-3.))
-                .w_full()
-                .h(px(7.))
-                .cursor(CursorStyle::ResizeUpDown)
-                .child(line.mt(px(3.)).h(px(1.)).w_full())
-        }
-    }
-
-    fn dragged(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(drag) = &self.drag else { return };
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.drag = None;
-            return cx.notify();
-        }
-        let by = event.position - drag.from;
-        let change = match drag.split {
-            Split::State | Split::Details => -f32::from(by.x),
-            Split::Console => -f32::from(by.y),
-            Split::Registers | Split::Screen | Split::Calls => f32::from(by.y),
-        };
-        self.layout.resize(drag.split, drag.size + change);
-        cx.notify();
-    }
-
-    fn bench(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let shows_time = self.workspace.is_some() && self.layout.shows(Panel::Timeline);
-        let timeline = if shows_time {
-            self.timeline_height()
-        } else {
-            0.
-        };
-        let bars = toolbar::HEIGHT + toolbar::STATUS_HEIGHT + timeline;
-        let area = window.viewport_size();
-        let (width, height) = (f32::from(area.width), f32::from(area.height) - bars);
-        let Some(w) = &mut self.workspace else {
-            return self.welcome(cx);
-        };
-        let screen = w.update_screen(window);
-        if self.large_screen && screen {
-            return div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .child(self.screen_panel(true, cx));
-        }
-        let sizes = self.layout.sizes(width, height, screen);
-        let mut main = widgets::column().flex_1().min_w_0();
-        if sizes.screen > 0. {
-            main = main.child(
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .h(px(sizes.screen))
-                    .child(self.screen_panel(false, cx)),
-            );
-        }
-        main = main.child(
-            widgets::column()
-                .relative()
-                .flex_1()
-                .child(self.code_panel(width - sizes.state - sizes.details, cx))
-                .when(sizes.screen > 0., |s| {
-                    s.child(self.split_handle(Split::Screen, cx))
-                }),
-        );
-        let mut upper = div().flex().flex_1().min_h_0().child(main);
-        if sizes.state > 0. {
-            upper = upper.child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_shrink_0()
-                    .w(px(sizes.state))
-                    .child(self.state_column(sizes.registers, cx))
-                    .child(self.split_handle(Split::State, cx)),
-            );
-        }
-        if sizes.details > 0. {
-            upper = upper.child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_shrink_0()
-                    .w(px(sizes.details))
-                    .child(self.details(cx))
-                    .child(self.split_handle(Split::Details, cx)),
-            );
-        }
-        let bench = widgets::column().flex_1().child(upper);
-        if sizes.console > 0. {
-            bench.child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_shrink_0()
-                    .h(px(sizes.console))
-                    .child(self.console_panel(cx))
-                    .child(self.split_handle(Split::Console, cx)),
-            )
-        } else {
-            bench
-        }
-    }
-}
-
-/// Follows the pointer wherever it is, not only over what lets it through.
-fn follow_drag(cx: &mut Context<Studio>) -> impl IntoElement + use<> {
-    let studio = cx.weak_entity();
-    let listen = move |_, (), window: &mut Window, _: &mut App| {
-        window.on_mouse_event({
-            let studio = studio.clone();
-            move |event: &MouseMoveEvent, phase, _, cx| {
-                if phase == DispatchPhase::Capture {
-                    studio.update(cx, |this, cx| this.dragged(event, cx)).ok();
-                }
-            }
-        });
-        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-            if phase == DispatchPhase::Capture {
-                let end = |this: &mut Studio, cx: &mut Context<Studio>| {
-                    this.drag = None;
-                    cx.notify();
-                };
-                studio.update(cx, end).ok();
-            }
-        });
-    };
-    canvas(|_, _, _| (), listen).absolute()
 }
 
 impl Render for Studio {
@@ -997,12 +857,7 @@ impl Render for Studio {
         }
         let (_, bottom) = frame::rounded_corners(window);
         let bench = self.bench(window, cx);
-        let time = self.layout.shows(Panel::Timeline) && !self.large_screen;
-        let time = time.then(|| self.timeline(cx)).flatten();
-        let resize = (time.is_some() && self.has_calls()).then(|| {
-            let bottom = toolbar::HEIGHT + self.timeline_height();
-            self.split_handle(Split::Calls, cx).top(px(bottom - 4.))
-        });
+        let time = self.timeline(cx);
         let content = widgets::column()
             .relative()
             .size_full()
@@ -1019,9 +874,8 @@ impl Render for Studio {
                 this.open(Files::from(paths.paths().to_vec()), cx);
             }))
             .child(self.toolbar(window, cx))
-            .children(time)
             .child(bench)
-            .children(resize)
+            .children(time)
             .children(self.drag.is_some().then(|| follow_drag(cx)))
             .child(
                 self.status_bar(cx)
@@ -1030,6 +884,8 @@ impl Render for Studio {
             .child(self.name_watcher(cx))
             .children(self.menu_overlay(cx))
             .children(self.palette_overlay(cx))
+            .children(self.prompt_overlay(cx))
+            .children(self.context_overlay(window, cx))
             .children(self.help.then(|| self.help_overlay(cx)));
         frame::frame(content, window)
     }

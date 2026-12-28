@@ -20,22 +20,24 @@ impl DetailsView {
 }
 
 impl Studio {
-    pub(super) fn details(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// The selected value and where it came from, then the runs and how they
+    /// differ.
+    pub(super) fn value_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let panel = div()
             .id("details")
             .debug_selector(|| "details".into())
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.details.scroll)
+            .pt_2()
             .pb_3();
         let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
             return panel;
         };
         let runs = (w.frame.runs.len() > 1).then(|| self.runs(w, cx));
         let mut parts = vec![self.value(w, cx)];
-        parts.extend(self.interrupt_field());
         parts.extend(self.origin(w, cx));
-        parts.extend(self.calls(w, cx));
         parts.extend(runs);
         if let Some(comparison) = self.comparison(w, cx) {
             if self.details.reveals_comparison.take() {
@@ -43,15 +45,13 @@ impl Studio {
             }
             parts.push(comparison);
         }
-        parts.push(self.stops(w, cx));
         parts.push(self.about(w));
         panel.children(parts)
     }
 
     fn value(&self, w: &View, cx: &mut Context<Self>) -> Div {
-        let section = column().child(header("Value"));
         let Some(location) = w.selection else {
-            return section.child(
+            return column().child(
                 text("Select a register or a word in memory.", FAINT)
                     .px_3()
                     .pb_2(),
@@ -65,13 +65,11 @@ impl Studio {
             Location::Control(number) => format!("control register {number:#x}"),
             Location::Memory { addr, size } => format!("{size} bytes at 0x{}", w.address(addr)),
         };
-        let editing = self
-            .field
-            .as_ref()
-            .filter(|field| field.purpose == Purpose::Change(location));
-        let widths = (editing.is_some() && w.is_float(location))
-            .then(|| text("1.5 is a double, 1.5f a single.", FAINT));
-        section
+        let watched = matches!(location, Location::Memory { addr, size }
+        if w.frame.stops.places.watches.iter().any(|watch| {
+            (watch.addr, watch.size) == (addr, u64::from(size))
+        }));
+        column()
             .child(
                 column()
                     .px_3()
@@ -92,51 +90,26 @@ impl Studio {
                         text(format!("becomes {}", w.shown(location, value)), CHANGED).truncate()
                     })),
             )
-            .child(match editing {
-                Some(input) if w.value_to_come(location).is_some() => typed(
-                    input,
-                    "Enter runs a branch in which it becomes this, Shift Enter leaves it paused.",
-                ),
-                Some(input) if w.is_past() => typed(
-                    input,
-                    "Enter runs a branch from here with this value, Shift Enter leaves it paused.",
-                ),
-                Some(input) => typed(input, "Enter changes the machine now."),
-                None => {
-                    let watched = matches!(location, Location::Memory { addr, size }
-                    if w.frame.stops.places.watches.iter().any(|watch| {
-                        (watch.addr, watch.size) == (addr, u64::from(size))
-                    }));
-                    row()
-                        .px_3()
-                        .pb_2()
-                        .gap_1()
-                        .child(self.button(Action::LastWrite, "Last write", cx))
-                        .when(w.is_past(), |s| {
-                            s.child(self.button(Action::NextWrite, "Next", cx))
-                        })
-                        .when(self.can(Action::Change), |s| {
-                            s.child(self.button(Action::Change, "Change…", cx))
-                        })
-                        .when(self.can(Action::Watch), |s| {
-                            s.child(self.button(
-                                Action::Watch,
-                                if watched { "Do not watch" } else { "Watch" },
-                                cx,
-                            ))
-                        })
-                }
-            })
-            .children(widths.map(|widths| widths.px_3().pb_2().text_size(px(11.5))))
-    }
-
-    fn interrupt_field(&self) -> Option<Div> {
-        let field = self.field.as_ref()?;
-        (field.purpose == Purpose::Interrupt).then(|| {
-            column()
-                .child(header("Interrupt"))
-                .child(typed(field, "Its cause: 3 software, 7 timer, 11 external."))
-        })
+            .child(
+                row()
+                    .px_3()
+                    .pb_2()
+                    .gap_1()
+                    .child(self.button(Action::LastWrite, "Last write", cx))
+                    .when(w.is_past(), |s| {
+                        s.child(self.button(Action::NextWrite, "Next", cx))
+                    })
+                    .when(self.can(Action::Change), |s| {
+                        s.child(self.button(Action::Change, "Change…", cx))
+                    })
+                    .when(self.can(Action::Watch), |s| {
+                        s.child(self.button(
+                            Action::Watch,
+                            if watched { "Do not watch" } else { "Watch" },
+                            cx,
+                        ))
+                    }),
+            )
     }
 
     /// Every run, with branches below the run they came from.
@@ -201,21 +174,17 @@ impl Studio {
                 list = list.child(later.pl(px(indent)).pb_1());
             }
         }
-        let renaming = self.field.as_ref().filter(|f| f.purpose == Purpose::Rename);
-        section("Runs")
-            .child(list)
-            .children(renaming.map(|field| typed(field, "Enter keeps the name.").pt_1()))
-            .child(
-                row()
-                    .px_3()
-                    .pt_1()
-                    .pb_2()
-                    .gap_1()
-                    .child(self.button(Action::RenameRun, "Rename", cx))
-                    .when(self.can(Action::DiscardRun), |s| {
-                        s.child(self.button(Action::DiscardRun, "Discard", cx))
-                    }),
-            )
+        section("Runs").child(list).child(
+            row()
+                .px_3()
+                .pt_1()
+                .pb_2()
+                .gap_1()
+                .child(self.button(Action::RenameRun, "Rename", cx))
+                .when(self.can(Action::DiscardRun), |s| {
+                    s.child(self.button(Action::DiscardRun, "Discard", cx))
+                }),
+        )
     }
 
     /// What becomes of the input that came later in the run before the branch.
@@ -250,7 +219,17 @@ impl Studio {
         any.then(|| column().children(dropped).children(coming))
     }
 
-    fn stops(&self, w: &View, cx: &mut Context<Self>) -> Div {
+    /// Where the machine stops: breakpoints, and words whose writes are watched.
+    pub(super) fn stops_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let panel = div()
+            .id("stops")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .py_2();
+        let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
+            return panel;
+        };
         let stops = &w.frame.stops;
         let mut list = column().px_3();
         for &addr in &stops.places.code {
@@ -306,13 +285,15 @@ impl Studio {
                     ))),
             );
         }
-        section("Stops at").child(list).when(stops.is_empty(), |s| {
+        panel.child(list).when(stops.is_empty(), |s| {
             s.child(
                 row()
                     .px_3()
                     .gap_2()
                     .child(key_hint(actions::shortcut(Action::Breakpoint)))
-                    .child(text("sets a breakpoint", FAINT)),
+                    .child(text("sets a breakpoint at the selected line,", FAINT))
+                    .child(key_hint(actions::shortcut(Action::Watch)))
+                    .child(text("watches the selected word", FAINT)),
             )
         })
     }
@@ -381,18 +362,6 @@ fn remove(id: (&'static str, u64)) -> Stateful<Div> {
         .rounded_sm()
         .hover(|s| s.bg(rgb(RAISED)))
         .child(icon("close", FAINT).size(px(12.)))
-}
-
-fn typed(input: &Field, help: &'static str) -> Div {
-    column()
-        .px_3()
-        .pb_2()
-        .gap_1()
-        .child(field(&input.input, "new value", true))
-        .child(match &input.problem {
-            Some(problem) => text(problem.clone(), CHANGED).text_size(px(11.5)),
-            None => text(help, FAINT).text_size(px(11.5)),
-        })
 }
 
 fn value_lines(w: &View, value: u64, location: Location) -> Div {

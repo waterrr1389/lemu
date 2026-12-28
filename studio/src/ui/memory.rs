@@ -10,32 +10,47 @@ impl Studio {
             return column();
         };
         let bounds = w.memory_bounds.clone();
-        let place = w.scope.object_at(w.seen_at(w.memory_top));
-        column()
-            .flex_1()
-            .overflow_hidden()
-            .child(header("Memory").children(place.map(|s| mono(s.name.clone(), FAINT).truncate())))
-            .child(
-                column()
-                    .id("memory")
-                    .relative()
-                    .flex_1()
-                    .overflow_hidden()
-                    .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
-                        let dy = f32::from(e.delta.pixel_delta(px(ROW * 3.)).y);
-                        let rows = (dy / ROW).round() as i64;
-                        if let Some(w) = &mut this.workspace {
-                            w.scroll_memory(w.memory_top.saturating_add_signed(-rows * 16));
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
-                            .absolute()
-                            .size_full(),
+        let studio = cx.weak_entity();
+        column().flex_1().pt_1().overflow_hidden().child(
+            column()
+                .id("memory")
+                .relative()
+                .flex_1()
+                .overflow_hidden()
+                .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
+                    let dy = f32::from(e.delta.pixel_delta(px(ROW * 3.)).y);
+                    let rows = (dy / ROW).round() as i64;
+                    if let Some(w) = &mut this.workspace {
+                        w.scroll_memory(w.memory_top.saturating_add_signed(-rows * 16));
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    canvas(
+                        move |b, _, cx| {
+                            // Another height has room for other rows.
+                            if bounds.replace(b).size.height != b.size.height {
+                                cx.defer(move |cx| {
+                                    studio.update(cx, |_, cx| cx.notify()).ok();
+                                });
+                            }
+                        },
+                        |_, _, _, _| {},
                     )
-                    .children(self.memory_lines(w, cx)),
-            )
+                    .absolute()
+                    .size_full(),
+                )
+                .children(self.memory_lines(w, cx)),
+        )
+    }
+
+    /// The object that the first row is a part of.
+    pub(super) fn memory_hint(&self) -> Div {
+        let w = self.workspace.as_ref().map(Workspace::view);
+        let place = w
+            .as_ref()
+            .and_then(|w| w.scope.object_at(w.seen_at(w.memory_top)));
+        row().children(place.map(|s| mono(s.name.clone(), FAINT).truncate()))
     }
 
     fn memory_lines(&self, w: &View, cx: &mut Context<Self>) -> Vec<Div> {

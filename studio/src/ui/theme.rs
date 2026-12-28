@@ -159,23 +159,6 @@ fn keep(file: &Path, theme: Theme) -> io::Result<()> {
     std::fs::write(file, format!("{}\n", theme.name()))
 }
 
-/// The file in which Studio remembers the theme, where the desktop wants
-/// such files.
-pub fn settings_file() -> Option<PathBuf> {
-    let var = |name: &str| {
-        let path = PathBuf::from(std::env::var_os(name)?);
-        path.is_absolute().then_some(path)
-    };
-    let folder = if cfg!(target_os = "macos") {
-        var("HOME")?.join("Library/Application Support")
-    } else if cfg!(windows) {
-        var("APPDATA")?
-    } else {
-        var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config")))?
-    };
-    Some(folder.join("lemu-studio").join("theme"))
-}
-
 /// Lets the window sink to the depth of LeMU, or come up again to the theme
 /// it had.
 pub fn dive() {

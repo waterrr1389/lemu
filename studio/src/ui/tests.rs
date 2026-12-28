@@ -3,6 +3,7 @@
 use super::*;
 use core::prelude::v1::test;
 use gpui::TestAppContext;
+use layout::Group;
 use lemu::{Input, history::Event};
 use lemu_studio::engine::{examples::EXAMPLES, session::Cause};
 use std::time::{Duration, Instant};
@@ -270,10 +271,9 @@ fn asking_again_at_an_edit_goes_past_it(cx: &mut TestAppContext) {
 fn borders_between_panels_can_be_dragged(cx: &mut TestAppContext) {
     let mut rig = rig(cx, "basic", 10);
     for (split, name, by, wider) in [
-        (Split::Details, "Details", point(px(-60.), px(0.)), 60.),
-        (Split::State, "State", point(px(-40.), px(0.)), 40.),
-        (Split::Registers, "Registers", point(px(0.), px(30.)), 30.),
-        (Split::Console, "Console", point(px(0.), px(-50.)), 50.),
+        (Split::Side, "Side", point(px(-60.), px(0.)), 60.),
+        (Split::State, "State", point(px(0.), px(30.)), 30.),
+        (Split::Dock, "Dock", point(px(0.), px(-50.)), 50.),
     ] {
         let before = rig.with(|studio, _| studio.layout.wanted(split));
         let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
@@ -388,14 +388,14 @@ fn a_sleeping_machine_is_found_where_it_is_paused(cx: &mut TestAppContext) {
 )]
 fn keys_do_nothing_after_a_click_into_the_console_of_the_past(cx: &mut TestAppContext) {
     let mut rig = rig(cx, "nemu", 1000);
-    for (panel, choice) in [
-        ("console", Action::BackToNow),
-        ("screen", Action::BackToNow),
-        ("console", Action::Branch),
+    for (panel, tab, choice) in [
+        ("console", Panel::Console, Action::BackToNow),
+        ("screen", Panel::Screen, Action::BackToNow),
+        ("console", Panel::Console, Action::Branch),
     ] {
         rig.with(|studio, cx| {
-            // A click would go there too, but the screen is not used yet.
-            studio.workspace().screen.ask_for();
+            // They share a place, so one of them is in sight at a time.
+            studio.show_panel(tab);
             studio.workspace().look_at(500);
             cx.notify();
         });
@@ -685,7 +685,6 @@ fn floating_point_registers_are_numbers(cx: &mut TestAppContext) {
         let w = studio.workspace();
         let fa0 = w.isa.registers.iter().position(|name| *name == "fa0");
         w.selection = Some(Location::Register(fa0.unwrap() as u8));
-        w.tab = workspace::StateTab::Float;
     });
     rig.act(Action::Change);
     press(&mut rig, "1 . 5 f enter");
@@ -732,4 +731,60 @@ fn a_theme_is_chosen_among_the_commands(cx: &mut TestAppContext) {
     press(&mut rig, "ctrl-p d a r k enter");
     assert_eq!(theme::current(), Theme::Dark);
     assert!(theme::rgb(BG) == dark);
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn what_takes_the_keys_is_in_sight(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 10);
+    // Too narrow for the column beside the code, where values used to be typed.
+    let window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.simulate_resize(size(px(520.), px(560.)));
+    for action in [Action::Change, Action::SendInterrupt, Action::RenameRun] {
+        rig.with(|studio, _| studio.workspace().selection = Some(T1));
+        rig.act(action);
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        window.run_until_parked();
+        assert!(window.debug_bounds("prompt").is_some(), "{action:?}");
+        press(&mut rig, "escape");
+        rig.with(|studio, _| assert!(studio.field.is_none()));
+    }
+    // A console that is covered by another tab gets no keys either.
+    let window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.simulate_resize(size(px(1400.), px(900.)));
+    rig.act(Action::TypeToConsole);
+    click(&mut rig, "tab-Memory");
+    let window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.run_until_parked();
+    rig.with(|studio, _| assert_eq!(studio.typing, Typing::Commands));
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn the_menu_of_a_tab_moves_its_panel(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 10);
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.run_until_parked();
+    let tab = window.debug_bounds("tab-Control").unwrap().center();
+    window.simulate_mouse_down(tab, MouseButton::Right, Modifiers::default());
+    window.simulate_mouse_up(tab, MouseButton::Right, Modifiers::default());
+    // All of the menu is in the window, where it can be reached.
+    let area = Bounds::new(
+        Point::default(),
+        window.update(|window, _| window.viewport_size()),
+    );
+    let first = window.debug_bounds("context-0").unwrap();
+    assert!(area.contains(&first.origin) && area.contains(&first.bottom_right()));
+    // Its first line names the first of the other groups.
+    click(&mut rig, "context-0");
+    rig.with(|studio, _| {
+        assert!(studio.context.is_none());
+        assert_eq!(studio.layout.group_of(Panel::Control), Group::Dock);
+    });
 }

@@ -1,88 +1,27 @@
-//! Registers, control registers, and below them memory.
+//! Registers of the three kinds, each in a panel of its own.
 
-use super::{widgets::*, workspace::StateTab, *};
+use super::{widgets::*, *};
 use lemu::riscv::float;
 
 impl Studio {
-    pub(super) fn state_column(&self, registers: f32, cx: &mut Context<Self>) -> Div {
-        let mut side = column().size_full();
-        if registers > 0. {
-            let memory = self.layout.shows(Panel::Memory);
-            side = side.child(
-                column()
-                    .map(|s| {
-                        if memory {
-                            s.h(px(registers))
-                        } else {
-                            s.flex_1()
-                        }
-                    })
-                    .flex_shrink_0()
-                    .child(self.state_tabs(cx))
-                    .child(self.state_content(cx)),
-            );
-        }
-        if self.layout.shows(Panel::Memory) {
-            side = side.child(
-                column()
-                    .relative()
-                    .flex_1()
-                    .child(self.memory_panel(cx))
-                    .when(registers > 0., |s| {
-                        s.child(self.split_handle(Split::Registers, cx))
-                    }),
-            );
-        }
-        side
-    }
-
-    fn state_tabs(&self, cx: &mut Context<Self>) -> Div {
-        let mut bar = row().h(px(30.)).flex_shrink_0().px_3().gap_3();
-        let now = self.workspace.as_ref().map(|w| w.tab);
-        let isa = self.workspace.as_ref().map(|w| &w.isa);
-        let has_float = isa.is_some_and(|isa| usize::from(isa.first_float) < isa.registers.len());
-        for (label, tab) in [
-            ("Registers", StateTab::Registers),
-            ("Float", StateTab::Float),
-            ("Control", StateTab::Control),
-        ] {
-            if tab == StateTab::Float && !has_float {
-                continue;
-            }
-            bar = bar.child(choice(label, label, now == Some(tab)).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    if let Some(w) = &mut this.workspace {
-                        w.tab = tab;
-                    }
-                    cx.notify();
-                },
-            )));
-        }
-        bar
-    }
-
-    fn state_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = div().id("state").flex_1().min_h_0().overflow_y_scroll();
+    pub(super) fn registers_panel(&self, panel: Panel, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = div()
+            .id(("state", panel as usize))
+            .flex_1()
+            .min_h_0()
+            .pt_1()
+            .overflow_y_scroll();
         let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
             return content;
         };
-        let (cells, name) = match w.tab {
-            StateTab::Float => {
+        let (cells, name) = match panel {
+            Panel::Float => {
                 let names = w.isa.registers.iter().zip(0..);
                 let cells = names.filter(|(_, i)| w.isa.is_float(*i));
                 let cells = cells.map(|(name, i)| (name.to_string(), Location::Register(i)));
                 (cells.collect(), 44.)
             }
-            StateTab::Registers => {
-                let names = w.isa.registers.iter().zip(0..);
-                let names = names.filter(|(_, i)| !w.isa.is_float(*i));
-                let cells: Vec<_> = names
-                    .map(|(name, i)| (name.to_string(), Location::Register(i)))
-                    .chain([("pc".to_string(), PC)])
-                    .collect();
-                (cells, 44.)
-            }
-            StateTab::Control => {
+            Panel::Control => {
                 // Hundreds of counters that count nothing would hide the rest.
                 let controls = w.state().controls().into_iter();
                 let value = |number| w.state().control(number).unwrap_or(0);
@@ -90,6 +29,15 @@ impl Studio {
                 let telling = controls.filter(|(n, name)| value(*n) != 0 || !numbered(name));
                 let cells = telling.map(|(number, name)| (name, Location::Control(number)));
                 (cells.collect(), 96.)
+            }
+            _ => {
+                let names = w.isa.registers.iter().zip(0..);
+                let names = names.filter(|(_, i)| !w.isa.is_float(*i));
+                let cells: Vec<_> = names
+                    .map(|(name, i)| (name.to_string(), Location::Register(i)))
+                    .chain([("pc".to_string(), PC)])
+                    .collect();
+                (cells, 44.)
             }
         };
         let half = cells.len().div_ceil(2);

@@ -48,11 +48,17 @@ pub enum Action {
     TypeToScreen,
     LargeScreen,
     ToggleRegisters,
+    ToggleFloat,
+    ToggleControl,
     ToggleMemory,
     ToggleConsole,
-    ToggleDetails,
+    ToggleValue,
+    ToggleCalls,
+    ToggleStops,
     ToggleScreen,
     ToggleTimeline,
+    ToggleDock,
+    ToggleSide,
     ZoomIn,
     ZoomOut,
     ZoomAll,
@@ -142,9 +148,15 @@ table! {
         ToggleRegisters "Registers" ["cmd-1"];
         ToggleMemory "Memory" ["cmd-2"];
         ToggleConsole "Console" ["cmd-3"];
-        ToggleDetails "Details" ["cmd-4"];
+        ToggleValue "Value and where it came from" ["cmd-4"];
         ToggleScreen "Screen" ["cmd-5"];
-        ToggleTimeline "Timeline" ["cmd-6"];
+        ToggleTimeline "History of all runs" ["cmd-6"];
+        ToggleCalls "Calls" ["cmd-7"];
+        ToggleStops "Breakpoints and watches" ["cmd-8"];
+        ToggleControl "Control registers" ["cmd-9"];
+        ToggleFloat "Floating point registers" [];
+        ToggleDock "Panels below the code" ["cmd-j"];
+        ToggleSide "Panels beside the code" ["cmd-b"];
         LargeScreen "Screen only" ["cmd-enter"];
         ZoomIn "Zoom into time" ["+", "="];
         ZoomOut "Zoom out of time" ["-"];

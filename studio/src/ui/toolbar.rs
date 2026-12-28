@@ -454,15 +454,3 @@ impl Studio {
             )
     }
 }
-
-fn menu_row(id: (&'static str, usize), on: bool) -> Stateful<Div> {
-    row()
-        .id(id)
-        .h(px(26.))
-        .px_2()
-        .gap_2()
-        .rounded_md()
-        .cursor_pointer()
-        .when(on, |s| s.bg(rgb(ACCENT_BG)))
-        .hover(|s| s.bg(rgb(RAISED)))
-}

@@ -200,10 +200,7 @@ impl Studio {
         self.palette = None;
         match go {
             Go::Act(action) => self.act(action, cx),
-            Go::Memory(addr, size) => {
-                self.layout.show(Panel::Memory);
-                self.select(Location::Memory { addr, size }, cx);
-            }
+            Go::Memory(addr, size) => self.select(Location::Memory { addr, size }, cx),
             Go::Code(addr) => self.show_code(addr, cx),
             Go::Dive => theme::dive(),
             Go::Stop(index, addr) => {

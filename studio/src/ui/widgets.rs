@@ -91,15 +91,31 @@ pub fn tool(id: &'static str, name: &'static str, enabled: bool) -> Stateful<Div
         .child(icon(name, if enabled { MUTED } else { DISABLED }))
 }
 
-/// One of several words of which one is chosen.
-pub fn choice(id: &'static str, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
-    div()
+/// A small icon button for the line of tabs of a panel.
+pub fn small_tool(id: impl Into<ElementId>, name: &'static str) -> Stateful<Div> {
+    row()
         .id(id)
+        .size(px(22.))
+        .flex_shrink_0()
+        .justify_center()
+        .rounded_md()
         .cursor_pointer()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(if on { TEXT } else { FAINT }))
-        .hover(|s| s.text_color(rgb(TEXT)))
-        .child(label.into())
+        .hover(|s| s.bg(rgb(RAISED_HOVER)))
+        .active(|s| s.bg(rgb(PRESSED)))
+        .child(icon(name, MUTED).size(px(14.)))
+}
+
+/// A row of a menu. `on` marks the choice that holds.
+pub fn menu_row(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
+    row()
+        .id(id)
+        .h(px(26.))
+        .px_2()
+        .gap_2()
+        .rounded_md()
+        .cursor_pointer()
+        .when(on, |s| s.bg(rgb(ACCENT_BG)))
+        .hover(|s| s.bg(rgb(RAISED)))
 }
 
 pub fn key_hint(key: impl Into<SharedString>) -> Div {

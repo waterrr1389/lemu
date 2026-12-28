@@ -80,16 +80,15 @@ fn enlarge(screen: &Screen, scale: u32) -> Option<Arc<RenderImage>> {
 }
 
 impl Studio {
-    pub(super) fn screen_panel(&self, large: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn screen_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let panel = column()
             .id("screen")
             .debug_selector(|| "screen".into())
-            .size_full()
-            .bg(rgb(BG));
+            .flex_1()
+            .min_h_0();
         let Some(w) = &self.workspace else {
             return panel;
         };
-        let typing = self.typing == Typing::Screen;
         let image = w.screen.image.clone();
         let (room, size) = (w.screen.room.clone(), w.screen.size.unwrap_or((1, 1)));
         let factor = w.screen.scale() as f32;
@@ -130,11 +129,28 @@ impl Studio {
             },
         )
         .size_full();
+        panel
+            .on_click(cx.listener(|this, _, _, cx| {
+                let past = this.workspace.as_ref().is_some_and(Workspace::is_past);
+                if past || this.can(Action::TypeToScreen) {
+                    this.typing = Typing::Screen;
+                    cx.notify();
+                }
+            }))
+            .child(div().flex_1().min_h_0().p_2().child(picture))
+    }
+
+    /// Its size, and who has the keyboard.
+    pub(super) fn screen_hint(&self, cx: &mut Context<Self>) -> Div {
+        let Some(w) = &self.workspace else {
+            return row();
+        };
+        let size = w.screen.size.unwrap_or((1, 1));
         let hint = if !has_keyboard(&w.frame.state) {
             row()
         } else if w.is_past() {
             self.past_choices(Typing::Screen, cx)
-        } else if typing {
+        } else if self.typing == Typing::Screen {
             row()
                 .gap_2()
                 .child(text("The machine has the keyboard", ACCENT))
@@ -147,25 +163,9 @@ impl Studio {
                 .child(key_hint(actions::shortcut(Action::TypeToScreen)))
                 .child(text("to use its keyboard", FAINT))
         };
-        panel
-            .on_click(cx.listener(|this, _, _, cx| {
-                let past = this.workspace.as_ref().is_some_and(Workspace::is_past);
-                if past || this.can(Action::TypeToScreen) {
-                    this.typing = Typing::Screen;
-                    cx.notify();
-                }
-            }))
-            .child(
-                header("Screen")
-                    .child(text(format!("{} × {}", size.0, size.1), FAINT))
-                    .child(div().flex_1())
-                    .child(hint)
-                    .child(self.tool(
-                        Action::LargeScreen,
-                        if large { "minimize" } else { "fit" },
-                        cx,
-                    )),
-            )
-            .child(div().flex_1().min_h_0().px_2().pb_2().child(picture))
+        row()
+            .gap_3()
+            .child(text(format!("{} × {}", size.0, size.1), FAINT).flex_shrink_0())
+            .child(hint)
     }
 }

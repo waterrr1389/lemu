@@ -149,14 +149,6 @@ impl Prepared {
     }
 }
 
-/// What the upper half of the state column shows.
-#[derive(Clone, Copy, PartialEq)]
-pub enum StateTab {
-    Registers,
-    Float,
-    Control,
-}
-
 pub struct Workspace {
     pub source: Source,
     pub board: &'static Board,
@@ -193,7 +185,6 @@ pub struct Workspace {
     /// The selected line of code.
     pub cursor: Option<u64>,
     pub selection: Option<Location>,
-    pub tab: StateTab,
     pub memory_top: u64,
     pub memory_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub console: console::ConsoleView,
@@ -283,7 +274,6 @@ impl Workspace {
             code_scroll: UniformListScrollHandle::new(),
             cursor: None,
             selection: None,
-            tab: StateTab::Registers,
             memory_top: memory_top & !15,
             memory_bounds: Rc::default(),
             console: Default::default(),

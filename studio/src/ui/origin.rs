@@ -228,13 +228,27 @@ impl Studio {
     }
 
     /// The functions that are being executed, innermost first.
-    pub(super) fn calls(&self, w: &View, cx: &mut Context<Self>) -> Option<Div> {
-        let survey = w.survey()?;
+    pub(super) fn calls_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let panel = div()
+            .id("calls")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .py_2();
+        let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
+            return panel;
+        };
+        let nothing = |why: &'static str| text(why, FAINT).px_3();
+        let Some(survey) = w.survey() else {
+            return panel.child(nothing(match w.is_running() {
+                true => "Once the machine stands still.",
+                false => "Looking at the steps that led here…",
+            }));
+        };
         let trace = &survey.trace;
         let stack = trace.call_stack(w.state().position());
-        // Without a call there is nothing to tell that code does not show.
-        if stack.len() < 2 {
-            return None;
+        if stack.is_empty() {
+            return panel.child(nothing("No function has been called yet."));
         }
         let shown = stack.iter().rev().take(CALLS).enumerate();
         let rows = shown.map(|(i, frame)| {
@@ -274,14 +288,11 @@ impl Studio {
             (0, true) => Some("called earlier than Studio has looked".to_owned()),
             (n, _) => Some(format!("and {} more", count(n as u64))),
         };
-        Some(
-            section("Calls").child(
-                column()
-                    .px_3()
-                    .pb_2()
-                    .children(rows)
-                    .children(rest.map(|rest| text(rest, FAINT).text_size(px(11.5)))),
-            ),
+        panel.child(
+            column()
+                .px_3()
+                .children(rows)
+                .children(rest.map(|rest| text(rest, FAINT).text_size(px(11.5)))),
         )
     }
 }

@@ -25,6 +25,9 @@ pub fn reveal(scroll: &UniformListScrollHandle, row: usize) {
         place(at - margin);
     } else if at + 1. > top + rows - margin {
         place((at + 1. + margin - rows).ceil());
+    } else {
+        // A request that still waits for the next picture leads elsewhere.
+        scroll.0.borrow_mut().deferred_scroll_to_item = None;
     }
 }
 

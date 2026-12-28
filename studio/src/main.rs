@@ -24,8 +24,9 @@ fn main() -> ExitCode {
             if let Err(error) = ui::assets::load_fonts(cx) {
                 eprintln!("Cannot load the bundled fonts: {error:#}");
             }
-            if let Some(file) = ui::theme::settings_file() {
-                ui::theme::remember_in(file);
+            let settings = ui::settings_folder();
+            if let Some(folder) = &settings {
+                ui::theme::remember_in(folder.join("theme"));
             }
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -48,7 +49,15 @@ fn main() -> ExitCode {
                     app_id: Some("lemu-studio".into()),
                     ..Default::default()
                 },
-                move |window, cx| cx.new(|cx| Studio::new(files, window, cx)),
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut studio = Studio::new(files, window, cx);
+                        if let Some(folder) = settings {
+                            studio.remember_in(folder);
+                        }
+                        studio
+                    })
+                },
             );
             cx.spawn(async move |_| {
                 if let Err(error) = opening.await {
