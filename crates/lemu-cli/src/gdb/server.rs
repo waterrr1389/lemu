@@ -265,6 +265,11 @@ impl Server {
                 let range = matches!(first, b's' | b'S').then_some(0..0);
                 self.go_on(range, send)
             }
+            b'b' => match rest {
+                b"s" => self.go_back(true, send)?,
+                b"c" => self.go_back(false, send)?,
+                _ => vec![],
+            },
             b'v' => self.long(packet, send)?,
             b'q' => self.query(packet)?,
             _ => vec![],
@@ -312,7 +317,8 @@ impl Server {
             let features = String::from_utf8_lossy(features.unwrap_or_default());
             self.features = features.split(';').map(Into::into).collect();
             let ours = "QStartNoAckMode+;qXfer:features:read+;swbreak+;hwbreak+;\
-                        vContSupported+;error-message+";
+                        vContSupported+;error-message+;\
+                        ReverseStep+;ReverseContinue+";
             return Ok(format!("PacketSize={LARGEST:x};{ours}").into());
         }
         Ok(match packet {
@@ -387,17 +393,16 @@ impl Server {
         Ok(b"OK".into())
     }
 
-    /// Lets the machine run until something stops it, or with a `range` until an
-    /// instruction has led out of that. Returns the report of the stop.
-    fn go_on(&mut self, range: Option<Range<u64>>, send: Send) -> Vec<u8> {
+    /// What is due before every movement. Returns what to stop at.
+    fn prepare(&mut self, step: bool, send: Send) -> Vec<Point> {
         for notice in self.notices.drain(..) {
             send(&console_output(&notice));
         }
         // A step may be one over a breakpoint, for which GDB takes others away.
-        if range.is_none() {
+        if !step {
             self.removed.clear();
         }
-        let points: Vec<Point> = (0..)
+        (0..)
             .zip(&self.marks)
             .flat_map(|(id, mark)| mark.kinds().into_iter().map(move |kind| (id, kind)))
             .map(|(id, kind)| Point {
@@ -405,7 +410,46 @@ impl Server {
                 text: String::new(),
                 kind,
             })
-            .collect();
+            .collect()
+    }
+
+    /// Goes back by one step, or to the last stop before.
+    fn go_back(&mut self, step: bool, send: Send) -> Result<Vec<u8>, Failure> {
+        let points = self.prepare(step, send);
+        let subject = &mut self.session.subjects[self.current];
+        // As a step forward goes past the handlers of interrupts, of which several
+        // may follow each other, but not past points in them.
+        let reason = loop {
+            let handled = if step {
+                subject.before_interrupt(&self.interrupted)?
+            } else {
+                None
+            };
+            let limit = match handled {
+                Some(before) => subject.timeline.position() - before,
+                None if step => 1,
+                None => u64::MAX,
+            };
+            match subject.timeline.back(limit, &points, &self.interrupted) {
+                Reason::Limit if handled.is_some() => {}
+                // The program was at this place all the time.
+                Reason::Hit(hit) if handled == Some(hit.step) => {}
+                reason => break reason,
+            }
+        };
+        // As when going forward, GDB undoes a watched access itself.
+        if let Reason::Hit(hit) = &reason
+            && let Detail::Accessed(_) = hit.detail
+        {
+            subject.timeline.go_to(hit.step + 1)?;
+        }
+        Ok(self.report(&reason, send))
+    }
+
+    /// Lets the machine run until something stops it, or with a `range` until an
+    /// instruction has led out of that. Returns the report of the stop.
+    fn go_on(&mut self, range: Option<Range<u64>>, send: Send) -> Vec<u8> {
+        let points = self.prepare(range.is_some(), send);
         let timeline = &mut self.session.subjects[self.current].timeline;
         // GDB takes a breakpoint away that it wants to get past. So one that is
         // here counts, as after the program counter was set to it.
@@ -440,10 +484,9 @@ impl Server {
         let interrupted = self.interrupted.swap(false, Relaxed);
         match reason {
             Reason::Hit(hit) => self.stopped(signal::TRAP, &self.cause(hit)),
-            Reason::Limit | Reason::Start if !interrupted => self.stopped(signal::TRAP, ""),
-            Reason::Limit | Reason::Start | Reason::Interrupted => {
-                self.stopped(signal::INTERRUPT, "")
-            }
+            Reason::Start => self.stopped(signal::TRAP, "replaylog:begin;"),
+            Reason::Limit if !interrupted => self.stopped(signal::TRAP, ""),
+            Reason::Limit | Reason::Interrupted => self.stopped(signal::INTERRUPT, ""),
             Reason::Stopped(stop) => {
                 let text = describe::stop(stop, self.machine());
                 send(&console_output(&text));

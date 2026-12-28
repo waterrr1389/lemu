@@ -344,21 +344,33 @@ fn an_interrupt_ends_a_wait() {
 }
 
 #[test]
+fn a_step_back_undoes_one_and_ends_at_the_start() {
+    let mut server = Server::start(&program("back.bin"));
+    server.enter("3\n");
+    let mut client = Client::plainly(&server);
+    assert_eq!(client.ask("Z0,80000010,4"), "OK");
+    client.go("vCont;c");
+    assert_eq!(client.ask("pa"), "0c000000");
+    let (stop, _) = client.go("bs");
+    assert!(stop.contains("20:0c000080;"), "{stop}");
+    assert_eq!(client.ask("pa"), "06000000");
+    for packet in ["bc", "bs", "bc"] {
+        let (stop, _) = client.go(packet);
+        assert!(
+            stop.starts_with("T05replaylog:begin;20:00000080;"),
+            "{stop}"
+        );
+    }
+    // The number is not asked for again.
+    let (stop, _) = client.go("vCont;c");
+    assert!(stop.contains("20:10000080;"), "{stop}");
+    assert_eq!(client.ask("pa"), "0c000000");
+}
+
+#[test]
 fn a_change_in_the_past_keeps_the_future_that_was() {
     let path = program("past.bin");
-    let saved = path.with_extension("lemu");
-    let commands = format!("answer 5\ncontinue\ngoto 3\nsave {}\n", saved.display());
-    let mut debugger = Command::new(env!("CARGO_BIN_EXE_lemu"))
-        .arg("debug")
-        .arg(&path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut input = debugger.stdin.take().unwrap();
-    input.write_all(commands.as_bytes()).unwrap();
-    drop(input);
-    assert!(debugger.wait().unwrap().success());
+    let saved = saved(&path, "answer 5\ncontinue\ngoto 3\n");
 
     let server = Server::start(&saved);
     let mut client = Client::plainly(&server);
@@ -410,4 +422,79 @@ fn an_interrupt_of_a_stopped_machine_is_none() {
     assert_eq!(client.ask("Z0,80000008,4"), "OK");
     let (stop, _) = client.go("vCont;c");
     assert!(stop.starts_with("T05"), "{stop}");
+}
+
+/// What the debugger saves after these commands, which `save` completes.
+fn saved(program: &Path, commands: &str) -> PathBuf {
+    let saved = program.with_extension("lemu");
+    let mut debugger = Command::new(env!("CARGO_BIN_EXE_lemu"))
+        .arg("debug")
+        .arg(program)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = debugger.stdin.take().unwrap();
+    let commands = format!("{commands}save {}\n", saved.display());
+    input.write_all(commands.as_bytes()).unwrap();
+    drop(input);
+    assert!(debugger.wait().unwrap().success());
+    saved
+}
+
+#[test]
+fn a_step_back_stops_at_a_watched_access_and_then_undoes_it() {
+    // t1 = 0x80001000, which gets 5.
+    let code = [0x8000_1337_u32, 0x0050_0513, 0x00a3_2023, 0x0010_0073];
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("undone.bin");
+    let image: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
+    std::fs::write(&path, image).unwrap();
+    let server = Server::start(&path);
+    let mut client = Client::plainly(&server);
+    for _ in 0..3 {
+        client.go("vCont;s");
+    }
+    assert_eq!(client.ask("m80001000,1"), "05");
+    assert_eq!(client.ask("Z2,80001000,4"), "OK");
+    let (stop, _) = client.go("bs");
+    assert!(stop.starts_with("T05watch:80001000;20:0c000080;"), "{stop}");
+    assert_eq!(client.ask("z2,80001000,4"), "OK");
+    let (stop, _) = client.go("bs");
+    assert!(stop.starts_with("T0520:08000080;"), "{stop}");
+    assert_eq!(client.ask("m80001000,1"), "00");
+}
+
+#[test]
+fn a_step_back_goes_past_interrupts_that_follow_each_other() {
+    let code = [
+        0x0000_0297_u32, // auipc t0, 0
+        0x01c2_8293,     // addi t0, t0, 28
+        0x3052_9073,     // csrw mtvec, t0
+        0x3044_5073,     // csrwi mie, 8
+        0x3004_5073,     // csrwi mstatus, 8
+        0x0015_0513,     // loop: addi a0, a0, 1
+        0xffdf_f06f,     // j loop
+        0x0015_8593,     // handler: addi a1, a1, 1
+        0x3020_0073,     // mret
+    ];
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("handlers.bin");
+    let image: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
+    std::fs::write(&path, image).unwrap();
+    let twice = "step 6\ninterrupt 3\nstep 3\ninterrupt 3\nstep 3\n";
+    let server = Server::start(&saved(&path, twice));
+    let mut client = Client::plainly(&server);
+    assert_eq!(client.ask("p20"), "18000080");
+    assert_eq!(client.ask("pb"), "02000000");
+    // A breakpoint where the program was interrupted is not reached again.
+    assert_eq!(client.ask("Z0,80000018,4"), "OK");
+    let (stop, _) = client.go("bs");
+    assert!(stop.starts_with("T0520:14000080;"), "{stop}");
+    assert_eq!(client.ask("pb"), "00000000");
+    // One in the handler is.
+    let (stop, _) = client.go("vCont;s");
+    assert!(stop.starts_with("T0520:18000080;"), "{stop}");
+    assert_eq!(client.ask("Z0,8000001c,4"), "OK");
+    assert_eq!(client.ask("z0,80000018,4"), "OK");
+    let (stop, _) = client.go("vCont;c");
+    assert!(stop.contains("20:1c000080;"), "{stop}");
 }

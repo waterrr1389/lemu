@@ -12,7 +12,8 @@ cargo test -p lemu-cli --test gdb -- --ignored
 LEMU_GDB_SERVER=qemu cargo test -p lemu-cli --test gdb -- --ignored --nocapture
 ```
 
-Four tests are skipped with QEMU and say so, because it behaves differently: it
-starts in its own ROM instead of at the entry of the program, `ebreak` does not
-end the program, the machine runs on when GDB leaves, and a watchpoint is for
-the addresses of one address space, not for the place in memory.
+The tests that go back are skipped with QEMU, which cannot. So are four more,
+because it behaves differently: it starts in its own ROM instead of at the entry
+of the program, `ebreak` does not end the program, the machine runs on when GDB
+leaves, and a watchpoint is for the addresses of one address space, not for
+the place in memory.

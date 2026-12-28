@@ -708,6 +708,122 @@ fn a_program_of_32_bits_has_registers_of_32_bits() {
 }
 
 #[test]
+#[ignore = "needs GDB"]
+fn going_back_finds_who_made_a_value_wrong() {
+    if only_lemu("it does not go back") {
+        return;
+    }
+    let server = Server::ledger();
+    let (text, _) = debug(
+        &server,
+        &[
+            "continue",
+            "print ledger.limit",
+            "watch -l ledger.limit",
+            "reverse-continue",
+            "print day",
+            "reverse-continue",
+            "print day",
+            "print ledger.limit",
+            "x/i $pc",
+            "reverse-continue",
+            "print $pc",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "= 429496729690",
+            "Old value = 429496729690",
+            "New value = 90",
+            "= 9",
+            "Old value = 90",
+            "New value = 5000",
+            "= 8",
+            "= 5000",
+            "sw\ta4,0(a5)",
+            // GDB has different words for it in different versions.
+            "reverse-continue",
+            "history",
+            "0x80000000 <_start>",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn steps_go_back_over_and_out_of_calls() {
+    if only_lemu("it does not go back") {
+        return;
+    }
+    let server = Server::ledger();
+    let (text, _) = debug(
+        &server,
+        &[
+            "break ledger.c:39", // `return amount;`
+            "continue",
+            "delete",
+            "print ledger.total",
+            "print $here = $pc",
+            "reverse-next",
+            "print ledger.total",
+            "next",
+            "print $pc == $here",
+            "reverse-step",
+            "reverse-finish",
+            "reverse-stepi",
+            "stepi",
+            "break pay",
+            "reverse-continue",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "return amount;",
+            "= 10",
+            "+reverse-next",
+            "deposit(account, amount);",
+            "= 0",
+            "+next",
+            "return amount;",
+            "= 1",
+            "+reverse-step",
+            "deposit (account=0x80001020 <wages>, amount=10)",
+            "+reverse-finish",
+            "in pay (account=0x80001020 <wages>, day=1)",
+            "+reverse-continue",
+            "Breakpoint 2, pay (account=0x80001020 <wages>, day=1)",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_change_in_the_past_has_another_future() {
+    if only_lemu("it does not go back") {
+        return;
+    }
+    let server = Server::ledger();
+    let (text, errors) = debug(
+        &server,
+        &[
+            "continue",
+            "break deposit if amount == 70",
+            "reverse-continue",
+            "set variable amount = 1070",
+            "delete",
+            "continue",
+            "print ledger.total",
+        ],
+    );
+    assert_order(&text, &["Breakpoint 1, deposit", "+continue", "= 1550"]);
+    let all = text + &errors;
+    assert!(all.contains("kept as `main.2`"), "{all}");
+    server.output.wait_for("550\n1550\n");
+}
+
+#[test]
 #[ignore = "needs GDB, and LEMU_XV6"]
 fn the_kernel_of_xv6_stops_where_it_copies_a_process() {
     let server = Server::xv6();
@@ -883,6 +999,80 @@ fn a_function_of_xv6_can_be_called() {
             "$2 = 1",
             "$3 = 1",
             "Breakpoint 2, sys_wait ()",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn the_kernel_of_xv6_goes_back_to_who_wrote() {
+    if only_lemu("it does not go back") {
+        return;
+    }
+    let server = Server::xv6();
+    let gdb = Gdb::xv6(
+        &server,
+        &[
+            "break uvmcopy",
+            "continue",
+            "up",
+            "print np->pid",
+            "delete",
+            "watch -l np->pid",
+            "reverse-continue",
+            "backtrace",
+            "print p->pid",
+            "x/i $pc",
+        ],
+    );
+    let (text, _) = gdb.finish();
+    assert_order(
+        &text,
+        &[
+            "$1 = 2",
+            "Old value = 2",
+            "New value = 0",
+            "allocproc () at kernel/proc.c:",
+            "in kfork () at kernel/proc.c:",
+            "= 0",
+            "sw\t",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn a_step_back_goes_past_the_handler_of_an_interrupt() {
+    if only_lemu("it does not go back") {
+        return;
+    }
+    let server = Server::xv6();
+    let gdb = Gdb::xv6(
+        &server,
+        &[
+            // An interrupt in the kernel, and then where it happened.
+            "break devintr if (long)$scause < 0 && $sepc >= 0x80000000",
+            "continue",
+            "print $place = $sepc",
+            "delete",
+            "tbreak *$place",
+            "continue",
+            "reverse-stepi",
+            "print $place - (long)$pc == 2 || $place - (long)$pc == 4",
+            "stepi",
+            "print $place == (long)$pc",
+        ],
+    );
+    let (text, _) = gdb.finish();
+    assert_order(
+        &text,
+        &[
+            "Breakpoint 1, devintr ()",
+            "Temporary breakpoint 2, ",
+            "+reverse-stepi",
+            "$2 = 1",
+            "+stepi",
+            "$3 = 1",
         ],
     );
 }

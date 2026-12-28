@@ -488,6 +488,25 @@ impl Subject {
         call.ok_or_else(|| "nothing here called this function".into())
     }
 
+    /// If the last step returned from the handler of an interrupt: the position
+    /// before that interrupt, where the program was at the same place.
+    pub fn before_interrupt(&self, interrupted: &AtomicBool) -> Result<Option<u64>, String> {
+        let last = self.timeline.position().checked_sub(1);
+        let last = last.and_then(|before| self.step_at(before));
+        let returned = last
+            .and_then(|done| done.step.inst)
+            .is_some_and(|(raw, _)| self.machine().flow(raw) == Flow::TrapReturn);
+        if !returned {
+            return Ok(None);
+        }
+        // The first return of a new process has no trap that it belongs to.
+        let Ok(entered) = self.step_back(false, interrupted) else {
+            return Ok(None);
+        };
+        let trap = self.step_at(entered).and_then(|done| done.step.trap);
+        Ok(trap.filter(|trap| trap.interrupt).map(|_| entered))
+    }
+
     /// Where the value in a location came from: every place it was copied from,
     /// the latest first, until it was computed or read. `None` if interrupted.
     pub fn origin(&self, location: Location, interrupted: &AtomicBool) -> Option<Vec<Origins>> {
