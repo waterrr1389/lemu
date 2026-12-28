@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod debug;
+mod gdb;
 mod load;
 mod nemu;
 mod number;
@@ -34,6 +35,7 @@ struct Cli {
 enum Command {
     Run(run::Options),
     Debug(debug::Options),
+    Gdb(gdb::Options),
     Serve(serve::Options),
     Nemu(nemu::Options),
 }
@@ -42,6 +44,7 @@ fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Run(options) => run::run(&options),
         Command::Debug(options) => debug::run(&options),
+        Command::Gdb(options) => gdb::run(&options),
         Command::Serve(options) => serve::run(&options),
         Command::Nemu(options) => nemu::run(&options),
     };

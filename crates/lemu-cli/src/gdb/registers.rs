@@ -1,0 +1,154 @@
+//! The registers as GDB numbers and describes them: the feature names and the
+//! registers in each are those that its manual asks for.
+
+use lemu::{Computer, Machine, riscv::csr_name};
+use std::fmt::Write;
+
+const PC: u32 = 32;
+const FIRST_FLOAT: u32 = 33;
+const FIRST_CONTROL: u32 = 65;
+const PRIVILEGE: u32 = FIRST_CONTROL + 0x1000;
+/// Those that the packet for all registers has. GDB asks for each of the others
+/// when it needs it.
+const GENERAL: std::ops::RangeInclusive<u32> = 0..=PC;
+/// The numbers of `fflags`, `frm` and `fcsr`, which belong to floating point.
+const FLOAT_CONTROLS: std::ops::RangeInclusive<u16> = 1..=3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Register(u8),
+    Pc,
+    Control(u16),
+    Privilege,
+}
+
+fn place(machine: &Machine, number: u32) -> Option<Place> {
+    let registers = machine.isa().registers.len() as u32;
+    match number {
+        0..PC => Some(Place::Register(number as u8)),
+        PC => Some(Place::Pc),
+        FIRST_FLOAT..FIRST_CONTROL => {
+            let register = number - 1;
+            (register < registers).then_some(Place::Register(register as u8))
+        }
+        FIRST_CONTROL..PRIVILEGE => {
+            let control = (number - FIRST_CONTROL) as u16;
+            machine.control(control)?;
+            Some(Place::Control(control))
+        }
+        PRIVILEGE => Some(Place::Privilege),
+        _ => None,
+    }
+}
+
+/// How many bytes GDB is told that a register has.
+fn size(machine: &Machine, place: Place) -> usize {
+    match place {
+        Place::Register(register) if machine.isa().is_float(register) => 8,
+        Place::Control(control) if FLOAT_CONTROLS.contains(&control) => 4,
+        Place::Privilege => 1,
+        _ => machine.isa().word.into(),
+    }
+}
+
+fn value(machine: &Machine, place: Place) -> u64 {
+    match place {
+        Place::Register(register) => machine.register(register),
+        Place::Pc => machine.pc(),
+        Place::Control(control) => machine.control(control).unwrap_or(0),
+        Place::Privilege => machine.privilege().into(),
+    }
+}
+
+/// The bytes of a register, the lowest first. `None` if there is none with this
+/// number.
+pub fn read(machine: &Machine, number: u32) -> Option<Vec<u8>> {
+    let place = place(machine, number)?;
+    let bytes = value(machine, place).to_le_bytes();
+    Some(bytes[..size(machine, place)].into())
+}
+
+pub fn read_general(machine: &Machine) -> Vec<u8> {
+    GENERAL
+        .filter_map(|number| read(machine, number))
+        .flatten()
+        .collect()
+}
+
+/// The registers that a stop is reported with: GDB asks for them next.
+pub fn expedited(machine: &Machine) -> impl Iterator<Item = (u32, Vec<u8>)> {
+    const STACK: u32 = 2;
+    const FRAME: u32 = 8;
+    [PC, STACK, FRAME]
+        .into_iter()
+        .filter_map(|number| Some((number, read(machine, number)?)))
+}
+
+/// Control registers that show something and cannot be written, which
+/// [`Computer::controls`] leaves out.
+const READ_ONLY: [u16; 10] = [
+    0xc00, 0xc01, 0xc02, 0xc80, 0xc81, 0xc82, 0xf11, 0xf12, 0xf13, 0xf14,
+];
+
+fn describe(text: &mut String, name: &str, bits: u32, number: u32, more: &str) {
+    let _ = writeln!(
+        text,
+        "<reg name=\"{name}\" bitsize=\"{bits}\" regnum=\"{number}\"{more}/>"
+    );
+}
+
+/// The description of the machine, as an XML document.
+pub fn description(machine: &Machine) -> String {
+    let isa = machine.isa();
+    let bits = machine.bits();
+    // Without a system of its own, a GDB that is made for Linux would take the
+    // program for one of Linux, and not let the machine step.
+    let mut text = format!(
+        "<?xml version=\"1.0\"?>\n<!DOCTYPE target SYSTEM \"gdb-target.dtd\">\n\
+         <target version=\"1.0\">\n<architecture>riscv:rv{bits}</architecture>\n\
+         <osabi>none</osabi>\n\
+         <feature name=\"org.gnu.gdb.riscv.cpu\">\n"
+    );
+    let next_feature = |text: &mut String, name: &str| {
+        let _ = writeln!(
+            text,
+            "</feature>\n<feature name=\"org.gnu.gdb.riscv.{name}\">"
+        );
+    };
+    let names = isa.registers.iter().zip(0..);
+    let (floats, general): (Vec<_>, Vec<_>) = names.partition(|(_, i)| isa.is_float(*i));
+    for (name, index) in general {
+        let more = match *name {
+            "ra" => " type=\"code_ptr\"",
+            "sp" | "gp" | "tp" => " type=\"data_ptr\"",
+            _ => "",
+        };
+        describe(&mut text, name, bits, index.into(), more);
+    }
+    describe(&mut text, "pc", bits, PC, " type=\"code_ptr\"");
+    if !floats.is_empty() {
+        next_feature(&mut text, "fpu");
+        for (name, index) in floats {
+            let more = " type=\"ieee_double\" group=\"float\"";
+            describe(&mut text, name, 64, u32::from(index) + 1, more);
+        }
+        for control in FLOAT_CONTROLS {
+            let name = csr_name(control).unwrap_or_default();
+            let number = FIRST_CONTROL + u32::from(control);
+            describe(&mut text, &name, 32, number, " group=\"float\"");
+        }
+    }
+    next_feature(&mut text, "virtual");
+    describe(&mut text, "priv", 8, PRIVILEGE, " type=\"uint8\"");
+    next_feature(&mut text, "csr");
+    let read_only = READ_ONLY
+        .into_iter()
+        .filter(|&control| machine.control(control).is_some())
+        .filter_map(|control| Some((control, csr_name(control)?)));
+    let controls = machine.controls().into_iter().chain(read_only);
+    for (control, name) in controls.filter(|control| !FLOAT_CONTROLS.contains(&control.0)) {
+        let number = FIRST_CONTROL + u32::from(control);
+        describe(&mut text, &name, bits, number, "");
+    }
+    text + "</feature>\n</target>\n"
+}
