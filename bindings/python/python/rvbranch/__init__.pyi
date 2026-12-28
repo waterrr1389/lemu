@@ -76,7 +76,9 @@ class Machine:
     def read(self, addr: _Address, size: int) -> bytes:
         """Memory, without side effects. Raises IndexError outside of RAM.
 
-        Addresses are physical, here and everywhere else: see `translate`.
+        Addresses of memory are physical, here and everywhere else: see
+        `translate`. Those of instructions, such as `pc` and `code`, are the
+        program's.
         """
     def translate(self, addr: _Address) -> int | None:
         """The physical address of what the program would load from `addr`
@@ -157,7 +159,8 @@ class Machine:
     def label(self, addr: int) -> str | None:
         """The symbol at an address, as in "main+0x10"."""
     def disassemble(self, addr: _Address | None = None, count: int = 1) -> list[Instruction]:
-        """Instructions from an address on, or from the next one."""
+        """Instructions in memory from an address on, or those that the program
+        would execute next if none of them jumped."""
 
     def save(self, position: int | None = None) -> bytes:
         """The whole execution as bytes, which the command line and the web

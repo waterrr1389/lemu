@@ -361,3 +361,24 @@ def test_machines_with_different_registers_are_compared_by_name():
         assert values == (virt.controls[name], basic.controls[name])
     assert difference.controls["mscratch"] == (5, 0)
     assert "ft0" not in difference.registers
+
+
+def test_the_next_instruction_is_found_under_virtual_memory():
+    machine = rvbranch.Machine(assemble(0x3020_0073), board="virt", rv64=True)  # mret
+    large_page = (BASE >> 12 << 10 | 0xCF).to_bytes(8, "little")
+    machine.write(BASE + 0x1000 + 8, large_page)
+    # c.nop, and li a0, 5 in two pages
+    machine.write(BASE + 0x2FFC, bytes.fromhex("0100 1305 5000"))
+    for name, value in {
+        "pmpaddr0": -1,
+        "pmpcfg0": 0x1F,
+        "satp": 8 << 60 | (BASE + 0x1000) >> 12,
+        "mstatus": 1 << 11,
+        "mepc": 0x4000_2FFC,
+    }.items():
+        machine.controls[name] = value
+    machine.step()
+    assert machine.pc == 0x4000_2FFC
+    texts = [str(instruction) for instruction in machine.disassemble(count=2)]
+    assert texts == ["nop", "li a0, 5"]
+    assert [machine.step().text for _ in range(2)] == texts

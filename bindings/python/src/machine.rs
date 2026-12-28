@@ -455,18 +455,29 @@ impl Machine {
 
     #[pyo3(signature = (addr=None, count=1))]
     fn disassemble(&self, addr: Option<Address>, count: usize) -> PyResult<Vec<Instruction>> {
+        let machine = self.machine();
+        // The next instruction is where the program sees it.
+        let translated = addr.is_none();
         let mut addr = match addr {
             Some(addr) => self.resolve(addr)?,
-            None => self.machine().pc(),
+            None => machine.pc(),
+        };
+        // Halves of an instruction may be in different pages.
+        let half = |addr: u64, bytes: &mut [u8]| {
+            let place = match translated {
+                true => machine.page(addr).map(|page| page.addr),
+                false => Some(addr),
+            };
+            place.is_some_and(|place| machine.read(place, bytes))
         };
         let mut found = vec![];
         while found.len() < count {
             let mut bytes = [0; 4];
             let mut size = 2;
-            let mut read = self.machine().read(addr, &mut bytes[..2]);
+            let mut read = half(addr, &mut bytes[..2]);
             if read && bytes[0] & 3 == 3 {
                 size = 4;
-                read = self.machine().read(addr, &mut bytes);
+                read = half(addr.wrapping_add(2), &mut bytes[2..]);
             }
             if !read {
                 return Err(PyIndexError::new_err(format!(
@@ -480,7 +491,7 @@ impl Machine {
                 raw,
                 text: self.text(raw, addr),
             });
-            addr += u64::from(size);
+            addr = addr.wrapping_add(size.into());
         }
         Ok(found)
     }
