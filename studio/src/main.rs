@@ -42,7 +42,7 @@ fn main() -> ExitCode {
                     titlebar: Some(TitlebarOptions {
                         title: Some("LeMU Studio".into()),
                         appears_transparent: true,
-                        traffic_light_position: Some(point(px(14.), px(14.))),
+                        traffic_light_position: Some(point(px(14.), px(12.))),
                     }),
                     window_decorations: Some(WindowDecorations::Client),
                     window_background: WindowBackgroundAppearance::Transparent,

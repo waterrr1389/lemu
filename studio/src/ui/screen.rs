@@ -147,32 +147,35 @@ impl Studio {
             .child(div().flex_1().min_h_0().p_2().child(picture))
     }
 
-    /// Its size, and who has the keyboard.
-    pub(super) fn screen_hint(&self, cx: &mut Context<Self>) -> Div {
+    /// Who has the keyboard, and the size of the screen, the most important
+    /// first.
+    pub(super) fn screen_hint(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let Some(w) = &self.workspace else {
-            return row();
+            return vec![];
         };
         let size = w.screen.size.unwrap_or((1, 1));
-        let hint = if !has_keyboard(&w.frame.state) {
-            row()
+        let mut hint = if !has_keyboard(&w.frame.state) {
+            vec![]
         } else if w.is_past() {
             self.past_choices(Typing::Screen, cx)
         } else if self.typing == Typing::Screen {
-            row()
-                .gap_2()
-                .child(text("The machine has the keyboard", ACCENT))
-                .child(key_hint("Shift Esc"))
-                .child(text("to take it back", FAINT))
+            vec![
+                row()
+                    .gap_2()
+                    .child(key_hint(actions::pretty("shift-escape")))
+                    .child(text("to take it back", FAINT)),
+                text("The machine has the keyboard", ACCENT),
+            ]
         } else {
-            row()
-                .gap_2()
-                .child(text("Click, or", FAINT))
-                .child(key_hint(actions::shortcut(Action::TypeToScreen)))
-                .child(text("to use its keyboard", FAINT))
+            vec![
+                row()
+                    .gap_2()
+                    .child(text("Click, or", FAINT))
+                    .child(key_hint(actions::shortcut(Action::TypeToScreen)))
+                    .child(text("to use its keyboard", FAINT)),
+            ]
         };
-        row()
-            .gap_3()
-            .child(text(format!("{} × {}", size.0, size.1), FAINT).flex_shrink_0())
-            .child(hint)
+        hint.push(text(format!("{} × {}", size.0, size.1), FAINT));
+        hint
     }
 }

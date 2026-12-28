@@ -881,3 +881,92 @@ fn a_dragged_tab_joins_a_group_or_leaves_the_window(cx: &mut TestAppContext) {
     rig.with(|studio, _| assert!(studio.layout.floats(Panel::Memory)));
     assert_eq!(rig.cx.windows().len(), 2);
 }
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn what_drives_the_machine_stays_where_it_is(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 10);
+    let place = |rig: &mut Rig| {
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        window.run_until_parked();
+        let width = window.update(|window, _| window.viewport_size()).width;
+        (window.debug_bounds("transport").unwrap(), width)
+    };
+    let (paused, width) = place(&mut rig);
+    assert!((paused.center().x - width / 2.).abs() <= px(1.));
+    // Other words beside it, and a button, when the past is shown.
+    rig.act(Action::StepBack);
+    rig.until(|w| w.is_past());
+    assert_eq!(place(&mut rig).0, paused);
+    // The same in the narrowest window, which has room for less.
+    let window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.simulate_resize(size(px(820.), px(560.)));
+    let (narrow, width) = place(&mut rig);
+    assert!((narrow.center().x - width / 2.).abs() <= px(1.));
+    assert_eq!(narrow.size, paused.size);
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn a_menu_opens_against_its_button(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 10);
+    let mut open = |action: Action, button: &'static str| {
+        rig.act(action);
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        window.run_until_parked();
+        let area = Bounds::new(
+            Point::default(),
+            window.update(|window, _| window.viewport_size()),
+        );
+        let menu = window.debug_bounds("menu").unwrap();
+        assert!(area.contains(&menu.origin) && area.contains(&menu.bottom_right()));
+        (window.debug_bounds(button).unwrap(), menu)
+    };
+    // Below the name of the machine, their left edges in line.
+    let (button, menu) = open(Action::ChooseMachine, "Machine");
+    assert_eq!(menu.left(), button.left());
+    assert!(menu.top() >= button.bottom());
+    // Above the speed at the lower edge, their right edges in line.
+    let (button, menu) = open(Action::ChooseSpeed, "Speed");
+    assert_eq!(menu.right(), button.right());
+    assert!(menu.bottom() <= button.top());
+    // A choice in it is taken, and closes it.
+    click(&mut rig, "menu");
+    rig.with(|studio, _| assert!(studio.menu.is_none()));
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn what_helps_after_a_fault_stays_in_a_narrow_window(cx: &mut TestAppContext) {
+    // Stores to the screen of another machine: lui t0, 0xa0000; sw zero, 72(t0).
+    let source = Source {
+        name: "test".into(),
+        bytes: [0xa000_02b7_u32, 0x0402_a423]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect(),
+        disk: None,
+        answers: vec![],
+        about: None,
+        names: vec![],
+    };
+    let mut rig = open(cx, source, "basic");
+    rig.with(|studio, _| studio.workspace().send(Command::Run));
+    rig.until(|w| matches!(w.frame.status, Status::Fault { .. }));
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.simulate_resize(size(px(820.), px(560.)));
+    window.run_until_parked();
+    // The words about the fault give way to the link, which nothing covers.
+    let link = window.debug_bounds("other-machine").unwrap();
+    let words = window.debug_bounds("status-words").unwrap();
+    assert!(words.left() <= link.left() && link.right() <= words.right());
+}

@@ -115,32 +115,32 @@ fn broken(typed: &[u8], used: usize, columns: usize) -> Vec<SharedString> {
 }
 
 impl Studio {
-    /// Says where the keyboard goes, or how to give it to the console.
-    pub(super) fn console_hint(&self, cx: &mut Context<Self>) -> Div {
+    /// Where the keyboard goes, or how to give it to the console, the most
+    /// important first.
+    pub(super) fn console_hint(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let Some(w) = &self.workspace else {
-            return row();
+            return vec![];
         };
         let typing = self.typing == Typing::Console;
         let asks = w.waits_for_number() && !w.is_past();
+        let keyed = |key: String, words: &'static str| {
+            row().gap_2().child(key_hint(key)).child(text(words, FAINT))
+        };
         match (typing, w.takes_text()) {
             (_, true) if w.is_past() => self.past_choices(Typing::Console, cx),
-            (true, _) => row()
-                .gap_2()
-                .child(text(
+            (true, _) => vec![
+                keyed(actions::pretty("shift-escape"), "to stop"),
+                text(
                     if asks {
                         "Type a number"
                     } else {
                         "Typing goes to the machine"
                     },
                     ACCENT,
-                ))
-                .child(key_hint("Shift Esc"))
-                .child(text("to stop", FAINT)),
-            (false, true) => row()
-                .gap_2()
-                .child(key_hint(actions::shortcut(Action::TypeToConsole)))
-                .child(text("to type", FAINT)),
-            (false, false) => row(),
+                ),
+            ],
+            (false, true) => vec![keyed(actions::shortcut(Action::TypeToConsole), "to type")],
+            (false, false) => vec![],
         }
     }
 

@@ -1,7 +1,7 @@
 //! The selected value, and where the machine stops.
 
 use super::{widgets::*, *};
-use lemu::riscv::{Device, float};
+use lemu::riscv::float;
 use lemu_studio::engine::session::Run;
 
 #[derive(Default)]
@@ -45,17 +45,18 @@ impl Studio {
             }
             parts.push(comparison);
         }
-        parts.push(self.about(w));
         panel.children(parts)
     }
 
     fn value(&self, w: &View, cx: &mut Context<Self>) -> Div {
         let Some(location) = w.selection else {
-            return column().child(
-                text("Select a register or a word in memory.", FAINT)
-                    .px_3()
-                    .pb_2(),
-            );
+            // Until then, what an example says about itself.
+            return column()
+                .px_3()
+                .pb_2()
+                .gap_2()
+                .child(text("Select a register or a word in memory.", FAINT))
+                .children(w.source.about.map(|about| text(about, MUTED)));
         };
         let detail = match location {
             Location::Register(r) if w.is_float(location) => {
@@ -296,41 +297,6 @@ impl Studio {
                     .child(text("watches the selected word", FAINT)),
             )
         })
-    }
-
-    fn about(&self, w: &View) -> Div {
-        let mut lines = column().px_3().gap(px(2.));
-        if let Some(about) = w.source.about {
-            lines = lines.child(text(about, MUTED).pb_2());
-        }
-        lines = lines.child(text(format!("{}, {}", w.isa.name, w.board.name), MUTED));
-        let readable = |size: u64| match size {
-            s if s % (1 << 20) == 0 => format!("{} MiB", s >> 20),
-            s => format!("{} KiB", s >> 10),
-        };
-        for range in w.state().memory() {
-            let size = readable(range.end - range.start);
-            lines = lines.child(
-                row()
-                    .gap_2()
-                    .child(mono(format!("0x{}", w.address(range.start)), FAINT))
-                    .child(text(size, FAINT)),
-            );
-        }
-        let disk = w.state().devices().find_map(|(_, device)| match device {
-            Device::Disk(disk) => Some(disk.size()),
-            _ => None,
-        });
-        let disk = disk.map(|size| match size {
-            Some(size) => format!("disk of {}", readable(size)),
-            None => "no disk in it".into(),
-        });
-        let names = w.source.names.iter().map(|file| {
-            let label = format!("names from {}", file.name);
-            text(label, FAINT).truncate()
-        });
-        let disk = disk.map(|disk| text(disk, FAINT));
-        section("Machine").child(lines.children(disk).children(names))
     }
 }
 

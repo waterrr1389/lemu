@@ -105,6 +105,33 @@ pub fn small_tool(id: impl Into<ElementId>, name: &'static str) -> Stateful<Div>
         .child(icon(name, MUTED).size(px(14.)))
 }
 
+/// Holds what opens from a button: against the button, below or above it,
+/// with the left or the right edges in line, and all of it in the window.
+/// The button is `relative`.
+pub fn popover(content: impl IntoElement, below: bool, right: bool) -> Div {
+    let anchor = match (below, right) {
+        (true, false) => Anchor::TopLeft,
+        (true, true) => Anchor::TopRight,
+        (false, false) => Anchor::BottomLeft,
+        (false, true) => Anchor::BottomRight,
+    };
+    let place = div().absolute();
+    let place = match below {
+        true => place.top_full().mt_1(),
+        false => place.bottom_full().mb_1(),
+    };
+    let place = match right {
+        true => place.right_0(),
+        false => place.left_0(),
+    };
+    // Drawn after everything else, so nothing around the button cuts it off.
+    let content = anchored()
+        .anchor(anchor)
+        .snap_to_window_with_margin(px(8.))
+        .child(content);
+    place.child(deferred(content).with_priority(1))
+}
+
 /// A row of a menu. `on` marks the choice that holds.
 pub fn menu_row(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
     row()

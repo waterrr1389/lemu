@@ -209,6 +209,6 @@ impl Studio {
             .overflow_hidden()
             .child(body)
             .child(self.name_watcher(cx))
-            .children((self.at == Some(here)).then(|| self.overlays(window, cx)))
+            .children((self.at == Some(here)).then(|| self.overlays(false, window, cx)))
     }
 }

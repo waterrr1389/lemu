@@ -45,12 +45,15 @@ impl Studio {
     }
 
     /// The object that the first row is a part of.
-    pub(super) fn memory_hint(&self) -> Div {
+    pub(super) fn memory_hint(&self) -> Vec<Div> {
         let w = self.workspace.as_ref().map(Workspace::view);
         let place = w
             .as_ref()
             .and_then(|w| w.scope.object_at(w.seen_at(w.memory_top)));
-        row().children(place.map(|s| mono(s.name.clone(), FAINT).truncate()))
+        place
+            .map(|s| mono(s.name.clone(), FAINT))
+            .into_iter()
+            .collect()
     }
 
     fn memory_lines(&self, w: &View, cx: &mut Context<Self>) -> Vec<Div> {

@@ -83,7 +83,7 @@ enum Purpose {
     Rename,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Menu {
     Machine,
     Speed,
@@ -122,6 +122,8 @@ pub struct Studio {
     /// The window that was used last, where questions are asked. None is the
     /// main one.
     at: Option<WindowId>,
+    /// Whether the window is drawn again and again because a search goes on.
+    search_watched: bool,
     help: bool,
     /// The folder that keeps the layout between sessions. Without one,
     /// nothing is kept.
@@ -167,6 +169,7 @@ impl Studio {
             floats: vec![],
             tab_drag: None,
             at: None,
+            search_watched: false,
             help: false,
             settings: None,
             message: None,
@@ -211,6 +214,31 @@ impl Studio {
         if changed {
             cx.notify();
         }
+    }
+
+    /// Has the window say how far a search has come. The search itself
+    /// reports only where it ends.
+    fn watch_search(&mut self, cx: &mut Context<Self>) {
+        let asking = |this: &Self| this.workspace.as_ref().is_some_and(Workspace::is_asking);
+        if self.search_watched || !asking(self) {
+            return;
+        }
+        self.search_watched = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let pause = std::time::Duration::from_millis(100);
+                cx.background_executor().timer(pause).await;
+                let go_on = |this: &mut Self, cx: &mut Context<Self>| {
+                    cx.notify();
+                    this.search_watched = asking(this);
+                    this.search_watched
+                };
+                if !this.update(cx, go_on).unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     // Opening
@@ -911,12 +939,12 @@ impl Studio {
     }
 
     /// What is asked in the middle of a window, above everything else in it.
-    fn overlays(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn overlays(&self, main: bool, window: &Window, cx: &mut Context<Self>) -> Div {
         // Children are placed in their parent, so this one has the whole window.
         div()
             .absolute()
             .inset_0()
-            .children(self.menu_overlay(window, cx))
+            .children(self.menu_overlay(main, cx))
             .children(self.palette_overlay(window, cx))
             .children(self.prompt_overlay(cx))
             .children(self.context_overlay(window, cx))
@@ -934,12 +962,12 @@ impl Render for Studio {
             window.set_window_title(&title);
             self.title = title;
         }
-        let here = window.window_handle().window_id();
+        self.watch_search(cx);
         let (_, bottom) = frame::rounded_corners(window);
         let bench = self.bench(window, cx);
         let time = self.timeline(cx);
         let focus = self.focus.clone();
-        let asked_here = self.at.is_none_or(|at| at == here);
+        let asked_here = self.asked_here(window);
         let content = self
             .page(&focus, cx)
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -951,11 +979,11 @@ impl Render for Studio {
             .children(self.drag.is_some().then(|| follow_drag(cx)))
             .child(self.tab_watcher(cx))
             .child(
-                self.status_bar(cx)
+                self.status_bar(window, cx)
                     .when(bottom, |s| s.rounded_b(frame::RADIUS)),
             )
             .child(self.name_watcher(cx))
-            .children(asked_here.then(|| self.overlays(window, cx)));
+            .children(asked_here.then(|| self.overlays(true, window, cx)));
         frame::frame(content, window)
     }
 }

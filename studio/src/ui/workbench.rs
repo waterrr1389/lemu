@@ -300,18 +300,29 @@ impl Studio {
         let there = self.layout.has(active);
         let hint = match there {
             true => self.panel_hint(active, cx),
-            false => row(),
+            false => vec![],
         };
-        strip = strip.child(
-            row()
-                .flex_1()
-                .min_w_0()
-                .pl_3()
-                .pr_1()
-                .justify_end()
-                .overflow_hidden()
-                .child(hint),
-        );
+        // From the right, the most important first. What has no room goes to
+        // a line that is not seen, whole: half a hint says something else.
+        let hint = row()
+            .flex_1()
+            .min_w_0()
+            .h(px(22.))
+            .flex_row_reverse()
+            .flex_wrap()
+            .content_start()
+            .overflow_hidden()
+            .gap_x_3()
+            .children(hint.into_iter().map(|part| {
+                part.h(px(22.))
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    // One that is wider than all the room loses its end.
+                    .max_w_full()
+                    .truncate()
+            }));
+        strip = strip.child(row().flex_1().min_w_0().pl_3().pr_1().child(hint));
         // Not on the buttons: the line of a panel's own window moves it.
         let press = |_: &MouseDownEvent, _: &mut Window, cx: &mut App| cx.stop_propagation();
         strip = match place {
@@ -534,12 +545,12 @@ impl Studio {
     }
 
     /// What a panel says beside its tabs.
-    fn panel_hint(&self, panel: Panel, cx: &mut Context<Self>) -> Div {
+    fn panel_hint(&self, panel: Panel, cx: &mut Context<Self>) -> Vec<Div> {
         match panel {
             Panel::Console => self.console_hint(cx),
             Panel::Memory => self.memory_hint(),
             Panel::Screen => self.screen_hint(cx),
-            _ => row(),
+            _ => vec![],
         }
     }
 
