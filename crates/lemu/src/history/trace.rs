@@ -152,24 +152,24 @@ struct Index {
 }
 
 /// The ranges that the stack pointer moved through.
-#[derive(Default)]
 struct Stacks {
     ranges: Vec<Range<u64>>,
-    current: usize,
+    /// The one that each hart is in.
+    current: Vec<usize>,
 }
 
 impl Stacks {
-    /// Goes on at `to`, in the range that has it or else in a new one.
-    fn jump(&mut self, to: u64) {
+    /// Lets a hart go on at `to`, in the range that has it or else in a new one.
+    fn jump(&mut self, hart: u8, to: u64) {
         let known = |r: &Range<u64>| r.start <= to && to <= r.end;
-        self.current = self.ranges.iter().position(known).unwrap_or_else(|| {
+        self.current[usize::from(hart)] = self.ranges.iter().position(known).unwrap_or_else(|| {
             self.ranges.push(to..to);
             self.ranges.len() - 1
         });
     }
 
-    fn grow(&mut self, to: u64) {
-        let range = &mut self.ranges[self.current];
+    fn grow(&mut self, hart: u8, to: u64) {
+        let range = &mut self.ranges[self.current[usize::from(hart)]];
         range.start = range.start.min(to);
         range.end = range.end.max(to);
     }
@@ -218,13 +218,17 @@ impl Index {
             inst: None,
             trap: None,
             first: (0, 0, 0),
-            stacks: Stacks::default(),
+            stacks: Stacks {
+                ranges: vec![],
+                current: vec![0; computer.harts().into()],
+            },
             stack_pointer: isa.stack_pointer,
         };
-        index.name(pc);
-        index
-            .stacks
-            .jump(computer.register_of(hart, isa.stack_pointer));
+        for hart in 0..computer.harts() {
+            index.name(computer.pc_of(hart));
+            let stack_pointer = computer.register_of(hart, isa.stack_pointer);
+            index.stacks.jump(hart, stack_pointer);
+        }
         index
     }
 
@@ -306,10 +310,6 @@ impl Index {
             trap: trap.is_some(),
         };
         self.calls.follow(position, &jump, computer);
-        if computer.hart() != self.hart {
-            // The next record is of another hart, so it does not tell.
-            self.moved.push((step as u32, next));
-        }
         if (jump.trap || flow != Flow::Next) && self.symbols.function_at(next).is_none() {
             let frame = self
                 .calls
@@ -337,6 +337,11 @@ impl Index {
         }
     }
 
+    /// The hart of the step `at`, or at the end, of the one that comes next.
+    fn hart_at(&self, at: usize) -> u8 {
+        self.steps.get(at).map_or(self.hart, |step| step.hart)
+    }
+
     /// Where the values of a register are. `None` if there is none.
     fn register_place(&self, hart: u8, register: u8) -> Option<usize> {
         let place = usize::from(hart) * self.registers_of_hart + usize::from(register);
@@ -347,8 +352,7 @@ impl Index {
     /// The instruction by which the hart of a step last wrote a register before
     /// it.
     fn maker(&self, register: u8, step: usize) -> Option<usize> {
-        let place =
-            self.register_place(self.steps.get(step).map_or(self.hart, |s| s.hart), register)?;
+        let place = self.register_place(self.hart_at(step), register)?;
         let values = &self.register_values[place];
         let last = seen(values, Time::visible(step)).checked_sub(1)?;
         values[last].0.step()
@@ -414,25 +418,24 @@ impl Index {
             });
         // Loaded or built from nothing, it is another stack.
         if !relative {
-            self.stacks.jump(value);
+            self.stacks.jump(self.hart, value);
         }
-        self.stacks.grow(value);
+        self.stacks.grow(self.hart, value);
     }
 
     /// Notes the edits among events that `computer` has just seen, at the end.
     fn edits<C: Computer>(&mut self, computer: &C, events: &[(u64, Event<C::Input>)]) {
-        if let Some(last) = self.steps.len().checked_sub(1) {
-            let last = last as u32;
-            let moves = |e: &(u64, Event<_>)| matches!(e.1, Event::Edit(Edit::Pc { .. }));
-            if events.iter().any(moves) && self.moved.last().is_none_or(|m| m.0 != last) {
-                self.moved.push((last, self.pc));
-            }
+        let moves = |e: &(u64, Event<_>)| matches!(e.1, Event::Edit(Edit::Pc { .. }));
+        if events.iter().any(moves) {
+            self.keep_next();
         }
         for (_, event) in events {
             if let Event::Edit(edit) = event {
                 self.edit(computer, edit);
             }
         }
+        // Inputs may also give the turn to another hart.
+        self.go_on(computer);
     }
 
     fn edit<C: Computer>(&mut self, computer: &C, edit: &Edit) {
@@ -446,7 +449,7 @@ impl Index {
                 let place = self.register_place(hart, register).expect("it exists");
                 self.register_values[place].push((time, value));
                 if register == self.stack_pointer {
-                    self.stacks.jump(value);
+                    self.stacks.jump(hart, value);
                 }
             }
             Edit::Control {
@@ -469,12 +472,24 @@ impl Index {
                     .log(addr, size, time, |word| read_word(computer, word));
             }
         }
-        self.go_on(computer);
+    }
+
+    /// Remembers where the last step continued, before `pc` is about something
+    /// else.
+    fn keep_next(&mut self) {
+        if let Some(last) = self.steps.len().checked_sub(1)
+            && self.moved.last().is_none_or(|m| m.0 != last as u32)
+        {
+            self.moved.push((last as u32, self.pc));
+        }
     }
 
     fn go_on<C: Computer>(&mut self, computer: &C) {
-        self.hart = computer.hart();
-        self.pc = computer.pc_of(self.hart);
+        let hart = computer.hart();
+        if hart != self.hart {
+            self.keep_next();
+        }
+        (self.hart, self.pc) = (hart, computer.pc_of(hart));
     }
 }
 
@@ -482,10 +497,14 @@ impl<C: Computer> Observer<C> for Index {
     fn stop(&mut self, computer: &C) -> bool {
         if computer.position() > self.end() {
             self.commit(computer);
-            self.go_on(computer);
+            self.pc = computer.pc_of(self.hart);
         }
+        // Also without a step: what arrived here may have ended a turn.
+        self.go_on(computer);
         false
     }
+    // `hart` is never told here: in a replay, what arrives at a position is there
+    // before the question.
     fn fetch(&mut self, _: u64, raw: u32, len: u8) {
         self.inst = Some((raw, len));
     }
@@ -539,7 +558,12 @@ impl<C: Computer> Clone for State<'_, C> {
 impl<C: Computer> Copy for State<'_, C> {}
 
 impl<C: Computer> State<'_, C> {
-    /// Address of the next instruction.
+    /// The hart that makes the next step.
+    pub fn hart(&self) -> u8 {
+        self.trace.index.hart_at(self.at)
+    }
+
+    /// Address of the next instruction, which is that of [`hart`](Self::hart).
     pub fn pc(&self) -> u64 {
         let index = &self.trace.index;
         index.steps.get(self.at).map_or(index.pc, |s| s.pc)
@@ -570,14 +594,12 @@ impl<C: Computer> State<'_, C> {
 impl<C: Computer> Trace<C> {
     /// Indexes the steps from position `window.start` to `window.end`, at most
     /// 2^30 of them. `None` if they are not all in the recording, or if it was
-    /// [cancelled](Recording::with_progress). Panics if the machine has several
-    /// harts, for which this does not work yet.
+    /// [cancelled](Recording::with_progress).
     pub fn new(
         recording: &Recording<C>,
         window: Range<u64>,
         symbols: Arc<Symbols>,
     ) -> Option<Self> {
-        super::assert_one_hart(recording.first(), "a trace");
         if window.start > window.end || window.end > recording.end() {
             return None;
         }
@@ -1072,7 +1094,7 @@ impl<C: Computer> Trace<C> {
         traps.map(|&(step, trap)| (self.position(step as usize), trap))
     }
 
-    /// The deepest nesting of calls in the window. See [`frames`](Self::frames).
+    /// The deepest nesting of calls in the window, on any hart. See [`frames`](Self::frames).
     pub fn max_depth(&self) -> usize {
         self.index.calls.max_depth(self.end())
     }
@@ -1084,10 +1106,12 @@ impl<C: Computer> Trace<C> {
         }
     }
 
-    /// Calls at one nesting depth, by start. Depth 0 is what is around all
-    /// calls. A call that is still open ends with the window for now.
-    pub fn frames(&self, depth: usize) -> impl ExactSizeIterator<Item = Frame> {
-        let frames = self.index.calls.at_depth(0, depth);
+    /// Calls of a hart at one nesting depth, by start. Depth 0 is what is around
+    /// all calls. A call that is still open ends with the window for now. Between
+    /// its first step and its end, other harts make steps, too. Empty if there is
+    /// no such hart.
+    pub fn frames(&self, hart: u8, depth: usize) -> impl ExactSizeIterator<Item = Frame> {
+        let frames = self.index.calls.at_depth(hart, depth);
         // A call by the last step has no steps of its own yet.
         let begun = frames.partition_point(|frame| frame.start < self.end());
         let begun = begun.max(usize::from(depth == 0).min(frames.len()));
@@ -1103,20 +1127,22 @@ impl<C: Computer> Trace<C> {
         let depth = step.map_or(self.index.calls.depth(self.index.hart), |s| {
             s.depth as usize
         });
-        (depth, self.containing(depth, position))
+        let hart = self.index.hart_at((position - self.index.base) as usize);
+        (depth, self.containing(hart, depth, position))
     }
 
-    fn containing(&self, depth: usize, position: u64) -> Frame {
-        self.closed(&self.index.calls.containing(0, depth, position))
+    fn containing(&self, hart: u8, depth: usize, position: u64) -> Frame {
+        self.closed(&self.index.calls.containing(hart, depth, position))
     }
 
-    /// The frames that are open at `position`, outermost first. If the first
+    /// The frames that are open at `position` on the hart that makes the step from
+    /// there, outermost first. If the first
     /// one is [partial](Frame::partial), it has callers that are not known.
     pub fn call_stack(&self, position: u64) -> Vec<Frame> {
         let (depth, innermost) = self.frame_at(position);
         let frames = 0..=depth;
         frames
-            .map(|depth| self.containing(depth, innermost.start))
+            .map(|depth| self.containing(innermost.hart, depth, innermost.start))
             .collect()
     }
 
@@ -1137,6 +1163,11 @@ impl<C: Computer> Trace<C> {
     /// The next or previous position in the same function that is not inside a
     /// call from it, or the one in its caller where it returns to. Other
     /// threads are passed over. Ends with the window.
+    ///
+    /// The position is one from which the thread makes a step, on whichever hart.
+    /// [`Execution::step_over`](super::Execution::step_over) stops before that, right
+    /// after the step that led there, when it is perhaps not the turn of that
+    /// hart.
     pub fn step_over(&self, position: u64, forward: bool) -> u64 {
         let (depth, frame) = self.frame_at(position);
         self.travel(position, forward, frame.thread, depth)
@@ -1162,20 +1193,34 @@ impl<C: Computer> Trace<C> {
         } else {
             position.min(end).saturating_sub(1)
         };
+        let harts = 0..self.start().harts();
+        let past = |start: u64| start.checked_sub(1).filter(|&to| to >= first);
         while (first..end).contains(&to) {
-            let (here, frame) = self.frame_at(to);
-            // The outermost frame that is to be passed over as a whole.
-            let around = if frame.thread != thread {
-                self.containing(0, to)
-            } else if here > depth {
-                self.containing(depth + 1, to)
-            } else {
-                break;
+            let bottom = |hart| self.containing(hart, 0, to);
+            let runs = harts.clone().find(|&hart| bottom(hart).thread == thread);
+            // What is to be passed over: until a hart changes its thread, a call as
+            // a whole, or the step of another hart.
+            let around = match runs {
+                None if forward => harts.clone().map(|hart| bottom(hart).end).min(),
+                None => harts.clone().map(|hart| bottom(hart).start).max(),
+                Some(hart) => {
+                    let inner = self.index.calls.at_depth(hart, depth + 1);
+                    let begun = inner.partition_point(|frame| frame.start <= to);
+                    let inner = inner[..begun].last().filter(|frame| to < frame.end);
+                    match inner {
+                        Some(call) => Some(if forward { call.end } else { call.start }),
+                        None if self.index.hart_at((to - first) as usize) == hart => break,
+                        None => Some(if forward { to + 1 } else { to }),
+                    }
+                }
             };
+            let around = around.expect("there is a hart");
             to = match forward {
-                true => around.end,
-                false if around.start <= first => return first,
-                false => around.start - 1,
+                true => around,
+                false => match past(around) {
+                    Some(to) => to,
+                    None => return first,
+                },
             };
         }
         to.clamp(first, end)

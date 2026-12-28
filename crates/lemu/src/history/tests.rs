@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     Access, AccessKind, Computer, Config, Input, Location, Machine, Observer, Stop, Trap, Wait,
-    riscv::{Ebreak, RAM_BASE, Xlen, inst},
+    riscv::{Ebreak, RAM_BASE, Turns, Xlen, inst},
 };
 
 const DATA: u64 = RAM_BASE + 0x2000;
@@ -32,7 +32,8 @@ impl Random {
 }
 
 /// Skips the instruction that trapped, or returns to an interrupted one, and
-/// moves the timer on. It uses registers that the program does not.
+/// moves the timer on. It uses registers that the program does not. This is the one
+/// of hart 0, see [`handler`].
 const HANDLER: [u32; 14] = [
     0x3420_2f73, // csrr t5, mcause
     0x000f_4a63, // bltz t5, interrupt
@@ -50,9 +51,28 @@ const HANDLER: [u32; 14] = [
     0x01ef_a023, // sw t5, 0(t6)
 ];
 
-/// An endless program of random instructions. `s0` points to data, `t0` to the
-/// port, `t6` is left to the handler.
-fn random_machine(random: &mut Random) -> Machine {
+/// The handler of a hart, which has a software interrupt and a timer of its own.
+fn handler(hart: u8) -> Vec<u32> {
+    let mut code = HANDLER.to_vec();
+    let hart = u32::from(hart);
+    code[7] |= (4 * hart) << 20; // lw t5, 4 * hart(t6)
+    code[8] |= (4 * hart) << 7; // sw zero, 4 * hart(t6)
+    code[13] |= (8 * hart) << 7; // sw t5, 8 * hart(t6)
+    code.push(0x3020_0073); // mret
+    code
+}
+
+fn random_turns(random: &mut Random) -> Turns {
+    let seed = random.next();
+    Turns {
+        mean: random.pick(&[1, 2, 7, 40]),
+        seed: random.chance(2).then_some(seed),
+    }
+}
+
+/// An endless program of random instructions, which all harts run with the same
+/// data. `s0` points to that, `t0` to the port, `t6` is left to the handler.
+fn random_machine(random: &mut Random, harts: u8) -> Machine {
     let xlen = random.pick(&[Xlen::Rv32, Xlen::Rv64]);
     let plain: Vec<_> = inst::TABLE
         .iter()
@@ -110,18 +130,21 @@ fn random_machine(random: &mut Random) -> Machine {
         xlen,
         compressed: random.chance(2),
         ebreak: Ebreak::Halt,
+        harts,
+        turns: random_turns(random),
         ..Config::default()
     })
     .unwrap();
     let bytes = |code: &[u32]| -> Vec<u8> { code.iter().flat_map(|i| i.to_le_bytes()).collect() };
-    let handler = RAM_BASE + 0x1000;
     assert!(machine.write(RAM_BASE, &bytes(&code)));
-    assert!(machine.write(handler, &bytes(&HANDLER)));
-    assert!(machine.write(handler + 4 * HANDLER.len() as u64, &bytes(&[0x3020_0073])));
-    machine.set_register(5, 0x1000_0000);
-    machine.set_register(8, DATA);
-    for (csr, value) in [(0x305, handler), (0x304, 0x888), (0x300, 0x1888)] {
-        assert!(machine.set_control(csr, value));
+    for hart in 0..harts {
+        let at = RAM_BASE + 0x1000 + 0x100 * u64::from(hart);
+        assert!(machine.write(at, &bytes(&handler(hart))));
+        machine.set_register_of(hart, 5, 0x1000_0000);
+        machine.set_register_of(hart, 8, DATA);
+        for (csr, value) in [(0x305, at), (0x304, 0x888), (0x300, 0x1888)] {
+            assert!(machine.set_control_of(hart, csr, value));
+        }
     }
     machine
 }
@@ -145,7 +168,10 @@ impl Log {
 
 #[derive(Clone, Default)]
 struct Done {
+    hart: u8,
     pc: u64,
+    /// Where its hart went on.
+    next: u64,
     fetches: Vec<u64>,
     interrupted: bool,
     registers: Vec<u8>,
@@ -155,12 +181,14 @@ struct Done {
 
 impl Observer<Machine> for Log {
     fn stop(&mut self, machine: &Machine) -> bool {
-        let done = std::mem::take(&mut self.current);
+        let mut done = std::mem::take(&mut self.current);
         // The first question of a further run finds nothing new.
         if machine.position() as usize == self.steps.len() + 1 {
+            done.next = machine.pc_of(done.hart);
             self.steps.push(done);
         }
-        self.current.pc = machine.pc();
+        self.current.hart = machine.hart();
+        self.current.pc = machine.pc_of(machine.hart());
         false
     }
     fn fetch(&mut self, pc: u64, _: u32, _: u8) {
@@ -196,30 +224,40 @@ struct Sample {
     sleeps: usize,
 }
 
-fn random_input(random: &mut Random) -> Input {
-    match random.below(3) {
+fn random_hart(random: &mut Random, harts: u8) -> u8 {
+    random.below(harts.into()) as u8
+}
+
+fn random_input(random: &mut Random, harts: u8) -> Input {
+    match random.below(if harts > 1 { 6 } else { 3 }) {
         0 => Input::Answer(random.below(1 << 32)),
+        5 => Input::Turns(random_turns(random)),
+        3 | 4 => Input::Turn {
+            hart: random_hart(random, harts),
+            steps: random.below(4),
+        },
         _ => Input::Interrupt {
-            hart: 0,
+            hart: random_hart(random, harts),
             cause: random.pick(&[3, 7, 11]),
         },
     }
 }
 
-fn random_edit(random: &mut Random) -> Edit {
+fn random_edit(random: &mut Random, harts: u8) -> Edit {
+    let hart = random_hart(random, harts);
     match random.below(4) {
         0 => Edit::Register {
-            hart: 0,
+            hart,
             index: random.pick(&[1, 6, 10, 12]),
             value: random.below(1 << 32),
         },
         1 => Edit::Control {
-            hart: 0,
+            hart,
             index: 0x340,
             value: random.below(1 << 32),
         },
         2 => Edit::Pc {
-            hart: 0,
+            hart,
             value: RAM_BASE + 4 * random.below(20),
         },
         _ => Edit::Memory {
@@ -229,8 +267,8 @@ fn random_edit(random: &mut Random) -> Edit {
     }
 }
 
-fn sample(random: &mut Random) -> Sample {
-    let mut direct = random_machine(random);
+fn sample(random: &mut Random, harts: u8) -> Sample {
+    let mut direct = random_machine(random, harts);
     let mut run = Execution::new(direct.clone());
     run.set_spacing(random.pick(&[16, 50, 1000]));
     if random.chance(2) {
@@ -254,7 +292,7 @@ fn sample(random: &mut Random) -> Sample {
             Stop::Waiting(Wait::Interrupt) => {
                 sleeps += 1;
                 let interrupt = Input::Interrupt {
-                    hart: 0,
+                    hart: random_hart(random, harts),
                     cause: random.pick(&[3, 7, 11]),
                 };
                 assert!(direct.send(interrupt));
@@ -263,12 +301,12 @@ fn sample(random: &mut Random) -> Sample {
             _ => {}
         }
         if random.chance(3) {
-            let input = random_input(random);
+            let input = random_input(random, harts);
             assert!(direct.send(input));
             assert!(run.send(input));
         }
         if random.chance(6) {
-            let edit = random_edit(random);
+            let edit = random_edit(random, harts);
             edit.apply(&mut direct).unwrap();
             run.edit(edit).unwrap();
         }
@@ -289,23 +327,36 @@ fn sample(random: &mut Random) -> Sample {
     }
 }
 
+/// Checks samples with one, two and three harts, `count` of each.
 fn for_random_samples(count: u64, check: impl Fn(&mut Random, Sample)) {
+    for harts in 1..=3 {
+        for_samples_with(harts, count, &check);
+    }
+}
+
+fn for_samples_with(harts: u8, count: u64, check: impl Fn(&mut Random, Sample)) {
     for seed in 0..count {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut random = Random(seed);
-            let sample = sample(&mut random);
+            let sample = sample(&mut random, harts);
             check(&mut random, sample);
         }));
-        assert!(result.is_ok(), "with seed {seed}");
+        assert!(result.is_ok(), "with seed {seed} and {harts} harts");
     }
 }
 
 /// Guards against samples that pass because nothing happens in them.
 #[test]
 fn samples_have_everything_in_them() {
+    for harts in 1..=3 {
+        what_is_in_samples(harts);
+    }
+}
+
+fn what_is_in_samples(harts: u8) {
     let mut seen = std::collections::BTreeMap::new();
     for seed in 0..60 {
-        let sample = sample(&mut Random(seed));
+        let sample = sample(&mut Random(seed), harts);
         let mut count = |what, n: usize| *seen.entry(what).or_insert(0) += n;
         count("marks", sample.run.recording().mark_count() - 1);
         count("steps", sample.log.steps.len());
@@ -316,6 +367,22 @@ fn samples_have_everything_in_them() {
         count("exceptions", sample.log.exceptions);
         count("interrupts", sample.log.interrupts);
         count("sleeps", sample.sleeps);
+        if harts > 1 {
+            // The same register, written by two harts in a row.
+            let clash = |pair: &&[Done]| {
+                let [a, b] = pair else { return false };
+                a.hart != b.hart && a.registers.iter().any(|r| b.registers.contains(r))
+            };
+            let pairs = sample.log.steps.windows(2);
+            count("clashes", pairs.filter(clash).count());
+            let first_is_trap =
+                |pair: &&[Done]| pair[0].hart != pair[1].hart && pair[1].interrupted;
+            let pairs = sample.log.steps.windows(2);
+            count(
+                "interrupts that begin a turn",
+                pairs.filter(first_is_trap).count(),
+            );
+        }
     }
     println!("{seen:?}");
     assert!(seen.values().all(|&n| n > 20), "{seen:?}");
@@ -362,7 +429,8 @@ fn states_near_each_other_come_back() {
         // What arrives where a copy may have been made already counts, too.
         let end = run.position();
         nearby.at(run.recording(), end).unwrap();
-        run.edit(random_edit(random)).unwrap();
+        run.edit(random_edit(random, run.machine().harts()))
+            .unwrap();
         run.run(300);
         for position in [run.position(), end] {
             let expected = run.recording().at(position).unwrap();
@@ -468,8 +536,8 @@ fn the_events_of_a_recording_are_enough_to_repeat_it() {
 fn slow_last_step(sample: &Sample, location: Location, position: u64) -> Option<usize> {
     let steps = &sample.log.steps[..position as usize];
     steps.iter().rposition(|done| match location {
-        Location::Register { index, .. } => done.registers.contains(&index),
-        Location::Control { index, .. } => done.controls.contains(&index),
+        Location::Register { hart, index } => done.hart == hart && done.registers.contains(&index),
+        Location::Control { hart, index } => done.hart == hart && done.controls.contains(&index),
         Location::Memory { addr, size } => done.accesses.iter().any(|a| {
             let bytes = a.addr..a.addr + u64::from(a.size);
             let writes = !matches!(
@@ -489,20 +557,20 @@ fn slow_last_write(sample: &Sample, location: Location, position: u64) -> Writte
         let hit = match (event, location) {
             (
                 Event::Edit(Edit::Register {
-                    hart: 0,
+                    hart: of,
                     index: a,
                     value: _,
                 }),
-                Location::Register { hart: 0, index: b },
-            ) => *a == b,
+                Location::Register { hart, index: b },
+            ) => (*of, *a) == (hart, b),
             (
                 Event::Edit(Edit::Control {
-                    hart: 0,
+                    hart: of,
                     index: a,
                     value: _,
                 }),
-                Location::Control { hart: 0, index: b },
-            ) => *a == b,
+                Location::Control { hart, index: b },
+            ) => (*of, *a) == (hart, b),
             (Event::Edit(Edit::Memory { addr: a, bytes }), Location::Memory { addr, size }) => {
                 (0..bytes.len() as u64).any(|i| (addr..addr + u64::from(size)).contains(&(a + i)))
             }
@@ -525,20 +593,7 @@ fn searches_find_what_a_look_at_every_step_finds() {
         let steps = &sample.log.steps;
         for _ in 0..12 {
             let position = random.below(recording.end() + 1);
-            let location = match random.below(4) {
-                0 => Location::Register {
-                    hart: 0,
-                    index: random.pick(&[1, 6, 10, 30, 3]),
-                },
-                1 => Location::Control {
-                    hart: 0,
-                    index: 0x340,
-                },
-                _ => Location::Memory {
-                    addr: DATA + random.below(80),
-                    size: random.pick(&[1, 2, 4, 8]),
-                },
-            };
+            let location = random_location(random, sample.direct.harts());
             assert_eq!(
                 recording.last_write(location, position),
                 Some(slow_last_write(&sample, location, position)),
@@ -649,18 +704,20 @@ fn a_trace_knows_every_state_and_write_of_its_window() {
             let machine = recording.at(position).unwrap();
             let state = trace.state(position).unwrap();
             assert!(trace.machine(position).unwrap() == machine);
-            assert_eq!(state.pc(), machine.pc());
-            for register in 0..32 {
-                assert_eq!(
-                    state.register_of(0, register),
-                    machine.register_of(0, register)
-                );
+            assert_eq!((state.hart(), state.pc()), (machine.hart(), machine.pc()));
+            for hart in 0..machine.harts() {
+                for register in 0..32 {
+                    assert_eq!(
+                        state.register_of(hart, register),
+                        machine.register_of(hart, register)
+                    );
+                }
             }
             let (mut seen, mut expected) = ([0; 90], [0; 90]);
             assert!(state.read(DATA - 3, &mut seen) && machine.read(DATA - 3, &mut expected));
             assert_eq!(seen, expected);
 
-            let location = random_location(random);
+            let location = random_location(random, machine.harts());
             let write = slow_last_write(&sample, location, position);
             let expected = match write {
                 WrittenBy::Initial if start == 0 => write,
@@ -682,22 +739,21 @@ fn a_trace_knows_every_state_and_write_of_its_window() {
             let step = trace.step(position).unwrap();
             let done = &sample.log.steps[position as usize];
             assert_eq!((step.pc, &step.accesses), (done.pc, &done.accesses));
+            assert_eq!((step.hart, step.next), (done.hart, done.next));
             let registers: Vec<_> = step.registers.iter().map(|r| r.0).collect();
             assert_eq!(registers, done.registers);
         }
     });
 }
 
-fn random_location(random: &mut Random) -> Location {
+fn random_location(random: &mut Random, harts: u8) -> Location {
+    let hart = random_hart(random, harts);
     match random.below(4) {
         0 => Location::Register {
-            hart: 0,
+            hart,
             index: random.pick(&[1, 6, 10, 30, 3]),
         },
-        1 => Location::Control {
-            hart: 0,
-            index: 0x340,
-        },
+        1 => Location::Control { hart, index: 0x340 },
         _ => Location::Memory {
             addr: DATA + random.below(80),
             size: random.pick(&[1, 2, 4, 8]),
@@ -707,21 +763,22 @@ fn random_location(random: &mut Random) -> Location {
 
 #[test]
 fn a_trace_that_grows_equals_one_made_at_once() {
-    for seed in 0..60 {
+    for seed in 0..120 {
         let mut random = Random(seed);
-        let machine = random_machine(&mut random);
+        let harts = seed as u8 % 3 + 1;
+        let machine = random_machine(&mut random, harts);
         let mut run = Execution::new(machine);
         run.set_spacing(50);
         run.run(random.below(50));
         let start = run.position();
         let mut grown = Trace::new(run.recording(), start..start, no_symbols()).unwrap();
         for _ in 0..80 {
-            let input = random_input(&mut random);
+            let input = random_input(&mut random, harts);
             if !matches!(run.run(random.below(5)), Stop::Limit) || random.chance(5) {
                 assert!(run.send(input));
             }
             if random.chance(5) {
-                run.edit(random_edit(&mut random)).unwrap();
+                run.edit(random_edit(&mut random, harts)).unwrap();
             }
             if random.chance(2) {
                 grown.extend(run.recording());
@@ -734,12 +791,15 @@ fn a_trace_that_grows_equals_one_made_at_once() {
         assert_eq!(grown.written_words(), whole.written_words());
         assert_eq!(grown.inputs(), whole.inputs());
         assert_eq!(grown.max_depth(), whole.max_depth());
-        for depth in 0..=whole.max_depth() {
-            assert!(grown.frames(depth).eq(whole.frames(depth)), "seed {seed}");
+        for hart in 0..harts {
+            for depth in 0..=whole.max_depth() {
+                let frames = |trace: &Trace<Machine>| trace.frames(hart, depth).collect::<Vec<_>>();
+                assert_eq!(frames(&grown), frames(&whole), "seed {seed}");
+            }
         }
         for position in start..=run.position() {
             assert_eq!(grown.step(position), whole.step(position));
-            let location = random_location(&mut random);
+            let location = random_location(&mut random, harts);
             assert_eq!(
                 grown.origin(location, position),
                 whole.origin(location, position)
@@ -765,7 +825,7 @@ fn a_copy_has_the_low_bytes_of_its_original() {
         let trace = Trace::new(recording, 0..recording.end(), no_symbols()).unwrap();
         for _ in 0..40 {
             let position = random.below(recording.end() + 1);
-            let hops = trace.origin(random_location(random), position);
+            let hops = trace.origin(random_location(random, sample.direct.harts()), position);
             assert!(!hops.is_empty());
             for pair in hops.windows(2) {
                 assert_eq!(pair[0].via, Via::Copy);
@@ -782,12 +842,12 @@ fn a_copy_has_the_low_bytes_of_its_original() {
 
 #[test]
 fn compare_finds_what_a_look_at_every_step_finds() {
-    for_random_samples(120, |random, sample| {
+    for_samples_with(1, 120, |random, sample| {
         let recording = sample.run.recording();
         let start = random.below(recording.end() + 1);
         let mut fork = sample.run.fork_at(start).unwrap();
         if random.chance(2) {
-            let _ = fork.edit(random_edit(random));
+            let _ = fork.edit(random_edit(random, 1));
         } else {
             let answer = Input::Answer(random.below(100));
             assert!(fork.replace_answer(answer));

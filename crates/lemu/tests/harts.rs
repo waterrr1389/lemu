@@ -1,16 +1,12 @@
 //! Several harts in one machine.
 
 use lemu::{
-    Access, Breakpoints, Computer, Config, Edit, Execution, Input, Location, Machine, Observer,
-    Saved, Sought, Source, Step, Stop, Symbols, Trace, Trap, Wait, WrittenBy, compare,
-    compare_machines,
+    Access, Computer, Config, Edit, Execution, Input, Location, Machine, Observer, Saved, Sought,
+    Source, Step, Stop, Trap, Wait, WrittenBy, compare, compare_machines,
     history::Nearby,
     riscv::{Ebreak, RAM_BASE, Turns, Xlen},
 };
-use std::{
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::Arc,
-};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 const DATA: u64 = RAM_BASE + 0x1000;
 
@@ -875,8 +871,6 @@ fn an_execution_of_several_harts_can_be_built_again() {
 fn what_knows_only_one_hart_refuses_several() {
     let (run, _) = woken(2);
     let (alone, _) = woken(1);
-    let places = Breakpoints::default();
-    let symbols = Arc::new(Symbols::default());
     let source = Source {
         name: String::new(),
         file: vec![],
@@ -886,23 +880,7 @@ fn what_knows_only_one_hart_refuses_several() {
         disk: None,
     };
     type Use<'a> = &'a dyn Fn(&Execution<Machine>);
-    let uses: [(&str, Use); 7] = [
-        ("Trace::new", &|run| {
-            Trace::new(run.recording(), 0..1, symbols.clone());
-        }),
-        ("Breakpoints::lookout", &|run| {
-            places.lookout(run.machine());
-        }),
-        ("Execution::run_to", &|run| {
-            let _ = run.clone().run_to(1, &places);
-        }),
-        ("Recording::next_hit and last_hit", &|run| {
-            let past = run.recording().clone();
-            let next = catch_unwind(AssertUnwindSafe(|| past.next_hit(0, &places)));
-            let last = catch_unwind(AssertUnwindSafe(|| past.last_hit(1, &places)));
-            assert_eq!(next.is_err(), last.is_err());
-            next.unwrap();
-        }),
+    let uses: [(&str, Use); 3] = [
         ("compare", &|run| {
             compare(run.recording(), run.recording());
         }),

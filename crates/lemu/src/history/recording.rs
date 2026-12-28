@@ -615,10 +615,11 @@ impl<C: Computer, O: Observer<C>> Observer<C> for Part<'_, O> {
             && position == Some(at)
         {
             let hart = computer.hart();
-            if hart != asked {
-                self.observer.hart(hart, computer.pc_of(hart));
+            if hart == asked {
+                return false;
             }
-            return false;
+            // The answer was about the step of another hart.
+            self.observer.hart(hart, computer.pc_of(hart));
         }
         self.observer.stop(computer)
     }

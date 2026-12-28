@@ -25,8 +25,8 @@ pub trait Observer<C: ?Sized> {
     }
     /// Another hart than the last question was about makes the step from there,
     /// and `pc` is where it is. That happens when all harts slept and something
-    /// from outside woke this one: the position is the same, and nobody is asked
-    /// twice about one.
+    /// from outside woke this one. The position is still the same. After this,
+    /// [`stop`](Self::stop) is asked again there, about the step of this hart.
     fn hart(&mut self, hart: u8, pc: u64) {
         let _ = (hart, pc);
     }

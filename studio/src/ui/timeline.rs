@@ -1354,7 +1354,7 @@ impl Scene {
         for depth in 0..lanes {
             let y = top + depth as f32 * lane;
             let mut drawn = f32::MIN;
-            for frame in trace.frames(first + depth) {
+            for frame in trace.frames(0, first + depth) {
                 if frame.end <= view.0 {
                     continue;
                 }

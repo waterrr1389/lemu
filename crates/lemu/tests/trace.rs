@@ -392,7 +392,7 @@ fn rfind_looks_strictly_before_the_position() {
 
 fn spans(trace: &Trace<Machine>) -> Vec<(usize, u64, u64, String)> {
     (0..=trace.max_depth())
-        .flat_map(|depth| trace.frames(depth).map(move |f| (depth, f)))
+        .flat_map(|depth| trace.frames(0, depth).map(move |f| (depth, f)))
         .map(|(depth, f)| (depth, f.start, f.end, trace.function_name(f.func)))
         .collect()
 }
@@ -497,8 +497,8 @@ fn a_window_that_begins_in_a_call_finds_its_callers_as_it_returns() {
         (2, 13, 14, "h"),
     ];
     assert_eq!(spans(&trace), expected(&frames));
-    assert!(trace.frames(0).all(|f| f.partial));
-    assert!(trace.frames(1).all(|f| !f.partial));
+    assert!(trace.frames(0, 0).all(|f| f.partial));
+    assert!(trace.frames(0, 1).all(|f| !f.partial));
 }
 
 #[test]
@@ -650,14 +650,14 @@ fn threads_have_stacks_of_their_own() {
     let trace = whole(&run, symbols.clone());
     // However long they run, neither piles up frames.
     assert_eq!(trace.max_depth(), 2);
-    let outer: Vec<_> = trace.frames(0).collect();
+    let outer: Vec<_> = trace.frames(0, 0).collect();
     assert!(outer.len() > 10);
     for (i, frame) in outer.iter().enumerate() {
         let (thread, name) = [(0, "first"), (1, "second")][i % 2];
         assert_eq!(frame.thread, thread);
         assert_eq!(trace.function_name(frame.func), name);
     }
-    assert!(trace.frames(2).all(|f: Frame| f.trap));
+    assert!(trace.frames(0, 2).all(|f: Frame| f.trap));
     // No instruction says that it writes mepc, but a known step did.
     let (trapped, _) = trace.traps().next().unwrap();
     let mepc = &trace.origin(
@@ -685,7 +685,7 @@ fn threads_have_stacks_of_their_own() {
     // A window cannot tell a new thread from one it has not seen before.
     let window = Trace::new(run.recording(), yields..run.position(), symbols).unwrap();
     assert_eq!(window.max_depth(), 2);
-    assert!(window.frames(0).all(|f| f.partial));
+    assert!(window.frames(0, 0).all(|f| f.partial));
 }
 
 /// Two threads that call the same function, which switches between them as a

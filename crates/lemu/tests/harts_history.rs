@@ -1,8 +1,8 @@
 //! What the past says about several harts that call functions.
 
 use lemu::{
-    Computer, Config, Edit, Execution, Frame, Input, Machine, Recording, Stepper, Stop, Symbol,
-    SymbolKind, Symbols,
+    Breakpoints, Computer, Config, Edit, Execution, Frame, Input, Location, Machine, Recording,
+    Stepper, Stop, Symbol, SymbolKind, Symbols, Trace, Via,
     riscv::{Ebreak, RAM_BASE, Turns, Xlen},
 };
 use std::sync::Arc;
@@ -196,6 +196,32 @@ const SWITCHED_BY_TRAPS_NAMES: &[(&str, u64, u64)] = &[
     ("handler", 60, 88),
 ];
 
+/// Hart 0 extends the low byte of `a1` with a pair of shifts and stores it. Hart 1
+/// writes the same register in between, and loads what was stored.
+#[rustfmt::skip]
+const PASSING: &[u32] = &[
+    0x0385_9513, // extend: slli a0, a1, 56
+    0x4385_5513, // srai a0, a0, 56
+    0x00a9_3023, // sd a0, 0(s2)
+    0x0000_006f, // j .
+    0x0050_0513, // load: li a0, 5
+    0x0060_0513, // li a0, 6
+    0x0000_0013, // nop
+    0x0009_3603, // ld a2, 0(s2)
+    0x0000_006f, // j .
+];
+
+/// Two places to sleep in.
+#[rustfmt::skip]
+const WOKEN: &[u32] = &[
+    0x1050_0073, // first: wfi
+    0x0000_0013, // nop
+    0x0000_006f, // j .
+    0x1050_0073, // second: wfi
+    0x0000_0013, // nop
+    0x0000_006f, // j .
+];
+
 type Names = &'static [(&'static str, u64, u64)];
 
 fn symbols(names: Names) -> Arc<Symbols> {
@@ -319,6 +345,18 @@ fn harts_that_call_at_once_have_the_calls_of_each_one_alone() {
             own[usize::from(hart)].push(position);
         }
         assert!(own.iter().all(|steps| steps.len() > 100));
+        for window in [0..600, 100..600, 171..430] {
+            let alone: Vec<_> = alone
+                .iter()
+                .zip(&own)
+                .map(|(run, made)| {
+                    let first = made.partition_point(|&at| at < window.start) as u64;
+                    Trace::new(run.recording(), first..400, symbols.clone()).unwrap()
+                })
+                .collect();
+            let trace = Trace::new(past, window, symbols.clone()).unwrap();
+            traces_agree(&trace, &alone, &own);
+        }
         // Steps over and out end where they do for one alone, however much the
         // others call and return in between.
         let mut met = 0;
@@ -344,6 +382,56 @@ fn harts_that_call_at_once_have_the_calls_of_each_one_alone() {
             }
         }
         assert!(met > 300, "{met}");
+    }
+}
+
+/// Compares what a trace says about each hart with a trace of that one alone.
+/// `own` has the positions at which each made its steps.
+fn traces_agree(trace: &Trace<Machine>, alone: &[Trace<Machine>], own: &[Vec<u64>; 3]) {
+    let window = trace.begin()..trace.end();
+    let shown = |frame: Frame| (frame.func, frame.trap, frame.partial);
+    for (hart, alone) in (0..).zip(alone) {
+        let made = &own[usize::from(hart)];
+        let position = |i: u64| made.get(i as usize).copied().filter(|p| window.contains(p));
+        let steps = alone.begin()..;
+        for (i, at) in steps.map_while(|i| Some((i, position(i)?))) {
+            let stack = trace.call_stack(at);
+            assert!(stack.iter().all(|frame| frame.hart == hart));
+            let calls = |stack: Vec<Frame>| stack.into_iter().map(shown).collect::<Vec<_>>();
+            assert_eq!(
+                calls(stack),
+                calls(alone.call_stack(i)),
+                "hart {hart} at {at}"
+            );
+            let step = |over: bool, forward| {
+                let step = if over {
+                    Trace::step_over
+                } else {
+                    Trace::step_out
+                };
+                (step(trace, at, forward), step(alone, i, forward))
+            };
+            for over in [false, true] {
+                let (found, expected) = step(over, true);
+                let expected = position(expected).unwrap_or(window.end);
+                assert_eq!(found, expected, "hart {hart} from {at}");
+                let (found, expected) = step(over, false);
+                if expected > alone.begin() {
+                    assert_eq!(Some(found), position(expected), "hart {hart} from {at}");
+                } else {
+                    // It is the start of the window or the first own step.
+                    assert!(Some(found) <= position(expected));
+                }
+            }
+        }
+        for depth in 0..=alone.max_depth() {
+            let expected = alone.frames(0, depth);
+            let expected = expected.filter(|frame| position(frame.start).is_some());
+            let expected: Vec<_> = expected.map(shown).collect();
+            let calls: Vec<_> = trace.frames(hart, depth).map(shown).collect();
+            // The hart may have made one last call without a step in it.
+            assert!(calls.starts_with(&expected) && calls.len() <= expected.len() + 1);
+        }
     }
 }
 
@@ -380,8 +468,17 @@ fn a_thread_that_leaves_a_hart_in_the_middle_of_calls_goes_on_in_them_on_another
         let mut run = travelling(3, turns, TRAVELLING, 32);
         assert_eq!(run.run(900), Stop::Limit);
         let past = run.recording();
+        let trace = Trace::new(past, 0..run.position(), symbols.clone()).unwrap();
         for position in 0..run.position() {
             let machine = past.at(position).unwrap();
+            let stack = past.call_stack(position, &symbols).unwrap();
+            // Here the calls end where they are asked about.
+            let until = |frame| Frame {
+                end: position,
+                ..frame
+            };
+            let traced: Vec<_> = trace.call_stack(position).into_iter().map(until).collect();
+            assert_eq!(traced, stack);
             for hart in 0..3u8 {
                 let frames = calls(past, position, hart, &symbols);
                 let names: Vec<_> = frames.iter().map(|frame| name(frame.func)).collect();
@@ -422,6 +519,12 @@ fn a_thread_that_leaves_a_hart_in_the_middle_of_calls_goes_on_in_them_on_another
                 let there = (0..3).find(there).expect("the thread is on a hart");
                 let made = past.at(live.position() - 1).unwrap().hart();
                 assert_eq!(made, there);
+                // A trace goes on to where the thread makes its next step.
+                let next = trace.step_over(position, true);
+                let goes_on = |p: &u64| past.at(*p).unwrap().hart() == there;
+                assert_eq!((live.position()..).find(goes_on), Some(next));
+                assert_eq!(past.at(next).unwrap().pc(), RAM_BASE + 84);
+                assert_eq!(trace.step_over(next, false), position);
                 *if there == hart {
                     &mut stays
                 } else {
@@ -689,6 +792,7 @@ fn a_thread_that_a_trap_takes_from_a_hart_goes_on_in_its_calls_on_another() {
         }
         assert_eq!(run.run(3000), Stop::Limit);
         let past = run.recording();
+        let trace = Trace::new(past, 0..3000, symbols.clone()).unwrap();
         for position in 0..2000 {
             let machine = past.at(position).unwrap();
             // To count the calls from the start takes long.
@@ -724,6 +828,9 @@ fn a_thread_that_a_trap_takes_from_a_hart_goes_on_in_its_calls_on_another() {
             assert_eq!(live.step_over(1000, &symbols), Stop::Met, "{position}");
             assert_eq!(Some(live.position()), end);
             let on = there(live.machine()).unwrap();
+            let steps = |at: &u64| past.at(*at).unwrap().hart() == on;
+            let next = (live.position()..).find(steps);
+            assert_eq!(Some(trace.step_over(position, true)), next);
             moves += u32::from(on != hart);
             taken += u32::from(on != hart && name(machine.pc_of(on)) == "handler");
         }
@@ -732,4 +839,216 @@ fn a_thread_that_a_trap_takes_from_a_hart_goes_on_in_its_calls_on_another() {
         carried > 15 && moves > 10 && taken > 5,
         "{carried} {moves} {taken}"
     );
+}
+
+#[test]
+fn a_value_is_followed_from_one_hart_to_another() {
+    const A0: u8 = 10;
+    let mut m = machine(2, short_turns()[0], PASSING);
+    m.set_pc_of(1, RAM_BASE + 16);
+    m.set_register_of(0, A1, 0xabcd);
+    for hart in 0..2 {
+        m.set_register_of(hart, S2, DATA);
+    }
+    let mut run = Execution::new(m);
+    assert_eq!(run.run(8), Stop::Limit);
+    let trace = Trace::new(run.recording(), 0..8, Arc::default()).unwrap();
+    let harts = (0..8).map(|at| trace.step(at).unwrap().hart);
+    assert!(harts.eq([0, 1, 0, 1, 0, 1, 0, 1]));
+    let register = |hart, index| Location::Register { hart, index };
+    let memory = Location::Memory {
+        addr: DATA,
+        size: 8,
+    };
+    let hops = trace.origin(register(1, A2), 8);
+    let places: Vec<_> = hops.iter().map(|hop| (hop.location, hop.step)).collect();
+    let expected = [
+        (register(1, A2), Some(7)),
+        (memory, Some(4)),
+        (register(0, A0), Some(2)),
+        (register(0, A1), None),
+    ];
+    assert_eq!(places, expected);
+    assert_eq!(hops[0].value, 0xcd_u8 as i8 as u64);
+    assert_eq!(hops[3].via, Via::Initial);
+    // Whoever comes next after the window.
+    for end in 5..8 {
+        let trace = Trace::new(run.recording(), 0..end, Arc::default()).unwrap();
+        let hops = trace.origin(memory, end);
+        let places: Vec<_> = hops.iter().map(|hop| (hop.location, hop.step)).collect();
+        assert_eq!(places, expected[1..], "{end}");
+    }
+    // The same register of the other one, which wrote it in between.
+    let other = &trace.origin(register(1, A0), 8)[0];
+    assert_eq!(
+        (other.step, other.value, &other.via),
+        (Some(3), 6, &Via::Constant)
+    );
+}
+
+#[test]
+fn an_edited_stack_pointer_moves_the_stack_of_its_hart_only() {
+    let mut m = machine(2, short_turns()[0], NESTED);
+    for hart in 0..2 {
+        assert!(m.set_control_of(hart, MTVEC, RAM_BASE + 52));
+        m.set_register_of(hart, A1, 3);
+    }
+    let mut run = Execution::new(m);
+    assert_eq!(run.run(6), Stop::Limit);
+    let hart = 1 - run.machine().hart();
+    let elsewhere = STACKS + 0x8000;
+    let edit = Edit::Register {
+        hart,
+        index: SP,
+        value: elsewhere,
+    };
+    run.edit(edit).unwrap();
+    assert_eq!(run.run(30), Stop::Limit);
+    let trace = Trace::new(run.recording(), 0..36, Arc::default()).unwrap();
+    let own = |hart: u8| STACKS + 0x1000 * u64::from(hart);
+    for top in [own(0), own(1), elsewhere] {
+        assert!(trace.is_stack(top - 8), "{top:#x}");
+    }
+    // Nobody was between the stacks.
+    assert!(!trace.is_stack(STACKS + 0x4000));
+}
+
+#[test]
+fn a_breakpoint_is_met_by_the_hart_that_an_input_wakes_there() {
+    let mut m = machine(2, short_turns()[0], WOKEN);
+    m.set_pc_of(1, RAM_BASE + 12);
+    for hart in 0..2 {
+        assert!(m.set_control_of(hart, MIE, 1 << 1));
+    }
+    // Hart 1 sleeps last, so the first question at position 2 is about that one.
+    // Only hart 0 stands at the breakpoint.
+    let places = Breakpoints {
+        code: [RAM_BASE + 4].into(),
+        watches: vec![],
+    };
+    let wakes = Input::Interrupt { hart: 0, cause: 1 };
+    for by_hand in [false, true] {
+        let mut run = Execution::new(m.clone());
+        let mut lookout = places.lookout(run.machine());
+        if by_hand {
+            assert!(matches!(run.run_with(9, &mut lookout), Stop::Waiting(_)));
+            assert_eq!((run.position(), run.machine().hart()), (2, 1));
+            assert!(run.send(wakes));
+        } else {
+            assert!(run.schedule(100, wakes));
+        }
+        assert_eq!(run.run_with(9, &mut lookout), Stop::Met);
+        let hit = lookout.hit().unwrap();
+        assert_eq!((hit.step, run.position()), (2, 2));
+        assert_eq!(run.machine().hart(), 0);
+        // It goes on from there, and the past agrees.
+        assert_eq!(run.run_to(5, &places), Err(Stop::Limit));
+        assert_eq!(run.recording().next_hit(0, &places), Some(hit));
+        assert_eq!(run.recording().last_hit(7, &places), Some(hit));
+    }
+}
+
+#[test]
+fn a_breakpoint_is_met_once_for_each_step_from_there() {
+    let sum = RAM_BASE + 12;
+    let places = Breakpoints {
+        code: [sum].into(),
+        watches: vec![],
+    };
+    for turns in short_turns() {
+        let mut m = machine(3, turns, NESTED);
+        for hart in 0..3 {
+            assert!(m.set_control_of(hart, MTVEC, RAM_BASE + 52));
+            m.set_register_of(hart, A1, 1);
+        }
+        let mut run = Execution::new(m);
+        for i in 0..40 {
+            let hart = (i % 3) as u8;
+            assert!(run.schedule(9 * i, Input::Turn { hart, steps: i % 4 }));
+        }
+        let mut met = vec![];
+        while let Ok(hit) = run.run_to(600 - run.position(), &places) {
+            met.push(hit.step);
+        }
+        assert_eq!(run.position(), 600);
+        // The last one may be about to make its step.
+        met.retain(|&at| at < 600);
+        let trace = Trace::new(run.recording(), 0..600, Arc::default()).unwrap();
+        assert_eq!(met, trace.visits(sum));
+        let harts = met.iter().map(|&at| trace.step(at).unwrap().hart);
+        assert_eq!(harts.collect::<std::collections::BTreeSet<_>>().len(), 3);
+        let back = |&at: &u64| Some(run.recording().last_hit(at, &places)?.step);
+        let back: Vec<_> = std::iter::successors(back(&600), back).collect();
+        assert!(back.iter().rev().eq(&met));
+    }
+}
+
+#[test]
+fn a_hart_without_a_step_in_the_window_is_in_a_function_all_the_same() {
+    let symbols = symbols(NESTED_NAMES);
+    let mut m = machine(2, Turns::default(), NESTED);
+    m.set_pc_of(1, RAM_BASE + 12);
+    assert!(m.set_control_of(0, MTVEC, RAM_BASE + 52));
+    let mut run = Execution::new(m);
+    assert!(run.send(Input::Turn { hart: 0, steps: 50 }));
+    assert_eq!(run.run(20), Stop::Limit);
+    let trace = Trace::new(run.recording(), 5..20, symbols).unwrap();
+    let frames: Vec<_> = trace.frames(1, 0).collect();
+    assert_eq!(frames.len(), 1);
+    assert_eq!((frames[0].func, frames[0].hart), (RAM_BASE + 12, 1));
+    assert_eq!((frames[0].start, frames[0].end), (5, 20));
+    assert!(frames[0].partial);
+    let state = trace.state(12).unwrap();
+    assert_eq!(state.register_of(1, SP), STACKS + 0x1000);
+    // There is no such hart.
+    assert_eq!(trace.frames(2, 0).len(), 0);
+}
+
+/// Steps over and out from every position, against a look at every step.
+#[test]
+fn steps_in_a_trace_lead_to_the_closest_step_of_the_thread() {
+    let programs = [
+        (TRAVELLING, 32, TRAVELLING_NAMES),
+        (SWITCHED_BY_TRAPS, 20, SWITCHED_BY_TRAPS_NAMES),
+    ];
+    for ((code, begin, names), turns) in programs
+        .into_iter()
+        .flat_map(|program| short_turns().map(|turns| (program, turns)))
+    {
+        let mut run = travelling(3, turns, code, begin);
+        for hart in 0..3 {
+            let control = Edit::Control {
+                hart,
+                index: MTVEC,
+                value: RAM_BASE + 60,
+            };
+            run.edit(control).unwrap();
+        }
+        assert_eq!(run.run(700), Stop::Limit);
+        for window in [0..700, 137..500] {
+            let trace = Trace::new(run.recording(), window.clone(), symbols(names)).unwrap();
+            let frames: Vec<_> = (window.start..=window.end)
+                .map(|at| trace.frame_at(at))
+                .collect();
+            let frame = |at: u64| &frames[(at - window.start) as usize];
+            for from in window.start..=window.end {
+                let (depth, thread) = (frame(from).0, frame(from).1.thread);
+                let closest = |depth: usize, forward: bool| {
+                    let fits = |&at: &u64| frame(at).1.thread == thread && frame(at).0 <= depth;
+                    if forward {
+                        (from + 1..window.end).find(fits).unwrap_or(window.end)
+                    } else {
+                        let before = (window.start..from).rev().find(fits);
+                        before.unwrap_or(window.start)
+                    }
+                };
+                for forward in [false, true] {
+                    assert_eq!(trace.step_over(from, forward), closest(depth, forward));
+                    if let Some(caller) = depth.checked_sub(1) {
+                        assert_eq!(trace.step_out(from, forward), closest(caller, forward));
+                    }
+                }
+            }
+        }
+    }
 }

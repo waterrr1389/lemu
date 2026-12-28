@@ -120,11 +120,18 @@ What a step did belongs to the hart that made it. After the step, the machine ma
 be about to go on with another one. So whoever reads the machine to learn what a
 step did remembers the hart from before. Only one thing can change it in between: if all
 harts sleep and an input wakes another one, `Observer::hart` tells whose step comes
-now, because an observer is asked only once about each position.
+now, and `Observer::stop` is asked again at the same position, about the step of that
+one.
+Otherwise an observer is asked only once about each position.
 
 Running, forking, replaying and searching work for any number of harts, and so do
-calls. Traces, breakpoints, comparisons and saved executions refuse more than one with
-a panic, since they would mix up the harts.
+calls, traces and breakpoints. Comparisons and saved executions refuse more than one
+with a panic, since they would mix up the harts.
+
+A position belongs to the hart that makes the step from there. A breakpoint is met
+where a hart is about to execute the instruction, not where it arrives and loses its
+turn. In a trace, `frames` gives the calls of one hart, and steps over and out lead to
+positions from which the same thread makes a step.
 
 Each hart has a stack of calls that it is in. Threads that wait belong to no hart: the
 one that switches to a thread goes on with its calls, whoever made them. This needs
