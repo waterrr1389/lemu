@@ -1410,3 +1410,140 @@ fn escape_clears_what_was_selected_last(cx: &mut TestAppContext) {
         assert!(w.selection.is_some() && w.cursor.is_none());
     });
 }
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn what_cannot_be_done_now_is_found_with_its_reason(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 10);
+    rig.act(Action::Palette);
+    press(&mut rig, "b r e a k p o i n t");
+    // The panel of them and toggling one can be had, and come first.
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.run_until_parked();
+    assert!(window.debug_bounds("found-3").is_some());
+    assert!(window.debug_bounds("refused").is_none());
+    press(&mut rig, "down");
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.run_until_parked();
+    assert!(window.debug_bounds("refused").is_none());
+    press(&mut rig, "down");
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.run_until_parked();
+    assert!(window.debug_bounds("refused").is_some());
+    press(&mut rig, "enter");
+    rig.with(|studio, _| {
+        assert!(studio.palette.is_none());
+        assert!(studio.workspace().frame.stops.is_empty());
+        let said = studio.message.as_deref();
+        assert_eq!(said, Some("There are no breakpoints or watches."));
+    });
+    // What has no reason, like the theme that is in use, is not listed.
+    rig.act(Action::Palette);
+    press(&mut rig, "t h e m e");
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.run_until_parked();
+    assert!(window.debug_bounds("found-0").is_some());
+    assert!(window.debug_bounds("found-1").is_none());
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn the_keys_fit_a_large_window_and_scroll_in_a_small_one(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 0);
+    let shown = |rig: &mut Rig, width: f32, height: f32| {
+        let window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        window.simulate_resize(size(px(width), px(height)));
+        rig.with(|studio, cx| {
+            studio.help = true;
+            cx.notify();
+        });
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        window.run_until_parked();
+        let keys = window.debug_bounds("help").unwrap();
+        assert!(
+            keys.top() >= px(0.) && keys.bottom() <= px(height),
+            "{keys:?}"
+        );
+        assert!(
+            keys.left() >= px(0.) && keys.right() <= px(width),
+            "{keys:?}"
+        );
+        rig.with(|studio, _| studio.keys_scroll.max_offset().y)
+    };
+    assert_eq!(shown(&mut rig, 1440., 900.), px(0.));
+    assert!(shown(&mut rig, 820., 560.) > px(0.));
+    assert!(shown(&mut rig, 1280., 720.) > px(0.));
+    // What does not fit is read by the keyboard, which closes the list
+    // with any other key.
+    press(&mut rig, "pagedown");
+    rig.with(|studio, cx| {
+        assert!(studio.help);
+        cx.notify();
+    });
+    rig.cx.run_until_parked();
+    rig.with(|studio, _| assert!(studio.keys_scroll.offset().y < px(0.)));
+    press(&mut rig, "q");
+    rig.with(|studio, _| assert!(!studio.help));
+    // It opens at its beginning.
+    rig.act(Action::Help);
+    rig.with(|studio, _| assert_eq!(studio.keys_scroll.offset().y, px(0.)));
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn the_names_of_a_program_do_not_bury_a_command_that_waits(cx: &mut TestAppContext) {
+    let mut rig = long_program(cx);
+    rig.act(Action::Palette);
+    // A letter that is in many names, and in commands that need a past.
+    press(&mut rig, "a");
+    let mut told = false;
+    for _ in 0..11 {
+        press(&mut rig, "down");
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        window.run_until_parked();
+        told |= window.debug_bounds("refused").is_some();
+    }
+    assert!(told);
+}
+
+#[gpui::test]
+fn who_is_at_now_is_not_told_so_over_what_stopped_the_machine(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 10);
+    rig.act(Action::BackToNow);
+    rig.with(|studio, _| assert_eq!(studio.message, None));
+    // Other keys that do nothing say why.
+    rig.act(Action::JumpForward);
+    rig.with(|studio, _| {
+        assert_eq!(
+            studio.message.as_deref(),
+            Some("There is no jump back to undo.")
+        );
+    });
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn commands_that_wait_leave_room_for_those_that_do_not(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 0);
+    rig.act(Action::Palette);
+    // A letter that is in most commands, many of which need a past.
+    press(&mut rig, "s");
+    for _ in 0..5 {
+        press(&mut rig, "down");
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        window.run_until_parked();
+        assert!(window.debug_bounds("refused").is_none());
+    }
+}

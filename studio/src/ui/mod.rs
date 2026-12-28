@@ -157,6 +157,8 @@ pub struct Studio {
     /// The line that the keyboard has chosen where nothing is open: one of
     /// what was opened before, then of the examples.
     choice: Option<usize>,
+    /// How far the list of keys is scrolled.
+    keys_scroll: ScrollHandle,
     /// How far the page of what can be opened is scrolled, and whether the
     /// chosen line is still to be brought into sight.
     page: ScrollHandle,
@@ -216,6 +218,7 @@ impl Studio {
             recent: vec![],
             choice: None,
             page: ScrollHandle::new(),
+            keys_scroll: ScrollHandle::new(),
             reveals_choice: Rc::default(),
             scrolls: Default::default(),
             history_limit: f32::MAX,
@@ -620,6 +623,7 @@ impl Studio {
             Palette => return self.open_palette(true, cx),
             GoTo if self.workspace.is_some() => return self.open_palette(false, cx),
             Help => {
+                self.keys_scroll.set_offset(Point::default());
                 self.help = true;
                 return;
             }
@@ -629,7 +633,10 @@ impl Studio {
             _ => {}
         }
         if !self.can(action) {
-            if let Some(reason) = self.why_not(action) {
+            // Whoever is there already needs no answer, and it would stand in
+            // the place of what stopped the machine.
+            let reason = self.why_not(action).filter(|_| action != BackToNow);
+            if let Some(reason) = reason {
                 self.message = Some(reason.into());
             }
             return;
@@ -851,27 +858,46 @@ impl Studio {
         }
     }
 
+    /// Why an action cannot be done now, for those that can be at other
+    /// times.
     fn why_not(&self, action: Action) -> Option<&'static str> {
         use Action::*;
-        self.workspace.as_ref()?;
+        let w = self.workspace.as_ref()?;
         Some(match action {
             Run | Step | StepOver | StepOut | RunToCursor => {
                 "The program has ended. Reset the machine to run it again."
             }
+            RunBack if w.frame.stops.is_empty() => "Set a breakpoint or a watch to run back to.",
+            RunBack | StepBack | OverBack | OutBack | ToStart => "Nothing before this is recorded.",
+            BackToNow => "This is now.",
+            Reset => "The machine has not run yet.",
+            Branch => "Nothing has happened yet that a branch could differ from.",
+            NextRun | PreviousRun => "There is only one run. Branch off first.",
             Watch => "Select a word in memory to watch.",
+            ClearStops => "There are no breakpoints or watches.",
+            Change if w.selection.is_some() => "The register zero is always zero.",
             Change => "Select a register or a word in memory to change.",
-            SetPc => "Select a line of code first.",
-            TypeToConsole => "This machine has no console to type to.",
-            TypeToScreen | LargeScreen | ToggleScreen => "This machine has no screen.",
+            SetPc if w.cursor.is_none() => "Select a line of code first.",
+            TypeToConsole if !w.takes_text() => {
+                "This machine has no serial line, and asks for no number now."
+            }
+            TypeToScreen | LargeScreen | ToggleScreen if !w.screen.is_present() => {
+                "This machine has no screen."
+            }
+            TypeToScreen if !has_keyboard(&w.frame.state) => "This machine has no keyboard.",
+            // What is left is done to the machine, and that is in the present.
+            SetPc | TypeToConsole | TypeToScreen | SendInterrupt => {
+                "That is not done to the past. Go back to now, or branch here."
+            }
+            ToggleFloat => "This machine has no floating point registers.",
             LastWrite | NextWrite => "Select a register or a word in memory first.",
             DiscardRun => "This is the only run, or others are branches of it.",
             Compare => "There is only one run. Branch off first.",
             DropInputs => "No input is still to come.",
             KeepInputs => "No dropped input is still ahead.",
-            RunBack => "Set a breakpoint or a watch to run back to.",
             JumpBack => "No place in time was left with a jump.",
             Copy => "Select a line of code or a value first.",
-            JumpForward => "This is where the last jump back came from.",
+            JumpForward => "There is no jump back to undo.",
             _ => return None,
         })
     }
@@ -1002,6 +1028,24 @@ impl Studio {
         }
         if self.field.is_some() {
             return self.field_key(event, cx);
+        }
+        // A list of keys longer than the window is read to its end.
+        if self.help && !keystroke.modifiers.modified() && self.keys_scroll.max_offset().y > px(0.)
+        {
+            let page = self.keys_scroll.bounds().size.height - px(40.);
+            let by = match key {
+                "down" | "j" => Some(px(42.)),
+                "up" | "k" => Some(px(-42.)),
+                "pagedown" => Some(page),
+                "pageup" => Some(-page),
+                _ => None,
+            };
+            if let Some(by) = by {
+                // Drawing keeps it within what there is.
+                let offset = self.keys_scroll.offset();
+                self.keys_scroll.set_offset(offset - point(px(0.), by));
+                return cx.notify();
+            }
         }
         if self.help || self.menu.is_some() || self.context.is_some() {
             self.help = false;
@@ -1240,7 +1284,7 @@ impl Studio {
             .children(self.palette_overlay(window, cx))
             .children(self.prompt_overlay(cx))
             .children(self.context_overlay(window, cx))
-            .children(self.help.then(|| self.help_overlay(cx)))
+            .children(self.help.then(|| self.help_overlay(window, cx)))
     }
 }
 

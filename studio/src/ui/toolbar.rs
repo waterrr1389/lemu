@@ -606,35 +606,50 @@ impl Studio {
         .child(text(mode, MUTED).flex_shrink_0())
     }
 
-    pub(super) fn help_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut groups: Vec<(&str, Div)> = vec![];
+    pub(super) fn help_overlay(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Each group with the number of lines it takes, its title and the
+        // room below it included.
+        let mut groups: Vec<(&str, usize, Div)> = vec![];
         for entry in actions::ENTRIES {
-            if groups.last().is_none_or(|(name, _)| *name != entry.group) {
+            if groups.last().is_none_or(|(name, ..)| *name != entry.group) {
                 let title = div()
                     .pb_1()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(entry.group);
-                groups.push((
-                    entry.group,
-                    column().flex_shrink_0().gap(px(3.)).child(title),
-                ));
+                let group = column().flex_shrink_0().gap(px(3.)).child(title);
+                groups.push((entry.group, 2, group));
             }
-            let Some((name, group)) = groups.pop() else {
+            let Some((name, lines, group)) = groups.pop() else {
                 continue;
             };
             let mut keys = row().w(px(130.)).flex_shrink_0().gap_1();
             for key in entry.keys.iter().take(2) {
                 keys = keys.child(key_hint(actions::pretty(key)));
             }
-            let line = row().child(keys).child(text(entry.title, MUTED));
-            groups.push((name, group.child(line)));
+            // In the narrow window of a panel, what a key does takes lines.
+            let line = row().child(keys).child(text(entry.title, MUTED).min_w_0());
+            groups.push((name, lines + 1, group.child(line)));
         }
-        let half = groups.len().div_ceil(2);
-        let mut sides = row().items_start().gap_8();
-        let mut rest = groups.into_iter().map(|(_, group)| group);
-        for _ in 0..2 {
-            sides = sides.child(column().gap_4().children(rest.by_ref().take(half)));
+        // As many columns as there is room for, about equally long: a group
+        // stands in the column that most of it falls into.
+        let columns = match f32::from(frame::content_size(window).width) {
+            1320.0.. => 3,
+            900.0.. => 2,
+            _ => 1,
+        };
+        let all: usize = groups.iter().map(|(_, lines, _)| lines).sum();
+        let mut sides: Vec<Vec<Div>> = (0..columns).map(|_| vec![]).collect();
+        let (mut at, mut before) = (0, 0);
+        for (_, lines, group) in groups {
+            while at + 1 < columns && (2 * before + lines) * columns > 2 * all * (at + 1) {
+                at += 1;
+            }
+            sides[at].push(group);
+            before += lines;
         }
+        let sides = sides
+            .into_iter()
+            .map(|side| column().min_w_0().gap_4().children(side));
         div()
             .id("help-backdrop")
             .absolute()
@@ -650,17 +665,31 @@ impl Studio {
                 cx.notify();
             }))
             .child(
-                div()
-                    .id("help")
+                column()
+                    .relative()
+                    .max_w_full()
                     .max_h_full()
-                    .overflow_y_scroll()
-                    .p_5()
                     .rounded_lg()
                     .bg(rgb(PANEL))
                     .border_1()
                     .border_color(rgb(BORDER))
                     .shadow_lg()
-                    .child(sides),
+                    .child(
+                        div()
+                            .id("help")
+                            .debug_selector(|| "help".into())
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.keys_scroll)
+                            .p_5()
+                            .child(row().items_start().gap_8().children(sides)),
+                    )
+                    // A window lower than the list shows that there is more.
+                    .child(scrollbar(
+                        "keys",
+                        self.keys_scroll.clone(),
+                        self.grip.clone(),
+                    )),
             )
     }
 }

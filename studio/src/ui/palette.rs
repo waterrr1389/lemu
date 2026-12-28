@@ -16,6 +16,8 @@ struct Found {
     label: String,
     detail: String,
     go: Go,
+    /// Why this cannot be done now, if it cannot.
+    refused: Option<&'static str>,
 }
 
 #[derive(Clone, Copy)]
@@ -56,13 +58,28 @@ impl Studio {
         let mut found = vec![];
         if palette.commands {
             for entry in actions::ENTRIES {
-                let usable = self.can(entry.action) && entry.action != Action::Palette;
-                if let Some(at) = score(entry.title, &query).filter(|_| usable) {
-                    let label = entry.title.into();
-                    let detail = actions::shortcut(entry.action);
-                    let go = Go::Act(entry.action);
-                    found.push((at, Found { label, detail, go }));
+                let Some(at) = score(entry.title, &query) else {
+                    continue;
+                };
+                if entry.action == Action::Palette {
+                    continue;
                 }
+                // What cannot be done now is found as well, if there is a
+                // reason to give: who looks for it learns what it needs.
+                let refused = match self.can(entry.action) {
+                    true => None,
+                    false => match self.why_not(entry.action) {
+                        Some(why) => Some(why),
+                        None => continue,
+                    },
+                };
+                let command = Found {
+                    label: entry.title.into(),
+                    detail: actions::shortcut(entry.action),
+                    go: Go::Act(entry.action),
+                    refused,
+                };
+                found.push((at, command));
             }
         }
         if let Some(w) = &self.workspace.as_ref().map(Workspace::view)
@@ -86,6 +103,7 @@ impl Studio {
                         label: format!("Memory at 0x{shown}"),
                         detail: in_memory,
                         go: Go::Memory(place & !3, 4),
+                        refused: None,
                     },
                 ));
                 found.push((
@@ -94,6 +112,7 @@ impl Studio {
                         label: format!("Code at 0x{shown}"),
                         detail,
                         go: Go::Code(addr),
+                        refused: None,
                     },
                 ));
             }
@@ -106,6 +125,7 @@ impl Studio {
                             label: function.name.clone(),
                             detail: "function".into(),
                             go: Go::Code(function.addr),
+                            refused: None,
                         },
                     ));
                 }
@@ -128,6 +148,7 @@ impl Studio {
                         None => bytes,
                     },
                     go: Go::Memory(place, size),
+                    refused: None,
                 };
                 Some((at + 1, found))
             };
@@ -146,8 +167,14 @@ impl Studio {
                             Go::Stop(index, function.addr),
                         ),
                     };
-                    let label = function.name.clone();
-                    found.push((at + 1, Found { label, detail, go }));
+                    let (label, refused) = (function.name.clone(), None);
+                    let found_here = Found {
+                        label,
+                        detail,
+                        go,
+                        refused,
+                    };
+                    found.push((at + 1, found_here));
                 }
                 if here {
                     let objects = program.symbols().objects();
@@ -162,15 +189,30 @@ impl Studio {
                 false => "Dive to LeMU",
             };
             let (label, detail) = (label.into(), "51 m".into());
-            let go = Go::Dive;
-            found.push((0, Found { label, detail, go }));
+            let (go, refused) = (Go::Dive, None);
+            let dive = Found {
+                label,
+                detail,
+                go,
+                refused,
+            };
+            found.push((0, dive));
         }
         // Without a query the table's own order is the best one.
-        if !query.is_empty() {
-            found.sort_by_key(|(at, found)| (*at, found.label.len()));
+        if query.is_empty() {
+            return found.into_iter().map(|(_, found)| found).collect();
         }
+        found.sort_by_key(|(at, found)| (*at, found.label.len()));
+        // What cannot be done now comes later, but not behind all the symbols
+        // of a large program, where nobody would find it. What can be done has
+        // at least half of the rows that are shown.
         let found = found.into_iter().map(|(_, found)| found);
-        found.collect()
+        let (refused, mut found): (Vec<_>, Vec<_>) =
+            found.partition(|found| found.refused.is_some());
+        let room = SHOWN.saturating_sub(refused.len()).max(SHOWN / 2);
+        let at = found.len().min(room);
+        found.splice(at..at, refused);
+        found
     }
 
     pub(super) fn palette_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -222,22 +264,27 @@ impl Studio {
         let palette = self.palette.as_ref()?;
         let found = self.found(palette);
         // The choice stays in sight in a list longer than the room for it.
-        // As many rows as fit below the line that is typed.
+        // As many rows as fit below the line that is typed, and above the
+        // one that says what the chosen command waits for.
         let height = f32::from(frame::content_size(window).height);
-        let shown = (((height - 100.) / 26.) as usize).clamp(1, SHOWN);
+        let refused = found.get(palette.choice).and_then(|found| found.refused);
+        let taken = if refused.is_some() { 134. } else { 100. };
+        let shown = (((height - taken) / 26.) as usize).clamp(1, SHOWN);
         let first = (palette.choice + 1).saturating_sub(shown);
         let mut list = column().pt_1();
         for (i, found) in found.iter().enumerate().skip(first).take(shown) {
             let go = found.go;
             let is_action = matches!(go, Go::Act(_));
+            let tone = if found.refused.is_some() { FAINT } else { TEXT };
             let label = if is_action {
-                text(found.label.clone(), TEXT)
+                text(found.label.clone(), tone)
             } else {
-                mono(found.label.clone(), TEXT)
+                mono(found.label.clone(), tone)
             };
             list = list.child(
                 row()
                     .id(("found", i))
+                    .debug_selector(move || format!("found-{i}"))
                     .h(px(26.))
                     .px_2()
                     .gap_3()
@@ -246,6 +293,8 @@ impl Studio {
                     .when(i == palette.choice, |s| s.bg(rgb(ACCENT_BG)))
                     .hover(|s| s.bg(rgb(ACCENT_BG)))
                     .on_click(cx.listener(move |this, _, _, cx| this.go(go, cx)))
+                    // The pointer chooses nothing, and is told here.
+                    .when_some(found.refused, |s, why| s.tooltip(tip(why, "")))
                     .child(label.truncate())
                     .child(div().flex_1())
                     .child(text(found.detail.clone(), FAINT).flex_shrink_0()),
@@ -253,6 +302,19 @@ impl Studio {
         }
         if found.is_empty() {
             list = list.child(text("Nothing matches", FAINT).px_2().py_1());
+        }
+        if let Some(why) = refused {
+            list = list.child(
+                text(why, CHANGED)
+                    .debug_selector(|| "refused".into())
+                    .mt_1()
+                    .px_2()
+                    .pt(px(6.))
+                    .pb_1()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .text_size(px(11.5)),
+            );
         }
         let placeholder = if palette.commands {
             "Command, symbol or 0x address"

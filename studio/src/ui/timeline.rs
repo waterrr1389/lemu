@@ -878,13 +878,12 @@ impl Scene {
             let x = self.view.x(at as f64, width);
             pen.fill(x, 0., 1., 5., rgb(LINE));
             pen.fill(x, RULER, 1., height - RULER, shade(TEXT, 0x10));
-            pen.text(
-                &short_count(at),
-                x + 5.,
-                0.,
-                RULER,
-                label(rgb(FAINT), 11., 90.),
-            );
+            // A number cut off at the edge would read as another one, so
+            // one that has no room is left out. No figure is wider than this.
+            let number = short_count(at);
+            if x + 5. + 7. * number.len() as f32 <= width + RIGHT {
+                pen.text(&number, x + 5., 0., RULER, label(rgb(FAINT), 11., 90.));
+            }
             at += every;
         }
     }
