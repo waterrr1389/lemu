@@ -132,6 +132,8 @@ pub struct Trap {
 /// Everything one step did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Step {
+    /// The hart that made it. The registers and control registers are its.
+    pub hart: u8,
     /// Address of the instruction, or of the one that an interrupt came before.
     pub pc: u64,
     /// First bytes and length of the instruction, as in [`Observer::fetch`].
@@ -158,6 +160,7 @@ impl Step {
     pub fn take<C: Computer>(computer: &mut C) -> Result<Self, Stop<C::Trap>> {
         let hart = computer.hart();
         let mut step = Self {
+            hart,
             pc: computer.pc_of(hart),
             ..Self::default()
         };

@@ -259,7 +259,7 @@ fn a_step_can_be_taken_with_everything_it_did() {
     let step = Step::take(&mut m).unwrap();
     assert_eq!((step.pc, step.next), (RAM_BASE, RAM_BASE + 4));
     assert_eq!(step.inst, Some((0x00b6_252f, 4)));
-    assert_eq!(step.registers, [(10, 40)]);
+    assert_eq!((step.hart, &step.registers[..]), (0, &[(10, 40)][..]));
     assert_eq!(
         step.accesses,
         [access(AccessKind::Load, 40), access(AccessKind::Store, 42)]

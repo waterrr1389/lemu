@@ -36,6 +36,8 @@ pub struct Frame {
     pub call: Option<u64>,
     /// Tells the stacks of different threads apart.
     pub thread: u32,
+    /// The hart that the thread ran on.
+    pub hart: u8,
     /// Entered by an exception or interrupt instead of a call.
     pub trap: bool,
     /// It was entered before the window, so neither its caller nor its entry
@@ -68,13 +70,14 @@ struct Open {
 }
 
 impl Open {
-    fn visible(&self, thread: u32, end: u64) -> Frame {
+    fn visible(&self, thread: u32, hart: u8, end: u64) -> Frame {
         Frame {
             start: self.start,
             end,
             func: self.func,
             call: self.call,
             thread,
+            hart,
             trap: self.trapped_at.is_some(),
             partial: self.partial,
         }
@@ -133,6 +136,8 @@ pub(super) struct Jump {
 
 pub(super) struct Calls {
     symbols: Arc<Symbols>,
+    /// The hart that runs the present thread.
+    hart: u8,
     stack: Stack,
     /// Other threads that were interrupted, by the stack pointer they continue
     /// with.
@@ -153,11 +158,18 @@ pub(super) struct Calls {
 const OPEN: u64 = u64::MAX;
 
 impl Calls {
-    /// Begins at a position with the machine at `pc`. If `partial`, it may be
-    /// in the middle of calls.
-    pub fn new(symbols: Arc<Symbols>, position: u64, pc: u64, partial: bool, keep: bool) -> Self {
+    /// Begins with a computer as it is. If `partial`, it may be in the middle of
+    /// calls. The frames that ended are kept if `keep`.
+    pub fn new<C: Computer>(
+        computer: &C,
+        symbols: Arc<Symbols>,
+        partial: bool,
+        keep: bool,
+    ) -> Self {
+        let hart = computer.hart();
         let mut calls = Self {
             symbols,
+            hart,
             stack: Stack::default(),
             suspended: AddressMap::default(),
             switched: AddressMap::default(),
@@ -166,7 +178,7 @@ impl Calls {
             partial,
             left: false,
         };
-        calls.push_bottom(position, pc, partial);
+        calls.push_bottom(computer.position(), computer.pc_of(hart), partial);
         calls
     }
 
@@ -193,7 +205,8 @@ impl Calls {
     fn open_frames(&self, end: u64) -> Vec<Frame> {
         let thread = self.stack.thread;
         let open = self.stack.open.iter();
-        open.map(|frame| frame.visible(thread, end)).collect()
+        open.map(|frame| frame.visible(thread, self.hart, end))
+            .collect()
     }
 
     fn push(&mut self, frame: Open) {
@@ -218,7 +231,7 @@ impl Calls {
             if frames.len() == depth {
                 frames.push(vec![]);
             }
-            frames[depth].push(frame.visible(self.stack.thread, OPEN));
+            frames[depth].push(frame.visible(self.stack.thread, self.hart, OPEN));
         }
     }
 
@@ -543,7 +556,7 @@ impl Listener {
         let (position, hart) = (computer.position(), computer.hart());
         let pc = computer.pc_of(hart);
         Self {
-            calls: Calls::new(symbols.clone(), position, pc, partial, false),
+            calls: Calls::new(computer, symbols.clone(), partial, false),
             flows: Flows::new(),
             position,
             hart,

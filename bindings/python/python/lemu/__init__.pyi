@@ -225,6 +225,9 @@ class Step:
     @property
     def position(self) -> int: ...
     @property
+    def hart(self) -> int:
+        """The hart that made it."""
+    @property
     def pc(self) -> int: ...
     @property
     def text(self) -> str | None:

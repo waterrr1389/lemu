@@ -559,10 +559,11 @@ impl Subject {
             let Some(step) = trace.step(position) else {
                 continue;
             };
-            // Only such steps lead to another mode or address space.
-            let same = all
-                .last()
-                .filter(|before| before.step.trap.is_none() && before.step.controls.is_empty());
+            // Only such steps lead to another mode or address space of their hart.
+            let same = all.last().filter(|before| {
+                let before = &before.step;
+                before.hart == step.hart && before.trap.is_none() && before.controls.is_empty()
+            });
             let machine = match same {
                 Some(before) => Rc::clone(&before.machine),
                 None => Rc::new(trace.machine(position)?),

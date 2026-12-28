@@ -124,6 +124,7 @@ impl Stop {
 #[derive(Clone, PartialEq)]
 pub struct Step {
     pub position: u64,
+    pub hart: u8,
     pub pc: u64,
     pub text: Option<String>,
     pub registers: BTreeMap<String, u64>,
@@ -148,6 +149,7 @@ impl Step {
         });
         Self {
             position,
+            hart: step.hart,
             pc: step.pc,
             text,
             registers: registers

@@ -78,6 +78,7 @@ struct Record {
     raw: u32,
     /// 0 if no instruction was executed.
     len: u8,
+    hart: u8,
     /// Where its entries in the lists of a trace start. They end where those
     /// of the next step start.
     registers: u32,
@@ -205,7 +206,7 @@ impl Index {
             stores: vec![],
             inputs: vec![],
             outputs: vec![],
-            calls: Calls::new(symbols.clone(), base, pc, !from_start, true),
+            calls: Calls::new(computer, symbols.clone(), !from_start, true),
             unnamed: vec![],
             symbols,
             flows: Flows::new(),
@@ -275,6 +276,7 @@ impl Index {
             pc: self.pc,
             raw,
             len,
+            hart: self.hart,
             registers: registers as u32,
             accesses: accesses as u32,
             depth: self.calls.depth() as u32,
@@ -346,6 +348,7 @@ impl Index {
         let disk = self.disk.partition_point(|d| d.0 < at);
         let trap = self.traps.binary_search_by_key(&at, |t| t.0).ok();
         Step {
+            hart: record.hart,
             pc: record.pc,
             inst: (record.len > 0).then_some((record.raw, record.len)),
             registers: self.registers[record.registers as usize..ends.0].to_vec(),

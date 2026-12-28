@@ -254,13 +254,15 @@ impl Machine {
 
     fn step(&mut self) -> PyResult<Step> {
         let position = self.run.position();
+        let hart = self.machine().hart();
         let mut step = lemu::Step {
-            pc: self.machine().pc(),
+            hart,
+            pc: self.machine().pc_of(hart),
             ..Default::default()
         };
         match self.run.run_with(1, &mut step) {
             lemu::Stop::Limit => {
-                step.next = self.machine().pc();
+                step.next = self.machine().pc_of(hart);
                 Ok(self.describe(step, position))
             }
             stop => Err(Stopped::new_err(Stop::new(stop, self.run.position()))),
