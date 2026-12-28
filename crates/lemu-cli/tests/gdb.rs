@@ -1517,3 +1517,271 @@ fn a_watchpoint_misses_nothing_after_monitor_has_moved() {
         ],
     );
 }
+
+#[test]
+#[ignore = "needs GDB"]
+fn reading_is_found_backwards() {
+    if only_lemu("the recording of GDB has only what was written") {
+        return;
+    }
+    let server = Server::ledger();
+    let text = debug_past(
+        &server,
+        &[
+            "break print_number",
+            "continue",
+            "delete",
+            "rwatch ledger.total",
+            "reverse-continue",
+            "backtrace",
+            "reverse-continue",
+            "backtrace",
+            "delete",
+            "awatch ledger.limit",
+            "reverse-continue",
+            "print day",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "Hardware read watchpoint 3: ledger.total",
+            "+reverse-continue",
+            "Hardware read watchpoint 3: ledger.total",
+            "Value = 550",
+            "#0  0x",
+            "in main ()",
+            "+reverse-continue",
+            "Hardware read watchpoint 3: ledger.total",
+            "Value = 450",
+            "deposit (account=0x80001000 <savings>, amount=100)",
+            "Hardware access (read/write) watchpoint 4: ledger.limit",
+            "+reverse-continue",
+            "Hardware access (read/write) watchpoint 4: ledger.limit",
+            "= 9",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_program_of_32_bits_is_followed_back() {
+    if only_lemu("the program is for the board of NEMU") {
+        return;
+    }
+    let program = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../web/programs/system-nemu.elf"
+    );
+    let program = Path::new(program);
+    let server = Server::start(program);
+    let gdb = Gdb::start(
+        &server,
+        program,
+        &[
+            "break trap",
+            "continue",
+            "continue",
+            "print *(unsigned *) &uptime",
+            "watch *(unsigned *) &uptime",
+            "reverse-continue",
+            "reverse-continue",
+            "print *(unsigned *) &uptime",
+            "delete",
+            "reverse-continue",
+            "info registers pc",
+        ],
+    );
+    let (text, _) = gdb.finish();
+    assert_order(
+        &text,
+        &[
+            "in trap ()",
+            "$1 = 1",
+            "+reverse-continue",
+            "Old value = 1",
+            "New value = 0",
+            "in trap ()",
+            "+reverse-continue",
+            "Breakpoint 1, 0x",
+            "$2 = 0",
+            "Backward execution from here not possible.",
+            "0x80000000 <_start>",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_connection_in_the_past_ends_and_the_next_one_goes_on_there() {
+    if only_lemu("GDB takes its recording with it") {
+        return;
+    }
+    let server = Server::ledger();
+    debug(
+        &server,
+        &[
+            "continue",
+            "break deposit if amount == 70",
+            "reverse-continue",
+        ],
+    );
+    let (text, _) = debug(
+        &server,
+        &[
+            "print amount",
+            "print ledger.total",
+            "reverse-finish",
+            "break print_number",
+            "continue",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "deposit (account=0x80001020 <wages>, amount=70)",
+            "$1 = 70",
+            "$2 = 210",
+            "in pay (account=0x80001020 <wages>, day=7)",
+            "print_number (value=550)",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB, for release builds"]
+fn a_long_way_back_can_be_interrupted() {
+    if only_lemu("GDB records too slowly for a long run") {
+        return;
+    }
+    let server = Server::ledger();
+    let gdb = Gdb::start(
+        &server,
+        Path::new(LEDGER),
+        &[
+            "break main",
+            "continue",
+            "set variable endless = 1",
+            "continue",
+            "print $late = idle",
+            // Never true, so that all of the past has to be searched.
+            "break ledger.c:56 if idle < 0",
+            "echo searching\\n",
+            "reverse-continue",
+            "print idle > 0 && idle <= $late",
+            "delete",
+            "watch ledger.limit",
+            "reverse-continue",
+            "print day",
+        ],
+    );
+    server.output.wait_for("550\n");
+    // Hundreds of millions of steps.
+    thread::sleep(Duration::from_secs(3));
+    gdb.interrupt();
+    gdb.output.wait_for("\nsearching\n");
+    thread::sleep(Duration::from_millis(500));
+    gdb.interrupt();
+    let (text, _) = gdb.finish();
+    assert_order(
+        &text,
+        &[
+            "Program received signal SIGINT, Interrupt.",
+            "searching",
+            "Program received signal SIGINT, Interrupt.",
+            "+print idle",
+            "= 1",
+            "Old value = 429496729690",
+            "New value = 90",
+            "= 9",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn steps_of_a_process_go_back_over_system_calls() {
+    if only_lemu("GDB cannot record what a kernel does") {
+        return;
+    }
+    let mut server = Server::xv6();
+    let gdb = Gdb::xv6(
+        &server,
+        &[
+            "break kexec if path[0] == 'l'",
+            "continue",
+            "add-symbol-file user/_ls",
+            "tbreak ls",
+            "continue",
+            "next",
+            "next",
+            "next",
+            "print st.type",
+            "reverse-next",
+            "print st.type",
+            "print fd",
+            "reverse-next",
+        ],
+    );
+    server.output.wait_for("init: starting sh\n$ ");
+    server.enter("ls\n");
+    let (text, _) = gdb.finish();
+    assert_order(
+        &text,
+        &[
+            "ls (path=",
+            "if ((fd = open(path, O_RDONLY)) < 0) {",
+            "+next",
+            "if (fstat(fd, &st) < 0) {",
+            "+next",
+            "switch (st.type) {",
+            "= 1",
+            "+reverse-next",
+            "if (fstat(fd, &st) < 0) {",
+            "= 0",
+            "= 3",
+            "+reverse-next",
+            "if ((fd = open(path, O_RDONLY)) < 0) {",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn a_step_goes_back_over_the_time_of_other_processes() {
+    if only_lemu("GDB cannot record what a kernel does") {
+        return;
+    }
+    let mut server = Server::xv6();
+    let gdb = Gdb::xv6(
+        &server,
+        &[
+            // The shell sleeps in there while its child lists the files.
+            "tbreak kwait if cpus[0].proc->pid == 2",
+            "continue",
+            "print proc[2].pid",
+            "finish",
+            "print proc[2].pid",
+            "reverse-next",
+            "print proc[2].pid",
+            "print cpus[0].proc->pid",
+        ],
+    );
+    server.output.wait_for("init: starting sh\n$ ");
+    server.enter("ls\n");
+    let (text, _) = gdb.finish();
+    assert_order(
+        &text,
+        &[
+            "breakpoint 1, kwait (",
+            "$1 = 3",
+            "+finish",
+            "in sys_wait () at kernel/sysproc.c:",
+            "$3 = 0",
+            "+reverse-next",
+            "return kwait(p);",
+            "$4 = 3",
+            "$5 = 2",
+        ],
+    );
+}

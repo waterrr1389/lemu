@@ -16,7 +16,7 @@ Some tests are skipped with QEMU and say why, because it behaves differently: it
 starts in its own ROM instead of at the entry of the program, `ebreak` does not
 end the program, the machine runs on when GDB leaves, a watchpoint is for
 the addresses of one address space, and it does not go back by itself. GDB cannot
-record what a kernel does, either.
+record what a kernel does or what a program reads, either.
 
 QEMU does not go back here, so GDB records the program by itself (`record full`)
 and goes back in that. This was compared with GDB 17.2. In GDB 18.1 the
