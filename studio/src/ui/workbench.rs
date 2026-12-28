@@ -545,7 +545,8 @@ impl Studio {
                 if phase != DispatchPhase::Capture {
                     return;
                 }
-                let area = Bounds::new(Point::default(), window.viewport_size());
+                // The margin with the shadow is outside, as it looks.
+                let area = Bounds::new(frame::content_origin(window), frame::content_size(window));
                 let at = event.position;
                 let end = |this: &mut Studio, cx: &mut Context<Studio>| {
                     let away = match (this.tab_drag.take(), this.history_drag) {

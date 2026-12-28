@@ -5,7 +5,11 @@ use super::theme::{BORDER, rgb};
 use gpui::{prelude::*, *};
 
 /// Transparent margin that holds the shadow and the resize handles.
-const MARGIN: Pixels = px(10.);
+const MARGIN: Pixels = px(20.);
+/// How far gpui blurs a shadow, as a multiple of its radius. The shadow fades
+/// out before the margin ends: cut off at the edge of the window, it shows as
+/// a ring around it.
+const BLUR_REACH: f32 = 3.;
 pub const RADIUS: Pixels = px(9.);
 
 /// Whether the application draws its own title bar here.
@@ -61,8 +65,14 @@ pub fn frame(content: Div, window: &mut Window) -> Div {
         .when(top, |s| s.rounded_t(RADIUS))
         .when(bottom, |s| s.rounded_b(RADIUS))
         .when(!tiling.is_tiled(), |s| {
-            let shadow = BoxShadow::new(px(0.), px(2.), hsla(0., 0., 0., 0.45));
-            s.shadow(vec![shadow.blur_radius(MARGIN * 0.7)])
+            // Faint and a little below, as the desktops draw theirs.
+            let (down, near) = (px(2.), px(1.));
+            let wide = BoxShadow::new(px(0.), down, hsla(0., 0., 0., 0.18));
+            let close = BoxShadow::new(px(0.), near, hsla(0., 0., 0., 0.12));
+            s.shadow(vec![
+                wide.blur_radius((MARGIN - down) / BLUR_REACH),
+                close.blur_radius(px(1.5)),
+            ])
         })
         .on_mouse_move(|_, _, cx| cx.stop_propagation())
         .cursor(CursorStyle::Arrow);
