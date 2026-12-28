@@ -2,21 +2,32 @@
 
 [English](README.md) · **日本語** · [简体中文](README.zh-CN.md)
 
-**時間を巻き戻し、別の未来を選ぶ。** 実行を逆向きにたどり、時間軸を分岐できる RISC-V エミュレータです。
+**時間を巻き戻し、別の未来を選ぶ。** 逆方向の実行とタイムラインの分岐に対応した RISC-V エミュレータです。
 
-本体はライブラリで、コンピュータ一台をふつうの値として扱えます。走らせ、好きなところで止め、複製し、書き換え、それぞれの続きを走らせて、結果を比べられます。コマンドライン、デスクトップアプリ、Web ページ、Python は、どれも同じライブラリを使っています。
+LeMU は、コンピュータを通常の値として表現するライブラリです。マシンは任意の命令で停止でき、状態の確認、変更、複製、巻き戻し、ほかのマシンとの比較が可能です。コマンドライン、デスクトップアプリケーション、Web ページ、Python バインディングは、すべて同じライブラリの上に構築されています。
 
-- **状態のすべてに手が届く。** レジスタ、制御レジスタ、メモリ、デバイス、時刻を、どの命令の時点でも読み書きできます。グローバルな状態を持たないので、一つのプロセスで何百台もの独立したマシンを扱えます。
-- **複製が軽い。** メモリは、どれかのマシンが書き込むまで共有されます。一つの時点から三百通りの未来を分岐させるのも、特別なことではありません。
-- **正確に再現できる。** 実行を決めるのはマシンの状態と与えた入力だけで、ホストの時計やファイルには左右されません。同じ入力なら、最後の 1 ビットまで同じ実行になります。
-- **過去を使える。** わずかなコストで履歴を残せます。どの命令にでも戻り、ある値を最後に書いたのは誰かを調べ、そこから違う続きを試せます。
-- **仕様が第一。** ほかのエミュレータの慣習は、あとから気づく食い違いではなく、自分で選ぶマシンとして用意されています。
+## 特長
 
-最初に対応したアーキテクチャは RISC-V です。RV32 と RV64、IMAFDC と Zicsr、Zifencei、マシンモード、スーパーバイザモード、ユーザモード、Sv32 と Sv39 のアドレス変換、物理メモリ保護、トラップと割り込みを備えています。
+- **状態への完全なアクセス。** レジスタ、制御レジスタ、メモリ、デバイス、時刻を、任意の命令の時点で読み書きできます。グローバルな状態を持たないため、一つのプロセスで数百台の独立したマシンを扱えます。
+- **低コストの分岐。** メモリは、書き込まれるまでマシン間で共有されます。
+- **決定的な実行。** 実行結果はマシンの状態と入力のみで決まり、ホストの時計やファイルの影響を受けません。同じ入力からは、同一の実行が得られます。
+- **逆方向の実行。** 記録した実行では、任意の命令に戻り、値への最後の書き込みを検索し、異なる入力や状態でそこから実行を続けられます。
+- **仕様への準拠。** 動作はアーキテクチャの仕様に従います。ほかのエミュレータの慣習は、独立したマシン構成として提供します。
 
-> **開発状況** ライブラリ、コマンドライン、Web ページ、Studio は現在使えますが、インターフェースはまだ変わります。[まだないもの](#まだないもの)もご覧ください。
+対応範囲は、RV32 と RV64、IMAFDC、Zicsr、Zifencei、マシンモード、スーパーバイザモード、ユーザモード、Sv32 と Sv39 のアドレス変換、物理メモリ保護、トラップと割り込みです。xv6、Linux、Alpine Linux が動作します。
 
-## ブラウザで試す
+> **開発状況。** すべてのコンポーネントが利用可能です。1.0 より前はインターフェースが変更される場合があります。動作を確認しているのは x86-64 の Linux のみです。[制限事項](#制限事項)を参照してください。
+
+## クイックスタート
+
+コマンドラインをインストールし、付属の xv6 を起動します。
+
+```sh
+cargo install --path crates/lemu-cli      # Rust 1.95 or newer
+lemu run web/programs/xv6/kernel --disk web/programs/xv6/fs.img
+```
+
+Web ページをビルドして使うこともできます。
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -24,70 +35,67 @@ web/build.sh
 python3 -m http.server --directory web 8000
 ```
 
-<http://localhost:8000> を開きます。最初のプログラムは、シェルとバグを一つずつ持つ小さなシステムです。`rename 1 primefinder` と入力するとカーネルパニックが起きるので、タスクリストを壊した命令を探してみてください。Snake では、一時停止してピクセルをクリックすると、それを描いた命令がわかります。xv6 では、コマンドをいくつか入力してから、コンソールの上に並ぶコマンドの一つをクリックしてみてください。入力する前に戻って別のコマンドを打つことができ、どちらの未来も残ります。[Web ページの詳しい説明](web/README.md)
+その後、<http://localhost:8000> を開きます。詳細は [web/README.md](web/README.md) を参照してください。
 
-## プログラムを実行する
+## プログラムの実行
+
+`lemu run` は端末をマシンのコンソールに接続し、プログラムの終了コードを返します。
 
 ```sh
-cargo install --path crates/lemu-cli      # Rust 1.95 or newer
 lemu run program.elf
-```
-
-端末がそのままマシンのコンソールになり、終了コードはプログラムのものになります。マシンの種類はファイルから決まります。`--machine` で別のものを選ぶこともでき、一覧は `lemu run --help` で確認できます。
-
-[Abstract Machine](https://github.com/NJU-ProjectN/abstract-machine) 向けのプログラムはそのまま動きます。キーボードも画面も端末の中です。
-
-```sh
 lemu run snake-riscv32-nemu.elf --screen
 lemu run litenes-riscv32-nemu.elf --limit 400M --screenshot litenes.png
 ```
 
-オペレーティングシステムは `virt` で動きます。QEMU の同名のマシンと同じデバイスとアドレスを持つマシンです。[xv6](https://github.com/mit-pdos/xv6-riscv) が付属しており、約 1 秒でシェルが使えるようになります。
+マシンはファイルに応じて選択されます。`--machine` で指定することもできます。利用可能なマシンは `lemu run --help` で確認できます。
 
-```sh
-lemu run web/programs/xv6/kernel --disk web/programs/xv6/fs.img
-```
+- `nemu` と `npc` は、[Abstract Machine](https://github.com/NJU-ProjectN/abstract-machine) 向けにビルドされたプログラムを実行します。
+- `virt` は、QEMU の同名のマシンと同じデバイスとメモリマップを備え、[xv6](https://github.com/mit-pdos/xv6-riscv) や Linux などのオペレーティングシステムを実行します。ディスクはマシンの一部です。イメージファイルは変更されず、分岐したマシンはそれぞれ独自のディスクを持ちます。
 
-ディスクはマシンの一部なので、元のファイルは変わりません。分岐したマシンも、過去のどの時点も、それぞれ自分のディスクを持ちます。
+[Linux](crates/lemu/tests/linux/README.md) と [Alpine Linux](crates/lemu/tests/alpine/README.md) をビルドするスクリプトが含まれています。`lemu nemu` は NEMU のオプションを受け付け、AM の Makefile で NEMU の代わりに使用できます。詳細は [workbench/README.md](workbench/README.md) を参照してください。
 
-Linux も、ディストリビューションまで含めて動きます。[Alpine](crates/lemu/tests/alpine/README.md) では、Python や SQLite といった Alpine 自身のパッケージも使えます。カーネルとディスクはこのリポジトリにはなく、スクリプトで作成します。
+## デバッグ
 
-`lemu nemu` は NEMU のオプションを受け付けるので、AM の Makefile から NEMU の代わりに呼び出せます。
-
-## 何が起きたのかを突き止める
-
-`lemu debug` では、コマンドで操作しながらプログラムを実行します。Ctrl+C で一時停止できます。実行はすべて記録されるので、前にも後ろにも進めます。次の例では、Web ページにもある小さなシステムのバグを、最初からやり直すことなく見つけて直します。
+`lemu debug` は実行全体を記録し、順方向と逆方向のどちらにも移動できます。次の例では、ポインタを破壊した命令を特定し、ポインタを修復して、再起動せずに実行を続けます。
 
 ```text
 $ lemu debug web/programs/system-nemu.elf
 (main at 0) continue 1M
-(main at 1,000,000) print *(tasks+0x101c)          the pointer to the next task
+(main at 1,000,000) print *(tasks+0x101c)
 0x80003028 = 2147495976 = -2147471320 <tasks+0x2028>
 (main at 1,000,000) send rename 1 primefinder\n
 (main at 1,000,000) continue
 kernel panic: exception 5 at 0x800002f4, address 0x00726570
-(main at 1,001,342) last *(tasks+0x101c)           who wrote it last?
+(main at 1,001,342) last *(tasks+0x101c)
 At 1,000,726: 0x80000d38 <rename+0x8>            sb a2, 0(a0)
-wrote 0x0 to 0x8000201f (1 byte)
+wrote 0x0 to 0x8000201f <tasks+0x101f> (1 byte)
 (main at 1,001,342) goto 1000727
 (main at 1,000,727 of 1,001,342) set *(tasks+0x101c) = 0x80003028
 This is another future now. The one before the change is `main.2`.
-(main at 1,000,727) continue 1M                    and the system lives on
+(main at 1,000,727) continue 1M
 ```
 
-`stack` はそこに至るまでの呼び出しを、`origin` は値がどこから来たのかをコピー一回ごとに示します。`save FILE` は実行全体を保存するので、あとで見直したり、ほかの人に渡したりできます。`blickwinkel` は、すべてのマシンと、それぞれがどこで分かれたのかを上から眺めます。コマンドの一覧は `help` で表示されます。`lemu run --debug` はプログラムが終わるとデバッガを開き、`lemu run --save FILE` はデバッガで開けるように実行を保存します。`lemu nemu` も、`--batch` を付けなければデバッガを開きます。NEMU のデバッガのコマンドも使えます。
+| コマンド | 機能 |
+| --- | --- |
+| `last` | 値への最後の書き込みを検索する |
+| `origin` | コピーをたどって値の出所を調べる |
+| `stack` | 現在の呼び出しスタックを表示する |
+| `goto` | 実行中の任意の位置に移動する |
+| `fork`、`compare` | マシンを複製する、二台のマシンを比較する |
+| `blickwinkel` | すべてのマシンのタイムラインと分岐点を表示する |
+| `save` | 実行全体をファイルに保存する |
 
-オペレーティングシステムとその上のプログラムの名前は、別のファイルから読み込みます。
+すべてのコマンドは `help` で確認できます。カーネルとユーザプログラムのシンボルは、別のファイルから読み込みます。
 
 ```sh
 lemu debug linux.elf --disk disk.img --symbols vmlinux --user-symbols init
 ```
 
-これで `break start_kernel` や `break init:main` が使えるようになり、`stack` はディスクのドライバからシステムコールを通って、それを呼んだプログラムまでたどれます。プログラムどうしは同じアドレスを使うので、あるプログラムの名前が有効なのは、そのコードがメモリにあるプロセスの中だけです。それ以外の場所では、アドレスのまま表示されます。詳しくは `help add-symbols` をご覧ください。
+ユーザプログラムのシンボルは、そのプログラムを実行しているプロセスでのみ有効です。詳細は `help add-symbols` を参照してください。
 
-## プログラムやエージェントに任せる
+## 自動化
 
-`lemu serve` は、読み込み、実行、停止、調査、変更、巻き戻し、分岐、比較という同じ機能をプログラムに提供します。JSON のリクエストを一行ずつ読み、それぞれに一行で答えます。
+`lemu serve` は、同じ機能をほかのプログラムに提供します。一行ごとに JSON のリクエストを読み取り、一行で応答します。
 
 ```text
 {"id": 1, "method": "load", "params": {"path": "program.elf"}}
@@ -95,26 +103,26 @@ lemu debug linux.elf --disk disk.img --symbols vmlinux --user-symbols init
 {"id": 3, "method": "origin", "params": {"location": "a0"}}
 ```
 
-ほかのメソッドは `help` メソッドで調べられます。[Model Context Protocol](https://modelcontextprotocol.io) のサーバにもなるので、エージェントの設定にこのコマンドを書けば、ツールとして使えます。
+利用できるメソッドは `help` メソッドで確認できます。このコマンドは [Model Context Protocol](https://modelcontextprotocol.io) のサーバとしても動作します。
 
 ```json
 {"mcpServers": {"lemu": {"command": "lemu", "args": ["serve"]}}}
 ```
 
-## Python から使う
+## Python バインディング
 
 ```sh
 pip install ./bindings/python
 python bindings/python/examples/fuzz.py
 ```
 
-この例は、一つの時点から 400 台のマシンを分岐させて別々の入力を送り、パニックを起こしたマシンの原因となった命令を約 1 秒で示します。[Python バインディングの詳しい説明](bindings/python/README.md)
+この例では、同じ位置から 400 台のマシンを分岐させ、それぞれに異なる入力を送り、障害の原因となった命令を報告します。詳細は [bindings/python/README.md](bindings/python/README.md) を参照してください。
 
-## RISC-V の設計を検証する
+## 差分テスト
 
-`crates/lemu-difftest` は、シミュレーション中の設計と並べて動かすリファレンスです。NEMU や Spike の共有ライブラリと置き換えられます。独自のインターフェースを使うと、設計がデバイスから読んだ値や受けた割り込みを入力として受け取り、ほかのリファレンスなら飛ばしてしまう命令も含めて、すべて実行し検査します。[差分テストの詳しい説明](crates/lemu-difftest/README.md)
+`crates/lemu-difftest` は、シミュレーション中の RISC-V プロセッサを検証するためのリファレンスモデルです。NEMU や Spike の共有ライブラリの代わりに使用できます。独自のインターフェースでは、検証対象によるデバイスの読み取り結果と割り込みを入力として受け取るため、デバイスにアクセスする命令も省略されずに検査されます。詳細は [crates/lemu-difftest/README.md](crates/lemu-difftest/README.md) を参照してください。
 
-## ライブラリとして使う
+## ライブラリ
 
 ```rust,no_run
 use lemu::{Computer, Input, Program, Stop};
@@ -141,11 +149,25 @@ assert!(machine == past.fork());
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-このライブラリは何にも依存せず、`unsafe` なコードもありません。`Observer` を使うと、すべての命令、レジスタへの書き込み、メモリアクセス、トラップを知ることができます。使わない実行では、そのためのコストはかかりません。
+このライブラリに外部依存はなく、`unsafe` なコードも含まれていません。`Observer` は、すべての命令、レジスタへの書き込み、メモリアクセス、トラップを受け取ります。`Observer` を使用しない実行に、そのためのオーバーヘッドはありません。
 
-## 検証の方法
+## Studio
 
-`cargo test --workspace` は、スーパーバイザモードと仮想メモリのものを含めて、両方のレジスタ幅で [riscv-tests](https://github.com/riscv-software-src/riscv-tests) のプログラムを実行します。時間のかかる検査は、指定したときだけ実行されます。
+`studio/` は、実行中のマシンを操作し、その状態、履歴、分岐を表示するデスクトップアプリケーションです。
+
+```sh
+cd studio
+cargo run --release --locked                      # choose an example, such as xv6
+cargo run --release --locked -- path/to/prog.elf
+cargo run --release --locked -- kernel fs.img      # an operating system and its disk
+cargo run --release --locked -- linux.elf disk.img --symbols vmlinux --user-symbols init
+```
+
+最後のコマンドは、別のファイルが読み込むカーネルと、ユーザプログラムのシンボルを追加します。Linux では Vulkan ドライバが必要です。
+
+## テスト
+
+`cargo test --workspace` には、両方のレジスタ幅の [riscv-tests](https://github.com/riscv-software-src/riscv-tests) が含まれます。時間のかかるテストは個別に実行します。
 
 ```sh
 # random programs against QEMU after every step; needs qemu-system-riscv32 and 64
@@ -156,38 +178,24 @@ cargo test --release --test devices -- --ignored
 cargo test --release --test long_run -- --ignored --nocapture
 ```
 
-## まだないもの
+## 制限事項
 
-- ベクトル命令。必要とする Linux ディストリビューションもあります。[Alpine](crates/lemu/tests/alpine/README.md) は必要とせず、自身のパッケージで動きます。
-- ネットワークカード。
-- 複数の hart。
-- 二つ目のアーキテクチャ。次は AArch64 です。
+- ベクトル拡張には対応していません。
+- ネットワークデバイスには対応していません。
+- マシンごとの hart は一つです。
+- 対応するアーキテクチャは RISC-V のみです。AArch64 への対応を予定しています。
 
-## Studio
+## ドキュメント
 
-`studio/` は、動いているマシンを操作するデスクトップアプリです。実行、一時停止、ステップ実行、入力、書き換えができ、動かし続けたまま過去を振り返り、過去の好きな時点から分岐させて、それぞれの結果を比べられます。
-
-```sh
-cd studio
-cargo run --release --locked                      # choose an example, such as xv6
-cargo run --release --locked -- path/to/prog.elf
-cargo run --release --locked -- kernel fs.img      # an operating system and its disk
-cargo run --release --locked -- linux.elf disk.img --symbols vmlinux --user-symbols init
-```
-
-最後の行は、別のファイルが読み込むカーネルの名前と、そのカーネルが動かすプログラムの名前を追加します。そのようなプログラムに置いたブレークポイントは、そのプログラムのプロセスの中でだけ止まります。
-
-Linux では Vulkan のドライバが必要です。macOS ではまだ試していません。
-
-## さらに詳しく
-
-- [アーキテクチャ](docs/architecture.md): すべての土台になっている規則。
-- [履歴](docs/history.md): 記録、巻き戻し、そして答えの意味。
-- [コントリビューション](CONTRIBUTING.md)
+- [アーキテクチャ](docs/architecture.md)
+- [記録と履歴](docs/history.md)
+- [コントリビューションガイド](CONTRIBUTING.md)
 - [変更履歴](CHANGELOG.md)
 
-ライセンスは [MIT](LICENSE-MIT) と [Apache 2.0](LICENSE-APACHE) のどちらかを選べます。
+## ライセンス
 
-## 名前について
+[MIT](LICENSE-MIT) または [Apache 2.0](LICENSE-APACHE) のいずれかを選択して利用できます。
 
-LeMU（レミュウ）は、ビジュアルノベル『Ever17』に登場する海洋テーマパークです。時間と視点をめぐる物語であること、そして名前の終わりが *emulator* の始まりと重なることから選びました。*Blickwinkel* はドイツ語で「視点」を意味します。本プロジェクトは独立したもので、ゲームの制作元とは関係ありません。
+## 名称
+
+LeMU（レミュウ）は、ビジュアルノベル『Ever17』に登場する海洋テーマパークです。*Blickwinkel* はドイツ語で「視点」を意味します。本プロジェクトは、同作の制作元とは関係ありません。

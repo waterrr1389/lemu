@@ -2,54 +2,62 @@
 # a change, bring the other languages along, and then record all of them with
 #   python3 docs/check_translations.py --write
 lemu:
-  en: ffa7d98c447efa02
-  ja: 443f030ee4afa96c
-  zh-CN: 28e04474c4d7acc7
-try-it-in-a-browser:
-  en: c3ab1cc57deeba27
-  ja: efb1b1083db271f0
-  zh-CN: ba77f112a5ae18c5
-run-a-program:
-  en: cb29b4fac95f59c3
-  ja: fb96cbbcb9822dc6
-  zh-CN: f3e3432c34e6e91f
-find-out-what-happened:
-  en: 0b40748ef1698589
-  ja: 8cb0cdfa002636da
-  zh-CN: 646cad472c92aefa
-let-a-program-or-an-agent-do-it:
-  en: 35cd3d2c6e94ecaf
-  ja: 3833990b4659239a
-  zh-CN: ce22e9f4895e47a9
-use-it-from-python:
-  en: 2900e500baa5f3eb
-  ja: 98afdb5b10347f7d
-  zh-CN: 7d4aef68effec550
-check-a-risc-v-design:
-  en: d44bafd7c676f5c5
-  ja: d128b1eb231ac616
-  zh-CN: ceb6683c88ed6d66
-use-it-as-a-library:
-  en: 696e3079f52accbc
-  ja: 7ae3fb33b6f3e2f9
-  zh-CN: 020a6a14f8a8c7a5
-how-it-is-checked:
-  en: f795046e5abe339f
-  ja: f16872bfe8a3db91
-  zh-CN: 665376dd017f638e
-what-is-not-there-yet:
-  en: 7f823226d1958d4c
-  ja: a5f31d07f6b0a00d
-  zh-CN: cff98be703cdc971
+  en: a5794cf337ace110
+  ja: 8a8a99ebafd34270
+  zh-CN: e7a88a68f11c5c99
+features:
+  en: 7d30997e715bb64d
+  ja: 8d0579848d2ac302
+  zh-CN: e7a8be3f243f191c
+quick-start:
+  en: dd056593746523ed
+  ja: a173b66dd0c561c9
+  zh-CN: 593a92d18f033d0f
+running-programs:
+  en: 31d4402f0eee9913
+  ja: a382e7660c15715e
+  zh-CN: 118bca1f24ca6811
+debugging:
+  en: 35c54d3ff09861c8
+  ja: 4b299cf544a1407b
+  zh-CN: 3a3dc729024d45d3
+automation:
+  en: 95f9403fe207663c
+  ja: e166f1c0a7bbf0e0
+  zh-CN: b0eaddbf0f704703
+python-bindings:
+  en: dc825303bc666f13
+  ja: 2fde42a676fcbdea
+  zh-CN: 0218ac3a3d59cbac
+differential-testing:
+  en: c76772ccf8dc672a
+  ja: 04e4a7c84befad4b
+  zh-CN: bb7ff830cb4e7636
+library:
+  en: 7a73e15cc6f167e5
+  ja: 22a896d839d6b119
+  zh-CN: 210014a9207d901d
 studio:
-  en: e249cf85500d5396
-  ja: 520088567bda3560
-  zh-CN: 4dd766ee67c43a06
-more:
-  en: 36ac0fc8f01f221b
-  ja: d0ae97bc086b207f
-  zh-CN: 62d21984facfa827
-the-name:
-  en: a1289668ac570e81
-  ja: 1ccd72ca46d3caba
-  zh-CN: 2cf5c6d216abda7b
+  en: 63f951adca5c0ac6
+  ja: c1cee18877f6b0a9
+  zh-CN: f4b79a8c8d84729f
+testing:
+  en: 867d9076dfe57b51
+  ja: cd8383ace6316b21
+  zh-CN: 11645b57aac21f1f
+limitations:
+  en: a1d564d79b6529bd
+  ja: 15debb27b9967275
+  zh-CN: 0b343fd49c8ff15f
+documentation:
+  en: 7da1fc1a83e1dc2a
+  ja: 5b7285af77d2f6af
+  zh-CN: 545176d4989173cf
+license:
+  en: 05c29c8ad9e124f8
+  ja: d9353e5737e53712
+  zh-CN: ae693cfe8e443683
+name:
+  en: 41c1059574ee813d
+  ja: 3b1a7d12a593f12b
+  zh-CN: 26e061c6d7601186
