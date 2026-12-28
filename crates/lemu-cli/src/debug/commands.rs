@@ -282,6 +282,12 @@ const GROUPS: &[(&str, &[Command])] = &[
                 fork,
             ),
             command(&["machines", "forks"], "", "list the machines", machines),
+            command(
+                &["blickwinkel"],
+                "",
+                "see from above where the machines parted",
+                blickwinkel,
+            ),
             command(&["switch"], "NAME", "look at another machine", switch),
             command(
                 &["compare"],
@@ -331,14 +337,6 @@ Names of a kernel stay with its addresses. Linux uses the memory of its own init
 functions and variables for something else once it has started; there they are
 out of date.";
 
-/// Works like the others, but only `help blickwinkel` tells of it.
-const HIDDEN: Command = command(
-    &["blickwinkel"],
-    "",
-    "see every future from above",
-    blickwinkel,
-);
-
 const LANGUAGE: &str = "\
 Expressions have the operators of C. Values are unsigned. Names are registers
 (a0, x10, pc, mepc), symbols, which stand for their address, and `step`, the
@@ -360,7 +358,7 @@ pub fn names() -> Vec<&'static str> {
 }
 
 fn find(name: &str) -> Option<&'static Command> {
-    let mut commands = GROUPS.iter().flat_map(|group| group.1).chain([&HIDDEN]);
+    let mut commands = GROUPS.iter().flat_map(|group| group.1);
     commands.find(|command| command.names.contains(&name))
 }
 
@@ -647,11 +645,7 @@ fn goto(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     debugger.session.subjects[debugger.current]
         .timeline
         .go_to(position)?;
-    let here = debugger.here();
-    Ok(match position {
-        17 => format!("{here}\nSeventeen, now and ever."),
-        _ => here,
-    })
+    Ok(debugger.here())
 }
 
 fn mark(debugger: &mut Debugger, name: &str) -> Result<String, String> {
@@ -1191,12 +1185,11 @@ fn interrupt(debugger: &mut Debugger, text: &str) -> Result<String, String> {
 fn fork(debugger: &mut Debugger, name: &str) -> Result<String, String> {
     let name = (!name.is_empty()).then_some(name);
     debugger.current = debugger.session.fork(debugger.current, name)?;
-    let name = &debugger.subject().name;
-    let text = format!("This is `{name}` now, independent of the others.");
-    Ok(match debugger.session.subjects.len() {
-        17 => text + "\nThe seventeenth. Infinity is still a long way out.",
-        _ => text,
-    })
+    let subject = debugger.subject();
+    Ok(format!(
+        "This is `{}` now, independent of the others.",
+        subject.name
+    ))
 }
 
 fn machines(debugger: &mut Debugger, _: &str) -> Result<String, String> {
