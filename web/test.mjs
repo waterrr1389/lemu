@@ -102,6 +102,25 @@ async function until(what, expression, limit = 10_000) {
   throw new Error(`${what} did not happen. Message: ${await text("#message")}. Errors: ${errors}`);
 }
 
+// Clicks as soon as a search shows its progress, and gives the position before
+// that. The page does it by itself, since a search may be over before a question
+// from here arrives.
+const clickInSearch = (selector) => evaluate(`new Promise((done, fail) => {
+  const start = performance.now();
+  const look = () => {
+    if (document.querySelector("#cause progress")?.value > 0) {
+      const position = document.querySelector("#position").value;
+      document.querySelector(${quoted(selector)}).click();
+      done(Number(position.replaceAll(",", "")));
+    } else if (performance.now() - start > 10_000) {
+      fail(new Error("no search showed its progress"));
+    } else {
+      setTimeout(look, 1);
+    }
+  };
+  look();
+})`);
+
 const quoted = JSON.stringify;
 const text = (selector) => evaluate(`document.querySelector(${quoted(selector)}).textContent`);
 const click = (selector) => evaluate(`document.querySelector(${quoted(selector)}).click()`);
@@ -253,13 +272,9 @@ const scenarios = {
       && document.querySelector("#run").click()`);
     // Nothing ever wrote to this word, but its neighbours change all the time.
     await selectWord("ticks+0x4");
-    await until("the progress", `document.querySelector("#cause progress")?.value > 0`);
-    await picture("searching");
-    const there = await position();
-    await click("#back");
+    const there = await clickInSearch("#back");
     assert.equal(await position(), there - 1);
-    await until("the progress", `document.querySelector("#cause progress")?.value > 0`);
-    await click("#cause .work button");
+    await clickInSearch("#cause .work button");
     assert.equal(await evaluate(`document.querySelector("#cause progress")`), null);
     await press("Find");
     await explains(/not changed since the start/);
@@ -273,9 +288,9 @@ const scenarios = {
     const link = await evaluate("location.href");
     await call("Page.navigate", { url: "about:blank" });
     await call("Page.navigate", { url: link });
-    await until("the progress", `document.querySelector("#work progress")?.value > 0`);
+    await until("the progress, with the page waiting", `document.querySelector("#work progress")?.value > 0
+      && document.querySelector("main").inert`);
     await picture("opening");
-    assert.ok(await evaluate(`document.querySelector("main").inert`));
     await until("the saved run", `document.querySelector("#position")?.value.replaceAll(",", "") === "${at}"`, 60_000);
     assert.ok(await evaluate(`!document.querySelector("main").inert`));
   },
