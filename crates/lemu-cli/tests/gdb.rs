@@ -1445,3 +1445,75 @@ fn the_past_of_xv6_tells_who_let_a_process_run() {
         ],
     );
 }
+
+#[test]
+#[ignore = "needs GDB"]
+fn monitor_quit_ends_the_machine_and_gdb_notices() {
+    if only_lemu("its monitor has another way to end") {
+        return;
+    }
+    let mut server = Server::ledger();
+    let (_, errors) = debug(&server, &["stepi", "monitor quit", "stepi"]);
+    let expected = [
+        "ends LeMU, and the recording with it",
+        "Remote connection closed",
+        "The program is not being run.",
+    ];
+    assert_order(&errors, &expected);
+    assert!(ends(&mut server.child), "it still runs");
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_watchpoint_misses_nothing_after_monitor_has_moved() {
+    if only_lemu("its monitor has other commands") {
+        return;
+    }
+    let server = Server::ledger();
+    let (text, _) = debug(
+        &server,
+        &[
+            "watch ledger.total",
+            "continue",
+            "continue",
+            "reverse-continue",
+            "monitor goto start",
+            "print ledger.total",
+            "stepi",
+            "print $pc",
+            // The value that it had before `goto` is written again here.
+            "continue",
+            "backtrace",
+            // Memory that is watched differs there, but not the value.
+            "delete",
+            "watch ledger.total > 5000",
+            "monitor goto start",
+            "stepi",
+            "print $pc",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "New value = 10",
+            "New value = 30",
+            "New value = 10",
+            "+monitor goto start",
+            "+print ledger.total",
+            "= 10",
+            "+stepi",
+            "Old value = 10",
+            "New value = 0",
+            "+print $pc",
+            "0x80000000 <_start>",
+            "+continue",
+            "Old value = 0",
+            "New value = 10",
+            "+backtrace",
+            "#0  deposit (account=0x80001020 <wages>, amount=10)",
+            "+stepi",
+            "+print $pc",
+            "0x80000000 <_start>",
+        ],
+    );
+}

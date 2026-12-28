@@ -2,14 +2,13 @@
 
 use super::{
     calls::Detour,
-    memory,
+    memory, monitor,
     packet::{LARGEST, escape, hex, unescape, unhex},
     registers,
 };
 use crate::{
     debug::{
-        describe,
-        session::{Session, Subject},
+        Debugger, describe,
         stops::{self, Detail, Hit, Kind, Point},
         timeline::{Live, Reason},
     },
@@ -32,6 +31,8 @@ pub enum After {
     Close,
     /// The same, but GDB believes that the machine is gone.
     Killed,
+    /// The whole process has to end.
+    End,
 }
 
 /// Numbers that GDB gives to signals on every system.
@@ -57,6 +58,17 @@ struct Mark {
 impl Mark {
     fn is(&self, (kind, addr, size): (u8, u64, u64)) -> bool {
         (self.kind, self.addr, self.size) == (kind, addr, size)
+    }
+
+    /// What a machine has in the watched places.
+    fn bytes(&self, machine: &Machine) -> Vec<u8> {
+        let places = self.places.iter();
+        let bytes = places.flat_map(|&(addr, size)| {
+            let mut bytes = vec![0; size as usize];
+            machine.read(addr, &mut bytes);
+            bytes
+        });
+        bytes.collect()
     }
 
     fn kinds(&self) -> Vec<Kind> {
@@ -87,9 +99,15 @@ type Failure = String;
 type Send<'a> = &'a mut dyn FnMut(&[u8]);
 
 pub struct Server {
-    session: Session,
-    /// Index of the machine that GDB sees.
-    current: usize,
+    debugger: Debugger,
+    /// What GDB still sees after a command of `monitor` has led elsewhere. It
+    /// keeps what it has read until the machine moves, so its next movement ends
+    /// at the machine that the debugger looks at.
+    left: Option<Box<Machine>>,
+    /// Addresses of watchpoints whose value GDB knows from there.
+    outdated: Vec<u64>,
+    /// Whether GDB is looking at such a value. It makes a step for that.
+    looking: bool,
     console: Console,
     interrupted: Arc<AtomicBool>,
     marks: Vec<Mark>,
@@ -154,10 +172,11 @@ impl Server {
         console: Console,
         interrupted: Arc<AtomicBool>,
     ) -> Result<Self, String> {
-        let subjects = vec![Subject::new("main", loaded)?];
         Ok(Self {
-            session: Session { subjects },
-            current: 0,
+            debugger: Debugger::with(loaded, Arc::clone(&interrupted))?,
+            left: None,
+            outdated: vec![],
+            looking: false,
             console,
             interrupted,
             marks: vec![],
@@ -167,8 +186,10 @@ impl Server {
         })
     }
 
+    /// The machine that GDB sees.
     fn machine(&self) -> &Machine {
-        self.session.subjects[self.current].machine()
+        let here = || self.debugger.subject().machine();
+        self.left.as_deref().unwrap_or_else(here)
     }
 
     /// Forgets what a GDB has set up that is gone.
@@ -178,6 +199,9 @@ impl Server {
         // A future that nobody has been told of yet is news for the next one.
         self.detours.retain(|detour| !detour.has_run());
         self.features.clear();
+        self.left = None;
+        self.outdated.clear();
+        self.looking = false;
     }
 
     /// Answers one packet through `send`.
@@ -192,13 +216,21 @@ impl Server {
                 send(b"OK");
                 return After::Killed;
             }
+            _ if monitor::is_quit(packet) => {
+                // Without a reply GDB is still reading when the connection ends,
+                // and gives it up. Otherwise it would wait for ever at the next
+                // movement.
+                send(&console_output(monitor::END));
+                return After::End;
+            }
             _ => {}
         }
         match self.reply(packet, send) {
             Ok(reply) => send(&reply),
             Err(text) => {
                 // Older ones take the text for the bytes that they asked for.
-                let bare = packet.starts_with(b"m") && !self.has("error-message+");
+                let asked = packet.starts_with(b"m") || packet.starts_with(b"qRcmd,");
+                let bare = asked && !self.has("error-message+");
                 send(&if bare { b"E01".into() } else { error(&text) });
             }
         }
@@ -279,7 +311,10 @@ impl Server {
                 _ => vec![],
             },
             b'v' => self.long(packet, send)?,
-            b'q' => self.query(packet)?,
+            b'q' => match packet.strip_prefix(b"qRcmd,") {
+                Some(digits) => self.monitor(digits, send)?,
+                None => self.query(packet)?,
+            },
             _ => vec![],
         };
         Ok(reply)
@@ -385,16 +420,59 @@ impl Server {
         })
     }
 
+    /// `monitor TEXT` in GDB, with the text in digits.
+    fn monitor(&mut self, digits: &[u8], send: Send) -> Result<Vec<u8>, Failure> {
+        let text = unhex(digits).and_then(|bytes| String::from_utf8(bytes).ok());
+        let text = text.ok_or("the command is no text")?;
+        self.tell_of_future(send);
+        let before = monitor::may_change(&text).then(|| self.machine().clone());
+        let answer = monitor::execute(&mut self.debugger, &text);
+        // It may have been interrupted, which ends with it.
+        self.interrupted.store(false, Relaxed);
+        let mut abandoned = false;
+        if let Some(before) = before {
+            // A call that GDB is in the middle of becomes a future like others,
+            // but not by a command that has failed.
+            if answer.is_ok() {
+                abandoned = !self.detours.is_empty();
+                self.detours.clear();
+            }
+            let named = answer.is_ok() && monitor::names_a_place(&text);
+            if self.left.is_none() && (named || monitor::differs(&before, self.machine())) {
+                self.left = Some(before.into());
+            }
+        }
+        let mut answer = answer.inspect_err(|text| {
+            // An error in a packet cannot have every character, or no text at all.
+            if !self.has("error-message+") || error(text) != format!("E.{text}").as_bytes() {
+                send(&console_output(text));
+            }
+        })?;
+        if abandoned {
+            answer = format!("{}\n{}", answer.trim_end(), monitor::ABANDONED);
+        }
+        if self.left.is_some() {
+            answer = format!("{}\n{}", answer.trim_end(), monitor::ARRIVAL);
+        }
+        let (parts, last) = monitor::packets(&answer);
+        for part in parts {
+            send(&part);
+        }
+        Ok(last)
+    }
+
     /// Changes the machine. In the past that begins another future, as in every
     /// debugger of LeMU, and the old one is kept.
     fn change(&mut self, edits: Vec<Edit>) -> Result<(), Failure> {
         if edits.is_empty() {
             return Ok(());
         }
+        if self.left.is_some() {
+            return Err(monitor::ARRIVAL.into());
+        }
         let mut detour = Detour::new(self.machine());
-        let kept = self
-            .session
-            .change(self.current, |timeline| timeline.change_all(edits, vec![]))?;
+        let (session, current) = (&mut self.debugger.session, self.debugger.current);
+        let kept = session.change(current, |timeline| timeline.change_all(edits, vec![]))?;
         if let Some(kept) = kept {
             detour.kept = kept;
             self.detours.push(detour);
@@ -408,26 +486,35 @@ impl Server {
         let over = self.detours.iter().rposition(|d| d.is_over(machine));
         if let Some(over) = over {
             let Detour { kept, position, .. } = &self.detours[over];
-            self.current = self.session.drop_change(self.current, kept, *position)?;
+            let debugger = &mut self.debugger;
+            debugger.current = debugger
+                .session
+                .drop_change(debugger.current, kept, *position)?;
             // Calls within this one went with it.
             self.detours.truncate(over);
         }
         Ok(b"OK".into())
     }
 
-    /// What is due before every movement. Returns what to stop at.
-    fn prepare(&mut self, step: bool, send: Send) -> Vec<Point> {
-        // GDB shows text of the server only while the machine runs.
-        let machine = self.session.subjects[self.current].machine();
+    /// Tells the user that a change has begun another future, unless it is for a
+    /// call. GDB shows text only while the machine runs and after `monitor`.
+    fn tell_of_future(&mut self, send: Send) {
+        let machine = self.debugger.subject().machine();
         if let Some(detour) = self.detours.last_mut()
             && !detour.is_call(machine)
         {
             send(&console_output(&format!(
-                "This is another future now. The one before the change is kept as `{}`.",
+                "This is another future now. The one before the change is kept as `{0}`; \
+                 `monitor switch {0}` returns to it.",
                 detour.kept
             )));
             self.detours.pop();
         }
+    }
+
+    /// What is due before every movement. Returns what to stop at.
+    fn prepare(&mut self, step: bool, send: Send) -> Vec<Point> {
+        self.tell_of_future(send);
         // A step may be one over a breakpoint, for which GDB takes others away.
         if !step {
             self.removed.clear();
@@ -443,10 +530,51 @@ impl Server {
             .collect()
     }
 
+    /// Ends a movement at the machine that a command of `monitor` led to, if GDB
+    /// has not seen it yet.
+    ///
+    /// GDB compares what a watched access leaves with the value it knows, and
+    /// goes on if they are equal. So it has to learn the values here first, or it
+    /// would miss a write of the value from before.
+    fn arrive(&mut self) -> Option<Vec<u8>> {
+        if let Some(left) = self.left.take() {
+            let here = self.debugger.subject().machine();
+            let watched = self.marks.iter().chain(&self.removed);
+            let watched = watched.filter(|mark| mark.kind == 2);
+            let changed = watched.filter(|mark| mark.bytes(&left) != mark.bytes(here));
+            let changed: Vec<u64> = changed.map(|mark| mark.addr).collect();
+            self.outdated.extend(changed);
+        } else if self.outdated.is_empty() && !self.looking {
+            return None;
+        }
+        self.interrupted.store(false, Relaxed);
+        if std::mem::take(&mut self.looking) {
+            // Any other signal would keep GDB from comparing.
+            return Some(self.stopped(signal::TRAP, ""));
+        }
+        self.looking = !self.outdated.is_empty();
+        if self.looking {
+            // The others have to wait for the next movements.
+            let count = if self.has("multi-wp-addr+") {
+                self.outdated.len()
+            } else {
+                1
+            };
+            let causes = self.outdated.drain(..count);
+            let causes: String = causes.map(|addr| format!("watch:{addr:x};")).collect();
+            return Some(self.stopped(signal::TRAP, &causes));
+        }
+        // Without a signal, GDB stops whatever it meant to do.
+        Some(self.stopped(signal::NONE, ""))
+    }
+
     /// Goes back by one step, or to the last stop before.
     fn go_back(&mut self, step: bool, send: Send) -> Result<Vec<u8>, Failure> {
+        if let Some(arrival) = self.arrive() {
+            return Ok(arrival);
+        }
         let points = self.prepare(step, send);
-        let subject = &mut self.session.subjects[self.current];
+        let subject = self.debugger.subject_mut();
         // As a step forward goes past the handlers of interrupts, of which several
         // may follow each other, but not past points in them.
         let reason = loop {
@@ -479,8 +607,11 @@ impl Server {
     /// Lets the machine run until something stops it, or with a `range` until an
     /// instruction has led out of that. Returns the report of the stop.
     fn go_on(&mut self, range: Option<Range<u64>>, send: Send) -> Vec<u8> {
+        if let Some(arrival) = self.arrive() {
+            return arrival;
+        }
         let points = self.prepare(range.is_some(), send);
-        let timeline = &mut self.session.subjects[self.current].timeline;
+        let timeline = &mut self.debugger.subject_mut().timeline;
         // GDB takes a breakpoint away that it wants to get past. So one that is
         // here counts, as after the program counter was set to it.
         let here = timeline.machine().pc();
@@ -512,7 +643,7 @@ impl Server {
     fn report(&mut self, reason: &Reason, send: Send) -> Vec<u8> {
         // A step may end by itself before anybody looks at the request.
         let interrupted = self.interrupted.swap(false, Relaxed);
-        let machine = self.session.subjects[self.current].machine();
+        let machine = self.debugger.subject().machine();
         if let Some(detour) = self.detours.last_mut()
             && detour.stopped_inside(machine)
         {

@@ -2,7 +2,7 @@
 //! forwards and backwards in time.
 
 mod above;
-mod commands;
+pub mod commands;
 pub mod describe;
 pub mod expr;
 pub mod memory;
@@ -73,9 +73,9 @@ pub fn open(loaded: Loaded) -> Result<ExitCode, String> {
 }
 
 pub struct Debugger {
-    session: Session,
+    pub session: Session,
     /// Index of the machine that commands are about.
-    current: usize,
+    pub current: usize,
     points: Vec<Point>,
     next_point: u32,
     /// Named positions.
@@ -136,26 +136,34 @@ impl rustyline::completion::Completer for Completion {
 
 impl Debugger {
     fn new(loaded: Loaded) -> Result<Self, String> {
-        let mut session = Session::default();
-        let mut subject = Subject::new("main", loaded)?;
+        let mut debugger = Self::with(loaded, terminal::interruption())?;
         // What a run before the debugger printed is on the terminal already.
-        subject.timeline.discard_output();
-        session.subjects.push(subject);
+        debugger.subject_mut().timeline.discard_output();
         terminal::end_when_asked();
+        Ok(debugger)
+    }
+
+    /// Long commands are given up when `interrupted` becomes true.
+    pub fn with(loaded: Loaded, interrupted: Arc<AtomicBool>) -> Result<Self, String> {
+        let subjects = vec![Subject::new("main", loaded)?];
         Ok(Self {
-            session,
+            session: Session { subjects },
             current: 0,
             points: vec![],
             next_point: 1,
             marks: BTreeMap::new(),
-            interrupted: terminal::interruption(),
+            interrupted,
             failed: false,
             repeat: String::new(),
         })
     }
 
-    fn subject(&self) -> &Subject {
+    pub fn subject(&self) -> &Subject {
         &self.session.subjects[self.current]
+    }
+
+    pub fn subject_mut(&mut self) -> &mut Subject {
+        &mut self.session.subjects[self.current]
     }
 
     fn greeting(&self) -> String {

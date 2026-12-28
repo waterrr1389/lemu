@@ -2,6 +2,7 @@
 
 mod calls;
 mod memory;
+mod monitor;
 mod packet;
 mod peers;
 mod registers;
@@ -33,6 +34,8 @@ use std::{
 /// The terminal is the console of the program, as with `lemu run`; Ctrl+C there
 /// ends everything. GDB connects with `target remote :PORT`, one at a time. When
 /// it leaves, the machine stays where it is, for the next one, even after `kill`.
+/// `monitor quit` in GDB ends it. `monitor help` lists what LeMU can do besides,
+/// such as `monitor origin a0`.
 #[derive(Args)]
 #[command(after_help = format!("{}\nExamples:
   lemu gdb prog.elf
@@ -79,7 +82,13 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
         // Nobody may have asked for that: GDB kills when it connects again, and VS
         // Code when a session is stopped. It is no reason to lose the recording.
         if matches!(after, Ok(After::Killed)) {
-            eprintln!("lemu: GDB has killed the program, but the machine is kept with its past");
+            eprintln!(
+                "lemu: GDB has killed the program, but the machine is kept with its past; \
+                 `monitor quit` in GDB or Ctrl+C here ends it"
+            );
+        }
+        if matches!(after, Ok(After::End)) {
+            return Ok(ExitCode::SUCCESS);
         }
         peers.free();
     }

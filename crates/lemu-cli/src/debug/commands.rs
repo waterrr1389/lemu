@@ -362,13 +362,22 @@ fn find(name: &str) -> Option<&'static Command> {
     commands.find(|command| command.names.contains(&name))
 }
 
-pub fn execute(debugger: &mut Debugger, line: &str) -> Outcome {
+/// Splits a line into the command as it was written and its arguments.
+fn parts(line: &str) -> (&str, &str) {
     let line = line.trim();
     // `x/8i main` has its format attached.
-    let end = line
-        .find(|c: char| c.is_whitespace() || c == '/')
-        .unwrap_or(line.len());
-    let (name, arguments) = line.split_at(end);
+    let end = line.find(|c: char| c.is_whitespace() || c == '/');
+    line.split_at(end.unwrap_or(line.len()))
+}
+
+/// The first name of the command in a line, if there is such a command.
+pub fn name(line: &str) -> Option<&'static str> {
+    find(parts(line).0).map(|command| command.names[0])
+}
+
+pub fn execute(debugger: &mut Debugger, line: &str) -> Outcome {
+    let line = line.trim();
+    let (name, arguments) = parts(line);
     if name.is_empty() || name.starts_with('#') {
         return Ok(Some(String::new()));
     }
@@ -394,11 +403,26 @@ pub fn execute(debugger: &mut Debugger, line: &str) -> Outcome {
     (command.run)(debugger, arguments.trim()).map(Some)
 }
 
+/// The line about a command in the help.
+fn usage(command: &Command) -> String {
+    let usage = format!("{} {}", command.names[0], command.arguments);
+    format!("  {usage:<38} {}\n", command.about)
+}
+
+/// The help about all commands whose first name is `shown`.
+pub fn overview(shown: impl Fn(&str) -> bool) -> String {
+    let mut text = String::new();
+    for (title, commands) in GROUPS {
+        let shown = commands.iter().filter(|command| shown(command.names[0]));
+        let lines: String = shown.map(usage).collect();
+        if !lines.is_empty() {
+            let _ = write!(text, "{title}\n{lines}");
+        }
+    }
+    text + "\n" + LANGUAGE
+}
+
 fn help(_: &mut Debugger, name: &str) -> Result<String, String> {
-    let line = |command: &Command| {
-        let usage = format!("{} {}", command.names[0], command.arguments);
-        format!("  {usage:<38} {}\n", command.about)
-    };
     if !name.is_empty() {
         let command = find(name).ok_or_else(|| format!("there is no command `{name}`"))?;
         let others = &command.names[1..];
@@ -412,14 +436,9 @@ fn help(_: &mut Debugger, name: &str) -> Result<String, String> {
         } else {
             String::new()
         };
-        return Ok(line(command) + &others + &more);
+        return Ok(usage(command) + &others + &more);
     }
-    let mut text = String::new();
-    for (title, commands) in GROUPS {
-        let _ = writeln!(text, "{title}");
-        text.extend(commands.iter().map(line));
-    }
-    Ok(text + "\n" + LANGUAGE)
+    Ok(overview(|_| true))
 }
 
 /// A count, or a default if there is none.

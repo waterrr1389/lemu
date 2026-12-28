@@ -136,6 +136,30 @@ impl Client {
             told.extend(bytes.map(|pair| char::from(u8::from_str_radix(pair, 16).unwrap())));
         }
     }
+
+    /// What `monitor TEXT` in GDB prints, or the packet that says it failed.
+    fn monitor(&mut self, text: &str) -> Result<String, String> {
+        let digits: String = text.bytes().map(|byte| format!("{byte:02x}")).collect();
+        self.send(&format!("qRcmd,{digits}"));
+        let text = |digits: &str| -> Option<String> {
+            let pairs = digits.as_bytes().chunks(2);
+            let pairs = pairs.map(|pair| std::str::from_utf8(pair).ok());
+            let bytes: Option<_> = pairs
+                .map(|pair| u8::from_str_radix(pair?, 16).ok())
+                .collect();
+            String::from_utf8(bytes?).ok()
+        };
+        let mut told = String::new();
+        loop {
+            let packet = self.packet();
+            match packet.strip_prefix('O') {
+                Some("K") => return Ok(told),
+                Some(digits) => told += &text(digits).unwrap(),
+                None if packet.starts_with('E') => return Err(told + &packet),
+                None => return Ok(told + &text(&packet).unwrap()),
+            }
+        }
+    }
 }
 
 #[test]
@@ -642,4 +666,213 @@ fn a_register_that_was_changed_before_a_call_is_kept() {
     assert!(stop.contains("20:0c000080;"), "{stop}");
     assert!(told.contains("another future now"), "{told}");
     assert!(!told.contains("dropped"), "{told}");
+}
+
+#[test]
+fn monitor_answers_as_the_debugger_does() {
+    let mut server = Server::start(&program("monitor.bin"));
+    server.enter("3\n");
+    let mut client = Client::plainly(&server);
+    assert_eq!(client.ask("Z0,80000010,4"), "OK");
+    client.go("vCont;c");
+    let last = client.monitor("last a0").unwrap();
+    assert!(last.contains("At 3: 0x8000000c"), "{last}");
+    let origin = client.monitor("why a0").unwrap();
+    assert!(origin.contains("a0 = 0xc: computed"), "{origin}");
+    let help = client.monitor("help").unwrap();
+    assert!(help.contains("blickwinkel"), "{help}");
+    assert_eq!(client.monitor("").unwrap(), help);
+    // What it would refuse is not offered.
+    assert!(!help.contains("back-next"), "{help}");
+    assert!(help.contains("reverse-nexti"), "{help}");
+    let last = client.monitor("help last").unwrap();
+    assert!(last.starts_with("  last LOCATION"), "{last}");
+    // Only looking has led nowhere.
+    let (stop, _) = client.go("vCont;s");
+    assert!(stop.contains("20:14000080;"), "{stop}");
+}
+
+#[test]
+fn monitor_says_why_a_command_fails() {
+    let server = Server::start(&program("failing.bin"));
+    let mut client = Client::plainly(&server);
+    let error = client.monitor("nonsense").unwrap_err();
+    assert_eq!(
+        error,
+        "lemu: there is no command `nonsense`; `help` lists them\nE01"
+    );
+    client.ask("qSupported:error-message+");
+    let error = client.monitor("nonsense").unwrap_err();
+    assert_eq!(error, "E.there is no command `nonsense`; `help` lists them");
+    // A packet cannot have the star of this one.
+    let error = client.monitor("set 5").unwrap_err();
+    assert!(error.contains("`set *0x80001000 = a0 + 1`"), "{error}");
+    // GDB has to know about each movement.
+    for (command, own) in [
+        ("s 5", "stepi"),
+        ("rc", "reverse-continue"),
+        ("i b", "info"),
+        ("help si", "stepi"),
+    ] {
+        let error = client.monitor(command).unwrap_err();
+        assert!(error.contains(&format!("use `{own}`")), "{error}");
+    }
+    assert!(client.monitor("goto 7").is_err());
+    let (stop, _) = client.go("vCont;s");
+    assert!(stop.contains("20:04000080;"), "{stop}");
+}
+
+#[test]
+fn monitor_can_end_everything_and_says_so() {
+    let mut server = Server::start(&program("quitting.bin"));
+    let mut client = Client::plainly(&server);
+    client.go("vCont;s");
+    client.send("qRcmd,71756974"); // quit
+    let told = client.packet();
+    assert!(told.starts_with("O6c656d753a20"), "{told}"); // lemu:
+    // A reply would leave GDB in the belief that it is still connected.
+    let mut rest = vec![];
+    client.0.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest, b"");
+    assert!(server.child.wait().unwrap().success());
+}
+
+#[test]
+fn gdb_arrives_with_its_next_movement_where_monitor_went() {
+    let mut server = Server::start(&program("arriving.bin"));
+    server.enter("3\n");
+    let mut client = Client::plainly(&server);
+    assert_eq!(client.ask("Z0,80000010,4"), "OK");
+    client.go("vCont;c");
+    for movement in ["vCont;s", "vCont;c", "vCont;r80000000,80000010", "bs", "bc"] {
+        let answer = client.monitor("goto 3").unwrap();
+        assert!(answer.contains("`stepi`"), "{movement}: {answer}");
+        client.monitor("goto start").unwrap();
+        let value = client.monitor("print a0").unwrap();
+        assert!(value.starts_with("0x0 "), "{value}");
+        // GDB sees what it knows until then, and cannot change that.
+        assert_eq!(client.ask("p20"), "10000080", "{movement}");
+        assert_eq!(client.ask("pa"), "0c000000", "{movement}");
+        assert!(client.ask("Pa=01000000").starts_with('E'), "{movement}");
+        let (stop, _) = client.go(movement);
+        assert!(stop.starts_with("T0020:00000080;"), "{movement}: {stop}");
+        assert_eq!(client.ask("pa"), "00000000", "{movement}");
+        let (stop, _) = client.go("vCont;c");
+        assert!(stop.contains("20:10000080;"), "{movement}: {stop}");
+    }
+    // The next GDB sees the machine where it is.
+    client.monitor("goto 2").unwrap();
+    assert_eq!(client.ask("D"), "OK");
+    let mut client = Client::plainly(&server);
+    assert_eq!(client.ask("p20"), "08000080");
+    let (stop, _) = client.go("vCont;s");
+    assert!(stop.contains("20:0c000080;"), "{stop}");
+}
+
+#[test]
+fn monitor_returns_to_the_future_before_a_change() {
+    let path = program("futures.bin");
+    let server = Server::start(&saved(&path, "answer 5\ncontinue\ngoto 3\n"));
+    let mut client = Client::plainly(&server);
+    assert_eq!(client.ask("Pa=64000000"), "OK");
+    let machines = client.monitor("machines").unwrap();
+    assert!(
+        machines.contains("`monitor switch main.2` returns to it"),
+        "{machines}"
+    );
+    client.monitor("switch main.2").unwrap();
+    client.go("vCont;s");
+    assert_eq!(client.ask("pa"), "14000000");
+    client.monitor("switch main").unwrap();
+    client.go("vCont;s");
+    assert_eq!(client.ask("pa"), "64000000");
+    // A copy is the same to GDB, until something is changed in it.
+    let copy = client.monitor("fork other").unwrap();
+    assert!(!copy.contains("stepi"), "{copy}");
+    let changed = client.monitor("set a0 = 1").unwrap();
+    assert!(changed.contains("stepi"), "{changed}");
+    client.go("vCont;s");
+    assert_eq!(client.ask("pa"), "01000000");
+}
+
+#[test]
+fn gdb_learns_watched_values_where_it_arrives() {
+    // t1 = 0x80001000, which gets 5, as does the word after it.
+    let code = [
+        0x8000_1337_u32,
+        0x0050_0513,
+        0x00a3_2023,
+        0x00a3_2223,
+        0x0010_0073,
+    ];
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("learned.bin");
+    let image: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
+    std::fs::write(&path, image).unwrap();
+    let server = Server::start(&path);
+    for several in [false, true] {
+        let mut client = Client::plainly(&server);
+        if several {
+            client.ask("qSupported:multi-wp-addr+");
+        }
+        client.monitor("goto start").unwrap();
+        client.go("vCont;s");
+        client.go("vCont;c");
+        for watch in ["Z2,80001000,4", "Z2,80001004,4", "Z2,80001008,4"] {
+            assert_eq!(client.ask(watch), "OK");
+        }
+        client.monitor("goto start").unwrap();
+        let expected: &[_] = if several {
+            &["T05watch:80001000;watch:80001004;20:00000080;"]
+        } else {
+            &[
+                "T05watch:80001000;20:00000080;",
+                "T05watch:80001004;20:00000080;",
+            ]
+        };
+        for expected in expected {
+            let (stop, _) = client.go("vCont;c");
+            assert!(stop.starts_with(expected), "{stop}");
+            // GDB makes a step before it looks.
+            let (stop, _) = client.go("vCont;s");
+            assert!(stop.starts_with("T0520:00000080;"), "{stop}");
+        }
+        let (stop, _) = client.go("vCont;c");
+        assert!(stop.starts_with("T05watch:80001000;20:08000080;"), "{stop}");
+        assert_eq!(client.ask("D"), "OK");
+    }
+}
+
+#[test]
+fn a_command_that_fails_within_a_call_leaves_it_a_call() {
+    let server = before_a_call("mistyped.bin");
+    let mut client = Client::plainly(&server);
+    client.all_are_well(&CALL);
+    client.all_are_well(&["Z0,80000014,4"]);
+    let (_, told) = client.go("vCont;c");
+    assert!(told.contains("dropped when it returns"), "{told}");
+    for wrong in ["goto 1000", "set a0", "switch nobody"] {
+        assert!(client.monitor(wrong).is_err(), "{wrong}");
+    }
+    client.all_are_well(&["z0,80000014,4"]);
+    client.go("vCont;c");
+    assert_eq!(client.ask("m80001000,4"), "06000000");
+    client.all_are_well(&RESTORE);
+    assert_eq!(client.ask("m80001000,4"), "00000000");
+    assert!(!client.monitor("machines").unwrap().contains("main.2"));
+}
+
+#[test]
+fn a_command_that_leads_out_of_a_call_says_that_it_stays() {
+    let server = before_a_call("abandoned.bin");
+    let mut client = Client::plainly(&server);
+    client.all_are_well(&CALL);
+    client.all_are_well(&["Z0,80000014,4"]);
+    client.go("vCont;c");
+    let looked = client.monitor("machines").unwrap();
+    assert!(!looked.contains("not undone"), "{looked}");
+    let left = client.monitor("switch main.2").unwrap();
+    assert!(left.contains("not undone any more"), "{left}");
+    client.go("vCont;s");
+    let after = client.monitor("switch main").unwrap();
+    assert!(!after.contains("not undone"), "{after}");
 }
