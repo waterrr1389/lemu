@@ -47,16 +47,11 @@ fn a_c_program_can_load_and_use_it() {
 
 #[test]
 fn the_header_is_valid_cpp() {
-    let header = Path::new(env!("CARGO_MANIFEST_DIR")).join("include/lemu.h");
+    // As the harness of a simulator has it: not every function is used there.
+    let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
+    let user = Path::new(env!("CARGO_TARGET_TMPDIR")).join("user.cpp");
+    std::fs::write(&user, "#include \"lemu.h\"\n").unwrap();
     let mut cpp = Command::new("c++");
-    cpp.args([
-        "-std=c++17",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-fsyntax-only",
-        "-x",
-        "c++",
-    ]);
-    check(cpp.arg(header).output().unwrap());
+    cpp.args(["-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"]);
+    check(cpp.arg("-I").arg(include).arg(user).output().unwrap());
 }
