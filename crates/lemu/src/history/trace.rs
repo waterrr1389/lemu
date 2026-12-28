@@ -286,7 +286,7 @@ impl Index {
             hart: self.hart,
             registers: registers as u32,
             accesses: accesses as u32,
-            depth: self.calls.depth() as u32,
+            depth: self.calls.depth(self.hart) as u32,
         });
         let trap = self.trap.take();
         if let Some(trap) = trap {
@@ -311,7 +311,9 @@ impl Index {
             self.moved.push((step as u32, next));
         }
         if (jump.trap || flow != Flow::Next) && self.symbols.function_at(next).is_none() {
-            let frame = self.calls.containing(self.calls.depth(), position + 1);
+            let frame = self
+                .calls
+                .containing(self.hart, self.calls.depth(self.hart), position + 1);
             self.name(frame.func);
         }
         let moved = self.registers[registers..].iter().rev();
@@ -1085,7 +1087,7 @@ impl<C: Computer> Trace<C> {
     /// Calls at one nesting depth, by start. Depth 0 is what is around all
     /// calls. A call that is still open ends with the window for now.
     pub fn frames(&self, depth: usize) -> impl ExactSizeIterator<Item = Frame> {
-        let frames = self.index.calls.at_depth(depth);
+        let frames = self.index.calls.at_depth(0, depth);
         // A call by the last step has no steps of its own yet.
         let begun = frames.partition_point(|frame| frame.start < self.end());
         let begun = begun.max(usize::from(depth == 0).min(frames.len()));
@@ -1098,12 +1100,14 @@ impl<C: Computer> Trace<C> {
     pub fn frame_at(&self, position: u64) -> (usize, Frame) {
         let position = position.clamp(self.index.base, self.end());
         let step = self.index.steps.get((position - self.index.base) as usize);
-        let depth = step.map_or(self.index.calls.depth(), |s| s.depth as usize);
+        let depth = step.map_or(self.index.calls.depth(self.index.hart), |s| {
+            s.depth as usize
+        });
         (depth, self.containing(depth, position))
     }
 
     fn containing(&self, depth: usize, position: u64) -> Frame {
-        self.closed(&self.index.calls.containing(depth, position))
+        self.closed(&self.index.calls.containing(0, depth, position))
     }
 
     /// The frames that are open at `position`, outermost first. If the first

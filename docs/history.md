@@ -122,9 +122,18 @@ step did remembers the hart from before. Only one thing can change it in between
 harts sleep and an input wakes another one, `Observer::hart` tells whose step comes
 now, because an observer is asked only once about each position.
 
-Running, forking, replaying and searching work for any number of harts. Traces, calls,
-breakpoints, comparisons and saved executions refuse more than one with a panic,
-since they would mix up the harts.
+Running, forking, replaying and searching work for any number of harts, and so do
+calls. Traces, breakpoints, comparisons and saved executions refuse more than one with
+a panic, since they would mix up the harts.
+
+Each hart has a stack of calls that it is in. Threads that wait belong to no hart: the
+one that switches to a thread goes on with its calls, whoever made them. This needs
+the first hart to have left the thread, by its return from the trap or its switch,
+before another one takes it. In a kernel that lets go of a thread earlier, its calls
+may be lost, and a step over one may not end.
+
+A `Stepper` stays with the thread that it began in. So a step over a call that puts
+its thread to sleep ends when the call returns, perhaps on another hart.
 
 Memory is asked about by physical address, because a program may use a place
 under several others. `Computer::translate_of` tells what an address means to a

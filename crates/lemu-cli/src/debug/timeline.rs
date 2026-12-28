@@ -64,7 +64,7 @@ impl<F: FnMut(&mut Execution<Machine>)> Live for Exchange<F> {
 enum Goal {
     Nothing,
     /// The end of a step over or out.
-    Step(Stepper),
+    Step(Box<Stepper>),
     Leave(Leaving),
 }
 
@@ -204,7 +204,7 @@ impl Observer<Machine> for Listener<'_> {
     #[inline]
     fn fetch(&mut self, pc: u64, raw: u32, len: u8) {
         if let Goal::Step(stepper) = &mut self.goal {
-            Observer::<Machine>::fetch(stepper, pc, raw, len);
+            Observer::<Machine>::fetch(&mut **stepper, pc, raw, len);
         }
     }
     #[inline]
@@ -223,7 +223,7 @@ impl Observer<Machine> for Listener<'_> {
     fn trap(&mut self, trap: Trap, to: u64) {
         match &mut self.goal {
             Goal::Nothing => {}
-            Goal::Step(stepper) => Observer::<Machine>::trap(stepper, trap, to),
+            Goal::Step(stepper) => Observer::<Machine>::trap(&mut **stepper, trap, to),
             Goal::Leave(leaving) => leaving.interrupt = trap.interrupt,
         }
     }
@@ -352,7 +352,7 @@ impl Timeline {
         interrupted: &AtomicBool,
         live: impl FnMut(&mut Execution<Machine>),
     ) -> Reason {
-        let (goal, live) = (Goal::Step(stepper), Exchange(live));
+        let (goal, live) = (Goal::Step(Box::new(stepper)), Exchange(live));
         self.follow(u64::MAX, points, goal, interrupted, live)
     }
 

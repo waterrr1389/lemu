@@ -2,7 +2,7 @@
 
 use lemu::{
     Access, Breakpoints, Computer, Config, Edit, Execution, Input, Location, Machine, Observer,
-    Saved, Sought, Source, Step, Stepper, Stop, Symbols, Trace, Trap, Wait, WrittenBy, compare,
+    Saved, Sought, Source, Step, Stop, Symbols, Trace, Trap, Wait, WrittenBy, compare,
     compare_machines,
     history::Nearby,
     riscv::{Ebreak, RAM_BASE, Turns, Xlen},
@@ -886,27 +886,9 @@ fn what_knows_only_one_hart_refuses_several() {
         disk: None,
     };
     type Use<'a> = &'a dyn Fn(&Execution<Machine>);
-    let uses: [(&str, Use); 13] = [
+    let uses: [(&str, Use); 7] = [
         ("Trace::new", &|run| {
             Trace::new(run.recording(), 0..1, symbols.clone());
-        }),
-        ("Recording::call_stack", &|run| {
-            run.recording().call_stack(1, &symbols);
-        }),
-        ("Recording::calls_at", &|run| {
-            run.recording().calls_at(1, &symbols);
-        }),
-        ("Stepper::over", &|run| {
-            Stepper::over(run.machine(), &symbols);
-        }),
-        ("Stepper::out", &|run| {
-            Stepper::out(run.machine(), &symbols);
-        }),
-        ("Execution::step_over", &|run| {
-            run.clone().step_over(1, &symbols);
-        }),
-        ("Execution::step_out", &|run| {
-            run.clone().step_out(1, &symbols);
         }),
         ("Breakpoints::lookout", &|run| {
             places.lookout(run.machine());

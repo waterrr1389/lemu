@@ -64,10 +64,10 @@ impl Breakpoint {
 enum Question {
     Past {
         about: About,
-        search: Search<Machine>,
+        search: Box<Search<Machine>>,
     },
     /// Which calls led to a position.
-    Calls(CallSearch<Machine>),
+    Calls(Box<CallSearch<Machine>>),
 }
 
 enum About {
@@ -553,7 +553,10 @@ impl Session {
             position,
             otherwise,
         };
-        self.question = Some(Question::Past { about, search });
+        self.question = Some(Question::Past {
+            about,
+            search: Box::new(search),
+        });
     }
 
     /// Asks when the instruction at `addr` was executed last before here.
@@ -561,7 +564,7 @@ impl Session {
         let range = self.recording().start()..self.position();
         self.question = Some(Question::Past {
             about: About::Execution(self.breakpoint(addr)),
-            search: self.recording().search(Sought::Fetch(addr), range),
+            search: Box::new(self.recording().search(Sought::Fetch(addr), range)),
         });
     }
 
@@ -572,7 +575,7 @@ impl Session {
         let range = self.recording().start()..self.position();
         self.question = Some(Question::Past {
             about: About::Failure,
-            search: self.recording().search(Sought::Trap(failed), range),
+            search: Box::new(self.recording().search(Sought::Trap(failed), range)),
         });
     }
 
@@ -581,7 +584,7 @@ impl Session {
     pub fn ask_calls(&mut self) {
         let recording = self.recording();
         let calls = recording.calls_at(self.position(), &self.program.symbols);
-        self.question = Some(Question::Calls(calls));
+        self.question = Some(Question::Calls(Box::new(calls)));
     }
 
     /// Looks for the answer by executing about `steps` steps. `None` if it has to
@@ -626,7 +629,7 @@ impl Session {
                 // Another program ran there.
                 let range = recording.start()..step;
                 self.question = Some(Question::Past {
-                    search: recording.search(Sought::Fetch(place.addr), range),
+                    search: Box::new(recording.search(Sought::Fetch(place.addr), range)),
                     about: About::Execution(place),
                 });
                 None

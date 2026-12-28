@@ -9,6 +9,9 @@
 //! A kernel also switches threads without a trap: a function saves the return
 //! address and the stack pointer, loads those of another thread, and returns
 //! there. A return with another stack pointer than the call had tells.
+//!
+//! Each hart runs a thread. Those set aside belong to nobody, since any hart may
+//! go on with them.
 
 use super::address_map::AddressMap;
 use super::recording::{Recording, Replay};
@@ -136,22 +139,29 @@ pub(super) struct Jump {
 
 pub(super) struct Calls {
     symbols: Arc<Symbols>,
-    /// The hart that runs the present thread.
+    /// The hart that made the step followed last, and the thread that it runs.
     hart: u8,
     stack: Stack,
+    /// The threads that the other harts run, by hart. The place of that one is
+    /// empty.
+    others: Vec<Stack>,
     /// Other threads that were interrupted, by the stack pointer they continue
     /// with.
     suspended: AddressMap<Vec<Waiting>>,
     /// Those that a function switched away from, also by stack pointer. They go
     /// on where that function returns to.
     switched: AddressMap<Vec<Waiting>>,
+    /// How many threads there have been. The first ones are those that the harts
+    /// began in, with their numbers.
     threads: u32,
-    /// Frames by depth, ascending at each. The last ones belong to the frames
-    /// open now. `None` if only the present matters.
-    frames: Option<Vec<Vec<Frame>>>,
+    /// Frames by hart and depth, ascending at each. The last ones belong to the
+    /// frames open now. `None` if only the present matters.
+    frames: Option<Vec<Vec<Vec<Frame>>>>,
     /// Whether threads may have been running before this began.
     partial: bool,
-    /// Whether the frame it began in has returned.
+    /// The thread that it began in: that of the hart which made the first step.
+    home: u32,
+    /// Whether the frame that thread was in has returned.
     left: bool,
 }
 
@@ -159,29 +169,55 @@ const OPEN: u64 = u64::MAX;
 
 impl Calls {
     /// Begins with a computer as it is. If `partial`, it may be in the middle of
-    /// calls. The frames that ended are kept if `keep`. Panics if the computer has
-    /// several harts.
+    /// calls. The frames that ended are kept if `keep`.
     pub fn new<C: Computer>(
         computer: &C,
         symbols: Arc<Symbols>,
         partial: bool,
         keep: bool,
     ) -> Self {
-        super::assert_one_hart(computer, "following calls");
-        let hart = computer.hart();
+        let harts = usize::from(computer.harts());
         let mut calls = Self {
             symbols,
-            hart,
+            hart: 0,
             stack: Stack::default(),
+            others: (0..computer.harts())
+                .map(|hart| Stack {
+                    thread: hart.into(),
+                    ..Stack::default()
+                })
+                .collect(),
             suspended: AddressMap::default(),
             switched: AddressMap::default(),
-            threads: 1,
-            frames: keep.then(Vec::new),
+            threads: computer.harts().into(),
+            frames: keep.then(|| vec![vec![]; harts]),
             partial,
+            home: computer.hart().into(),
             left: false,
         };
-        calls.push_bottom(computer.position(), computer.pc_of(hart), partial);
+        for hart in 0..computer.harts() {
+            calls.turn_to(hart);
+            calls.push_bottom(computer.position(), computer.pc_of(hart), partial);
+        }
+        calls.turn_to(computer.hart());
         calls
+    }
+
+    /// Puts the thread that a hart runs in place.
+    fn turn_to(&mut self, hart: u8) {
+        if hart != self.hart {
+            self.others.swap(self.hart.into(), hart.into());
+            std::mem::swap(&mut self.stack, &mut self.others[usize::from(self.hart)]);
+            self.hart = hart;
+        }
+    }
+
+    fn stack_of(&self, hart: u8) -> &Stack {
+        if hart == self.hart {
+            &self.stack
+        } else {
+            &self.others[usize::from(hart)]
+        }
     }
 
     fn push_bottom(&mut self, start: u64, pc: u64, partial: bool) {
@@ -198,17 +234,24 @@ impl Calls {
         });
     }
 
-    /// Depth of the instruction that executes next, 0 outside of calls.
-    pub fn depth(&self) -> usize {
-        self.stack.open.len() - 1
+    /// Depth of the instruction that a hart executes next, 0 outside of calls.
+    pub fn depth(&self, hart: u8) -> usize {
+        self.stack_of(hart).open.len() - 1
     }
 
-    /// The open frames, the outermost first, as far as they got until `end`.
-    fn open_frames(&self, end: u64) -> Vec<Frame> {
-        let thread = self.stack.thread;
-        let open = self.stack.open.iter();
-        open.map(|frame| frame.visible(thread, self.hart, end))
+    /// The open frames of a hart, the outermost first, as far as they got until
+    /// `end`.
+    fn open_frames(&self, hart: u8, end: u64) -> Vec<Frame> {
+        let stack = self.stack_of(hart);
+        let open = stack.open.iter();
+        open.map(|frame| frame.visible(stack.thread, hart, end))
             .collect()
+    }
+
+    /// Whether a hart is in the frame that this began in, or where that has
+    /// returned to.
+    fn is_home(&self, hart: u8) -> bool {
+        self.stack_of(hart).thread == self.home && (self.left || self.depth(hart) == 0)
     }
 
     fn push(&mut self, frame: Open) {
@@ -230,6 +273,7 @@ impl Calls {
 
     fn show(&mut self, depth: usize, frame: &Open) {
         if let Some(frames) = &mut self.frames {
+            let frames = &mut frames[usize::from(self.hart)];
             if frames.len() == depth {
                 frames.push(vec![]);
             }
@@ -240,6 +284,7 @@ impl Calls {
     /// Ends the visible part of the frame at `depth`.
     fn hide(&mut self, depth: usize, end: u64) {
         if let Some(frames) = &mut self.frames
+            && let frames = &mut frames[usize::from(self.hart)]
             && let Some(last) = frames[depth].last_mut()
         {
             last.end = end;
@@ -277,6 +322,7 @@ impl Calls {
             return;
         }
         let hart = jump.hart;
+        self.turn_to(hart);
         let stack_pointer = stack_pointer(computer, hart);
         let end = position + 1;
         let next = jump.next;
@@ -327,9 +373,10 @@ impl Calls {
             {
                 return self.unwind(depth + 1, end);
             }
-            // The first thread begins with the program, so nobody called it. A
+            // The first threads begin with the program, so nobody called them. A
             // later one may begin inside calls, as a process that is forked does.
-            let is_called = self.stack.open[0].partial || self.stack.thread != 0;
+            let is_first = (self.stack.thread as usize) < self.others.len();
+            let is_called = self.stack.open[0].partial || !is_first;
             if self.stack.open.len() == 1 && is_called {
                 return self.leave(end, next);
             }
@@ -337,7 +384,7 @@ impl Calls {
         // Assembly may keep its return address in any register. A jump within
         // one function is a jump table even if it lands there.
         let indirect = jump.flow == Flow::Jump { indirect: true };
-        let depth = self.depth();
+        let depth = self.stack.open.len() - 1;
         if indirect
             && (to.is_none() || to != from)
             && self.stack.open[depth].returns_to == Some(next)
@@ -371,7 +418,7 @@ impl Calls {
         let partial = self.stack.open[0].partial;
         self.unwind(0, end);
         self.push_bottom(end, next, partial);
-        self.left |= self.stack.thread == 0;
+        self.left |= self.stack.thread == self.home;
     }
 
     /// Follows a return to `next` if it leads to another thread. False if it
@@ -428,7 +475,27 @@ impl Calls {
         if let Some(&depth) = self.stack.traps.iter().rev().find(entered_with) {
             return self.unwind(depth, end);
         }
+        // The place where the thread was interrupted has to fit, or the
+        // instruction after it.
+        let resumed = |waiting: &mut Vec<Waiting>| {
+            let fits = |thread: &Waiting| {
+                let near = |at| next.wrapping_sub(at) <= 4;
+                thread.at.is_some_and(near) && is_here(thread.space)
+            };
+            let last = waiting.iter().rposition(fits)?;
+            Some(waiting.remove(last).stack)
+        };
         let Some(&handler) = self.stack.traps.last() else {
+            // The handler of another hart may have taken a thread that was set
+            // aside since. What it interrupted itself is not known.
+            let known = self.suspended.get_mut(&stack_pointer).and_then(resumed);
+            if known.is_some() {
+                let old = self.go_on_with(known, end, next);
+                if old.thread == self.home {
+                    (self.home, self.left) = (self.stack.thread, true);
+                }
+                return;
+            }
             // It returns from a trap that nobody saw: one before the window, or
             // one made up to enter a program for the first time.
             return if self.stack.open[0].partial {
@@ -441,15 +508,8 @@ impl Calls {
         let resumes_at = self.stack.open[handler].returns_to;
         self.unwind(handler, end);
         let waiting = self.suspended.entry(stack_pointer).or_default();
-        // The place where the thread was interrupted has to fit, or the
-        // instruction after it. If none does, this one is new, as after an exec.
-        let resumed = waiting
-            .iter()
-            .rposition(|thread| {
-                let near = |at| next.wrapping_sub(at) <= 4;
-                thread.at.is_some_and(near) && is_here(thread.space)
-            })
-            .map(|i| waiting.remove(i).stack);
+        // If none fits, this one is new, as after an exec.
+        let resumed = resumed(waiting);
         let stack = self.go_on_with(resumed, end, next);
         self.suspended.entry(key).or_default().push(Waiting {
             stack,
@@ -498,25 +558,27 @@ impl Calls {
     /// The deepest nesting of the steps before `end`.
     pub fn max_depth(&self, end: u64) -> usize {
         let frames = self.frames.as_deref().unwrap_or_default();
-        let deepest = frames.iter().rposition(|frames| {
-            // Frames that came last may have no steps yet.
-            frames.first().is_some_and(|frame| frame.start < end)
+        let deepest = frames.iter().filter_map(|frames| {
+            frames.iter().rposition(|frames| {
+                // Frames that came last may have no steps yet.
+                frames.first().is_some_and(|frame| frame.start < end)
+            })
         });
-        deepest.unwrap_or(0)
+        deepest.max().unwrap_or(0)
     }
 
-    /// Frames at one depth. Those still open end at `OPEN`.
-    pub fn at_depth(&self, depth: usize) -> &[Frame] {
+    /// Frames of a hart at one depth. Those still open end at `OPEN`.
+    pub fn at_depth(&self, hart: u8, depth: usize) -> &[Frame] {
         self.frames
             .as_ref()
-            .and_then(|f| f.get(depth))
+            .and_then(|f| f.get(usize::from(hart))?.get(depth))
             .map_or(&[], Vec::as_slice)
     }
 
-    /// The frame at `depth` that contains the step from `position`, or would
-    /// contain the next one.
-    pub fn containing(&self, depth: usize, position: u64) -> Frame {
-        let frames = self.at_depth(depth);
+    /// The frame of a hart at `depth` that contains its step from `position`, or
+    /// would contain its next one. Between two of its steps, others go on.
+    pub fn containing(&self, hart: u8, depth: usize, position: u64) -> Frame {
+        let frames = self.at_depth(hart, depth);
         frames[frames.partition_point(|f| f.start <= position) - 1]
     }
 }
@@ -608,6 +670,9 @@ impl<C: Computer> Observer<C> for Listener {
         self.follow(computer);
         false
     }
+    fn hart(&mut self, hart: u8, pc: u64) {
+        (self.hart, self.pc) = (hart, pc);
+    }
     fn fetch(&mut self, _: u64, raw: u32, len: u8) {
         self.inst = Some((raw, len));
     }
@@ -630,13 +695,16 @@ pub struct Stepper {
 
 impl Stepper {
     /// Stops at the next instruction of the present function, or in its caller.
-    /// Panics if the computer has several harts, for which this does not work yet.
+    ///
+    /// Of several harts, this is about the thread that makes the next step. It is
+    /// followed when another hart goes on with it, and what other threads do in
+    /// between does not count.
     pub fn over<C: Computer>(computer: &C, symbols: &Arc<Symbols>) -> Self {
         Self::new(computer, symbols, false)
     }
 
-    /// Stops where the present function has returned to. Panics if the computer has
-    /// several harts, for which this does not work yet.
+    /// Stops where the present function has returned to, for the same thread as
+    /// [`over`](Self::over).
     pub fn out<C: Computer>(computer: &C, symbols: &Arc<Symbols>) -> Self {
         Self::new(computer, symbols, true)
     }
@@ -648,16 +716,11 @@ impl Stepper {
             interrupted: None,
         }
     }
-
-    fn is_home(&self) -> bool {
-        let calls = &self.listener.calls;
-        calls.stack.thread == 0 && calls.depth() == 0
-    }
 }
 
 impl<C: Computer> Observer<C> for Stepper {
     fn stop(&mut self, computer: &C) -> bool {
-        let was_home = self.is_home();
+        let was_home = self.listener.calls.is_home(self.listener.hart);
         let Some(jump) = self.listener.follow(computer) else {
             return false;
         };
@@ -666,7 +729,10 @@ impl<C: Computer> Observer<C> for Stepper {
         }
         // After an interrupt or a page fault, the instruction is still to come.
         let again = jump.flow == Flow::TrapReturn && self.interrupted == Some(jump.next);
-        self.is_home() && (self.listener.calls.left || !self.out && !again)
+        self.listener.calls.is_home(jump.hart) && (self.listener.calls.left || !self.out && !again)
+    }
+    fn hart(&mut self, hart: u8, pc: u64) {
+        Observer::<C>::hart(&mut self.listener, hart, pc);
     }
     fn fetch(&mut self, pc: u64, raw: u32, len: u8) {
         Observer::<C>::fetch(&mut self.listener, pc, raw, len);
@@ -678,12 +744,13 @@ impl<C: Computer> Observer<C> for Stepper {
 
 impl<C: Computer> Recording<C> {
     /// The calls that the step from `position` is in, or that the next one
-    /// would be in, the outermost first. Their `end` is `position`.
+    /// would be in, the outermost first. Their `end` is `position`. For the calls
+    /// of a certain hart, use [`calls_at`](Self::calls_at) and
+    /// [`CallSearch::of`].
     ///
     /// This says the same as a [`Trace`](super::Trace) from the start, and needs
     /// no memory for the steps, but executes all of them again. `None` if the
-    /// position is not in the recording or if this was cancelled. Panics if the
-    /// machine has several harts, for which this does not work yet.
+    /// position is not in the recording or if this was cancelled.
     pub fn call_stack(&self, position: u64, symbols: &Arc<Symbols>) -> Option<Vec<Frame>> {
         if !(self.start()..=self.end()).contains(&position) {
             return None;
@@ -701,14 +768,14 @@ impl<C: Computer> Recording<C> {
     }
 
     /// Prepares to find the [`call_stack`](Self::call_stack) at `position` in
-    /// parts. A position after the end counts as the end. Panics if the machine has
-    /// several harts, for which this does not work yet.
+    /// parts. A position after the end counts as the end.
     pub fn calls_at(&self, position: u64, symbols: &Arc<Symbols>) -> CallSearch<C> {
         let computer = self.replay_from(0).computer;
         CallSearch {
             listener: Listener::new(&computer, symbols, false),
             state: Some((computer, 0)),
             position: position.clamp(self.start(), self.end()),
+            hart: None,
             recording: self.clone(),
         }
     }
@@ -722,9 +789,25 @@ pub struct CallSearch<C: Computer> {
     /// The machine on its way, and the index of the event that comes next.
     state: Option<(C, usize)>,
     position: u64,
+    /// Whose calls, if not those of the hart that makes the step there.
+    hart: Option<u8>,
 }
 
 impl<C: Computer> CallSearch<C> {
+    /// Looks for the calls of this hart, whether or not it makes the step from the
+    /// position. Panics if there is none with this number.
+    #[must_use]
+    pub fn of(self, hart: u8) -> Self {
+        assert!(
+            hart < self.recording.first().harts(),
+            "there is no hart {hart}"
+        );
+        Self {
+            hart: Some(hart),
+            ..self
+        }
+    }
+
     /// Executes at most `steps` steps, and gives the calls once it is there.
     pub fn run(&mut self, steps: u64) -> Option<Vec<Frame>> {
         let (computer, next) = self.state.take()?;
@@ -740,8 +823,9 @@ impl<C: Computer> CallSearch<C> {
         }
         replay.run(self.position.min(until), &mut self.listener);
         let done = replay.computer.position() >= self.position;
+        let hart = self.hart.unwrap_or(replay.computer.hart());
         self.state = Some((replay.computer, replay.next));
-        done.then(|| self.listener.calls.open_frames(self.position))
+        done.then(|| self.listener.calls.open_frames(hart, self.position))
     }
 
     /// How many steps are left.
@@ -754,15 +838,15 @@ impl<C: Computer> CallSearch<C> {
 impl<C: Computer> Execution<C> {
     /// Executes a step and, if it enters a function or handler, everything up
     /// to the return from there. `Met` means that it got there within `limit`
-    /// steps. Use a [`Stepper`] to do this in several parts. Panics if the machine
-    /// has several harts, for which this does not work yet.
+    /// steps. Use a [`Stepper`] to do this in several parts. With several
+    /// harts, this is about the thread that makes the step.
     pub fn step_over(&mut self, limit: u64, symbols: &Arc<Symbols>) -> Stop<C::Trap> {
         let mut stepper = Stepper::over(self.machine(), symbols);
         self.run_with(limit, &mut stepper)
     }
 
-    /// Runs until the present function has returned. Panics if the machine has
-    /// several harts, for which this does not work yet.
+    /// Runs until the present function has returned. With several
+    /// harts, this is about the thread that makes the next step.
     pub fn step_out(&mut self, limit: u64, symbols: &Arc<Symbols>) -> Stop<C::Trap> {
         let mut stepper = Stepper::out(self.machine(), symbols);
         self.run_with(limit, &mut stepper)
