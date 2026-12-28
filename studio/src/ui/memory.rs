@@ -90,15 +90,19 @@ impl Studio {
                 }));
             for byte in at..at + 4 {
                 let value = data[(byte - addr) as usize];
+                let is_selected = selected.contains(&byte);
                 let color = match (changed, value) {
                     (true, _) => CHANGED,
+                    (_, 0) if is_selected => FAINT,
                     (_, 0) => GHOST,
-                    _ => 0xc3c7cf,
+                    _ => TEXT,
                 };
                 cells = cells.child(
                     text(format!("{value:02x}"), color)
                         .px(px(1.))
-                        .when(selected.contains(&byte), |s| s.bg(rgb(ACCENT_BG))),
+                        // Not told by its colour alone.
+                        .when(changed, |s| s.font_weight(FontWeight::MEDIUM))
+                        .when(is_selected, |s| s.bg(rgb(ACCENT_BG))),
                 );
             }
             line = line.child(cells);

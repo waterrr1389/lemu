@@ -1,7 +1,7 @@
 //! Window frame drawn by the application where the desktop leaves it to us.
 //! The toolbar then doubles as the title bar.
 
-use super::theme::rgb;
+use super::theme::{BORDER, rgb};
 use gpui::{prelude::*, *};
 
 /// Transparent margin that holds the shadow and the resize handles.
@@ -31,7 +31,7 @@ pub fn frame(content: Div, window: &mut Window) -> Div {
     window.set_client_inset(MARGIN);
     let (top, bottom) = rounded_corners(window);
     let content = content
-        .border_color(rgb(0x2b2e36))
+        .border_color(rgb(BORDER))
         .when(!tiling.top, |s| s.border_t_1())
         .when(!tiling.bottom, |s| s.border_b_1())
         .when(!tiling.left, |s| s.border_l_1())

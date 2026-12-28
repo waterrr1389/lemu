@@ -122,8 +122,14 @@ impl Studio {
         let selected = w.selection == Some(location);
         let color = match (changed, value) {
             (true, _) => CHANGED,
+            (_, 0) if selected => FAINT,
             (_, 0) => GHOST,
             _ => TEXT,
+        };
+        // Not told by its colour alone.
+        let weight = match changed {
+            true => FontWeight::MEDIUM,
+            false => FontWeight::NORMAL,
         };
         row()
             .id(SharedString::from(format!("register-{label}")))
@@ -149,11 +155,14 @@ impl Studio {
                     .flex_shrink_0()
                     .truncate(),
             )
-            .child(match w.is_float(location) {
-                // The number says more than its bits, which selecting it shows.
-                true => text(float::text(value), color).min_w_0().truncate(),
-                false => text(w.hex(value), color).flex_shrink_0(),
-            })
+            .child(
+                match w.is_float(location) {
+                    // The number says more than its bits, which selecting it shows.
+                    true => text(float::text(value), color).min_w_0().truncate(),
+                    false => text(w.hex(value), color).flex_shrink_0(),
+                }
+                .font_weight(weight),
+            )
             .child(
                 text(
                     match is_pc {

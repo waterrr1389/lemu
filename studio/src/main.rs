@@ -24,6 +24,9 @@ fn main() -> ExitCode {
             if let Err(error) = ui::assets::load_fonts(cx) {
                 eprintln!("Cannot load the bundled fonts: {error:#}");
             }
+            if let Some(file) = ui::theme::settings_file() {
+                ui::theme::remember_in(file);
+            }
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit()

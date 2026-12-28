@@ -711,3 +711,25 @@ fn the_window_dives_to_lemu_and_comes_up_again(cx: &mut TestAppContext) {
     press(&mut rig, "ctrl-p l e m u enter");
     assert!(!theme::is_deep() && theme::rgb(BG) == dry);
 }
+
+#[gpui::test]
+fn a_theme_is_chosen_among_the_commands(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "basic", 10);
+    assert_eq!(theme::current(), Theme::Dark);
+    let dark = theme::rgb(BG);
+    // The theme in use is not on offer.
+    assert!(!rig.with(|studio, _| studio.can(Action::DarkTheme)));
+    press(&mut rig, "ctrl-p l i g h t enter");
+    assert_eq!(theme::current(), Theme::Light);
+    assert!(theme::rgb(BG) != dark);
+    rig.with(|studio, _| {
+        assert_eq!(studio.message, None);
+        assert!(studio.can(Action::DarkTheme) && !studio.can(Action::LightTheme));
+    });
+    // Whoever chooses one while under water comes up in it.
+    press(&mut rig, "ctrl-p l e m u enter");
+    assert_eq!(theme::current(), Theme::Deep);
+    press(&mut rig, "ctrl-p d a r k enter");
+    assert_eq!(theme::current(), Theme::Dark);
+    assert!(theme::rgb(BG) == dark);
+}

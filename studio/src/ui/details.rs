@@ -174,7 +174,7 @@ impl Studio {
                     .gap_2()
                     .rounded_sm()
                     .cursor_pointer()
-                    .when(present, |s| s.bg(rgb(RAISED)))
+                    .when(present, |s| s.bg(rgb(SELECTED)))
                     .hover(|s| s.bg(rgb(HOVER)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(w) = &mut this.workspace {

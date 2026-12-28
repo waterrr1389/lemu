@@ -57,6 +57,8 @@ pub enum Action {
     ZoomOut,
     ZoomAll,
     ResetLayout,
+    DarkTheme,
+    LightTheme,
     Palette,
     Help,
     Quit,
@@ -148,6 +150,8 @@ table! {
         ZoomOut "Zoom out of time" ["-"];
         ZoomAll "Show all of time" ["f"];
         ResetLayout "Default sizes" ["cmd-0"];
+        DarkTheme "Dark theme" [];
+        LightTheme "Light theme" [];
         Help "Keys" ["?", "f1"];
         Quit "Quit" ["cmd-q"];
     }

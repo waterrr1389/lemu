@@ -198,14 +198,7 @@ impl Studio {
                     .flex_shrink_0()
                     .child(div().mt(px(6.)).size(px(7.)).rounded_full().bg(rgb(dot)))
                     .when(!last, |s| {
-                        s.child(
-                            div()
-                                .ml(px(3.))
-                                .mt(px(2.))
-                                .w(px(1.))
-                                .flex_1()
-                                .bg(rgb(0x33363e)),
-                        )
+                        s.child(div().ml(px(3.)).mt(px(2.)).w(px(1.)).flex_1().bg(rgb(LINE)))
                     }),
             )
             .child(lines)

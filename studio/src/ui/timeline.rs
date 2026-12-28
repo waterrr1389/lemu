@@ -480,8 +480,8 @@ impl Scene {
         let mut at = (self.view.start / every as f64).ceil() as u64 * every;
         while at as f64 <= self.view.end() {
             let x = self.view.x(at as f64, width);
-            pen.fill(x, 0., 1., 5., rgb(0x3a3d45));
-            pen.fill(x, RULER, 1., height - RULER, shade(0xffffff, 0x07));
+            pen.fill(x, 0., 1., 5., rgb(LINE));
+            pen.fill(x, RULER, 1., height - RULER, shade(TEXT, 0x10));
             pen.text(
                 &short_count(at),
                 x + 5.,
@@ -496,7 +496,7 @@ impl Scene {
     fn paint_name(&self, run: &Run, y: f32, pen: &mut Pen) {
         let present = run.id == self.present;
         if present && self.runs.len() > 1 {
-            pen.fill(-GUTTER, y, GUTTER, ROW, shade(0xffffff, 0x08));
+            pen.fill(-GUTTER, y, GUTTER, ROW, rgb(SELECTED));
             pen.fill(-GUTTER, y, 2., ROW, run_color(run.id));
         }
         pen.rounded(12. - GUTTER, y + 9.5, 7., 7., 2., run_color(run.id));
@@ -521,7 +521,7 @@ impl Scene {
         if end <= from {
             return;
         }
-        pen.rounded(from, top, end - from, BAR, 2., neutral_tint().fill);
+        pen.rounded(from, top, end - from, BAR, 2., neutral_tint().fill());
 
         let points = run.samples.points();
         // How far a sample speaks for the steps after it: up to the next one,
@@ -537,6 +537,10 @@ impl Scene {
                 to.min(self.view.x(points[i].0 as f64, width) + SPEAKS)
             }
         };
+        // What a branch shares with its parent recedes: it is the same past.
+        let fork = run.parent.map(|(_, at)| self.view.x(at as f64, width));
+        let shared = fork.filter(|&fork| fork > from);
+        let mut names = vec![];
         // One bar for as long as samples stay in one function.
         let mut i = points.partition_point(|(at, _)| (*at as f64) < self.view.start);
         i = i.saturating_sub(1);
@@ -562,26 +566,32 @@ impl Scene {
                     top,
                     (to.min(end) - x).max(0.5),
                     BAR,
-                    alpha(tint.fill, strength),
+                    alpha(tint.fill(), strength),
                 );
+                // A name is written on one ground: the bar or what covers it.
+                let (color, to) = match shared {
+                    Some(fork) if x < fork => (rgb(FAINT).into(), to.min(fork)),
+                    _ => (tint.text(), to),
+                };
                 let room = to.min(width) - x.max(0.) - 8.;
                 if present
                     && room > 36.
                     && let Some(function) = self.symbols.function_at(points[i].1)
                 {
-                    let style = label(tint.text, 10.5, room);
-                    pen.text(&function.name, x.max(0.) + 4., top, BAR, style);
+                    let style = label(color, 10.5, room);
+                    names.push((&function.name, x.max(0.) + 4., style));
                 }
             }
             i = next;
         }
-
-        // What a branch shares with its parent recedes: it is the same past.
-        if let Some((_, position)) = run.parent {
-            let fork = self.view.x(position as f64, width);
-            if fork > from {
-                pen.fill(from, top, fork - from, BAR, shade(PANEL, 0xb8));
-            }
+        if let Some(fork) = shared {
+            pen.fill(from, top, fork - from, BAR, shade(PANEL, VEIL));
+        }
+        // Names come last, so that nothing covers them.
+        for (name, x, style) in names {
+            pen.text(name, x, top, BAR, style);
+        }
+        if let Some(fork) = fork {
             pen.fill(fork - 0.5, y + 2., 1.5, ROW - 4., run_color(run.id));
         }
 
@@ -656,10 +666,10 @@ impl Scene {
                 let tint = tint.unwrap_or_else(neutral_tint);
                 // The gap keeps successive calls of one function apart.
                 let extent = (drawn - from - 0.5).max(0.5);
-                pen.fill(from, y, extent, CALL - 1., tint.fill);
+                pen.fill(from, y, extent, CALL - 1., tint.fill());
                 let room = to.min(width) - from.max(0.) - 8.;
                 if room > 30. {
-                    let style = label(tint.text, 10.5, room);
+                    let style = label(tint.text(), 10.5, room);
                     let known = self
                         .names
                         .function(survey.life, frame.entered(), frame.func);
@@ -696,14 +706,20 @@ impl Scene {
         pen.fill(x - 0.5, RULER - 4., 1.5, height - RULER + 4., rgb(CHANGED));
         let at = (x - w / 2.).clamp(-w / 2., width + RIGHT - w);
         pen.rounded(at, 2., w, 17., 4., rgb(CHANGED));
-        pen.text(&text, at + 6., 2., 17., label(rgb(BG), 11., w).medium());
+        pen.text(
+            &text,
+            at + 6.,
+            2.,
+            17.,
+            label(rgb(ON_CHANGED), 11., w).medium(),
+        );
     }
 
     fn paint_hover(&self, pen: &mut Pen, width: f32, height: f32) {
         let Some((x, position, place)) = &self.hover else {
             return;
         };
-        pen.fill(*x, RULER, 1., height - RULER, shade(0xffffff, 0x2c));
+        pen.fill(*x, RULER, 1., height - RULER, shade(TEXT, 0x48));
         let text = format!("{}   {place}", count(*position));
         let text = text.trim_end();
         let w = text.chars().count() as f32 * 6.6 + 14.;

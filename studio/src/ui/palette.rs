@@ -280,7 +280,7 @@ impl Studio {
                         .rounded_lg()
                         .bg(rgb(PANEL))
                         .border_1()
-                        .border_color(rgb(0x363a43))
+                        .border_color(rgb(BORDER))
                         .shadow_lg()
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(field(&palette.input, placeholder, true))

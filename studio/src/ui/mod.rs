@@ -341,6 +341,12 @@ impl Studio {
 
     fn can(&self, action: Action) -> bool {
         use Action::*;
+        // The theme in use is not on offer.
+        match action {
+            DarkTheme => return theme::current() != Theme::Dark,
+            LightTheme => return theme::current() != Theme::Light,
+            _ => {}
+        }
         let Some(w) = &self.workspace else {
             return matches!(action, Open | Palette | Help | Quit);
         };
@@ -372,6 +378,13 @@ impl Studio {
         }
     }
 
+    /// Changes the colours of the window at once.
+    fn choose_theme(&mut self, theme: Theme) {
+        if let Err(error) = theme::choose(theme) {
+            self.message = Some(format!("The theme will not be remembered: {error}").into());
+        }
+    }
+
     fn act(&mut self, action: Action, cx: &mut Context<Self>) {
         use Action::*;
         self.palette = None;
@@ -392,6 +405,8 @@ impl Studio {
                 return;
             }
             Quit => return cx.quit(),
+            DarkTheme => return self.choose_theme(Theme::Dark),
+            LightTheme => return self.choose_theme(Theme::Light),
             _ => {}
         }
         if !self.can(action) {
@@ -581,6 +596,7 @@ impl Studio {
             ToggleTimeline => self.layout.toggle(Panel::Timeline),
             ResetLayout => self.layout = Layout::default(),
             Open | AddNames | AddProgramNames | Palette | GoTo | Help | Quit => {}
+            DarkTheme | LightTheme => {}
         }
     }
 

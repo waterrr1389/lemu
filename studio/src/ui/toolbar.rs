@@ -57,7 +57,7 @@ impl Studio {
     }
 
     /// What the machine is doing, in words.
-    fn activity(&self, w: &View) -> (u32, String) {
+    fn activity(&self, w: &View) -> (Tone, String) {
         match &w.frame.status {
             Status::Running => (OK, "Running".into()),
             Status::Paused(Cause::Start) => (MUTED, "Ready to start".into()),
@@ -273,7 +273,7 @@ impl Studio {
             .rounded_lg()
             .bg(rgb(PANEL))
             .border_1()
-            .border_color(rgb(0x363a43))
+            .border_color(rgb(BORDER))
             .shadow_lg()
             .occlude();
         match menu {
@@ -434,7 +434,7 @@ impl Studio {
             .items_center()
             .justify_center()
             .p_3()
-            .bg(shade(0, 0x90))
+            .bg(scrim())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.help = false;
                 cx.notify();
@@ -448,7 +448,7 @@ impl Studio {
                     .rounded_lg()
                     .bg(rgb(PANEL))
                     .border_1()
-                    .border_color(rgb(0x33363e))
+                    .border_color(rgb(BORDER))
                     .shadow_lg()
                     .child(sides),
             )

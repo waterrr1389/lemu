@@ -14,11 +14,11 @@ pub fn column() -> Div {
     div().flex().flex_col().min_h_0()
 }
 
-pub fn text(content: impl Into<SharedString>, color: u32) -> Div {
+pub fn text(content: impl Into<SharedString>, color: Tone) -> Div {
     div().text_color(rgb(color)).child(content.into())
 }
 
-pub fn mono(content: impl Into<SharedString>, color: u32) -> Div {
+pub fn mono(content: impl Into<SharedString>, color: Tone) -> Div {
     text(content, color).font_family(MONO).text_size(px(12.))
 }
 
@@ -32,7 +32,7 @@ pub fn header(title: impl Into<SharedString>) -> Div {
         .child(text(title, MUTED).font_weight(FontWeight::MEDIUM))
 }
 
-pub fn icon(name: &'static str, color: u32) -> Svg {
+pub fn icon(name: &'static str, color: Tone) -> Svg {
     svg()
         .path(SharedString::from(format!("icons/{name}.svg")))
         .size(px(16.))
@@ -68,8 +68,8 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> State
         .rounded_md()
         .cursor_pointer()
         .bg(rgb(RAISED))
-        .hover(|s| s.bg(rgb(0x282b32)))
-        .active(|s| s.bg(rgb(0x31353e)))
+        .hover(|s| s.bg(rgb(RAISED_HOVER)))
+        .active(|s| s.bg(rgb(PRESSED)))
         .child(label.into())
 }
 
@@ -83,11 +83,12 @@ pub fn tool(id: &'static str, name: &'static str, enabled: bool) -> Stateful<Div
         // The toolbar around it moves the window.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .when(enabled, |s| {
+            // Lighter than a raised button at rest, which the one that runs is.
             s.cursor_pointer()
-                .hover(|s| s.bg(rgb(RAISED)))
-                .active(|s| s.bg(rgb(0x31353e)))
+                .hover(|s| s.bg(rgb(RAISED_HOVER)))
+                .active(|s| s.bg(rgb(PRESSED)))
         })
-        .child(icon(name, if enabled { MUTED } else { 0x3c4048 }))
+        .child(icon(name, if enabled { MUTED } else { DISABLED }))
 }
 
 /// One of several words of which one is chosen.
@@ -122,12 +123,12 @@ pub fn field(input: &TextInput, placeholder: &'static str, active: bool) -> Div 
         .rounded_md()
         .bg(rgb(BG))
         .border_1()
-        .border_color(rgb(if active { ACCENT } else { 0x33363e }))
+        .border_color(rgb(if active { ACCENT } else { BORDER }))
         .font_family(MONO)
         .text_size(px(12.))
         .child(
             div()
-                .when(input.is_selected(), |s| s.bg(rgb(0x3a3f6b)))
+                .when(input.is_selected(), |s| s.bg(rgb(MARKED)))
                 .child(input.text().to_owned()),
         )
         .when(active, |s| {
@@ -150,7 +151,7 @@ impl Render for Tooltip {
             .rounded_md()
             .bg(rgb(RAISED))
             .border_1()
-            .border_color(rgb(0x33363e))
+            .border_color(rgb(BORDER))
             .shadow_md()
             .font_family(SANS)
             .text_size(px(12.))

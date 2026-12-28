@@ -53,6 +53,7 @@ impl Studio {
         let function = w.function_at(w.state().pc());
         column()
             .flex_1()
+            .bg(rgb(BG))
             .child(
                 header("Code").children(function.map(|f| mono(f.name.clone(), FAINT).truncate())),
             )
@@ -79,10 +80,11 @@ impl Studio {
         let past = w.is_past();
         let faulted = next && !past && matches!(w.frame.status, Status::Fault { .. });
         let selected = w.cursor == Some(addr);
+        let marked = next || selected;
         let stops = w.frame.stops.stops_at(addr, w.state(), &w.symbols);
         // The colour of the past is the same everywhere.
         let (tone, ground) = match (faulted, past) {
-            (true, _) => (ERROR, 0x321c1c),
+            (true, _) => (ERROR, ERROR_BG),
             (_, true) => (CHANGED, CHANGED_BG),
             _ => (ACCENT, ACCENT_BG),
         };
@@ -122,8 +124,9 @@ impl Studio {
             .font_family(MONO)
             .text_size(px(12.))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(HOVER)))
-            .when(selected, |s| s.bg(rgb(RAISED)))
+            // The pointer does not hide where the machine and the cursor are.
+            .when(!marked, |s| s.hover(|s| s.bg(rgb(HOVER))))
+            .when(selected, |s| s.bg(rgb(SELECTED)))
             .when(next, |s| s.bg(rgb(ground)))
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.typing = Typing::Commands;
@@ -143,10 +146,12 @@ impl Studio {
             )
             .when(encoded, |s| {
                 let raw = format!("{:0w$x}", line.raw, w = usize::from(line.len) * 2);
-                s.child(text(raw, GHOST).w(px(76.)).flex_shrink_0())
+                // A marked row is lighter than the faintest text allows.
+                let color = if marked { FAINT } else { GHOST };
+                s.child(text(raw, color).w(px(76.)).flex_shrink_0())
             })
             .child(
-                text(line.asm.mnemonic, 0xa9b4f7)
+                text(line.asm.mnemonic, MNEMONIC)
                     .min_w(px(66.))
                     .pr_2()
                     .flex_shrink_0()

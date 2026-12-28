@@ -115,7 +115,8 @@ impl Studio {
         let panel = column()
             .id("console")
             .debug_selector(|| "console".into())
-            .size_full();
+            .size_full()
+            .bg(rgb(BG));
         let Some(w) = &self.workspace else {
             return panel;
         };

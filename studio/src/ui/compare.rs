@@ -221,7 +221,7 @@ impl Studio {
             let (location, a, b) = *value;
             let shown = |value, run: &Run| {
                 let end = run.recording.end();
-                mono(w.shown_at(run.life, end, location, value), 0)
+                mono(w.shown_at(run.life, end, location, value), TEXT)
                     .text_color(run_color(run.id))
                     .flex_1()
                     .min_w_0()
