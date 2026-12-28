@@ -474,9 +474,43 @@ impl Studio {
         )
     }
 
-    /// Keys worth knowing for what is at hand, the most useful first.
-    fn hints(&self, w: &View) -> Vec<(String, &'static str)> {
+    /// What the mouse does with what the pointer is on, the most useful
+    /// first, if it does something.
+    fn mouse_hints(&self) -> Option<Vec<(String, &'static str)>> {
+        use workbench::Pointing;
+        let words: &[(&str, &'static str)] = match self.pointing {
+            Some(Pointing::Split(Split::History)) => {
+                &[("Drag", "resize"), ("Double-click", "fit what it shows")]
+            }
+            Some(Pointing::Split(_)) => {
+                &[("Drag", "resize"), ("Double-click", "follow the window")]
+            }
+            Some(Pointing::Tab) => &[
+                ("Drag", "move, or out of the window"),
+                ("Double-click", "give it the window"),
+                ("Right-click", "more"),
+            ],
+            Some(Pointing::HistoryTitle) => &[
+                ("Drag", "out, into a window of its own"),
+                ("Right-click", "more"),
+            ],
+            None => return self.time_hints(),
+        };
+        Some(
+            words
+                .iter()
+                .map(|(how, what)| (how.to_string(), *what))
+                .collect(),
+        )
+    }
+
+    /// Keys worth knowing for what is at hand, the most useful first. What
+    /// the pointer is on comes first: that is where the hand is.
+    pub(super) fn hints(&self, w: &View) -> Vec<(String, &'static str)> {
         use Action::*;
+        if let Some(hints) = self.mouse_hints() {
+            return hints;
+        }
         if self.typing != Typing::Commands {
             return vec![(actions::pretty("shift-escape"), "keys back to commands")];
         }

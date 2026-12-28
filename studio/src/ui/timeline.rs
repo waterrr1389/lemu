@@ -297,6 +297,45 @@ impl Studio {
             .children(self.timeline(Time::Own, cx))
     }
 
+    /// What the mouse does with time where the pointer is on it in the main
+    /// window, if it is.
+    pub(super) fn time_hints(&self) -> Option<Vec<(String, &'static str)>> {
+        let (Time::Main, at) = self.hover? else {
+            return None;
+        };
+        let w = self.workspace.as_ref()?;
+        let top = w.timeline_bounds[Time::Main as usize].get().origin.y;
+        let rows = self.rows(Time::Main);
+        let y = f32::from(at.y - top) - rows.ruler;
+        let order = tree(&w.frame.runs);
+        let row = (y.max(0.) / rows.row) as usize;
+        let under = order.iter().skip(rows.first).take(rows.shown).nth(row);
+        let other = rows.open() && under.is_some_and(|(run, _)| run.id != w.frame.run);
+        let press = if other {
+            "make this run the present"
+        } else {
+            "go there"
+        };
+        let words: &[(&str, &'static str)] = match rows.open() && y < 0. {
+            true => &[
+                ("Drag", "show a stretch"),
+                ("Click", "go there"),
+                ("Double-click", "show all"),
+            ],
+            false => &[
+                ("Click", press),
+                ("Wheel", "zoom here"),
+                (ZOOM_PLAYHEAD, "zoom around the playhead"),
+            ],
+        };
+        Some(
+            words
+                .iter()
+                .map(|(how, what)| (how.to_string(), *what))
+                .collect(),
+        )
+    }
+
     /// What can be done with the history, from its title or its pane.
     fn history_menu(&self, time: Time) -> Vec<(SharedString, Do)> {
         match time {
@@ -490,22 +529,32 @@ impl Studio {
     /// like a tab, and has the menu of the history.
     fn history_title(&self, time: Time, cx: &mut Context<Self>) -> Stateful<Div> {
         let studio = cx.weak_entity();
+        let main = time == Time::Main;
+        // As a tab names a panel, with dots that say that it can be dragged.
         row()
             .id(("history-title", time as usize))
             .debug_selector(|| "history-title".into())
             .h(px(RULER))
             .flex_shrink_0()
-            .px_3()
-            .child(text("History", FAINT).text_size(px(11.)))
-            .when(time == Time::Main, |s| {
-                s.cursor_grab().on_drag(DraggedHistory, move |_, _, _, cx| {
-                    let begin = |this: &mut Studio, cx: &mut Context<Studio>| {
-                        this.history_drag = true;
-                        cx.notify();
-                    };
-                    studio.update(cx, begin).ok();
-                    cx.new(|_| Ghost("History"))
-                })
+            .pl(px(if main { 6. } else { 12. }))
+            .pr_3()
+            .gap(px(6.))
+            .when(main, |s| s.child(grip()))
+            .child(text("History", TEXT).font_weight(FontWeight::MEDIUM))
+            .when(main, |s| {
+                s.cursor_grab()
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                        this.point_at(workbench::Pointing::HistoryTitle, *inside, cx);
+                    }))
+                    .on_drag(DraggedHistory, move |_, _, _, cx| {
+                        let begin = |this: &mut Studio, cx: &mut Context<Studio>| {
+                            this.history_drag = true;
+                            cx.notify();
+                        };
+                        studio.update(cx, begin).ok();
+                        cx.new(|_| Ghost("History"))
+                    })
             })
             .on_mouse_down(
                 MouseButton::Right,
@@ -1402,6 +1451,12 @@ impl Scene {
         pen.text(text, at + 7., y, 18., label(rgb(MUTED), 11., w));
     }
 }
+
+/// The wheel with the key that commands take.
+const ZOOM_PLAYHEAD: &str = match cfg!(target_os = "macos") {
+    true => "⌘ Wheel",
+    false => "Ctrl Wheel",
+};
 
 /// Whether the key that commands take is held: Command on macOS, Control
 /// elsewhere.

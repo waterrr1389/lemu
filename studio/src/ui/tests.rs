@@ -1799,3 +1799,57 @@ fn the_wheel_with_ctrl_zooms_around_the_playhead(cx: &mut TestAppContext) {
     let last = rig.with(|studio, _| studio.workspace().view);
     assert!(playhead(last) < playhead(after) - 1.);
 }
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn the_status_bar_says_what_the_mouse_does_where_it_is(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "basic", 1000);
+    rig.act(Action::ToggleTimeline);
+    let says = |rig: &mut Rig, at: Point<Pixels>| {
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        window.simulate_mouse_move(at, None, Modifiers::default());
+        window.run_until_parked();
+        rig.with(|studio, _| {
+            let w = studio.workspace.as_ref().unwrap().view();
+            let hints = studio.hints(&w);
+            hints.into_iter().map(|(_, what)| what).collect::<Vec<_>>()
+        })
+    };
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.run_until_parked();
+    let mut place = |name| window.debug_bounds(name).unwrap();
+    let (side, tab, title, plot, keys) = (
+        place("Side").center(),
+        place("tab-Memory").center(),
+        place("history-title").center(),
+        place("timeline"),
+        place("transport").center(),
+    );
+    let ruler = point(plot.center().x, plot.top() + px(8.));
+    let below = point(plot.center().x, plot.top() + px(40.));
+    assert!(says(&mut rig, side).contains(&"resize"));
+    assert!(says(&mut rig, tab).contains(&"give it the window"));
+    assert!(says(&mut rig, title).contains(&"out, into a window of its own"));
+    assert!(says(&mut rig, ruler).contains(&"show a stretch"));
+    assert!(says(&mut rig, below).contains(&"zoom around the playhead"));
+    // Elsewhere, the keys.
+    assert!(says(&mut rig, keys).contains(&"step"));
+    // Over the row of another run, a press makes that run the present.
+    rig.with(|studio, _| studio.workspace().branch(500, None, false));
+    rig.until(|w| w.frame.run == 1 && w.frame.runs.len() == 2);
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.run_until_parked();
+    let (plot, first, second) = (
+        window.debug_bounds("timeline").unwrap(),
+        window.debug_bounds("run-0").unwrap(),
+        window.debug_bounds("run-1").unwrap(),
+    );
+    // Over the plot, at the height of each run's row; run 1 is the present.
+    let row = |name: Bounds<Pixels>| point(plot.center().x, name.center().y);
+    let (other, present) = (row(first), row(second));
+    assert!(says(&mut rig, other).contains(&"make this run the present"));
+    assert!(says(&mut rig, present).contains(&"go there"));
+}

@@ -114,6 +114,8 @@ impl Studio {
             return;
         }
         self.set_away(away, true);
+        // What it was dragged by is gone, and nothing says that it left.
+        self.pointing = None;
         let pointer = window.bounds().origin + at;
         let room = away.first_size();
         let mut origin = pointer - point(px(60.), px(14.));

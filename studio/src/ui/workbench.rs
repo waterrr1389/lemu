@@ -50,6 +50,30 @@ pub enum Place {
     },
 }
 
+/// What the pointer is on that does something with the mouse, for the
+/// status bar to tell. Time tells it from where the pointer is over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pointing {
+    Split(Split),
+    Tab,
+    HistoryTitle,
+}
+
+impl Studio {
+    /// Notes that the pointer is on something, or has left it.
+    pub(super) fn point_at(&mut self, what: Pointing, inside: bool, cx: &mut Context<Self>) {
+        let was = self.pointing;
+        match inside {
+            true => self.pointing = Some(what),
+            false if was == Some(what) => self.pointing = None,
+            false => {}
+        }
+        if self.pointing != was {
+            cx.notify();
+        }
+    }
+}
+
 /// A tab on its way to another group, or out of the window.
 struct DraggedTab(Panel);
 
@@ -90,6 +114,8 @@ impl Studio {
 
     fn do_it(&mut self, what: Do, window: &mut Window, cx: &mut Context<Self>) {
         let at = self.context.take().map_or(Point::default(), |menu| menu.at);
+        // What was pointed at may be gone, and nothing says that it left.
+        self.pointing = None;
         let layout = self.layout.clone();
         match what {
             Do::Move(panel, group) => self.move_panel(panel, group, cx),
@@ -184,11 +210,16 @@ impl Studio {
 
     pub(super) fn split_handle(&self, split: Split, cx: &mut Context<Self>) -> Stateful<Div> {
         let vertical = split == Split::Side;
+        let group = SharedString::from(format!("split-{}", split as usize));
         let handle = div()
             .id(("split", split as usize))
             .debug_selector(|| format!("{split:?}"))
+            .group(group.clone())
             .absolute()
             .occlude()
+            .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                this.point_at(Pointing::Split(split), *inside, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
@@ -214,8 +245,11 @@ impl Studio {
                     cx.notify();
                 }),
             );
+        // A border that can be dragged says so as soon as it is pointed at.
         let active = self.drag.as_ref().is_some_and(|d| d.split == split);
-        let line = div().bg(rgb(if active { ACCENT } else { LINE }));
+        let line = div()
+            .bg(rgb(if active { ACCENT } else { LINE }))
+            .group_hover(group, |s| s.bg(rgb(ACCENT)));
         // The line is thin, the part that can be grabbed is not.
         if vertical {
             handle
@@ -485,7 +519,10 @@ impl Studio {
             .when(!matches!(place, Place::Window { .. }), |s| {
                 // Dragging a tab takes its panel to another group, or out of
                 // the window.
-                s.on_drag(DraggedTab(panel), move |tab, _, _, cx| {
+                s.on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                    this.point_at(Pointing::Tab, *inside, cx);
+                }))
+                .on_drag(DraggedTab(panel), move |tab, _, _, cx| {
                     let panel = tab.0;
                     let begin = |this: &mut Studio, cx: &mut Context<Studio>| {
                         this.tab_drag = Some(panel);

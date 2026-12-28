@@ -147,6 +147,9 @@ pub struct Studio {
     tab_drag: Option<Panel>,
     /// Whether the history is being dragged out of the window.
     history_drag: bool,
+    /// What the pointer is on, for the status bar to say what the mouse does
+    /// with it.
+    pointing: Option<workbench::Pointing>,
     /// The window that was used last, where questions are asked. None is the
     /// main one.
     at: Option<WindowId>,
@@ -222,6 +225,7 @@ impl Studio {
             floats: vec![],
             tab_drag: None,
             history_drag: false,
+            pointing: None,
             at: None,
             search_watched: false,
             grip: Grip::default(),
@@ -625,6 +629,8 @@ impl Studio {
         self.palette = None;
         self.menu = None;
         self.context = None;
+        // What was pointed at may be gone, and nothing says that it left.
+        self.pointing = None;
         if action != ClearSelection {
             self.message = None;
         }

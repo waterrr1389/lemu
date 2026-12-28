@@ -244,6 +244,17 @@ pub fn menu_row(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         .hover(|s| s.bg(rgb(RAISED)))
 }
 
+/// Dots that say that what they stand beside can be dragged.
+pub fn grip() -> Div {
+    let dot = || div().size(px(2.)).rounded_full().bg(rgb(FAINT));
+    let line = || column().gap(px(2.)).child(dot()).child(dot()).child(dot());
+    row()
+        .flex_shrink_0()
+        .gap(px(2.))
+        .child(line())
+        .child(line())
+}
+
 pub fn key_hint(key: impl Into<SharedString>) -> Div {
     div()
         .px(px(5.))
