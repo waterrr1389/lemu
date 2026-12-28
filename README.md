@@ -28,8 +28,9 @@ Supported: RV32 and RV64; IMAFDC, Zicsr and Zifencei; machine, supervisor and
 user mode; Sv32 and Sv39 address translation; physical memory protection; traps
 and interrupts. xv6, Linux and Alpine Linux run on it.
 
-> **Status.** All components are usable. Interfaces may change before 1.0. Only
-> x86-64 Linux has been tested. See [Limitations](#limitations).
+> **Status.** All components are usable. Interfaces may change before 1.0. The
+> library and the command line are tested on Linux, macOS and Windows; the other
+> components on Linux only. See [Limitations](#limitations).
 
 ## Quick start
 
@@ -224,6 +225,7 @@ cargo test --release --test long_run -- --ignored --nocapture
 - No network device.
 - One hart per machine.
 - RISC-V only. AArch64 is planned.
+- On Windows, `lemu run` takes input from a file or a pipe, not from the terminal.
 
 ## Documentation
 
