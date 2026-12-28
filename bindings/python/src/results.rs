@@ -259,11 +259,13 @@ impl Difference {
             all.filter_map(|(index, name)| Some((name, machine.control(index)?)))
                 .collect()
         };
+        // Boards have different registers.
         let differing = |a: Values, b: Values| {
-            let pairs = a.into_iter().zip(b);
-            pairs
-                .filter(|(a, b)| a.1 != b.1)
-                .map(|(a, b)| (a.0, (a.1, b.1)))
+            let others: BTreeMap<_, _> = b.into_iter().collect();
+            a.into_iter()
+                .filter_map(|(name, x)| Some((others.get(&name).copied()?, name, x)))
+                .filter(|(y, _, x)| x != y)
+                .map(|(y, name, x)| (name, (x, y)))
                 .collect::<BTreeMap<_, _>>()
         };
         let memory: Vec<_> = a

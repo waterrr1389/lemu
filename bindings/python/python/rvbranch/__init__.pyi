@@ -149,7 +149,8 @@ class Machine:
     def step_at(self, position: int) -> Step:
         """What the step from a past position did."""
     def compare(self, other: Machine) -> Difference:
-        """How the present states of two machines differ."""
+        """How the present states of two machines differ. Registers that only one
+        of them has are not listed."""
 
     def address(self, name: str) -> int:
         """The address of a symbol. Raises KeyError if there is none."""

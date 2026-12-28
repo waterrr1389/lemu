@@ -346,3 +346,18 @@ def test_floating_point_registers_have_64_bits_on_every_machine():
     assert machine.registers["fa0"] == 0x3FF8_0000_0000_0000
     machine.registers["fa0"] = -1
     assert machine.registers["fa0"] == (1 << 64) - 1
+
+
+def test_machines_with_different_registers_are_compared_by_name():
+    virt = rvbranch.Machine(MONITOR, board="virt")
+    basic = rvbranch.Machine(MONITOR, board="basic")
+    virt.registers["s1"] = basic.registers["s1"] + 1
+    virt.controls["mscratch"] = 5
+    virt.pc = virt.pc + 4
+    difference = virt.compare(basic)
+    assert difference.registers["s1"] == (virt.registers["s1"], basic.registers["s1"])
+    assert difference.registers["pc"] == (virt.pc, basic.pc)
+    for name, values in difference.controls.items():
+        assert values == (virt.controls[name], basic.controls[name])
+    assert difference.controls["mscratch"] == (5, 0)
+    assert "ft0" not in difference.registers
