@@ -1,0 +1,646 @@
+//! `lemu gdb` with a real GDB, which `LEMU_GDB` can name:
+//! `cargo test -p lemu-cli --test gdb -- --ignored`.
+//!
+//! With `LEMU_GDB_SERVER=qemu` the same tests ask the GDB server of QEMU, an
+//! independent reference. What a program does is the same there, and so is what
+//! GDB says about it. Tests of what only LeMU does pass over it.
+
+use std::{
+    io::{BufRead, BufReader, Read},
+    path::Path,
+    process::{Child, ChildStderr, ChildStdin, Command, Stdio},
+    sync::{Arc, Mutex},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const LEDGER: &str = "ledger.elf";
+/// The directory of the program, which its debug information starts from.
+const SOURCES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/gdb");
+/// Much longer than anything here takes.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// What a process prints, collected while it runs.
+struct Output {
+    text: Arc<Mutex<Vec<u8>>>,
+    reader: JoinHandle<()>,
+}
+
+impl Output {
+    fn of(mut from: impl Read + Send + 'static) -> Self {
+        let text = Arc::new(Mutex::new(Vec::new()));
+        let shared = text.clone();
+        let reader = thread::spawn(move || {
+            let mut bytes = [0; 4096];
+            while let Ok(count @ 1..) = from.read(&mut bytes) {
+                shared.lock().unwrap().extend(&bytes[..count]);
+            }
+        });
+        Self { text, reader }
+    }
+
+    fn so_far(&self) -> String {
+        String::from_utf8_lossy(&self.text.lock().unwrap()).into()
+    }
+
+    #[track_caller]
+    fn wait_for(&self, expected: &str) {
+        let started = Instant::now();
+        while !self.so_far().contains(expected) {
+            let text = self.so_far();
+            assert!(started.elapsed() < PATIENCE, "no {expected:?} in:\n{text}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn all(self) -> String {
+        self.reader.join().unwrap();
+        String::from_utf8_lossy(&self.text.lock().unwrap()).into()
+    }
+}
+
+/// Whether the process ended by itself, within the time that is reasonable.
+fn ends(child: &mut Child) -> bool {
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > PATIENCE {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+/// Whether QEMU takes the place of LeMU.
+fn is_qemu() -> bool {
+    match std::env::var("LEMU_GDB_SERVER").as_deref() {
+        Err(_) | Ok("lemu") => false,
+        Ok("qemu") => true,
+        Ok(name) => panic!("LEMU_GDB_SERVER is lemu or qemu, not {name}"),
+    }
+}
+
+/// Whether a test does not apply because QEMU is asked, and says why.
+fn only_lemu(reason: &str) -> bool {
+    if is_qemu() {
+        eprintln!("skipped with QEMU: {reason}");
+    }
+    is_qemu()
+}
+
+/// A running `lemu gdb`, or QEMU.
+struct Server {
+    child: Child,
+    port: u16,
+    /// The console of the machine.
+    output: Output,
+    _input: ChildStdin,
+    _errors: Output,
+}
+
+impl Server {
+    fn start(program: &Path) -> Self {
+        if is_qemu() {
+            return Self::start_qemu(program);
+        }
+        let mut lemu = Command::new(env!("CARGO_BIN_EXE_lemu"));
+        lemu.arg("gdb").arg(program).args(["--port", "0"]);
+        Self::spawn(&mut lemu, |line| {
+            line.strip_prefix("Waiting for gdb on 127.0.0.1:")
+        })
+    }
+
+    fn start_qemu(program: &Path) -> Self {
+        const ELF_CLASS: usize = 4;
+        let bits = match std::fs::read(program).unwrap()[ELF_CLASS] {
+            1 => 32,
+            _ => 64,
+        };
+        // QEMU says which port it chose only when it waits for a connection.
+        // Choosing one for it could give two tests the same.
+        let socket = "socket,id=gdb,host=127.0.0.1,port=0,server=on,wait=on,nodelay=on";
+        let mut qemu = Command::new(format!("qemu-system-riscv{bits}"));
+        qemu.args(["-machine", "virt", "-bios", "none", "-display", "none"])
+            .args(["-serial", "stdio", "-monitor", "none"])
+            .args(["-S", "-chardev", socket, "-gdb", "chardev:gdb"])
+            .arg("-kernel")
+            .arg(program);
+        Self::spawn(&mut qemu, |line| {
+            let (_, address) = line.split_once("disconnected:tcp:127.0.0.1:")?;
+            Some(address.split_once(',')?.0)
+        })
+    }
+
+    /// Starts a server, whose first line of errors has the port.
+    fn spawn(command: &mut Command, port: impl Fn(&str) -> Option<&str>) -> Self {
+        let command = command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+        let mut errors: BufReader<ChildStderr> = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        errors.read_line(&mut line).unwrap();
+        let port = port(line.trim()).and_then(|port| port.parse().ok());
+        Self {
+            port: port.unwrap_or_else(|| panic!("no port in {line:?}")),
+            output: Output::of(child.stdout.take().unwrap()),
+            _input: child.stdin.take().unwrap(),
+            _errors: Output::of(errors),
+            child,
+        }
+    }
+
+    fn ledger() -> Self {
+        Self::start(&Path::new(SOURCES).join(LEDGER))
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn gdb_program() -> String {
+    if let Ok(name) = std::env::var("LEMU_GDB") {
+        return name;
+    }
+    let works = |name: &str| {
+        let version = Command::new(name).arg("--version").output();
+        version.is_ok_and(|output| output.status.success())
+    };
+    let names = ["riscv64-linux-gnu-gdb", "gdb-multiarch", "gdb"];
+    let name = names.into_iter().find(|name| works(name));
+    name.expect("no GDB for RISC-V; LEMU_GDB can name one")
+        .to_string()
+}
+
+/// A GDB that is connected and carries out commands.
+struct Gdb {
+    child: Child,
+    output: Output,
+    errors: Output,
+}
+
+impl Gdb {
+    fn start(server: &Server, program: &Path, commands: &[&str]) -> Self {
+        let mut gdb = Command::new(gdb_program());
+        // Neither the user's settings nor the network matter here, and a GDB
+        // may be installed without the files that its Python needs.
+        gdb.args(["-nx", "-batch"])
+            .args(["-iex", "set debuginfod enabled off"])
+            .args(["-iex", "set python print-stack none"])
+            .args(["-ex", "set width 0"])
+            .args(["-ex", &format!("target remote 127.0.0.1:{}", server.port)]);
+        for command in commands {
+            // `set trace-commands` prints them elsewhere in newer versions.
+            gdb.args(["-ex", &format!("echo +{command}\\n"), "-ex", command]);
+        }
+        let mut child = gdb
+            .arg(program)
+            .current_dir(SOURCES)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Self {
+            output: Output::of(child.stdout.take().unwrap()),
+            errors: Output::of(child.stderr.take().unwrap()),
+            child,
+        }
+    }
+
+    /// As Ctrl-C in its terminal does.
+    fn interrupt(&self) {
+        let pid = self.child.id().to_string();
+        let kill = Command::new("kill").args(["-INT", &pid]).status();
+        assert!(kill.unwrap().success());
+    }
+
+    /// The commands with what they printed, and the errors.
+    #[track_caller]
+    fn finish(mut self) -> (String, String) {
+        let ended = ends(&mut self.child);
+        if !ended {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        let (output, errors) = (self.output.all(), self.errors.all());
+        assert!(ended, "GDB is stuck after:\n{output}\n{errors}");
+        (output, errors)
+    }
+}
+
+/// Runs the commands with the program that keeps a ledger.
+#[track_caller]
+fn debug(server: &Server, commands: &[&str]) -> (String, String) {
+    Gdb::start(server, Path::new(LEDGER), commands).finish()
+}
+
+/// The texts appear in this order.
+#[track_caller]
+fn assert_order(text: &str, expected: &[&str]) {
+    let mut rest = text;
+    for part in expected {
+        let at = rest.find(part);
+        let at = at.unwrap_or_else(|| panic!("`{part}` is missing or misplaced in:\n{text}"));
+        rest = &rest[at + part.len()..];
+    }
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_program_waits_at_its_start_with_registers_and_memory() {
+    if only_lemu("it starts in its own ROM") {
+        return;
+    }
+    let server = Server::ledger();
+    let (text, errors) = debug(
+        &server,
+        &[
+            "info registers",
+            "print ledger",
+            "print *favourite->next",
+            "x/s favourite->owner",
+            "x/2i $pc",
+            "print *(int *) 0",
+            "print favourite->balance",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "_start () at ./start.S:",
+            "+info registers",
+            "ra  ",
+            "sp  ",
+            "t6  ",
+            "pc             0x80000000\t0x80000000 <_start>",
+            "= {receipts = {0, 0, 0, 0, 0, 0, 0, 0}, limit = 5000, total = 0}",
+            "\"savings\", balance = 0, deposits = 0, next = 0x0}",
+            "\"wages\"",
+            "=> 0x80000000 <_start>:\tauipc\tsp,",
+            "+print *(int *) 0",
+            // The connection survived the mistake.
+            "= 1000",
+        ],
+    );
+    assert!(
+        errors.contains("Cannot access memory at address 0x0"),
+        "{errors}"
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_breakpoint_shows_the_calls_and_their_arguments() {
+    let server = Server::ledger();
+    let (text, _) = debug(
+        &server,
+        &[
+            "break deposit",
+            "continue",
+            "backtrace",
+            "print *account",
+            "finish",
+            "continue",
+            "print *account",
+            "delete",
+            "finish",
+            "finish",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "Breakpoint 1 at 0x",
+            "Breakpoint 1, deposit (account=0x80001020 <wages>, amount=10) at ./ledger.c:",
+            "#0  deposit (account=0x80001020 <wages>, amount=10)",
+            "#1  0x",
+            "in pay (account=0x80001020 <wages>, day=1)",
+            "#2  0x",
+            "in main ()",
+            "\"wages\", balance = 1000, deposits = 0, next = 0x80001000 <savings>}",
+            "+finish",
+            "pay (account=0x80001020 <wages>, day=1)",
+            "+continue",
+            "Breakpoint 1, deposit (account=0x80001000 <savings>, amount=20)",
+            "\"savings\", balance = 0,",
+            "+finish",
+            "pay (account=0x80001000 <savings>, day=2)",
+            "+finish",
+            "in main ()",
+            "Value returned is $3 = 20",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_breakpoint_can_be_conditional_or_temporary() {
+    let server = Server::ledger();
+    let (text, _) = debug(
+        &server,
+        &[
+            "break deposit if amount == 70",
+            "continue",
+            "print amount",
+            "print ledger.total",
+            "tbreak print_number",
+            "continue",
+            "print value",
+            "info breakpoints",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "Breakpoint 1, deposit",
+            "$1 = 70",
+            "$2 = 210",
+            "Temporary breakpoint 2, print_number (value=550)",
+            "$3 = 550",
+            "stop only if amount == 70",
+            "breakpoint already hit 1 time",
+        ],
+    );
+    let (_, list) = text.split_once("+info breakpoints").unwrap();
+    assert!(!list.contains("print_number"), "{list}");
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn steps_follow_the_lines_of_the_source() {
+    let server = Server::ledger();
+    let (text, _) = debug(
+        &server,
+        &[
+            "break pay",
+            "continue",
+            "next",
+            "next",
+            "print ledger.total",
+            "continue",
+            "next",
+            "step",
+            "step",
+            "print account->balance",
+            "print $before = $pc",
+            "stepi",
+            "print $pc - $before == 2 || $pc - $before == 4",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "Breakpoint 1, pay (account=0x80001020 <wages>, day=1)",
+            "int amount = day * 10;",
+            "+next",
+            "deposit(account, amount);",
+            // Over the call, which did its work.
+            "+next",
+            "return amount;",
+            "$1 = 10",
+            "Breakpoint 1, pay (account=0x80001000 <savings>, day=2)",
+            "+next",
+            "deposit(account, amount);",
+            // Into it.
+            "+step",
+            "deposit (account=0x80001000 <savings>, amount=20)",
+            "account->balance += amount;",
+            "+step",
+            "account->deposits++;",
+            "$2 = 20",
+            "+stepi",
+            "$4 = 1",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_watchpoint_finds_who_writes() {
+    let server = Server::ledger();
+    let (text, _) = debug(
+        &server,
+        &[
+            "watch ledger.limit",
+            "continue",
+            "backtrace",
+            "print day",
+            "continue",
+            "print day",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "Hardware watchpoint 1: ledger.limit",
+            // Not by the days before, which write next to it.
+            "Hardware watchpoint 1: ledger.limit",
+            "Old value = 5000",
+            "New value = 90",
+            "#0  main () at ./ledger.c:",
+            "$1 = 8",
+            "Old value = 90",
+            "New value = 429496729690",
+            "$2 = 9",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn reading_and_a_place_behind_a_pointer_can_be_watched() {
+    let server = Server::ledger();
+    let (text, _) = debug(
+        &server,
+        &[
+            "rwatch favourite",
+            "continue",
+            "backtrace",
+            "delete",
+            "break deposit",
+            "continue",
+            "delete",
+            "watch -l account->balance",
+            "continue",
+            "continue",
+            "print *account",
+            "delete",
+            "awatch ledger.total",
+            "continue",
+            "continue",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "Hardware read watchpoint 1: favourite",
+            "Value = (struct account *) 0x80001020 <wages>",
+            "#0  0x",
+            "in main ()",
+            "Hardware watchpoint 3: -location account->balance",
+            "Old value = 1000",
+            "New value = 1010",
+            // The day after belongs to the other account.
+            "Old value = 1010",
+            "New value = 1040",
+            "deposits = 1,",
+            "Hardware access (read/write) watchpoint 4: ledger.total",
+            "Value = 30",
+            "Old value = 30",
+            "New value = 60",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn values_can_be_changed_before_going_on() {
+    let server = Server::ledger();
+    let (text, _) = debug(
+        &server,
+        &[
+            "break deposit",
+            "continue",
+            "set variable amount = 1010",
+            "set variable ledger.limit = -7",
+            "set variable savings = wages",
+            "print savings",
+            "print $s1 = 0x123456789abcdef0",
+            "print/x $s1",
+            "delete",
+            "break print_number",
+            "continue",
+            "print value",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "\"wages\", balance = 1000, deposits = 0, next = 0x80001000 <savings>}",
+            "= 0x123456789abcdef0",
+            // 1000 more than without the change.
+            "Breakpoint 2, print_number (value=1550)",
+            "= 1550",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_running_program_can_be_interrupted() {
+    let server = Server::ledger();
+    let gdb = Gdb::start(
+        &server,
+        Path::new(LEDGER),
+        &[
+            "break main",
+            "continue",
+            "set variable endless = 1",
+            "continue",
+            "backtrace",
+            "print endless",
+            "set variable endless = 0",
+            "advance halt", // which is in _start
+            "print $a0",
+        ],
+    );
+    server.output.wait_for("550\n");
+    gdb.interrupt();
+    let (text, _) = gdb.finish();
+    assert_order(
+        &text,
+        &[
+            "Program received signal SIGINT, Interrupt.",
+            "in main ()",
+            "+print endless",
+            "= 1",
+            "_start () at ./start.S:",
+            "= 0",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn the_machine_can_still_be_seen_after_the_program_ended() {
+    if only_lemu("EBREAK does not end a program there") {
+        return;
+    }
+    let server = Server::ledger();
+    let (text, errors) = debug(&server, &["continue", "print ledger.total", "print $a0"]);
+    assert_order(&text, &["+continue", "+print ledger.total", "= 550", "= 0"]);
+    // GDB prints what the server says to one of them.
+    let all = text + &errors;
+    assert!(all.contains("ended with exit code 0"), "{all}");
+    server.output.wait_for("550\n");
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_second_gdb_is_told_why_it_cannot_connect() {
+    if only_lemu("it does not say so") {
+        return;
+    }
+    let server = Server::ledger();
+    let first = Gdb::start(
+        &server,
+        Path::new(LEDGER),
+        &[
+            "break main",
+            "continue",
+            "set variable endless = 1",
+            "continue",
+            "print ledger.total",
+        ],
+    );
+    server.output.wait_for("550\n");
+    let (_, errors) = debug(&server, &[]);
+    assert!(errors.contains("another GDB is connected"), "{errors}");
+    first.interrupt();
+    let (text, _) = first.finish();
+    assert_order(&text, &["SIGINT", "= 550"]);
+    let (text, _) = debug(&server, &["print ledger.total"]);
+    assert_order(&text, &["= 550"]);
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_machine_outlives_the_connection_however_gdb_leaves() {
+    if only_lemu("it runs on without GDB") {
+        return;
+    }
+    let server = Server::ledger();
+    // Whether GDB leaves by itself or is told to.
+    debug(&server, &["break print_number", "continue"]);
+    let (text, _) = debug(&server, &["print value", "detach"]);
+    assert_order(&text, &["print_number (value=550)", "$1 = 550"]);
+    // Nothing is left of the breakpoints of the one before.
+    let (text, _) = debug(&server, &["finish", "print ledger.total", "kill"]);
+    assert_order(&text, &["main () at", "$1 = 550", "+kill"]);
+    // Connecting again kills, too, and does not even ask here.
+    let again = format!("target remote 127.0.0.1:{}", server.port);
+    let commands = ["print ledger.total", &again, "print ledger.total + 1"];
+    let (text, _) = debug(&server, &commands);
+    assert_order(&text, &["= 550", "+target remote", "= 551"]);
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_program_of_32_bits_has_registers_of_32_bits() {
+    let program = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../web/programs/system-nemu.elf"
+    );
+    let program = Path::new(program);
+    let server = Server::start(program);
+    let gdb = Gdb::start(
+        &server,
+        program,
+        &["break main", "continue", "print sizeof($sp)", "x/i $pc"],
+    );
+    let (text, _) = gdb.finish();
+    assert_order(&text, &["Breakpoint 1, 0x", "in main ()", "= 4", "<main"]);
+}
