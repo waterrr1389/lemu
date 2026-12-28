@@ -1,11 +1,17 @@
 //! One machine with its past, and the position somebody looks at.
 
-use super::stops::{Hit, Lookout, Point};
+use super::{
+    memory,
+    stops::{Hit, Lookout, Point},
+};
 use lemu::{
-    Access, Computer, Edit, Event, Execution, Input, Machine, Observer, Progress, Recording, Stop,
-    Trap, history::Stepper, riscv::Exception,
+    Access, Computer, Edit, Event, Execution, Flow, Input, Machine, Observer, Progress, Recording,
+    Step, Stop, Trap,
+    history::{Nearby, Stepper},
+    riscv::Exception,
 };
 use std::{
+    cell::RefCell,
     ops::Range,
     sync::{
         Arc,
@@ -23,6 +29,8 @@ pub struct Timeline {
     /// The machine at an earlier position than the last one, while that is
     /// looked at.
     past: Option<Box<Machine>>,
+    /// Makes looking around here cheap.
+    nearby: RefCell<Nearby<Machine>>,
 }
 
 /// How a machine that runs live is connected with the outside, between parts of
@@ -81,6 +89,51 @@ struct Context {
     privilege: u8,
 }
 
+impl Context {
+    fn of(machine: &Machine) -> Self {
+        Self {
+            pc: machine.pc(),
+            stack: machine.register(machine.isa().stack_pointer),
+            space: machine.address_space(),
+            privilege: machine.privilege(),
+        }
+    }
+
+    /// Whether both are of one thread that has not called or returned in
+    /// between.
+    fn is_with(&self, other: &Self) -> bool {
+        Self {
+            pc: other.pc,
+            ..*self
+        } == *other
+    }
+}
+
+/// Finds the last trap that a thread was in when it had this stack.
+struct Trapped {
+    thread: Context,
+    /// Where the machine was when asked last, and its position.
+    here: Option<(Context, u64)>,
+    /// The position before the trap, and whether that was an interrupt of the
+    /// instruction where the thread is.
+    found: Option<(u64, bool)>,
+}
+
+impl Observer<Machine> for Trapped {
+    fn stop(&mut self, machine: &Machine) -> bool {
+        self.here = Some((Context::of(machine), machine.position()));
+        false
+    }
+    fn trap(&mut self, trap: Trap, _: u64) {
+        if let Some((context, position)) = self.here
+            && context.is_with(&self.thread)
+        {
+            let interrupted = trap.interrupt && context == self.thread;
+            self.found = Some((position, interrupted));
+        }
+    }
+}
+
 impl Leaving {
     fn new(range: Range<u64>) -> Self {
         Self {
@@ -93,12 +146,7 @@ impl Leaving {
 
     fn arrived(&mut self, machine: &Machine) -> bool {
         let position = machine.position();
-        let context = Context {
-            pc: machine.pc(),
-            stack: machine.register(machine.isa().stack_pointer),
-            space: machine.address_space(),
-            privilege: machine.privilege(),
-        };
+        let context = Context::of(machine);
         let last = self.here.replace((context, position));
         let interrupt = std::mem::take(&mut self.interrupt);
         // Two parts of a run ask twice where they meet.
@@ -217,7 +265,11 @@ fn cancellable<T>(interrupted: &AtomicBool, search: impl FnOnce(Arc<Progress>) -
 
 impl Timeline {
     pub fn new(run: Execution<Machine>) -> Self {
-        Self { run, past: None }
+        Self {
+            run,
+            past: None,
+            nearby: RefCell::default(),
+        }
     }
 
     /// The machine at the position that is looked at.
@@ -251,14 +303,19 @@ impl Timeline {
         self.run.take_output();
     }
 
+    /// The machine as it was at a position. `None` if that has not been executed.
+    pub fn at(&self, position: u64) -> Option<Machine> {
+        self.nearby.borrow_mut().at(self.recording(), position)
+    }
+
     /// Looks at another position in the past or at the end.
     pub fn go_to(&mut self, position: u64) -> Result<(), String> {
         if position == self.end() {
             self.past = None;
             return Ok(());
         }
-        let recording = self.recording();
-        let machine = recording.at(position).ok_or_else(|| {
+        let machine = self.at(position).ok_or_else(|| {
+            let recording = self.recording();
             let (start, end) = (recording.start(), recording.end());
             format!("position {position} has not been executed; there are {start} to {end}")
         })?;
@@ -336,7 +393,8 @@ impl Timeline {
             let to = target.min(self.end());
             let machine = cancellable(interrupted, |progress| {
                 let recording = self.recording().with_progress(progress);
-                recording.replay(start, to, &mut listener)
+                let mut nearby = self.nearby.borrow_mut();
+                nearby.replay(&recording, start, to, &mut listener)
             });
             let Some(machine) = machine else {
                 return Reason::Interrupted;
@@ -405,38 +463,122 @@ impl Timeline {
         }
     }
 
-    /// The last hit in a range, looking at the latest stretch first. An error
-    /// means that the search was interrupted.
+    /// The last hit in a range. An error means that the search was interrupted.
     fn search_back(
         &self,
         range: Range<u64>,
         points: &[Point],
         interrupted: &AtomicBool,
     ) -> Result<Option<Hit>, ()> {
-        let edits = self.edits();
-        // Replaying is cheapest from where a snapshot is.
-        let mut starts: Vec<_> = self
-            .recording()
-            .snapshots()
-            .map(|snapshot| snapshot.position())
-            .filter(|position| range.contains(position) && *position > range.start)
-            .collect();
-        starts.insert(0, range.start);
+        let (edits, before) = (self.edits(), range.end);
+        let lookout = || Lookout::last(points, before, edits.clone());
+        self.backwards(range, interrupted, lookout, |lookout| lookout.hit)
+    }
+
+    /// What is `found` in the latest stretch of a range that has it, by an
+    /// observer that listens to the whole stretch. An error means that this was
+    /// interrupted.
+    fn backwards<O: Observer<Machine>, T>(
+        &self,
+        range: Range<u64>,
+        interrupted: &AtomicBool,
+        observer: impl Fn() -> O,
+        found: impl Fn(O) -> Option<T>,
+    ) -> Result<Option<T>, ()> {
         cancellable(interrupted, |progress| {
             let recording = self.recording().with_progress(progress);
+            let mut nearby = self.nearby.borrow_mut();
+            // What is looked for may be close, so there should be places to
+            // start from close by, besides the snapshots.
+            nearby.at(&recording, range.end).ok_or(())?;
+            let snapshots = recording.snapshots().map(|snapshot| snapshot.position());
+            let mut starts: Vec<_> = snapshots
+                .chain(nearby.positions())
+                .filter(|position| range.contains(position) && *position > range.start)
+                // An observer is asked at the end of a stretch before anything
+                // arrives there, and would not see that it did.
+                .filter(|position| {
+                    let events = recording.events();
+                    events
+                        .binary_search_by_key(position, |event| event.0)
+                        .is_err()
+                })
+                .collect();
+            starts.sort_unstable();
+            starts.dedup();
+            starts.insert(0, range.start);
             let mut end = range.end;
             for &start in starts.iter().rev() {
-                let mut lookout = Lookout::last(points, range.end, edits.clone());
+                let mut observer = observer();
                 if start < end {
-                    recording.replay(start, end, &mut lookout).ok_or(())?;
+                    nearby
+                        .replay(&recording, start, end, &mut observer)
+                        .ok_or(())?;
                 }
-                if lookout.hit.is_some() {
-                    return Ok(lookout.hit);
+                if let Some(found) = found(observer) {
+                    return Ok(Some(found));
                 }
                 end = start;
             }
             Ok(None)
         })
+    }
+
+    /// Goes back by one instruction, or to a point before that. As a step
+    /// forward does with [`go_on`](Self::go_on), it goes past the handlers of
+    /// interrupts, of which several may follow each other, but not past points in
+    /// them.
+    pub fn step_back(&mut self, points: &[Point], interrupted: &AtomicBool) -> Reason {
+        loop {
+            let here = self.position();
+            if here == self.recording().start() {
+                return Reason::Start;
+            }
+            let last = self.at(here - 1).expect("it has been executed");
+            let Some(before) = self.before_interrupt(&last, interrupted) else {
+                if points.is_empty() {
+                    self.past = Some(last.into());
+                    return Reason::Limit;
+                }
+                return self.back(1, points, interrupted);
+            };
+            match self.back(here - before, points, interrupted) {
+                Reason::Limit => {}
+                // The program was at this place all the time.
+                Reason::Hit(hit) if hit.step == before => {}
+                reason => return reason,
+            }
+        }
+    }
+
+    /// If the step from `last`, the position before this one, returned from the
+    /// handler of an interrupt: the position before that interrupt, where the
+    /// program was at the same place. Other threads may have run in between, but
+    /// not for long. `None` also if this was interrupted.
+    fn before_interrupt(&self, last: &Machine, interrupted: &AtomicBool) -> Option<u64> {
+        /// Finding nothing takes as long as executing these, and that happens
+        /// where a new process begins.
+        const MOST: u64 = 1 << 24;
+        let returns = |raw| last.flow(raw) == Flow::TrapReturn;
+        let mut raw = [0; 4];
+        // Most steps are told by this, without a copy that executes them.
+        if !memory::read_code(last, last.pc(), &mut raw) || !returns(u32::from_le_bytes(raw)) {
+            return None;
+        }
+        let (raw, _) = Step::take(&mut last.clone()).ok()?.inst?;
+        if !returns(raw) {
+            return None;
+        }
+        let trapped = || Trapped {
+            thread: Context::of(self.machine()),
+            here: None,
+            found: None,
+        };
+        let here = self.position();
+        let first = here.saturating_sub(MOST).max(self.recording().start());
+        let trap = self.backwards(first..here, interrupted, trapped, |trapped| trapped.found);
+        let (position, interrupted) = trap.ok()??;
+        interrupted.then_some(position)
     }
 
     /// Asks the recording something that may take long.
@@ -694,6 +836,34 @@ mod tests {
         }
     }
 
+    /// Searches back from twice as far as the change, where a stretch begins.
+    #[test]
+    fn a_change_where_a_stretch_begins_counts_when_looking_back() {
+        const HALF: u64 = 5000;
+        let mut timeline = counting();
+        timeline.forward(HALF, &[], &quiet(), |_| {});
+        let left = timeline.machine().pc();
+        timeline.edit(Edit::Register(10, 1_000_000)).unwrap();
+        timeline.edit(Edit::Pc(BASE + 4)).unwrap();
+        assert_ne!(left, BASE + 4);
+        timeline.forward(HALF, &[], &quiet(), |_| {});
+        let symbols = Symbols::default();
+        let names = expr::Names::new(timeline.machine(), &symbols);
+        let parse = |text| expr::parse(text, &names).unwrap();
+        // It begins to hold by the edit.
+        let begins = point(1, Kind::When(parse("a0 >= 1000000")));
+        // The program was about to be there when the edit led it away.
+        let place = Kind::Code {
+            addr: left,
+            condition: Some(parse("a0 < 1000000")),
+            owner: None,
+        };
+        for point in [begins, point(2, place)] {
+            let hits = expected(&timeline, &point);
+            check(&timeline, &point, &hits, 2 * HALF);
+        }
+    }
+
     /// A program that turns the translation of its loads on and off.
     fn switching() -> Timeline {
         let code = [
@@ -870,6 +1040,106 @@ mod tests {
             timeline.go_to(5).unwrap();
             assert_eq!(step(&mut timeline, LOOP..LOOP + 4), (9, LOOP + 4, [1, 1]));
         }
+    }
+
+    #[test]
+    fn a_step_back_repeats_few_steps_after_the_first() {
+        const STEPS: u64 = 3_000_000;
+        let mut timeline = interruptible();
+        timeline.forward(STEPS, &[], &quiet(), |_| {});
+        // Its handler is among the steps that are gone back over.
+        timeline.send(vec![Input::Interrupt(3)]).unwrap();
+        timeline.forward(500, &[], &quiet(), |_| {});
+        let replayed = |timeline: &Timeline| timeline.recording().replayed();
+        let step = |timeline: &mut Timeline| {
+            assert_eq!(timeline.step_back(&[], &quiet()), Reason::Limit);
+            assert!((LOOP..LOOP + 8).contains(&timeline.machine().pc()));
+        };
+        step(&mut timeline);
+        let first = replayed(&timeline);
+        assert!(first > 0);
+        (0..1000).for_each(|_| step(&mut timeline));
+        // Each alone would repeat almost all of them.
+        let each = (replayed(&timeline) - first) / 1000;
+        assert!(each < 1000, "{each} steps for each");
+    }
+
+    /// Two threads that count in a0 for ever, each on its own stack. The handler
+    /// of an interrupt goes on with the other one.
+    fn switching_threads() -> Timeline {
+        let image = [
+            0x0000_0297_u32, // auipc t0, 0
+            0x0342_8293,     // addi t0, t0, 52
+            0x3052_9073,     // csrw mtvec, t0
+            0x0000_0317,     // auipc t1, 0
+            0x0203_0313,     // addi t1, t1, 32
+            0x3403_1073,     // csrw mscratch, t1
+            0x8000_2137,     // lui sp, 0x80002
+            0x8000_33b7,     // lui t2, 0x80003
+            0x3044_5073,     // csrwi mie, 8
+            0x3004_5073,     // csrwi mstatus, 8
+            0x0000_0013,     // nop
+            0x0015_0513,     // both threads: addi a0, a0, 1
+            0xffdf_f06f,     // j both
+            0x3410_2e73,     // handler: csrr t3, mepc
+            0x340e_1e73,     // csrrw t3, mscratch, t3
+            0x341e_1073,     // csrw mepc, t3
+            0x0001_0e93,     // mv t4, sp
+            0x0003_8113,     // mv sp, t2
+            0x000e_8393,     // mv t2, t4
+            0x3020_0073,     // mret
+        ];
+        let image: Vec<u8> = image.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let program = Program::load("switching", &image).unwrap();
+        let machine = program.machine_with(Config::default()).unwrap();
+        Timeline::new(Execution::new(machine))
+    }
+
+    #[test]
+    fn the_return_from_an_interrupt_to_a_thread_is_gone_back_over_with_few_steps() {
+        let mut timeline = switching_threads();
+        timeline.forward(6_000_000, &[], &quiet(), |_| {});
+        let stack = |timeline: &Timeline| timeline.machine().register(2);
+        let (first, before) = (stack(&timeline), timeline.position());
+        // The other thread runs for longer than what is indexed at once.
+        timeline.send(vec![Input::Interrupt(3)]).unwrap();
+        timeline.forward(1_500_000, &[], &quiet(), |_| {});
+        assert_ne!(stack(&timeline), first);
+        timeline.send(vec![Input::Interrupt(3)]).unwrap();
+        // The interrupt and its handler, and nothing of the thread yet.
+        timeline.forward(8, &[], &quiet(), |_| {});
+        assert_eq!(stack(&timeline), first);
+
+        let replayed = timeline.recording().replayed();
+        assert_eq!(timeline.step_back(&[], &quiet()), Reason::Limit);
+        // Twice through what the other thread did, and from the last snapshot
+        // to it, but not through the whole past.
+        let replayed = timeline.recording().replayed() - replayed;
+        assert!(replayed < 7_000_000, "{replayed} steps");
+        // In the thread that was interrupted, not in the other one.
+        assert_eq!(timeline.position(), before - 1);
+    }
+
+    #[test]
+    fn a_point_close_by_is_found_with_few_steps() {
+        let mut timeline = interruptible();
+        timeline.forward(3_000_000, &[], &quiet(), |_| {});
+        let loops = Kind::Code {
+            addr: LOOP,
+            condition: None,
+            owner: None,
+        };
+        let points = [point(1, loops)];
+        timeline.back(u64::MAX, &points, &quiet());
+        let first = timeline.recording().replayed();
+        for _ in 0..1000 {
+            let before = timeline.position();
+            let reason = timeline.back(u64::MAX, &points, &quiet());
+            assert!(matches!(reason, Reason::Hit(_)), "{reason:?}");
+            assert_eq!(timeline.position(), before - 2);
+        }
+        let each = (timeline.recording().replayed() - first) / 1000;
+        assert!(each < 2000, "{each} steps for each");
     }
 
     #[test]

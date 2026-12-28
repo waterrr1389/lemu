@@ -61,6 +61,21 @@ the replay it would cause, in proportion to how far back it is. So a step back
 from the present takes milliseconds after any number of steps, and a position
 long ago takes longer the longer ago it is.
 
+Going back step by step would take that time again and again. `Nearby` is for
+questions about places that are close to each other: on the way to a position it
+leaves copies, each at half of the distance that remained. The next questions
+start from the last one before them, and new copies are made where those are used
+up. So only the first one takes milliseconds, and there are at most 64 copies,
+which share their memory.
+
+It is no part of a recording or its meaning: every answer is the one that the
+recording itself gives, only sooner, and nothing of it is saved. It belongs to
+whoever looks around, and to one recording, which may grow. A fork has another
+recording and needs another `Nearby`.
+
+`Recording::replayed` counts the steps that answers have cost. Tests of speed
+compare that number, which does not depend on the host.
+
 The ignored test `long_run` goes through two billion steps. On a desktop with 16
 processors that did other work, too, two runs of it took 22 and 27 seconds up to
 the end and used 253 MB. Finding the last write one billion steps back took 2 to

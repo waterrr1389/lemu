@@ -11,6 +11,7 @@ mod calls;
 mod compare;
 mod execution;
 mod memory_index;
+mod nearby;
 mod recording;
 mod search;
 #[cfg(test)]
@@ -21,6 +22,7 @@ pub use breakpoints::{Accesses, Breakpoints, Hit, Lookout, Watch};
 pub use calls::{CallSearch, Frame, Stepper};
 pub use compare::{Comparison, Difference, compare, compare_machines};
 pub use execution::{Execution, Repeat};
+pub use nearby::Nearby;
 pub use recording::{Edit, Event, Progress, Recording};
 pub use search::{Search, Sought, WrittenBy};
 pub use trace::{Hop, State, Trace, Via};

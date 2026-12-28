@@ -575,25 +575,10 @@ impl Server {
         }
         let points = self.prepare(step, send);
         let subject = self.debugger.subject_mut();
-        // As a step forward goes past the handlers of interrupts, of which several
-        // may follow each other, but not past points in them.
-        let reason = loop {
-            let handled = if step {
-                subject.before_interrupt(&self.interrupted)?
-            } else {
-                None
-            };
-            let limit = match handled {
-                Some(before) => subject.timeline.position() - before,
-                None if step => 1,
-                None => u64::MAX,
-            };
-            match subject.timeline.back(limit, &points, &self.interrupted) {
-                Reason::Limit if handled.is_some() => {}
-                // The program was at this place all the time.
-                Reason::Hit(hit) if handled == Some(hit.step) => {}
-                reason => break reason,
-            }
+        let reason = if step {
+            subject.timeline.step_back(&points, &self.interrupted)
+        } else {
+            subject.timeline.back(u64::MAX, &points, &self.interrupted)
         };
         // As when going forward, GDB undoes a watched access itself.
         if let Reason::Hit(hit) = &reason

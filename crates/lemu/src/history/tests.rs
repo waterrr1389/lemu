@@ -320,6 +320,79 @@ fn every_past_state_comes_back() {
 }
 
 #[test]
+fn states_near_each_other_come_back() {
+    for_random_samples(30, |random, sample| {
+        // With the snapshot of the start only, so that all else is needed.
+        let recording = sample.run.recording();
+        let events = recording.events().iter().cloned();
+        let mut run =
+            Execution::repeat(recording.first().clone(), events, recording.end()).unwrap();
+        let mut nearby = Nearby::default();
+        let mut position = run.position();
+        for _ in 0..60 {
+            let expected = recording.at(position).unwrap();
+            assert!(nearby.at(run.recording(), position).unwrap() == expected);
+            let positions: Vec<_> = nearby.positions().collect();
+            assert!(positions.is_sorted() && positions.iter().all(|&at| at <= position));
+            let to = position + random.below(recording.end() - position + 1).min(50);
+            let end = nearby.replay(run.recording(), position, to, &mut ());
+            assert!(end.unwrap() == recording.at(to).unwrap());
+            position = match random.below(20) {
+                0 => random.below(recording.end() + 1),
+                _ => position.saturating_sub(random.below(10)),
+            };
+        }
+        // What arrives where a copy may have been made already counts, too.
+        let end = run.position();
+        nearby.at(run.recording(), end).unwrap();
+        run.edit(random_edit(random)).unwrap();
+        run.run(300);
+        for position in [run.position(), end] {
+            let expected = run.recording().at(position).unwrap();
+            assert!(nearby.at(run.recording(), position).unwrap() == expected);
+        }
+        assert!(nearby.at(run.recording(), run.position() + 1).is_none());
+    });
+}
+
+/// Counts in a0 for ever.
+fn counting(steps: u64) -> Execution<Machine> {
+    let code = [0x0015_0513_u32, 0xffdf_f06f]; // addi a0, a0, 1; j the first
+    let mut machine = Machine::new(Config::default()).unwrap();
+    let code: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
+    assert!(machine.write(RAM_BASE, &code));
+    let mut run = Execution::new(machine);
+    assert_eq!(run.run(steps), Stop::Limit);
+    run
+}
+
+#[test]
+fn a_step_back_repeats_few_steps_after_the_first() {
+    const STEPS: u64 = 3_000_000;
+    let run = counting(STEPS);
+    let mut nearby = Nearby::default();
+    nearby.at(run.recording(), STEPS).unwrap();
+    assert_eq!(run.recording().replayed(), STEPS);
+    for back in 1..=5000 {
+        nearby.at(run.recording(), STEPS - back).unwrap();
+        assert!(nearby.positions().count() < 32);
+    }
+    // Each alone would repeat almost all of them.
+    let each = (run.recording().replayed() - STEPS) / 5000;
+    assert!(each < 300, "{each} steps for each");
+}
+
+#[test]
+fn copies_stay_few_in_both_directions() {
+    let run = counting(300_000);
+    let mut nearby = Nearby::default();
+    for position in (0..300_000).step_by(700) {
+        nearby.at(run.recording(), position).unwrap();
+        assert!(nearby.positions().count() <= 64);
+    }
+}
+
+#[test]
 fn a_fork_that_nobody_changes_repeats_its_parent() {
     for_random_samples(300, |random, sample| {
         let recording = sample.run.recording();

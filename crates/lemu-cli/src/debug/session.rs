@@ -278,7 +278,7 @@ impl Subject {
 
     /// The step from a position in the recording.
     pub fn step_at(&self, position: u64) -> Option<Done> {
-        let machine = self.timeline.recording().at(position)?;
+        let machine = self.timeline.at(position)?;
         Some(Done {
             position,
             step: Step::take(&mut machine.clone()).ok()?,
@@ -419,7 +419,7 @@ impl Subject {
         let mut calls = vec![];
         for frame in self.frames(position, interrupted)?.into_iter().rev() {
             // Each in the address space that it ran in.
-            let machine = self.timeline.recording().at(position)?;
+            let machine = self.timeline.at(position)?;
             let scope = self.symbols().scope(&machine);
             // It was entered at another function if that one ended in a jump to
             // this one, or if a new process began there and returned. A name that
@@ -486,25 +486,6 @@ impl Subject {
         };
         let call = entered.and_then(|frame| frame.call);
         call.ok_or_else(|| "nothing here called this function".into())
-    }
-
-    /// If the last step returned from the handler of an interrupt: the position
-    /// before that interrupt, where the program was at the same place.
-    pub fn before_interrupt(&self, interrupted: &AtomicBool) -> Result<Option<u64>, String> {
-        let last = self.timeline.position().checked_sub(1);
-        let last = last.and_then(|before| self.step_at(before));
-        let returned = last
-            .and_then(|done| done.step.inst)
-            .is_some_and(|(raw, _)| self.machine().flow(raw) == Flow::TrapReturn);
-        if !returned {
-            return Ok(None);
-        }
-        // The first return of a new process has no trap that it belongs to.
-        let Ok(entered) = self.step_back(false, interrupted) else {
-            return Ok(None);
-        };
-        let trap = self.step_at(entered).and_then(|done| done.step.trap);
-        Ok(trap.filter(|trap| trap.interrupt).map(|_| entered))
     }
 
     /// Where the value in a location came from: every place it was copied from,
@@ -645,7 +626,7 @@ impl Subject {
                         )
                     }
                     Detail::Accessed(access) => {
-                        let machine = self.timeline.recording().at(hit.step);
+                        let machine = self.timeline.at(hit.step);
                         let scope = machine.as_ref().map(|m| self.symbols().scope(m));
                         let access = describe::access(access, scope.as_ref());
                         format!("Stopped at {}: {text}: step {} {access}", hit.id, hit.step)

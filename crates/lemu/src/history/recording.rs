@@ -177,6 +177,8 @@ pub struct Recording<C: Computer> {
     spacing: (u64, u64),
     memory: u64,
     progress: Option<Arc<Progress>>,
+    /// See [`replayed`](Self::replayed).
+    replayed: Arc<AtomicU64>,
 }
 
 impl<C: Computer> Recording<C> {
@@ -199,6 +201,7 @@ impl<C: Computer> Recording<C> {
             spacing: (SPACING, STEPS_PER_BYTE),
             memory: MEMORY,
             progress: None,
+            replayed: Arc::default(),
         }
     }
 
@@ -270,6 +273,14 @@ impl<C: Computer> Recording<C> {
         }
     }
 
+    /// How many steps have been executed again to answer questions about this
+    /// recording and its copies: what the answers have cost, however fast the
+    /// host is. What a [`Search`](super::Search) or a finished
+    /// [`Trace`](super::Trace) executes is not in it.
+    pub fn replayed(&self) -> u64 {
+        self.replayed.load(Relaxed)
+    }
+
     pub(super) fn is_cancelled(&self) -> bool {
         self.progress.as_ref().is_some_and(|p| p.is_cancelled())
     }
@@ -329,6 +340,7 @@ impl<C: Computer> Recording<C> {
             next: mark.events,
             printed: mark.printed,
             progress: self.progress.as_deref(),
+            replayed: Some(&self.replayed),
         }
     }
 
@@ -364,6 +376,7 @@ impl<C: Computer> Recording<C> {
             spacing: self.spacing,
             memory: self.memory,
             progress: None,
+            replayed: Arc::default(),
         };
         Some((replay.finish(), recording))
     }
@@ -448,11 +461,13 @@ pub(super) struct Replay<'a, C: Computer> {
     /// Bytes printed before the mark it started from.
     printed: u64,
     progress: Option<&'a Progress>,
+    /// Where its steps are counted.
+    replayed: Option<&'a AtomicU64>,
 }
 
 impl<'a, C: Computer> Replay<'a, C> {
     /// Continues with a machine that has seen the first `next` of the events.
-    /// `recording` tells when to give up.
+    /// `recording` tells when to give up, and counts the steps.
     pub fn new(
         computer: C,
         events: &'a [(u64, Event<C::Input>)],
@@ -465,6 +480,7 @@ impl<'a, C: Computer> Replay<'a, C> {
             next,
             printed: 0,
             progress: recording.and_then(|r| r.progress.as_deref()),
+            replayed: recording.map(|r| &*r.replayed),
         }
     }
 
@@ -519,7 +535,11 @@ impl<'a, C: Computer> Replay<'a, C> {
                 until = until.min(now + SLICE);
             }
             let skip = (until < to).then_some(until);
-            if run(&mut self.computer, until - now, skip) == Stop::Met {
+            let stop = run(&mut self.computer, until - now, skip);
+            if let Some(replayed) = self.replayed {
+                replayed.fetch_add(self.computer.position() - now, Relaxed);
+            }
+            if stop == Stop::Met {
                 return true;
             }
             assert_eq!(
