@@ -151,6 +151,7 @@ impl Studio {
                             s.child(link(("before", i), "What wrote it before").on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     if let Some(w) = &mut this.workspace {
+                                        w.leave_mark();
                                         w.selection = Some(location);
                                         w.go_to_write(location, position, false);
                                     }
@@ -165,6 +166,7 @@ impl Studio {
                         link(("earlier", i), "Written earlier. Search for it").on_click(
                             cx.listener(move |this, _, _, cx| {
                                 if let Some(w) = &mut this.workspace {
+                                    w.leave_mark();
                                     w.selection = Some(location);
                                     w.go_to_write(location, position, false);
                                 }
@@ -220,6 +222,7 @@ impl Studio {
             .text_size(px(11.5))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(w) = &mut this.workspace {
+                    w.leave_mark();
                     w.selection = Some(location);
                     w.look_at(position);
                 }
@@ -276,6 +279,7 @@ impl Studio {
                         .tooltip(tip("Go to where it was entered", ""))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(w) = &mut this.workspace {
+                                w.leave_mark();
                                 w.look_at(at);
                             }
                             cx.notify();

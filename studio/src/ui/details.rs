@@ -7,8 +7,10 @@ use lemu_studio::engine::session::Run;
 #[derive(Default)]
 pub struct DetailsView {
     scroll: ScrollHandle,
+    /// Where the history says what there is about the present run.
+    pub pane: ScrollHandle,
     /// Whether to scroll to the comparison, once it is there.
-    reveals_comparison: Cell<bool>,
+    pub reveals_comparison: Cell<bool>,
     /// Whether every hop of an origin is listed.
     pub whole_origin: bool,
 }
@@ -20,8 +22,7 @@ impl DetailsView {
 }
 
 impl Studio {
-    /// The selected value and where it came from, then the runs and how they
-    /// differ.
+    /// The selected value and where it came from.
     pub(super) fn value_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let panel = div()
             .id("details")
@@ -35,16 +36,8 @@ impl Studio {
         let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
             return panel;
         };
-        let runs = (w.frame.runs.len() > 1).then(|| self.runs(w, cx));
         let mut parts = vec![self.value(w, cx)];
         parts.extend(self.origin(w, cx));
-        parts.extend(runs);
-        if let Some(comparison) = self.comparison(w, cx) {
-            if self.details.reveals_comparison.take() {
-                self.details.scroll.scroll_to_top_of_item(parts.len());
-            }
-            parts.push(comparison);
-        }
         panel.children(parts)
     }
 
@@ -113,85 +106,9 @@ impl Studio {
             )
     }
 
-    /// Every run, with branches below the run they came from.
-    fn runs(&self, w: &View, cx: &mut Context<Self>) -> Div {
-        let mut list = column().px_3();
-        let runs = &w.frame.runs;
-        let children = |parent: Option<usize>| {
-            let of = move |r: &&Run| r.parent.map(|(id, _)| id) == parent;
-            runs.iter().filter(of).collect::<Vec<_>>()
-        };
-        let mut open: Vec<(&Run, usize)> = children(None).into_iter().map(|r| (r, 0)).collect();
-        open.reverse();
-        while let Some((run, depth)) = open.pop() {
-            open.extend(
-                children(Some(run.id))
-                    .into_iter()
-                    .rev()
-                    .map(|r| (r, depth + 1)),
-            );
-            let id = run.id;
-            let present = id == w.frame.run;
-            let detail = match run.change.as_ref().zip(run.parent) {
-                Some((change, (_, at))) => format!("{} at {}", w.describe(change), count(at)),
-                None => run
-                    .parent
-                    .map_or(String::new(), |(_, at)| format!("from {}", count(at))),
-            };
-            list = list.child(
-                row()
-                    .id(("run", id))
-                    .h(px(22.))
-                    .px_1()
-                    .mx(px(-4.))
-                    .pl(px(4. + 14. * depth as f32))
-                    .gap_2()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .when(present, |s| s.bg(rgb(SELECTED)))
-                    .hover(|s| s.bg(rgb(HOVER)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(w) = &mut this.workspace {
-                            w.leave_run(Command::Switch(id));
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .size(px(7.))
-                            .flex_shrink_0()
-                            .rounded_sm()
-                            .bg(run_color(id)),
-                    )
-                    .child(
-                        text(run.name.clone(), if present { TEXT } else { MUTED }).flex_shrink_0(),
-                    )
-                    .child(text(detail, FAINT).flex_1().min_w_0().truncate()),
-            );
-            if run.parent.is_some()
-                && let Some(later) = self.later_input(run, present, cx)
-            {
-                let indent = 4. + 14. * depth as f32 + 15.;
-                list = list.child(later.pl(px(indent)).pb_1());
-            }
-        }
-        section("Runs").child(list).child(
-            row()
-                .px_3()
-                .pt_1()
-                .pb_2()
-                .gap_1()
-                .child(self.button(Action::RenameRun, "Rename", cx))
-                .when(self.can(Action::DiscardRun), |s| {
-                    s.child(self.button(Action::DiscardRun, "Discard", cx))
-                }),
-        )
-    }
-
     /// What becomes of the input that came later in the run before the branch.
-    fn later_input(&self, run: &Run, present: bool, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn later_input(&self, run: &Run, cx: &mut Context<Self>) -> Option<Div> {
         let line = |label: String, choice: Option<(Action, &'static str)>| {
-            let choice = choice.filter(|_| present);
             row()
                 .flex_wrap()
                 .gap_1()

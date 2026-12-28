@@ -81,6 +81,8 @@ enum Purpose {
     Change(Location),
     Interrupt,
     Rename,
+    /// A position in time to go to.
+    Step,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -122,6 +124,8 @@ pub struct Studio {
     /// The window that was used last, where questions are asked. None is the
     /// main one.
     at: Option<WindowId>,
+    /// The height that the history can have at most in the window as it is.
+    history_limit: f32,
     /// Whether the window is drawn again and again because a search goes on.
     search_watched: bool,
     help: bool,
@@ -170,6 +174,7 @@ impl Studio {
             tab_drag: None,
             at: None,
             search_watched: false,
+            history_limit: f32::MAX,
             help: false,
             settings: None,
             message: None,
@@ -208,6 +213,14 @@ impl Studio {
             // type at takes the keyboard again, and then leads nowhere.
             if !self.in_past {
                 self.typing = Typing::Commands;
+            }
+            // The present waits meanwhile: nobody watches it, and what it
+            // would do unseen is a surprise on the way back. Asked for until
+            // it is reported: a run may have begun just before.
+            if let Some(w) = &self.workspace
+                && w.wants_to_run()
+            {
+                w.send(Command::Pause);
             }
         }
         self.in_past = past;
@@ -416,6 +429,7 @@ impl Studio {
             RunBack => w.wanted() > 0 && !w.frame.stops.is_empty(),
             LastWrite | NextWrite => w.selection.is_some(),
             BackToNow => past || w.is_asking(),
+            JumpBack | JumpForward => w.can_jump(action == JumpBack),
             Branch => past || w.frame.generation > 0,
             NextRun | PreviousRun | Compare => w.frame.runs.len() > 1,
             DiscardRun => w.other_run().is_some() && !w.has_branches(),
@@ -427,7 +441,10 @@ impl Studio {
             Change => w.selection.is_some_and(|s| s != Location::Register(0)),
             SetPc => w.cursor.is_some() && !past,
             SendInterrupt => !past,
-            ClearSelection => w.selection.is_some() || w.cursor.is_some() || self.message.is_some(),
+            // With nothing to clear, it leads back to now.
+            ClearSelection => {
+                w.selection.is_some() || w.cursor.is_some() || self.message.is_some() || past
+            }
             TypeToConsole => w.takes_text() && !past,
             TypeToScreen => w.screen.is_present() && has_keyboard(&w.frame.state) && !past,
             LargeScreen | ToggleScreen => w.screen.is_present(),
@@ -477,6 +494,13 @@ impl Studio {
         let layout = self.layout.clone();
         let Some(w) = &mut self.workspace else { return };
         let past = w.is_past();
+        // What leads far away in time leaves a way back.
+        if matches!(
+            action,
+            RunBack | LastWrite | NextWrite | ToStart | BackToNow
+        ) {
+            w.leave_mark();
+        }
         match action {
             // In the past, running and stepping follow the record. At its end
             // they go on in the present.
@@ -519,6 +543,14 @@ impl Studio {
             StepBack => w.look_at(w.recorded().saturating_sub(1)),
             ToStart => w.look_at(w.run().recording.start()),
             BackToNow => w.back_to_now(),
+            JumpBack | JumpForward => w.jump(action == JumpBack),
+            GoToStep => {
+                self.field = Some(Field {
+                    purpose: Purpose::Step,
+                    input: TextInput::selected(w.wanted().to_string()),
+                    problem: None,
+                });
+            }
             RunBack => {
                 let places = w.frame.stops.clone();
                 w.ask(
@@ -561,7 +593,7 @@ impl Studio {
                 }
             }
             Compare => {
-                self.show(Panel::Value, cx);
+                self.layout.history_open = true;
                 self.details.show_comparison();
             }
             DropInputs => w.send(Command::DropInputs),
@@ -619,6 +651,7 @@ impl Studio {
                     && w.cursor.take().is_none()
                     && w.selection.take().is_none()
                 {
+                    w.leave_mark();
                     w.back_to_now();
                 }
             }
@@ -683,6 +716,8 @@ impl Studio {
             DropInputs => "No input is still to come.",
             KeepInputs => "No dropped input is still ahead.",
             RunBack => "Set a breakpoint or a watch to run back to.",
+            JumpBack => "No place in time was left with a jump.",
+            JumpForward => "This is where the last jump back came from.",
             _ => return None,
         })
     }
@@ -889,6 +924,19 @@ impl Studio {
             Purpose::Interrupt => {
                 let cause = u8::try_from(parse_value(text, 8)?).map_err(|e| e.to_string())?;
                 w.send(Command::Send(lemu::Input::Interrupt(cause)));
+            }
+            Purpose::Step => {
+                let digits = text.chars().filter(|c| !matches!(c, ',' | '_' | ' '));
+                let position = digits.collect::<String>().parse::<u64>();
+                let position = position.map_err(|_| "A number of steps, such as 1,200.")?;
+                // The record of a running machine ends a little before it.
+                let (from, to) = (w.run().recording.start(), w.end());
+                if !(from..=to).contains(&position) {
+                    let (from, to) = (widgets::count(from), widgets::count(to));
+                    return Err(format!("This run is recorded from step {from} to {to}."));
+                }
+                w.leave_mark();
+                w.look_at(position);
             }
             Purpose::Rename => {
                 let name = text.trim();

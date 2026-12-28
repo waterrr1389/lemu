@@ -178,6 +178,7 @@ impl Studio {
                 .px_1()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(w) = &mut this.workspace {
+                        w.leave_mark();
                         w.look_at(at);
                     }
                     cx.notify();
@@ -237,7 +238,10 @@ impl Studio {
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(HOVER)))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(w) = &mut this.workspace {
+                    if let Some(w) = &mut this.workspace
+                        && w.is_past()
+                    {
+                        w.leave_mark();
                         w.back_to_now();
                     }
                     this.select(location, cx);

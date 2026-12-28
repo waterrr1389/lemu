@@ -179,7 +179,10 @@ fn the_past_of_a_running_machine_can_be_searched(cx: &mut TestAppContext) {
             assert_eq!(studio.message, None);
             assert!(studio.workspace().is_past());
         });
+        // The present waits while nobody looks at it.
+        rig.until(|w| !w.wants_to_run());
         rig.act(Action::BackToNow);
+        rig.act(Action::Run);
     }
 }
 
@@ -488,23 +491,23 @@ fn the_comparison_is_found_and_brought_into_view(cx: &mut TestAppContext) {
         rig.with(|studio, _| studio.workspace().branch(500, None, false));
         rig.until(|w| w.frame.run == run);
     }
-    let place = |rig: &mut Rig| {
+    // What the history says about the present run, and the comparison in it.
+    let seen = |rig: &mut Rig| {
         let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
         window.run_until_parked();
-        let panel = window.debug_bounds("details").unwrap();
-        let part = window.debug_bounds("comparison").unwrap();
-        (
-            part.top() >= panel.top() && part.bottom() <= panel.bottom(),
-            part,
-        )
+        let pane = window.debug_bounds("history-pane")?;
+        let part = window.debug_bounds("comparison")?;
+        Some(part.top() >= pane.top() && part.top() < pane.bottom())
     };
-    let (seen, before) = place(&mut rig);
-    assert!(!seen, "{before:?}");
+    assert_eq!(seen(&mut rig), None);
     rig.act(Action::Palette);
     press(&mut rig, "c o m p a r e enter");
     rig.with(|_, cx| cx.notify());
-    let (seen, after) = place(&mut rig);
-    assert!(seen, "{after:?}");
+    assert_eq!(seen(&mut rig), Some(true));
+    // There are more runs than rows: the present one is among those in sight.
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    assert!(window.debug_bounds("run-39").is_some());
+    assert!(window.debug_bounds("run-0").is_none());
 }
 
 #[test]
@@ -969,4 +972,78 @@ fn what_helps_after_a_fault_stays_in_a_narrow_window(cx: &mut TestAppContext) {
     let link = window.debug_bounds("other-machine").unwrap();
     let words = window.debug_bounds("status-words").unwrap();
     assert!(words.left() <= link.left() && link.right() <= words.right());
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn time_is_one_line_until_the_history_is_opened(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 10);
+    let places = |rig: &mut Rig| {
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        window.run_until_parked();
+        let time = window.debug_bounds("timeline").unwrap();
+        (time.size.height, window.debug_bounds("history-pane"))
+    };
+    let (line, pane) = places(&mut rig);
+    assert!(line <= px(28.) && pane.is_none());
+    click(&mut rig, "history");
+    let (open, pane) = places(&mut rig);
+    assert!(open > line && pane.is_some());
+    // A branch has a row of its own there, and a press on the row of the run
+    // it came from makes that one the present again.
+    rig.with(|studio, _| studio.workspace().branch(5, None, false));
+    rig.until(|w| w.frame.run == 1);
+    click(&mut rig, "run-0");
+    rig.until(|w| w.frame.run == 0);
+    click(&mut rig, "history");
+    assert_eq!(places(&mut rig).0, line);
+}
+
+#[gpui::test]
+fn a_step_is_gone_to_by_its_number_and_come_back_from(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 100);
+    let go = |rig: &mut Rig, keys: &str, to: u64| {
+        rig.act(Action::GoToStep);
+        press(rig, keys);
+        rig.until(|w| !w.is_asking() && w.state().position() == to);
+    };
+    go(&mut rig, "4 0 enter", 40);
+    // A search that finds nothing is no place to come back to.
+    rig.with(|studio, _| studio.workspace().selection = Some(Location::Register(20)));
+    rig.act(Action::LastWrite);
+    rig.until(|w| !w.is_asking());
+    rig.act(Action::JumpBack);
+    rig.until(|w| !w.is_asking() && !w.is_past());
+    rig.with(|studio, _| studio.workspace().selection = None);
+    go(&mut rig, "4 0 enter", 40);
+    go(&mut rig, "7 0 enter", 70);
+    // A step that the run does not have is not gone to.
+    rig.act(Action::GoToStep);
+    press(&mut rig, "5 0 0 enter");
+    rig.with(|studio, _| {
+        let field = studio.field.as_ref().unwrap();
+        assert!(field.problem.is_some());
+        studio.field = None;
+        assert_eq!(studio.workspace().state().position(), 70);
+    });
+    // Back the way that led here, and forward again.
+    let jump = |rig: &mut Rig, action: Action, to: u64| {
+        assert!(rig.with(|studio, _| studio.can(action)));
+        rig.act(action);
+        rig.until(|w| !w.is_asking() && w.state().position() == to);
+    };
+    jump(&mut rig, Action::JumpBack, 40);
+    jump(&mut rig, Action::JumpBack, 100);
+    rig.with(|studio, _| {
+        assert!(!studio.workspace().is_past());
+        assert!(!studio.can(Action::JumpBack));
+    });
+    jump(&mut rig, Action::JumpForward, 40);
+    jump(&mut rig, Action::JumpForward, 70);
+    // With nothing selected, Esc leads back to now.
+    press(&mut rig, "escape");
+    rig.with(|studio, _| assert!(!studio.workspace().is_past()));
 }

@@ -40,6 +40,7 @@ icons![
     "panel-side",
     "panel-side-on",
     "down",
+    "up",
 ];
 
 pub struct Assets;

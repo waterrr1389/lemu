@@ -27,6 +27,14 @@ impl Studio {
                 "Send an interrupt".into(),
                 vec!["Its cause: 3 software, 7 timer, 11 external."],
             ),
+            Purpose::Step => {
+                let (from, to) = (w.run().recording.start(), w.end());
+                let range = format!("Go to a step from {} to {}", count(from), count(to));
+                (
+                    range,
+                    vec!["Enter shows the machine as it was after so many steps."],
+                )
+            }
             Purpose::Rename => (
                 format!("Rename {}", w.run().name),
                 vec!["Enter keeps the name."],

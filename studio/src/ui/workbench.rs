@@ -2,6 +2,7 @@
 
 use super::{widgets::*, *};
 use layout::Group;
+use lemu_studio::engine::session::RunId;
 
 /// Height of the line of tabs above a group.
 pub const TABS: f32 = 28.;
@@ -18,6 +19,10 @@ pub enum Do {
     Float(Panel),
     Maximize(Panel),
     Fold(Group),
+    /// A command, as its key would give it.
+    Act(Action),
+    /// Makes a run the present.
+    Switch(RunId),
 }
 
 /// Where a panel is drawn.
@@ -67,13 +72,22 @@ impl Studio {
 
     fn do_it(&mut self, what: Do, window: &mut Window, cx: &mut Context<Self>) {
         let at = self.context.take().map_or(Point::default(), |menu| menu.at);
+        let layout = self.layout.clone();
         match what {
             Do::Move(panel, group) => self.move_panel(panel, group, cx),
             Do::Float(panel) => self.float(panel, at, window, cx),
             Do::Maximize(panel) => self.maximize(panel),
             Do::Fold(group) => self.layout.toggle_group(group),
+            Do::Act(action) => self.act(action, cx),
+            Do::Switch(run) => {
+                if let Some(w) = &mut self.workspace {
+                    w.leave_run(Command::Switch(run));
+                }
+            }
         }
-        self.keep_layout();
+        if self.layout != layout {
+            self.keep_layout();
+        }
         cx.notify();
     }
 
@@ -139,7 +153,7 @@ impl Studio {
         }
     }
 
-    fn split_handle(&self, split: Split, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn split_handle(&self, split: Split, cx: &mut Context<Self>) -> Stateful<Div> {
         let vertical = split == Split::Side;
         let handle = div()
             .id(("split", split as usize))
@@ -156,7 +170,11 @@ impl Studio {
                     this.drag = Some(Drag {
                         split,
                         from: e.position,
-                        size: this.layout.wanted(split),
+                        size: match split {
+                            // It may be shown lower than it is wanted.
+                            Split::History => this.timeline_height(),
+                            _ => this.layout.wanted(split),
+                        },
                     });
                     cx.notify();
                 }),
@@ -584,12 +602,15 @@ impl Studio {
     }
 
     pub(super) fn bench(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let area = frame::content_size(window);
+        let fixed = toolbar::HEIGHT + toolbar::STATUS_HEIGHT;
+        // However high the history is wanted, the code keeps some room.
+        self.history_limit = f32::from(area.height) - fixed - timeline::REST;
         let time = match self.workspace.is_some() {
             true => self.timeline_height(),
             false => 0.,
         };
-        let bars = toolbar::HEIGHT + toolbar::STATUS_HEIGHT + time;
-        let area = frame::content_size(window);
+        let bars = fixed + time;
         let (width, height) = (f32::from(area.width), f32::from(area.height) - bars);
         if self.workspace.is_none() {
             return self.welcome(cx);

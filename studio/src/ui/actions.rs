@@ -22,6 +22,9 @@ pub enum Action {
     RunBack,
     BackToNow,
     ToStart,
+    GoToStep,
+    JumpBack,
+    JumpForward,
     LastWrite,
     NextWrite,
     Branch,
@@ -107,6 +110,9 @@ table! {
         LastWrite "Last write of the selected value" ["enter", "["];
         NextWrite "Next write of the selected value" ["]"];
         ToStart "To the start" ["home"];
+        GoToStep "Go to a step" ["cmd-g"];
+        JumpBack "Back to where this was looked at before" ["backspace"];
+        JumpForward "Forward to where that came from" ["shift-backspace"];
         BackToNow "Back to now" ["n", "end"];
     }
     "Runs": {
@@ -215,6 +221,7 @@ pub fn pretty(key: &str) -> String {
         "space" => "Space".into(),
         "home" => "Home".into(),
         "end" => "End".into(),
+        "backspace" => "Backspace".into(),
         single => single.to_uppercase(),
     };
     out

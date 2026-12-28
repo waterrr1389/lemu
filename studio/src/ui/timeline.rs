@@ -1,13 +1,17 @@
-//! Time runs left to right in steps. Each run is a bar from where it began to
+//! Time runs left to right in steps. A run is a bar from where it began to
 //! where it is now, coloured by the function it was in; what came from outside
-//! is marked on it. Below, the calls of the present run are laid out by depth,
-//! as far as they have been surveyed.
+//! is marked on it. Folded away, this is one line at the lower edge of the
+//! window for the present run. Opened, it is the history: every run with its
+//! branches below it, the calls of the present run laid out by depth as far as
+//! they have been surveyed, and what there is to say about the present run.
 
 use super::{
     viewport::{Viewport, tick},
-    widgets::count,
+    widgets::*,
+    workbench::Do,
     *,
 };
+use layout::Split;
 use lemu::history::{Event, Frame, Trace};
 use lemu_studio::engine::{
     past::Survey,
@@ -15,6 +19,7 @@ use lemu_studio::engine::{
 };
 use std::collections::HashMap;
 
+/// Width of the names of runs.
 const GUTTER: f32 = 132.;
 const RIGHT: f32 = 14.;
 const RULER: f32 = 22.;
@@ -22,21 +27,106 @@ const ROW: f32 = 26.;
 const BAR: f32 = 14.;
 /// Height of a call.
 const CALL: f32 = 14.;
-/// Runs shown before the others have to be scrolled to.
-const ROWS: usize = 5;
+/// Height of the line of time while the history is folded away.
+const CLOSED: f32 = 28.;
+/// Room that calls get at least, where there are any.
+const CALLS: f32 = 56.;
+/// Height that an open history has at least.
+const OPEN: f32 = 112.;
+/// Width of what the history says about the present run.
+const PANE: f32 = 300.;
+/// Height that the history leaves to everything above it.
+pub const REST: f32 = 200.;
 /// Pixels after a sample that it speaks for.
 const SPEAKS: f32 = 3.;
 /// Marks attract the playhead within this distance.
 const SNAP: f32 = 5.;
 
 pub fn plot_width(width: f32) -> f32 {
-    (width - GUTTER - RIGHT).max(1.)
+    (width - RIGHT).max(1.)
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Drag {
     Playhead,
     Pan { x: f32 },
+}
+
+/// How the room for time is divided.
+#[derive(Clone, Copy)]
+struct Rows {
+    /// Height of the ruler. Folded away, there is none.
+    ruler: f32,
+    /// Height of the row of a run.
+    row: f32,
+    /// The first run in sight, in the order of the tree, and how many are.
+    first: usize,
+    shown: usize,
+    /// Room for calls below the runs.
+    calls: f32,
+    /// The height that the history has at least, for what it says beside time.
+    least: f32,
+}
+
+impl Rows {
+    fn open(&self) -> bool {
+        self.ruler > 0.
+    }
+
+    fn height(&self) -> f32 {
+        match self.open() {
+            true => {
+                let filled = self.ruler + self.row * self.shown as f32 + 6. + self.calls;
+                filled.max(self.least)
+            }
+            false => CLOSED,
+        }
+    }
+
+    /// Where a flag for a position stands.
+    fn flag(&self) -> f32 {
+        match self.open() {
+            true => 2.,
+            false => (CLOSED - 17.) / 2.,
+        }
+    }
+}
+
+/// Runs in the order of their tree, each before its branches, with how many
+/// runs it is away from one that is no branch.
+pub(super) fn tree(runs: &[Run]) -> Vec<(&Run, usize)> {
+    let children = |parent: Option<RunId>| {
+        let of = move |run: &&Run| run.parent.map(|(id, _)| id) == parent;
+        runs.iter().filter(of).collect::<Vec<_>>()
+    };
+    let mut open: Vec<_> = children(None).into_iter().map(|run| (run, 0)).collect();
+    open.reverse();
+    let mut order = vec![];
+    while let Some((run, depth)) = open.pop() {
+        let branches = children(Some(run.id)).into_iter().rev();
+        open.extend(branches.map(|branch| (branch, depth + 1)));
+        order.push((run, depth));
+    }
+    order
+}
+
+/// How a run came about: what was tried, and where.
+fn beginning(w: &View, run: &Run) -> String {
+    match (&run.change, run.parent) {
+        (Some(change), Some((_, at))) => format!("{} at {}", w.describe(change), count(at)),
+        (_, Some((_, at))) => format!("from {}", count(at)),
+        _ => String::new(),
+    }
+}
+
+/// How a run ended, if it has.
+fn ending(run: &Run) -> Option<(Tone, String)> {
+    match &run.status {
+        Status::Halted(0) => Some((OK, "exit 0".into())),
+        Status::Halted(code) => Some((ERROR, format!("exit {}", *code as i32))),
+        Status::Fault { .. } => Some((ERROR, "fault".into())),
+        _ => None,
+    }
 }
 
 /// All the paint closure needs, detached from the view.
@@ -50,9 +140,9 @@ struct Scene {
     tints: Rc<HashMap<u64, Tint>>,
     symbols: Arc<lemu::Symbols>,
     names: Rc<Names>,
-    /// Calls that are laid out, and the room for them.
+    /// Calls that are laid out.
     survey: Option<Arc<Survey>>,
-    calls: f32,
+    rows: Rows,
     /// Steps that write the selected location.
     writes: Vec<u64>,
     hover: Option<(f32, u64, String)>,
@@ -60,27 +150,73 @@ struct Scene {
 
 impl Studio {
     pub(super) fn timeline_height(&self) -> f32 {
-        let runs = self.workspace.as_ref().map_or(0, |w| w.frame.runs.len());
-        RULER + ROW * runs.clamp(1, ROWS) as f32 + 6. + self.calls_height()
+        self.rows().height()
     }
 
-    /// Programs without calls get no empty room for them.
-    pub(super) fn has_calls(&self) -> bool {
-        let survey = self.workspace.as_ref().and_then(Workspace::any_survey);
-        survey.is_some_and(|survey| survey.trace.max_depth() > 0)
+    fn rows(&self) -> Rows {
+        let closed = Rows {
+            ruler: 0.,
+            row: CLOSED,
+            first: 0,
+            shown: 1,
+            calls: 0.,
+            least: 0.,
+        };
+        let Some(w) = &self.workspace else {
+            return closed;
+        };
+        let order = tree(&w.frame.runs);
+        let present = |(run, _): &(&Run, usize)| run.id == w.frame.run;
+        let at = order.iter().position(present).unwrap_or(0);
+        if !self.layout.history_open {
+            return Rows {
+                first: at,
+                ..closed
+            };
+        }
+        let wanted = self.layout.wanted(Split::History).min(self.history_limit);
+        let room = wanted - RULER - 6.;
+        let deepest = w.any_survey().map_or(0, |survey| survey.trace.max_depth());
+        let least = if deepest > 0 { CALLS } else { 0. };
+        let shown = (((room - least) / ROW) as usize).clamp(1, order.len());
+        let calls = match deepest {
+            // Programs without calls get no empty room for them.
+            0 => 0.,
+            // The deepest call is as much as anybody can want to see.
+            deepest => {
+                let most = ((deepest + 1) as f32 * CALL).max(CALLS);
+                (room - ROW * shown as f32).clamp(CALLS, most)
+            }
+        };
+        // Rows stay where they were scrolled to, but the present comes into
+        // sight when it is another run or when there is room for another
+        // number of rows.
+        let mut first = w.history_top.get().min(order.len() - shown);
+        let drawn = Some((w.frame.run, shown));
+        if w.history_run.replace(drawn) != drawn {
+            first = first.clamp((at + 1).saturating_sub(shown), at);
+        }
+        w.history_top.set(first);
+        Rows {
+            ruler: RULER,
+            row: ROW,
+            first,
+            shown,
+            calls,
+            // How runs differ takes the height that was asked for. One run
+            // alone has less to say.
+            least: match order.len() {
+                1 => OPEN.min(wanted),
+                _ => wanted,
+            },
+        }
     }
 
-    fn calls_height(&self) -> f32 {
-        if self.has_calls() { 56. } else { 0. }
-    }
-
-    pub(super) fn timeline(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub(super) fn timeline(&self, cx: &mut Context<Self>) -> Option<Div> {
         let w = &self.workspace.as_ref()?.view();
-        // The present run is always among those that fit.
-        let runs = &w.frame.runs;
-        let at = runs.iter().position(|r| r.id == w.frame.run).unwrap_or(0);
-        let first = (at + 1).saturating_sub(ROWS);
-        let shown: Vec<_> = runs.iter().skip(first).take(ROWS).cloned().collect();
+        let rows = self.rows();
+        let order = tree(&w.frame.runs);
+        let shown: Vec<_> = order.iter().skip(rows.first).take(rows.shown).collect();
         let hover = self
             .hover
             .filter(|_| self.time_drag.is_none())
@@ -97,7 +233,7 @@ impl Studio {
                 Some((x, position, place))
             });
         let scene = Scene {
-            runs: shown,
+            runs: shown.iter().map(|(run, _)| (*run).clone()).collect(),
             present: w.frame.run,
             now: w.frame.state.position(),
             past: w.is_past().then(|| w.state().position()),
@@ -110,81 +246,343 @@ impl Studio {
                 _ => vec![],
             },
             survey: w.any_survey().cloned(),
-            calls: self.calls_height(),
+            rows,
             hover,
         };
         let bounds = w.timeline_bounds.clone();
         let studio = cx.weak_entity();
+        let plot = div()
+            .id("timeline")
+            .debug_selector(|| "timeline".into())
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::press_time))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, e: &MouseDownEvent, _, _| {
+                    this.time_drag = Some(Drag::Pan {
+                        x: f32::from(e.position.x),
+                    });
+                }),
+            )
+            .on_scroll(cx.listener(Self::wheel))
+            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                if !inside {
+                    this.hover = None;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                this.hover = Some(e.position);
+                cx.notify();
+            }))
+            .child(
+                canvas(
+                    move |b, _, _| bounds.set(b),
+                    move |b, (), window, cx| {
+                        // Drags continue when the pointer leaves the timeline.
+                        window.on_mouse_event({
+                            let studio = studio.clone();
+                            move |e: &MouseMoveEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Capture {
+                                    studio.update(cx, |this, cx| this.drag_time(e, cx)).ok();
+                                }
+                            }
+                        });
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                studio
+                                    .update(cx, |this, cx| {
+                                        if this.time_drag.take().is_some() {
+                                            cx.notify();
+                                        }
+                                    })
+                                    .ok();
+                            }
+                        });
+                        scene.paint(b, window, cx);
+                    },
+                )
+                .size_full(),
+            );
+        let mut names = column().w(px(GUTTER)).flex_shrink_0().h_full();
+        if rows.open() {
+            let title = text("History", FAINT).text_size(px(11.));
+            names = names.child(row().h(px(RULER)).flex_shrink_0().px_3().child(title));
+        }
+        for (run, depth) in &shown {
+            names = names.child(self.run_name(w, run, *depth, rows, cx));
+        }
+        if rows.calls >= CALL {
+            let calls = text("Calls", FAINT).text_size(px(11.5));
+            names = names.child(row().h(px(CALL)).pl(px(26.)).child(calls));
+        }
+        // More runs than rows: the wheel moves through them.
+        if rows.open() && order.len() > rows.shown {
+            let hidden = order.len() - rows.shown;
+            names = names.on_scroll(cx.listener(move |this, e: &ScrollEvent, _, cx| {
+                let Some(w) = &this.workspace else { return };
+                let by = f32::from(e.delta.pixel_delta(px(ROW)).y);
+                let top = w.history_top.get();
+                let top = match by {
+                    by if by < 0. => (top + 1).min(hidden),
+                    by if by > 0. => top.saturating_sub(1),
+                    _ => top,
+                };
+                w.history_top.set(top);
+                cx.notify();
+            }));
+        }
+        let rest = match rows.open() {
+            true => self.history_pane(w, cx),
+            false => self.time_tail(w, cx).h_full().px_1(),
+        };
         Some(
             div()
-                .id("timeline")
-                .h(px(self.timeline_height()))
+                .relative()
+                .flex()
                 .flex_shrink_0()
                 .w_full()
-                .border_b_1()
+                .h(px(rows.height()))
+                .border_t_1()
                 .border_color(rgb(LINE))
-                .overflow_hidden()
-                .on_mouse_down(MouseButton::Left, cx.listener(Self::press_time))
-                .on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(|this, e: &MouseDownEvent, _, _| {
-                        this.time_drag = Some(Drag::Pan {
-                            x: f32::from(e.position.x),
-                        });
-                    }),
-                )
-                .on_scroll(cx.listener(Self::wheel))
-                .on_hover(cx.listener(|this, inside: &bool, _, cx| {
-                    if !inside {
-                        this.hover = None;
-                        cx.notify();
-                    }
-                }))
-                .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                    this.hover = Some(e.position);
-                    cx.notify();
-                }))
-                .child(
-                    canvas(
-                        move |b, _, _| bounds.set(b),
-                        move |b, (), window, cx| {
-                            // Drags continue when the pointer leaves the timeline.
-                            window.on_mouse_event({
-                                let studio = studio.clone();
-                                move |e: &MouseMoveEvent, phase, _, cx| {
-                                    if phase == DispatchPhase::Capture {
-                                        studio.update(cx, |this, cx| this.drag_time(e, cx)).ok();
-                                    }
-                                }
-                            });
-                            window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-                                if phase == DispatchPhase::Capture {
-                                    studio
-                                        .update(cx, |this, cx| {
-                                            if this.time_drag.take().is_some() {
-                                                cx.notify();
-                                            }
-                                        })
-                                        .ok();
-                                }
-                            });
-                            scene.paint(b, window, cx);
-                        },
-                    )
-                    .size_full(),
-                ),
+                .child(names)
+                .child(plot)
+                .child(rest)
+                .when(rows.open(), |s| {
+                    s.child(self.split_handle(Split::History, cx))
+                }),
         )
+    }
+
+    /// The name of a run beside its bar. In the history it makes the run the
+    /// present; folded away, it opens the history.
+    fn run_name(
+        &self,
+        w: &View,
+        run: &Run,
+        depth: usize,
+        rows: Rows,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let id = run.id;
+        let present = id == w.frame.run;
+        let open = rows.open();
+        let several = w.frame.runs.len() > 1;
+        let others = (!open && several).then(|| {
+            let more = w.frame.runs.len() - 1;
+            text(format!("+{more}"), FAINT)
+                .text_size(px(11.))
+                .flex_shrink_0()
+        });
+        let hint = tip(
+            actions::entry(Action::ToggleTimeline).title,
+            actions::shortcut(Action::ToggleTimeline),
+        );
+        row()
+            .id(("run-name", id))
+            .debug_selector(move || format!("run-{id}"))
+            .relative()
+            .h(px(rows.row))
+            .flex_shrink_0()
+            // Branches stand further in than what they came from.
+            .pl(px(12. + 10. * depth.min(4) as f32))
+            .pr_2()
+            .gap(px(7.))
+            .cursor_pointer()
+            .when(open && present && several, |s| {
+                s.bg(rgb(SELECTED)).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.))
+                        .bg(run_color(id)),
+                )
+            })
+            .hover(|s| s.bg(rgb(HOVER)))
+            // In the history, a name says what its run tried. Not over the
+            // menu of the row, which stands in the same place.
+            .map(|s| {
+                let how = beginning(w, run);
+                match open {
+                    false => s.tooltip(hint),
+                    true if !how.is_empty() && self.context.is_none() => {
+                        s.tooltip(tip(how, String::new()))
+                    }
+                    true => s,
+                }
+            })
+            .child(
+                div()
+                    .size(px(7.))
+                    .flex_shrink_0()
+                    .rounded(px(2.))
+                    .bg(run_color(id)),
+            )
+            .child(
+                text(run.name.clone(), if present { TEXT } else { MUTED })
+                    .font_weight(FontWeight::MEDIUM)
+                    .truncate(),
+            )
+            .children(
+                ending(run).map(|(tone, end)| text(end, tone).text_size(px(11.)).flex_shrink_0()),
+            )
+            .children(others)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                match &mut this.workspace {
+                    _ if !open => this.act(Action::ToggleTimeline, cx),
+                    Some(w) if id != w.frame.run => w.leave_run(Command::Switch(id)),
+                    _ => {}
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let act = |action: Action| {
+                        let title = actions::entry(action).title;
+                        (title.into(), Do::Act(action))
+                    };
+                    let items = match present {
+                        false => vec![("Make this run the present".into(), Do::Switch(id))],
+                        true => {
+                            use Action::*;
+                            let possible = [RenameRun, Branch, Compare, DiscardRun];
+                            let possible = possible.into_iter().filter(|action| this.can(*action));
+                            possible.map(act).collect()
+                        }
+                    };
+                    this.open_menu(e.position, items, cx);
+                }),
+            )
+    }
+
+    /// Where time is, and what leads elsewhere in it.
+    fn time_tail(&self, w: &View, cx: &mut Context<Self>) -> Div {
+        let open = self.layout.history_open;
+        let (at, now) = (w.state().position(), w.frame.state.position());
+        let go = actions::entry(Action::GoToStep);
+        let fold = actions::entry(Action::ToggleTimeline);
+        row()
+            .flex_shrink_0()
+            .gap_1()
+            .child(
+                row()
+                    .id("go-to-step")
+                    .debug_selector(|| "go-to-step".into())
+                    .h(px(20.))
+                    .px(px(6.))
+                    .gap_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .hover(|s| s.bg(rgb(RAISED)))
+                    .tooltip(tip(go.title, actions::shortcut(Action::GoToStep)))
+                    .on_click(cx.listener(|this, _, _, cx| this.act(Action::GoToStep, cx)))
+                    .when(w.is_past(), |s| {
+                        s.child(text(count(at), CHANGED)).child(text("of", FAINT))
+                    })
+                    .child(text(count(now), MUTED)),
+            )
+            .child(self.tool(Action::Branch, "branch", cx).size(px(22.)))
+            .child(
+                small_tool("history", if open { "down" } else { "up" })
+                    .debug_selector(|| "history".into())
+                    .tooltip(tip(fold.title, actions::shortcut(Action::ToggleTimeline)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.act(Action::ToggleTimeline, cx);
+                    })),
+            )
+    }
+
+    /// What the history says about the present run: how it came about, what
+    /// can be done with it, and how it differs from another one.
+    fn history_pane(&self, w: &View, cx: &mut Context<Self>) -> Div {
+        let run = w.run();
+        let how = beginning(w, run);
+        let name = row()
+            .gap_2()
+            .child(
+                div()
+                    .size(px(7.))
+                    .flex_shrink_0()
+                    .rounded(px(2.))
+                    .bg(run_color(run.id)),
+            )
+            .child(
+                text(run.name.clone(), TEXT)
+                    .font_weight(FontWeight::MEDIUM)
+                    .flex_shrink_0(),
+            )
+            .child(text(how, FAINT).flex_1().min_w_0().truncate());
+        let later = run.parent.and_then(|_| self.later_input(run, cx));
+        let can = |action: Action| self.can(action);
+        let buttons = row()
+            .pt_1()
+            .gap_1()
+            .flex_wrap()
+            .child(self.button(Action::RenameRun, "Rename", cx))
+            .when(can(Action::Compare), |s| {
+                s.child(self.button(Action::Compare, "Compare", cx))
+            })
+            .when(can(Action::DiscardRun), |s| {
+                s.child(self.button(Action::DiscardRun, "Discard", cx))
+            });
+        let about = column()
+            .px_3()
+            .pb_2()
+            .gap_1()
+            .child(name)
+            .children(later)
+            .child(buttons);
+        let mut parts = vec![about];
+        if let Some(comparison) = self.comparison(w, cx) {
+            if self.details.reveals_comparison.take() {
+                self.details.pane.scroll_to_top_of_item(parts.len());
+            }
+            parts.push(comparison);
+        }
+        column()
+            .w(px(PANE))
+            .flex_shrink_0()
+            .h_full()
+            .border_l_1()
+            .border_color(rgb(LINE))
+            .child(
+                row()
+                    .h(px(RULER + 4.))
+                    .flex_shrink_0()
+                    .pl_3()
+                    .pr_1()
+                    .child(text("This run", MUTED).font_weight(FontWeight::MEDIUM))
+                    .child(div().flex_1())
+                    .child(self.time_tail(w, cx)),
+            )
+            .child(
+                div()
+                    .id("history-pane")
+                    .debug_selector(|| "history-pane".into())
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.details.pane)
+                    .children(parts),
+            )
     }
 
     /// The call under the pointer, by name and length.
     fn call_under(&self, w: &View, at: Point<Pixels>, position: u64) -> Option<String> {
         let trace = &w.any_survey()?.trace;
-        let rows = w.frame.runs.len().clamp(1, ROWS);
-        let top = f32::from(w.timeline_bounds.get().origin.y) + RULER + ROW * rows as f32;
+        let rows = self.rows();
+        let top =
+            f32::from(w.timeline_bounds.get().origin.y) + rows.ruler + rows.row * rows.shown as f32;
         let y = f32::from(at.y) - top;
-        if !(0. ..self.calls_height()).contains(&y)
-            || !(trace.begin()..trace.end()).contains(&position)
-        {
+        if !(0. ..rows.calls).contains(&y) || !(trace.begin()..trace.end()).contains(&position) {
             return None;
         }
         let depth = outermost(trace, w.view) + (y / CALL) as usize;
@@ -197,7 +595,7 @@ impl Studio {
     }
 
     fn plot_x(&self, w: &Workspace, at: Point<Pixels>) -> f32 {
-        f32::from(at.x - w.timeline_bounds.get().origin.x) - GUTTER
+        f32::from(at.x - w.timeline_bounds.get().origin.x)
     }
 
     fn position_at(&self, w: &Workspace, x: f32) -> Option<u64> {
@@ -234,26 +632,24 @@ impl Studio {
         self.release_keys();
         self.typing = Typing::Commands;
         self.message = None;
+        let rows = self.rows();
         let Some(w) = &mut self.workspace else { return };
-        let y = f32::from(e.position.y - w.timeline_bounds.get().origin.y) - RULER;
-        let x = f32::from(e.position.x - w.timeline_bounds.get().origin.x) - GUTTER;
-        if y >= 0. {
-            let runs = &w.frame.runs;
-            let at = runs.iter().position(|r| r.id == w.frame.run).unwrap_or(0);
-            let first = (at + 1).saturating_sub(ROWS);
-            let row = (y / ROW) as usize;
-            let under = runs.iter().skip(first).take(ROWS).nth(row).map(|r| r.id);
+        let origin = w.timeline_bounds.get().origin;
+        let y = f32::from(e.position.y - origin.y) - rows.ruler;
+        if rows.open() && y >= 0. {
+            let order = tree(&w.frame.runs);
+            let row = (y / rows.row) as usize;
+            let under = order.iter().skip(rows.first).take(rows.shown).nth(row);
+            let under = under.map(|(run, _)| run.id);
             if let Some(id) = under.filter(|&id| id != w.frame.run) {
                 // One press chooses the run, the next one a place in it.
                 w.leave_run(Command::Switch(id));
                 return;
             }
         }
-        if x < 0. {
-            return;
-        }
+        w.leave_mark();
         self.time_drag = Some(Drag::Playhead);
-        self.seek(x, cx);
+        self.seek(f32::from(e.position.x - origin.x), cx);
     }
 
     fn seek(&mut self, x: f32, cx: &mut Context<Self>) {
@@ -279,7 +675,7 @@ impl Studio {
         let width = plot_width(f32::from(w.timeline_bounds.get().size.width));
         match drag {
             Drag::Playhead => {
-                let x = f32::from(e.position.x - w.timeline_bounds.get().origin.x) - GUTTER;
+                let x = f32::from(e.position.x - w.timeline_bounds.get().origin.x);
                 // Dragging past an edge scrolls time under the pointer.
                 let over = if x < 0. { x } else { (x - width).max(0.) };
                 if over != 0. && !w.shows_all {
@@ -303,7 +699,7 @@ impl Studio {
         if e.modifiers.shift && dx == 0. {
             (dx, dy) = (dy, 0.);
         }
-        let x = f32::from(e.position.x - w.timeline_bounds.get().origin.x) - GUTTER;
+        let x = f32::from(e.position.x - w.timeline_bounds.get().origin.x);
         let (width, longest) = (
             plot_width(f32::from(w.timeline_bounds.get().size.width)),
             w.longest(),
@@ -426,19 +822,15 @@ impl Scene {
     fn paint(self, area: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let width = plot_width(f32::from(area.size.width));
         let height = f32::from(area.size.height);
+        let rows = self.rows;
         let mut pen = Pen {
             window,
             cx,
-            x: f32::from(area.origin.x) + GUTTER,
+            x: f32::from(area.origin.x),
             y: f32::from(area.origin.y),
         };
-        self.paint_ruler(&mut pen, width, height);
-        for (i, run) in self.runs.iter().enumerate() {
-            self.paint_name(run, RULER + i as f32 * ROW, &mut pen);
-        }
-        if self.calls >= CALL {
-            let y = RULER + self.runs.len() as f32 * ROW;
-            pen.text("Calls", 26. - GUTTER, y, CALL, label(rgb(FAINT), 11.5, 80.));
+        if rows.open() {
+            self.paint_ruler(&mut pen, width, height);
         }
         let plot = ContentMask {
             bounds: pen.bounds(0., 0., width + RIGHT, height),
@@ -452,9 +844,9 @@ impl Scene {
                 y,
             };
             for (i, run) in self.runs.iter().enumerate() {
-                self.paint_run(run, RULER + i as f32 * ROW, &mut pen, width);
+                self.paint_run(run, rows.ruler + i as f32 * rows.row, &mut pen, width);
             }
-            let top = RULER + self.runs.len() as f32 * ROW;
+            let top = rows.ruler + self.runs.len() as f32 * rows.row;
             if let Some(survey) = &self.survey {
                 self.paint_calls(survey, top, &mut pen, width);
             }
@@ -490,29 +882,9 @@ impl Scene {
         }
     }
 
-    fn paint_name(&self, run: &Run, y: f32, pen: &mut Pen) {
-        let present = run.id == self.present;
-        if present && self.runs.len() > 1 {
-            pen.fill(-GUTTER, y, GUTTER, ROW, rgb(SELECTED));
-            pen.fill(-GUTTER, y, 2., ROW, run_color(run.id));
-        }
-        pen.rounded(12. - GUTTER, y + 9.5, 7., 7., 2., run_color(run.id));
-        let color = if present { TEXT } else { MUTED };
-        let style = label(rgb(color), 12.5, GUTTER - 72.).medium();
-        let used = pen.text(&run.name, 26. - GUTTER, y + 4., 18., style);
-        let (tone, end) = match &run.status {
-            Status::Halted(0) => (OK, "exit 0".to_string()),
-            Status::Halted(code) => (ERROR, format!("exit {}", *code as i32)),
-            Status::Fault { .. } => (ERROR, "fault".into()),
-            _ => return,
-        };
-        let x = 34. - GUTTER + used;
-        pen.text(&end, x, y + 5., 16., label(rgb(tone), 11., -x - 6.));
-    }
-
     fn paint_run(&self, run: &Run, y: f32, pen: &mut Pen, width: f32) {
         let present = run.id == self.present;
-        let top = y + (ROW - BAR) / 2.;
+        let top = y + (self.rows.row - BAR) / 2.;
         let from = self.view.x(run.recording.start() as f64, width).max(-2.);
         let end = self.view.x(self.end(run) as f64, width).min(width + RIGHT);
         if end <= from {
@@ -589,7 +961,13 @@ impl Scene {
             pen.text(name, x, top, BAR, style);
         }
         if let Some(fork) = fork {
-            pen.fill(fork - 0.5, y + 2., 1.5, ROW - 4., run_color(run.id));
+            pen.fill(
+                fork - 0.5,
+                y + 2.,
+                1.5,
+                self.rows.row - 4.,
+                run_color(run.id),
+            );
         }
 
         // What came from outside, at most one mark for each pixel.
@@ -631,7 +1009,7 @@ impl Scene {
     fn paint_calls(&self, survey: &Survey, top: f32, pen: &mut Pen, width: f32) {
         let trace = &survey.trace;
         let first = outermost(trace, self.view);
-        let lanes = (self.calls / CALL) as usize;
+        let lanes = (self.rows.calls / CALL) as usize;
         let x = |at: u64| self.view.x(at as f64, width).clamp(0., width);
         if x(trace.end()) - x(trace.begin()) < 24. {
             if lanes > 0 {
@@ -680,10 +1058,12 @@ impl Scene {
     /// The present is a line at the end of its run. The past is a flag wherever
     /// it is looked at, in the colour of the past.
     fn paint_playhead(&self, pen: &mut Pen, width: f32, height: f32) {
+        let top = (self.rows.ruler - 4.).max(0.);
+        let flag = self.rows.flag();
         let now = self.view.x(self.now as f64, width);
         if (0. ..=width + 1.).contains(&now) {
             let color = if self.past.is_some() { FAINT } else { TEXT };
-            pen.fill(now - 0.5, RULER - 4., 1.5, height - RULER + 4., rgb(color));
+            pen.fill(now - 0.5, top, 1.5, height - top, rgb(color));
         }
         let Some(position) = self.past else { return };
         let x = self.view.x(position as f64, width);
@@ -696,17 +1076,22 @@ impl Scene {
             } else {
                 (width - w - 12., format!("{text} ›"))
             };
-            pen.rounded(at, 2., w + 14., 17., 4., rgb(CHANGED_BG));
-            pen.text(&text, at + 6., 2., 17., label(rgb(CHANGED), 11., w + 10.));
+            pen.rounded(at, flag, w + 14., 17., 4., rgb(CHANGED_BG));
+            pen.text(&text, at + 6., flag, 17., label(rgb(CHANGED), 11., w + 10.));
             return;
         }
-        pen.fill(x - 0.5, RULER - 4., 1.5, height - RULER + 4., rgb(CHANGED));
+        pen.fill(x - 0.5, top, 1.5, height - top, rgb(CHANGED));
+        // With a ruler the flag stands on it. Without one it would cover the
+        // run where it is looked at, and the number is beside the bar anyway.
+        if !self.rows.open() {
+            return;
+        }
         let at = (x - w / 2.).clamp(-w / 2., width + RIGHT - w);
-        pen.rounded(at, 2., w, 17., 4., rgb(CHANGED));
+        pen.rounded(at, flag, w, 17., 4., rgb(CHANGED));
         pen.text(
             &text,
             at + 6.,
-            2.,
+            flag,
             17.,
             label(rgb(ON_CHANGED), 11., w).medium(),
         );
@@ -716,7 +1101,8 @@ impl Scene {
         let Some((x, position, place)) = &self.hover else {
             return;
         };
-        pen.fill(*x, RULER, 1., height - RULER, shade(TEXT, 0x48));
+        let top = self.rows.ruler;
+        pen.fill(*x, top, 1., height - top, shade(TEXT, 0x48));
         let text = format!("{}   {place}", count(*position));
         let text = text.trim_end();
         let w = text.chars().count() as f32 * 6.6 + 14.;
@@ -731,9 +1117,10 @@ impl Scene {
         } else {
             x + clear
         };
+        let y = self.rows.flag();
         pen.window.paint_layer(|_| ());
-        pen.rounded(at, 2., w, 18., 4., rgb(RAISED));
-        pen.text(text, at + 7., 2., 18., label(rgb(MUTED), 11., w));
+        pen.rounded(at, y, w, 18., 4., rgb(RAISED));
+        pen.text(text, at + 7., y, 18., label(rgb(MUTED), 11., w));
     }
 }
 

@@ -177,6 +177,15 @@ pub struct Workspace {
     /// Whether the timeline keeps showing everything while it grows.
     pub shows_all: bool,
     pub timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The first run in sight in the history, in the order of its tree.
+    pub history_top: Cell<usize>,
+    /// The run that was the present when the history was drawn last, and how
+    /// many rows there were.
+    pub history_run: Cell<Option<(RunId, usize)>>,
+    /// Positions that somebody left with a jump, to come back to, and those
+    /// come back from. They are in the life of one run.
+    jumps: [Vec<u64>; 2],
+    jumps_in: (RunId, u64),
 
     pub listing: Rc<Listing>,
     /// Colours of each function by its entry address.
@@ -269,6 +278,10 @@ impl Workspace {
             view: Viewport::all(0),
             shows_all: true,
             timeline_bounds: Rc::default(),
+            history_top: Cell::new(0),
+            history_run: Cell::new(None),
+            jumps: Default::default(),
+            jumps_in: (0, 0),
             frame,
             listing: Rc::new(listing),
             code_scroll: UniformListScrollHandle::new(),
@@ -379,6 +392,48 @@ impl Workspace {
 
     // The past
 
+    /// Places left behind in another run, or in another life of this one, lead
+    /// nowhere.
+    fn own_jumps(&mut self) -> &mut [Vec<u64>; 2] {
+        let run = (self.frame.run, self.run().life);
+        if self.jumps_in != run {
+            self.jumps_in = run;
+            self.jumps = Default::default();
+        }
+        &mut self.jumps
+    }
+
+    /// Notes the position shown before going far from it, so that there is a
+    /// way back. Single steps are not noted: they have their own way back.
+    pub fn leave_mark(&mut self) {
+        let here = self.wanted();
+        let [back, forward] = self.own_jumps();
+        if back.last() != Some(&here) {
+            back.push(here);
+        }
+        forward.clear();
+    }
+
+    pub fn can_jump(&self, back: bool) -> bool {
+        let own = self.jumps_in == (self.frame.run, self.run().life);
+        let here = self.wanted();
+        own && self.jumps[usize::from(!back)].iter().any(|&at| at != here)
+    }
+
+    /// Goes to the position that was left last, or back from there.
+    pub fn jump(&mut self, back: bool) {
+        let here = self.wanted();
+        let jumps = self.own_jumps();
+        let from = &mut jumps[usize::from(!back)];
+        // A search that found nothing leaves a mark where it began.
+        while from.last() == Some(&here) {
+            from.pop();
+        }
+        let Some(position) = from.pop() else { return };
+        jumps[usize::from(back)].push(here);
+        self.look_at(position);
+    }
+
     /// The position shown, or about to be.
     pub fn wanted(&self) -> u64 {
         let asked = self.asked.as_ref().and_then(|asked| asked.position);
@@ -434,14 +489,13 @@ impl Workspace {
         self.ask(Question::NextWrite(location, from), otherwise);
     }
 
+    /// Goes to the run in the next row of the history, or the one before.
     pub fn switch_run(&mut self, forward: bool) {
-        let runs = &self.frame.runs;
-        let at = runs
-            .iter()
-            .position(|r| r.id == self.frame.run)
-            .unwrap_or(0);
+        let runs = timeline::tree(&self.frame.runs);
+        let present = |(run, _): &(&Run, usize)| run.id == self.frame.run;
+        let at = runs.iter().position(present).unwrap_or(0);
         let step = if forward { 1 } else { runs.len() - 1 };
-        let id = runs[(at + step) % runs.len()].id;
+        let id = runs[(at + step) % runs.len()].0.id;
         self.leave_run(Command::Switch(id));
     }
 
