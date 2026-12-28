@@ -6,6 +6,7 @@ mod code;
 mod compare;
 mod console;
 mod details;
+mod float;
 mod frame;
 mod layout;
 mod memory;
@@ -114,6 +115,13 @@ pub struct Studio {
     menu: Option<Menu>,
     /// What can be done with the thing that was clicked with the other button.
     context: Option<workbench::ContextMenu>,
+    /// Panels that have a window of their own.
+    floats: Vec<(Panel, AnyWindowHandle)>,
+    /// The tab that is being dragged.
+    tab_drag: Option<Panel>,
+    /// The window that was used last, where questions are asked. None is the
+    /// main one.
+    at: Option<WindowId>,
     help: bool,
     /// The folder that keeps the layout between sessions. Without one,
     /// nothing is kept.
@@ -156,6 +164,9 @@ impl Studio {
             palette: None,
             menu: None,
             context: None,
+            floats: vec![],
+            tab_drag: None,
+            at: None,
             help: false,
             settings: None,
             message: None,
@@ -522,7 +533,7 @@ impl Studio {
                 }
             }
             Compare => {
-                self.layout.show(Panel::Value);
+                self.show(Panel::Value, cx);
                 self.details.show_comparison();
             }
             DropInputs => w.send(Command::DropInputs),
@@ -585,33 +596,39 @@ impl Studio {
             }
             CursorUp | CursorDown => w.move_cursor(action == CursorDown),
             TypeToConsole => {
-                self.layout.show(Panel::Console);
+                self.show(Panel::Console, cx);
                 self.typing = Typing::Console;
             }
             TypeToScreen => {
-                self.show_panel(Panel::Screen);
+                w.screen.ask_for();
+                self.show(Panel::Screen, cx);
                 self.typing = Typing::Screen;
             }
+            // It has a window to itself already.
+            LargeScreen if self.layout.floats(Panel::Screen) => self.show(Panel::Screen, cx),
             LargeScreen => self.maximize(Panel::Screen),
             ChooseMachine => self.menu = Some(Menu::Machine),
             ChooseSpeed => self.menu = Some(Menu::Speed),
             Welcome => self.close(),
-            ToggleRegisters => self.layout.toggle(Panel::Registers),
-            ToggleFloat => self.layout.toggle(Panel::Float),
-            ToggleControl => self.layout.toggle(Panel::Control),
-            ToggleMemory => self.layout.toggle(Panel::Memory),
-            ToggleConsole => self.layout.toggle(Panel::Console),
-            ToggleValue => self.layout.toggle(Panel::Value),
-            ToggleCalls => self.layout.toggle(Panel::Calls),
-            ToggleStops => self.layout.toggle(Panel::Stops),
+            ToggleRegisters => self.toggle(Panel::Registers, cx),
+            ToggleFloat => self.toggle(Panel::Float, cx),
+            ToggleControl => self.toggle(Panel::Control, cx),
+            ToggleMemory => self.toggle(Panel::Memory, cx),
+            ToggleConsole => self.toggle(Panel::Console, cx),
+            ToggleValue => self.toggle(Panel::Value, cx),
+            ToggleCalls => self.toggle(Panel::Calls, cx),
+            ToggleStops => self.toggle(Panel::Stops, cx),
             ToggleScreen => {
                 w.screen.ask_for();
-                self.layout.toggle(Panel::Screen);
+                self.toggle(Panel::Screen, cx);
             }
             ToggleTimeline => self.layout.history_open ^= true,
             ToggleDock => self.layout.toggle_group(layout::Group::Dock),
             ToggleSide => self.layout.toggle_side(),
-            ResetLayout => self.layout = Layout::default(),
+            ResetLayout => {
+                self.dock_all(cx);
+                self.layout = Layout::default();
+            }
             Open | AddNames | AddProgramNames | Palette | GoTo | Help | Quit => {}
             DarkTheme | LightTheme => {}
         }
@@ -642,6 +659,18 @@ impl Studio {
         })
     }
 
+    /// Brings a panel into sight wherever it is: in its group, or in a window
+    /// of its own, which comes to the front.
+    fn show(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        self.layout.show(panel);
+        self.raise(panel, cx);
+    }
+
+    fn toggle(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        self.layout.toggle(panel);
+        self.raise(panel, cx);
+    }
+
     /// Leaves the program and offers others.
     fn close(&mut self) {
         self.workspace = None;
@@ -670,7 +699,7 @@ impl Studio {
             w.selection = Some(location);
             if let Location::Memory { addr, .. } = location {
                 w.reveal_memory(addr);
-                self.layout.show(Panel::Memory);
+                self.show(Panel::Memory, cx);
             }
         }
         cx.notify();
@@ -845,6 +874,56 @@ impl Studio {
     }
 }
 
+impl Studio {
+    /// The ground of a window, with what all text in it has in common, and
+    /// the keyboard.
+    fn page(&self, focus: &FocusHandle, cx: &mut Context<Self>) -> Div {
+        let here = |this: &mut Self, window: &Window, cx: &mut Context<Self>| {
+            let now = Some(window.window_handle().window_id());
+            // What is asked moves along, so both windows are drawn again.
+            if this.at != now {
+                this.at = now;
+                cx.notify();
+            }
+        };
+        widgets::column()
+            .relative()
+            .size_full()
+            .bg(rgb(PANEL))
+            .text_color(rgb(TEXT))
+            .text_size(px(12.5))
+            .line_height(px(18.))
+            .font_family(SANS)
+            .track_focus(focus)
+            .capture_any_mouse_down(cx.listener(move |this, _, window, cx| here(this, window, cx)))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                here(this, window, cx);
+                // A tab that is being dragged goes back to where it was.
+                if this.tab_drag.is_some() && event.keystroke.key == "escape" {
+                    this.tab_drag = None;
+                    cx.stop_active_drag(window);
+                    return cx.notify();
+                }
+                this.key(event, cx);
+            }))
+            .on_key_up(cx.listener(|this, event, _, _| this.key_up(event)))
+            .on_modifiers_changed(cx.listener(|this, event, _, _| this.modifiers(event)))
+    }
+
+    /// What is asked in the middle of a window, above everything else in it.
+    fn overlays(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        // Children are placed in their parent, so this one has the whole window.
+        div()
+            .absolute()
+            .inset_0()
+            .children(self.menu_overlay(window, cx))
+            .children(self.palette_overlay(window, cx))
+            .children(self.prompt_overlay(cx))
+            .children(self.context_overlay(window, cx))
+            .children(self.help.then(|| self.help_overlay(cx)))
+    }
+}
+
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match &self.workspace {
@@ -855,21 +934,14 @@ impl Render for Studio {
             window.set_window_title(&title);
             self.title = title;
         }
+        let here = window.window_handle().window_id();
         let (_, bottom) = frame::rounded_corners(window);
         let bench = self.bench(window, cx);
         let time = self.timeline(cx);
-        let content = widgets::column()
-            .relative()
-            .size_full()
-            .bg(rgb(PANEL))
-            .text_color(rgb(TEXT))
-            .text_size(px(12.5))
-            .line_height(px(18.))
-            .font_family(SANS)
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event, _, cx| this.key(event, cx)))
-            .on_key_up(cx.listener(|this, event, _, _| this.key_up(event)))
-            .on_modifiers_changed(cx.listener(|this, event, _, _| this.modifiers(event)))
+        let focus = self.focus.clone();
+        let asked_here = self.at.is_none_or(|at| at == here);
+        let content = self
+            .page(&focus, cx)
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.open(Files::from(paths.paths().to_vec()), cx);
             }))
@@ -877,16 +949,13 @@ impl Render for Studio {
             .child(bench)
             .children(time)
             .children(self.drag.is_some().then(|| follow_drag(cx)))
+            .child(self.tab_watcher(cx))
             .child(
                 self.status_bar(cx)
                     .when(bottom, |s| s.rounded_b(frame::RADIUS)),
             )
             .child(self.name_watcher(cx))
-            .children(self.menu_overlay(cx))
-            .children(self.palette_overlay(cx))
-            .children(self.prompt_overlay(cx))
-            .children(self.context_overlay(window, cx))
-            .children(self.help.then(|| self.help_overlay(cx)));
+            .children(asked_here.then(|| self.overlays(window, cx)));
         frame::frame(content, window)
     }
 }

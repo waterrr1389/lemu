@@ -15,8 +15,43 @@ pub struct ContextMenu {
 #[derive(Clone)]
 pub enum Do {
     Move(Panel, Group),
+    Float(Panel),
     Maximize(Panel),
     Fold(Group),
+}
+
+/// Where a panel is drawn.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Place {
+    Group(Group),
+    /// Alone in the main window.
+    Large,
+    /// In a window of its own.
+    Window,
+}
+
+/// A tab on its way to another group, or out of the window.
+struct DraggedTab(Panel);
+
+/// What follows the pointer meanwhile.
+struct Ghost(Panel);
+
+impl Render for Ghost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        row()
+            .h(px(24.))
+            .px_2()
+            .rounded_md()
+            .bg(rgb(RAISED))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .shadow_md()
+            .font_family(SANS)
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(TEXT))
+            .child(self.0.title())
+    }
 }
 
 impl Studio {
@@ -30,10 +65,11 @@ impl Studio {
         cx.notify();
     }
 
-    fn do_it(&mut self, what: Do, cx: &mut Context<Self>) {
-        self.context = None;
+    fn do_it(&mut self, what: Do, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.context.take().map_or(Point::default(), |menu| menu.at);
         match what {
-            Do::Move(panel, group) => self.layout.move_to(panel, group),
+            Do::Move(panel, group) => self.move_panel(panel, group, cx),
+            Do::Float(panel) => self.float(panel, at, window, cx),
             Do::Maximize(panel) => self.maximize(panel),
             Do::Fold(group) => self.layout.toggle_group(group),
         }
@@ -74,7 +110,9 @@ impl Studio {
                 menu_row(("context", i), false)
                     .debug_selector(move || format!("context-{i}"))
                     .child(label.clone())
-                    .on_click(cx.listener(move |this, _, _, cx| this.do_it(what.clone(), cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.do_it(what.clone(), window, cx);
+                    })),
             );
         }
         let close =
@@ -162,20 +200,91 @@ impl Studio {
         cx.notify();
     }
 
+    /// Moves a panel to a group, from another one or from its own window.
+    fn move_panel(&mut self, panel: Panel, group: Group, cx: &mut Context<Self>) {
+        if self.layout.floats(panel) {
+            self.dock(panel, cx);
+        }
+        self.layout.move_to(panel, group);
+    }
+
     /// The line of tabs of a group and the panel that is chosen in it.
     fn group(&self, group: Group, cx: &mut Context<Self>) -> Div {
         let Some(active) = self.layout.active(group) else {
             return column();
         };
         let tabs = self.layout.tabs(group).collect();
-        self.framed(tabs, active, Some(group), cx)
+        self.framed(tabs, active, Place::Group(group), cx)
+            .relative()
+            .children(self.landing(group, cx))
     }
 
-    fn framed(
+    /// Where a tab that is being dragged can be let go to join a group. It
+    /// covers the group, and says so while the tab is over it.
+    fn landing(&self, group: Group, cx: &mut Context<Self>) -> Option<Div> {
+        let dragged = self.tab_drag?;
+        if self.layout.group_of(dragged) == group {
+            return None;
+        }
+        Some(
+            row()
+                .absolute()
+                .inset_0()
+                .justify_center()
+                .bg(shade(ACCENT, 0x14))
+                .border_1()
+                .border_color(shade(ACCENT, 0x66))
+                .drag_over::<DraggedTab>(|s, _, _, _| s.bg(shade(ACCENT, 0x40)))
+                .on_drop(cx.listener(move |this, tab: &DraggedTab, _, cx| {
+                    this.move_panel(tab.0, group, cx);
+                    this.tab_drag = None;
+                    this.keep_layout();
+                    cx.notify();
+                }))
+                .child(
+                    key_hint(format!("{} here", dragged.title()))
+                        .h(px(22.))
+                        .line_height(px(22.))
+                        .px_2()
+                        .text_size(px(12.)),
+                ),
+        )
+    }
+
+    /// The same for groups that are not in sight: bands at the edges where
+    /// they would appear.
+    fn edge_landings(&self, sizes: layout::Sizes, cx: &mut Context<Self>) -> Vec<Div> {
+        let mut bands = vec![];
+        if sizes.dock == 0. {
+            let band = self.landing(Group::Dock, cx);
+            bands.extend(band.map(|band| band.top_auto().right(px(sizes.side)).h(px(72.))));
+        }
+        let beside = [(Group::State, sizes.state), (Group::Inspect, sizes.inspect)];
+        for (i, (group, size)) in beside.into_iter().enumerate() {
+            if size > 0. {
+                continue;
+            }
+            let band = self.landing(group, cx).map(|band| {
+                let band = band.left_auto().w(px(96.));
+                match (i, sizes.side > 0.) {
+                    // Nothing is beside the code, so each has half of an edge.
+                    (0, false) => band.bottom_auto().h_1_2(),
+                    (_, false) => band.top_auto().h_1_2(),
+                    // The other group has the column: a band at its end.
+                    (0, true) => band.bottom_auto().h(px(72.)),
+                    (_, true) => band.top_auto().h(px(72.)),
+                }
+            });
+            bands.extend(band);
+        }
+        bands
+    }
+
+    pub(super) fn framed(
         &self,
         tabs: Vec<Panel>,
         active: Panel,
-        group: Option<Group>,
+        place: Place,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut strip = row()
@@ -186,47 +295,73 @@ impl Studio {
             .border_b_1()
             .border_color(rgb(LINE));
         for tab in tabs {
-            strip = strip.child(self.tab(tab, tab == active, cx));
+            strip = strip.child(self.tab(tab, tab == active, place, cx));
         }
-        let hint = self.panel_hint(active, cx);
-        let large = group.is_none();
-        let maximize = small_tool(
-            ("maximize", active as usize),
-            if large { "restore" } else { "maximize" },
-        )
-        .tooltip(tip(
-            if large {
-                "Give the panel its place back"
-            } else {
-                "Give the panel the window"
-            },
-            "",
-        ))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.maximize(active);
-            cx.notify();
-        }));
-        strip = strip
-            .child(
-                row()
-                    .flex_1()
-                    .min_w_0()
-                    .pl_3()
-                    .pr_1()
-                    .justify_end()
-                    .overflow_hidden()
-                    .child(hint),
-            )
-            .child(maximize)
-            .children(group.map(|group| {
+        let there = self.layout.has(active);
+        let hint = match there {
+            true => self.panel_hint(active, cx),
+            false => row(),
+        };
+        strip = strip.child(
+            row()
+                .flex_1()
+                .min_w_0()
+                .pl_3()
+                .pr_1()
+                .justify_end()
+                .overflow_hidden()
+                .child(hint),
+        );
+        // Not on the buttons: the line of a panel's own window moves it.
+        let press = |_: &MouseDownEvent, _: &mut Window, cx: &mut App| cx.stop_propagation();
+        strip = match place {
+            Place::Window => strip
+                .on_mouse_down(MouseButton::Left, |event, window, _| {
+                    if event.click_count == 2 {
+                        window.zoom_window();
+                    } else {
+                        window.start_window_move();
+                    }
+                })
+                .child(
+                    small_tool(("dock", active as usize), "dock")
+                        .tooltip(tip("Put the panel back into the main window", ""))
+                        .on_mouse_down(MouseButton::Left, press)
+                        .on_click(cx.listener(move |this, _, _, cx| this.dock(active, cx))),
+                ),
+            Place::Large | Place::Group(_) => {
+                let large = place == Place::Large;
+                strip.child(
+                    small_tool(
+                        ("maximize", active as usize),
+                        if large { "restore" } else { "maximize" },
+                    )
+                    .tooltip(tip(
+                        if large {
+                            "Give the panel its place back"
+                        } else {
+                            "Give the panel the window"
+                        },
+                        "",
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.maximize(active);
+                        cx.notify();
+                    })),
+                )
+            }
+        };
+        if let Place::Group(group) = place {
+            strip = strip.child(
                 small_tool(("fold", group as usize), "fold")
                     .tooltip(tip("Fold these panels away", ""))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.layout.toggle_group(group);
                         this.keep_layout();
                         cx.notify();
-                    }))
-            }));
+                    })),
+            );
+        }
         // What a machine prints and shows stands on the ground of code.
         let ground = match active {
             Panel::Console | Panel::Screen => BG,
@@ -236,11 +371,17 @@ impl Studio {
             .size_full()
             .bg(rgb(ground))
             .child(strip.bg(rgb(PANEL)))
-            .child(self.panel_body(active, cx))
+            .child(match there {
+                true => self.panel_body(active, cx),
+                false => text("This machine has nothing to show here.", FAINT)
+                    .p_3()
+                    .into_any_element(),
+            })
     }
 
-    fn tab(&self, panel: Panel, on: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn tab(&self, panel: Panel, on: bool, place: Place, cx: &mut Context<Self>) -> Stateful<Div> {
         let group = self.layout.group_of(panel);
+        let studio = cx.weak_entity();
         row()
             .id(("tab", panel as usize))
             .debug_selector(|| format!("tab-{}", panel.title()))
@@ -264,26 +405,43 @@ impl Studio {
                         .bg(rgb(ACCENT)),
                 )
             })
-            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                this.show_panel(panel);
-                if event.click_count() == 2 {
-                    this.maximize(panel);
-                }
-                this.keep_layout();
-                cx.notify();
-            }))
+            .when(place != Place::Window, |s| {
+                // Dragging a tab takes its panel to another group, or out of
+                // the window.
+                s.on_drag(DraggedTab(panel), move |tab, _, _, cx| {
+                    let panel = tab.0;
+                    let begin = |this: &mut Studio, cx: &mut Context<Studio>| {
+                        this.tab_drag = Some(panel);
+                        cx.notify();
+                    };
+                    studio.update(cx, begin).ok();
+                    cx.new(|_| Ghost(panel))
+                })
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    this.show_panel(panel, cx);
+                    if event.click_count() == 2 {
+                        this.maximize(panel);
+                    }
+                    this.keep_layout();
+                    cx.notify();
+                }))
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    let others = Group::ALL.into_iter().filter(|other| *other != group);
-                    let mut items: Vec<_> = others
-                        .map(|to| {
-                            (
-                                format!("Move to {}", to.title()).into(),
-                                Do::Move(panel, to),
-                            )
-                        })
-                        .collect();
+                    cx.stop_propagation();
+                    let floats = place == Place::Window;
+                    let others = Group::ALL.into_iter();
+                    let others = others.filter(|other| floats || *other != group);
+                    let to = |to: Group| {
+                        let label = format!("Move to {}", to.title());
+                        (label.into(), Do::Move(panel, to))
+                    };
+                    let mut items: Vec<_> = others.map(to).collect();
+                    if floats {
+                        return this.open_menu(event.position, items, cx);
+                    }
+                    items.push(("Move to a window of its own".into(), Do::Float(panel)));
                     let large = this.layout.maximized() == Some(panel);
                     items.push((
                         match large {
@@ -300,9 +458,37 @@ impl Studio {
             )
     }
 
+    /// Follows a tab that is being dragged to where it is let go. Outside the
+    /// window, that gives its panel a window of its own.
+    pub(super) fn tab_watcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let studio = cx.weak_entity();
+        // Always there: a tab can be let go before the window is drawn again.
+        let listen = move |_, (), window: &mut Window, _: &mut App| {
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let area = Bounds::new(Point::default(), window.viewport_size());
+                let at = event.position;
+                let end = |this: &mut Studio, cx: &mut Context<Studio>| {
+                    let Some(panel) = this.tab_drag.take() else {
+                        return;
+                    };
+                    if !area.contains(&at) {
+                        this.float(panel, at, window, cx);
+                    }
+                    cx.notify();
+                };
+                studio.update(cx, end).ok();
+            });
+        };
+        canvas(|_, _, _| (), listen).absolute()
+    }
+
     /// Brings a panel into sight, with what it needs to have something to show.
-    pub(super) fn show_panel(&mut self, panel: Panel) {
+    pub(super) fn show_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
         self.layout.show(panel);
+        self.raise(panel, cx);
         if panel == Panel::Screen
             && let Some(w) = &mut self.workspace
         {
@@ -357,21 +543,14 @@ impl Studio {
         }
     }
 
-    pub(super) fn bench(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let time = match self.workspace.is_some() {
-            true => self.timeline_height(),
-            false => 0.,
-        };
-        let bars = toolbar::HEIGHT + toolbar::STATUS_HEIGHT + time;
-        let area = frame::content_size(window);
-        let (width, height) = (f32::from(area.width), f32::from(area.height) - bars);
-        let Some(w) = &mut self.workspace else {
-            return self.welcome(cx);
-        };
+    /// Brings panels in line with the machine. Every window does this, because
+    /// one that nobody sees is not drawn.
+    pub(super) fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(w) = &mut self.workspace else { return };
         // A screen has a panel once something is drawn on it or somebody asks
         // for it: most programs for a machine with a screen never use it.
         let was_used = w.screen.is_used();
-        let used = w.update_screen(window);
+        let used = w.update_screen(window, cx);
         let isa = w.isa;
         self.layout.have(Panel::Screen, used);
         let has_float = usize::from(isa.first_float) < isa.registers.len();
@@ -391,11 +570,25 @@ impl Studio {
             self.release_keys();
             self.typing = Typing::Commands;
         }
+    }
+
+    pub(super) fn bench(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let time = match self.workspace.is_some() {
+            true => self.timeline_height(),
+            false => 0.,
+        };
+        let bars = toolbar::HEIGHT + toolbar::STATUS_HEIGHT + time;
+        let area = frame::content_size(window);
+        let (width, height) = (f32::from(area.width), f32::from(area.height) - bars);
+        if self.workspace.is_none() {
+            return self.welcome(cx);
+        }
+        self.settle(window, cx);
         if let Some(panel) = self.layout.maximized() {
             return div().flex().flex_1().min_h_0().child(self.framed(
                 vec![panel],
                 panel,
-                None,
+                Place::Large,
                 cx,
             ));
         }
@@ -415,9 +608,10 @@ impl Studio {
                     .child(self.split_handle(Split::Dock, cx)),
             );
         }
-        let bench = div().flex().flex_1().min_h_0().child(left);
+        let landings = self.edge_landings(sizes, cx);
+        let bench = div().relative().flex().flex_1().min_h_0().child(left);
         if sizes.side == 0. {
-            return bench;
+            return bench.children(landings);
         }
         let mut side = column().relative().flex_shrink_0().w(px(sizes.side));
         if sizes.state > 0. {
@@ -442,7 +636,10 @@ impl Studio {
                     }),
             );
         }
-        bench.child(side.child(self.split_handle(Split::Side, cx)))
+        bench
+            .child(side.child(self.split_handle(Split::Side, cx)))
+            // Above the column, whose open group would take the drop.
+            .children(landings)
     }
 }
 

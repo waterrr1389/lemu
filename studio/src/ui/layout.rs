@@ -135,6 +135,8 @@ pub struct Layout {
     /// Panels that the machine at hand has nothing to show in. They keep their
     /// place for a machine that has.
     absent: [bool; 9],
+    /// Panels that have a window of their own.
+    floating: [bool; 9],
     /// Whether the bar of time shows every run and the calls.
     pub history_open: bool,
     /// A panel that has the whole window for now.
@@ -152,6 +154,7 @@ impl Default for Layout {
             active: [Panel::Console, Panel::Registers, Panel::Value],
             collapsed: [false; 3],
             absent: [false; 9],
+            floating: [false; 9],
             history_open: false,
             maximized: None,
         }
@@ -183,9 +186,23 @@ impl Layout {
         !self.absent[panel as usize]
     }
 
+    /// Takes a panel out of its group, or puts it back there.
+    pub fn float(&mut self, panel: Panel, floating: bool) {
+        self.floating[panel as usize] = floating;
+        if floating && self.maximized == Some(panel) {
+            self.maximized = None;
+        }
+    }
+
+    pub fn floats(&self, panel: Panel) -> bool {
+        self.floating[panel as usize]
+    }
+
     /// The tabs of a group.
     pub fn tabs(&self, group: Group) -> impl Iterator<Item = Panel> + '_ {
-        let there = move |panel: &Panel| self.group_of(*panel) == group && self.has(*panel);
+        let there = move |panel: &Panel| {
+            self.group_of(*panel) == group && self.has(*panel) && !self.floats(*panel)
+        };
         Panel::ALL.into_iter().filter(there)
     }
 
@@ -208,6 +225,9 @@ impl Layout {
     /// Whether a panel is where somebody can see it.
     pub fn shows(&self, panel: Panel) -> bool {
         let group = self.group_of(panel);
+        if self.floats(panel) {
+            return self.has(panel);
+        }
         match self.maximized() {
             Some(only) => only == panel,
             None => self.is_open(group) && self.active(group) == Some(panel),
@@ -220,6 +240,9 @@ impl Layout {
     }
 
     pub fn show(&mut self, panel: Panel) {
+        if self.floats(panel) {
+            return;
+        }
         let group = self.group_of(panel);
         self.active[group as usize] = panel;
         self.collapsed[group as usize] = false;
@@ -230,6 +253,9 @@ impl Layout {
 
     /// Shows a panel, or folds its group away if the panel is in sight.
     pub fn toggle(&mut self, panel: Panel) {
+        if self.floats(panel) {
+            return;
+        }
         if self.shows(panel) && self.maximized().is_none() {
             self.collapsed[self.group_of(panel) as usize] = true;
         } else {
@@ -254,6 +280,7 @@ impl Layout {
     pub fn maximize(&mut self, panel: Panel) {
         self.maximized = match self.maximized() {
             Some(only) if only == panel => None,
+            only if self.floats(panel) => only,
             _ => Some(panel),
         };
     }
@@ -265,6 +292,7 @@ impl Layout {
 
     pub fn move_to(&mut self, panel: Panel, group: Group) {
         self.place[panel as usize] = group;
+        self.floating[panel as usize] = false;
         self.show(panel);
     }
 
@@ -438,6 +466,25 @@ mod tests {
             layout.move_to(panel, Group::State);
         }
         assert_eq!(layout.sizes(1400., 700.).dock, 0.);
+    }
+
+    #[test]
+    fn a_panel_with_a_window_of_its_own_leaves_its_group() {
+        let mut layout = Layout::default();
+        layout.show(Panel::Memory);
+        layout.float(Panel::Memory, true);
+        assert!(layout.shows(Panel::Memory) && layout.shows(Panel::Console));
+        assert!(layout.tabs(Group::Dock).all(|tab| tab != Panel::Memory));
+        // Nothing in the main window changes it while it is away.
+        layout.toggle(Panel::Memory);
+        layout.maximize(Panel::Memory);
+        assert_eq!(layout.maximized(), None);
+        layout.float(Panel::Memory, false);
+        layout.show(Panel::Memory);
+        assert_eq!(layout.active(Group::Dock), Some(Panel::Memory));
+        // Where it floats is not kept: the next session has it in its group.
+        layout.float(Panel::Console, true);
+        assert!(!Layout::from_text(&layout.to_text()).floats(Panel::Console));
     }
 
     #[test]

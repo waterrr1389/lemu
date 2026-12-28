@@ -126,7 +126,8 @@ impl Studio {
             .when(client_frame, |s| {
                 s.child(tool("minimize", "minimize", true).on_click(|_, w, _| w.minimize_window()))
                     .child(tool("maximize", "maximize", true).on_click(|_, w, _| w.zoom_window()))
-                    .child(tool("close", "close", true).on_click(|_, w, _| w.remove_window()))
+                    // Panels in windows of their own do not outlive this one.
+                    .child(tool("close", "close", true).on_click(|_, _, cx| cx.quit()))
             });
         row()
             .h(px(HEIGHT))
@@ -263,8 +264,14 @@ impl Studio {
             .child(label.into())
     }
 
-    pub(super) fn menu_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    pub(super) fn menu_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
         let (menu, w) = (self.menu?, self.workspace.as_ref()?);
+        // The window of a panel is narrower than the menus are in the main one.
+        let room = f32::from(frame::content_size(window).width);
         let mut list = column()
             .id("menu")
             .absolute()
@@ -278,7 +285,7 @@ impl Studio {
             .occlude();
         match menu {
             Menu::Speed => {
-                list = list.right(px(90.)).w(px(230.));
+                list = list.right(px(90_f32.min(room - 230.).max(0.))).w(px(230.));
                 for (i, (name, speed)) in SPEEDS.into_iter().enumerate() {
                     let on = w.frame.speed == speed;
                     list = list.child(menu_row(("speed", i), on).child(name).on_click(
@@ -293,7 +300,8 @@ impl Studio {
                 list = list.child(text(early, FAINT).px_2().py_1().text_size(px(11.5)));
             }
             Menu::Machine => {
-                list = list.left(px(60.)).w(px(420.));
+                let width = 420_f32.min(room);
+                list = list.left(px(60_f32.min(room - width))).w(px(width));
                 for (i, board) in Board::ALL.iter().enumerate() {
                     let on = w.board.name == board.name;
                     list = list.child(

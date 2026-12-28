@@ -216,14 +216,18 @@ impl Studio {
 
     pub(super) fn palette_overlay(
         &self,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let palette = self.palette.as_ref()?;
         let found = self.found(palette);
         // The choice stays in sight in a list longer than the room for it.
-        let first = (palette.choice + 1).saturating_sub(SHOWN);
+        // As many rows as fit below the line that is typed.
+        let height = f32::from(frame::content_size(window).height);
+        let shown = (((height - 100.) / 26.) as usize).clamp(1, SHOWN);
+        let first = (palette.choice + 1).saturating_sub(shown);
         let mut list = column().pt_1();
-        for (i, found) in found.iter().enumerate().skip(first).take(SHOWN) {
+        for (i, found) in found.iter().enumerate().skip(first).take(shown) {
             let go = found.go;
             let is_action = matches!(go, Go::Act(_));
             let label = if is_action {
@@ -273,6 +277,8 @@ impl Studio {
                     column()
                         .id("palette")
                         .w(px(460.))
+                        // The window of a panel may be narrower.
+                        .max_w_full()
                         .p_2()
                         .rounded_lg()
                         .bg(rgb(PANEL))

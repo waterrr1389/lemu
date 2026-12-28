@@ -50,6 +50,11 @@ fn main() -> ExitCode {
                     ..Default::default()
                 },
                 move |window, cx| {
+                    // Panels in windows of their own do not outlive this one.
+                    window.on_window_should_close(cx, |_, cx| {
+                        cx.quit();
+                        true
+                    });
                     cx.new(|cx| {
                         let mut studio = Studio::new(files, window, cx);
                         if let Some(folder) = settings {

@@ -395,7 +395,7 @@ fn keys_do_nothing_after_a_click_into_the_console_of_the_past(cx: &mut TestAppCo
     ] {
         rig.with(|studio, cx| {
             // They share a place, so one of them is in sight at a time.
-            studio.show_panel(tab);
+            studio.show_panel(tab, cx);
             studio.workspace().look_at(500);
             cx.notify();
         });
@@ -787,4 +787,97 @@ fn the_menu_of_a_tab_moves_its_panel(cx: &mut TestAppContext) {
         assert!(studio.context.is_none());
         assert_eq!(studio.layout.group_of(Panel::Control), Group::Dock);
     });
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn a_panel_has_a_window_of_its_own_until_that_is_closed(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 10);
+    let main = rig.window;
+    let float = |studio: &mut Studio, window: &mut Window, cx: &mut Context<Studio>| {
+        studio.float(Panel::Control, point(px(40.), px(40.)), window, cx);
+    };
+    main.update(rig.cx, float).unwrap();
+    rig.cx.run_until_parked();
+    let own = rig.with(|studio, _| {
+        assert!(studio.layout.floats(Panel::Control));
+        assert!(
+            studio
+                .layout
+                .tabs(Group::State)
+                .all(|tab| tab != Panel::Control)
+        );
+        assert_eq!(studio.floats.len(), 1);
+        studio.floats[0].1
+    });
+    assert_eq!(rig.cx.windows().len(), 2);
+    let mut window = gpui::VisualTestContext::from_window(own, rig.cx);
+    window.run_until_parked();
+    assert!(window.debug_bounds("tab-Control").is_some());
+    // The panel is back where it was once nobody looks at it there.
+    // The menu of its tab goes with the window, and questions are asked in
+    // the main one again.
+    let inside = window.debug_bounds("tab-Control").unwrap().center();
+    window.simulate_mouse_down(inside, MouseButton::Right, Modifiers::default());
+    window.simulate_mouse_up(inside, MouseButton::Right, Modifiers::default());
+    assert!(window.debug_bounds("context-0").is_some());
+    assert!(window.simulate_close());
+    rig.with(|studio, _| {
+        assert_eq!(studio.at, None);
+        assert!(studio.context.is_none());
+        assert!(studio.floats.is_empty());
+        assert!(!studio.layout.floats(Panel::Control));
+        assert!(studio.layout.shows(Panel::Control));
+    });
+    // The other way: it is put back, and its window goes. The window above
+    // is still counted: the test platform leaves closing to the test.
+    let before = rig.cx.windows().len();
+    main.update(rig.cx, float).unwrap();
+    rig.cx.run_until_parked();
+    assert_eq!(rig.cx.windows().len(), before + 1);
+    rig.with(|studio, cx| studio.dock(Panel::Control, cx));
+    rig.cx.run_until_parked();
+    rig.with(|studio, _| assert!(studio.floats.is_empty()));
+    assert_eq!(rig.cx.windows().len(), before);
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn a_dragged_tab_joins_a_group_or_leaves_the_window(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 10);
+    // Folded, so that only a band at the edge stands for it.
+    rig.with(|studio, cx| {
+        studio.layout.toggle_group(Group::State);
+        cx.notify();
+    });
+    let drag = |rig: &mut Rig, to: Point<Pixels>| {
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        window.run_until_parked();
+        let (held, none) = (MouseButton::Left, Modifiers::default());
+        let from = window.debug_bounds("tab-Memory").unwrap().center();
+        window.simulate_mouse_down(from, held, none);
+        window.simulate_mouse_move(from + point(px(20.), px(0.)), held, none);
+        window.simulate_mouse_move(to, held, none);
+        window.simulate_mouse_up(to, held, none);
+        window.run_until_parked();
+    };
+    // The band of the folded group is at the upper end of the column.
+    let size = rig
+        .window
+        .update(rig.cx, |_, window, _| window.viewport_size())
+        .unwrap();
+    drag(&mut rig, point(size.width - px(40.), px(80.)));
+    rig.with(|studio, _| {
+        assert_eq!(studio.layout.group_of(Panel::Memory), Group::State);
+        assert_eq!(studio.tab_drag, None);
+    });
+    drag(&mut rig, point(px(-50.), px(300.)));
+    rig.with(|studio, _| assert!(studio.layout.floats(Panel::Memory)));
+    assert_eq!(rig.cx.windows().len(), 2);
 }

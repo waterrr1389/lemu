@@ -467,7 +467,7 @@ impl Workspace {
     }
 
     /// Prepares the picture of the screen. True if the machine has one.
-    pub fn update_screen(&mut self, window: &mut Window) -> bool {
+    pub fn update_screen(&mut self, window: &mut Window, cx: &mut App) -> bool {
         let state = match &self.moment {
             Some(moment) => &*moment.state,
             None => &self.frame.state,
@@ -477,7 +477,7 @@ impl Workspace {
             self.frame.generation * u64::from(self.moment.is_none()),
             state.position(),
         );
-        self.screen.update(key, state, window)
+        self.screen.update(key, state, window, cx)
     }
 
     /// A search that takes long enough to say so, and where it has come to.

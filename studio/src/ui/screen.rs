@@ -32,7 +32,13 @@ impl ScreenView {
 
     /// Takes over the picture of `machine`, unless `key` says that it is the one
     /// shown. True if there is one worth showing.
-    pub fn update(&mut self, key: (u64, u64), machine: &Machine, window: &mut Window) -> bool {
+    pub fn update(
+        &mut self,
+        key: (u64, u64),
+        machine: &Machine,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
         let scale = self.scale();
         if self.shown == Some((key, scale)) {
             return self.is_used();
@@ -45,7 +51,8 @@ impl ScreenView {
             .is_some_and(|s| s.pixels.iter().any(|&pixel| pixel != 0));
         let new = screen.and_then(|screen| enlarge(&screen, scale));
         if let Some(old) = std::mem::replace(&mut self.image, new) {
-            window.drop_image(old).ok();
+            // The picture may be in the window of the panel, not in this one.
+            cx.drop_image(old, Some(window));
         }
         self.is_used()
     }

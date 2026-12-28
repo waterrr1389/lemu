@@ -63,6 +63,8 @@ impl Studio {
                         .id("prompt")
                         .debug_selector(|| "prompt".into())
                         .w(px(460.))
+                        // The window of a panel may be narrower.
+                        .max_w_full()
                         .p_2()
                         .gap(px(6.))
                         .rounded_lg()
