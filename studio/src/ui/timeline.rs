@@ -173,7 +173,7 @@ impl Studio {
                 ..closed
             };
         }
-        let wanted = self.layout.wanted(Split::History).min(self.history_limit);
+        let wanted = self.layout.history().min(self.history_limit);
         let room = wanted - RULER - 6.;
         let deepest = w.any_survey().map_or(0, |survey| survey.trace.max_depth());
         let least = if deepest > 0 { CALLS } else { 0. };

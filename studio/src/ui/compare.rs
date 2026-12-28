@@ -176,6 +176,8 @@ impl Studio {
         let step = |id: &'static str, at: u64, cx: &mut Context<Self>| {
             link(id, count(at))
                 .px_1()
+                // Its digits stand in the column of the other values.
+                .ml(px(-4.))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(w) = &mut this.workspace {
                         w.leave_mark();

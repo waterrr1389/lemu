@@ -90,7 +90,8 @@ impl Studio {
                 if position == w.state().position() {
                     return text("here", CHANGED).into_any_element();
                 }
-                self.place(("hop", i), count(position), hop.location, position, cx)
+                let step = format!("step {}", count(position));
+                self.place(("hop", i), step, hop.location, position, cx)
                     .flex_shrink_0()
                     .into_any_element()
             }));

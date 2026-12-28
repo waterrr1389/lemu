@@ -113,20 +113,25 @@ pub enum Split {
     History,
 }
 
-/// Room that code keeps whatever the panels want.
-const CODE: f32 = 340.;
+/// Room that code keeps whatever the panels want. A row of memory below it
+/// is this wide.
+const CODE: f32 = 400.;
 const CODE_ROWS: f32 = 160.;
 /// A group smaller than this shows too little to be worth its tabs.
 const LEAST: f32 = 72.;
 /// A column narrower than this is left out until there is room again.
 const NARROW: f32 = 240.;
 
+/// What the lower group beside the code needs to show a value whole.
+const VALUE: f32 = 136.;
+
 /// Wanted sizes in pixels. A small window gets less without forgetting them.
+/// Where nobody has chosen a size, it follows the window.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
-    side: f32,
-    state: f32,
-    dock: f32,
+    side: Option<f32>,
+    state: Option<f32>,
+    dock: Option<f32>,
     history: f32,
     place: [Group; 9],
     /// The tab chosen in each group.
@@ -146,9 +151,9 @@ pub struct Layout {
 impl Default for Layout {
     fn default() -> Self {
         Self {
-            side: 468.,
-            state: 372.,
-            dock: 208.,
+            side: None,
+            state: None,
+            dock: None,
             history: 232.,
             place: Panel::ALL.map(Panel::home),
             active: [Panel::Console, Panel::Registers, Panel::Value],
@@ -162,7 +167,7 @@ impl Default for Layout {
 }
 
 /// What fits in a window. Zero stands for what is not shown.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Sizes {
     /// Width of the column beside the code.
     pub side: f32,
@@ -296,11 +301,15 @@ impl Layout {
         self.show(panel);
     }
 
-    /// `width` and `height` are what the bars leave.
-    pub fn sizes(&self, width: f32, height: f32) -> Sizes {
+    /// `width` and `height` are what the bars leave, `time` what the line of
+    /// time or the history takes of the height.
+    pub fn sizes(&self, width: f32, height: f32, time: f32) -> Sizes {
         let open = |group| self.is_open(group);
+        // A large window gives the registers room for names, and a screen
+        // room to be shown as large as it is.
+        let wanted = self.side.unwrap_or((width * 0.3).clamp(468., 720.));
         let mut side = match open(Group::State) || open(Group::Inspect) {
-            true => self.side.min(width - CODE.min(width * 0.5)),
+            true => wanted.min(width - CODE.min(width * 0.5)),
             false => 0.,
         };
         if side < NARROW {
@@ -311,14 +320,22 @@ impl Layout {
             (true, true, false) => (height, 0.),
             (true, false, true) => (0., height),
             (true, true, true) => {
-                let state = self.state.min(height - LEAST).max(LEAST.min(height * 0.5));
+                // All registers, unless that leaves no room for a value.
+                let wanted = self.state.unwrap_or(372_f32.min(height - VALUE));
+                let state = wanted.min(height - LEAST).max(LEAST.min(height * 0.5));
                 (state, height - state)
             }
         };
         // Code keeps some rows; a dock that would be a sliver is left out.
         let room = height - CODE_ROWS.min(height * 0.5);
         let dock = match open(Group::Dock) {
-            true => Some(self.dock.min(room)).filter(|dock| *dock >= LEAST),
+            true => {
+                // The history takes its height from the code, not from here.
+                let wanted = self
+                    .dock
+                    .unwrap_or(((height + time) * 0.35).clamp(208., 420.));
+                Some(wanted.min(room)).filter(|dock| *dock >= LEAST)
+            }
             false => None,
         };
         Sizes {
@@ -329,33 +346,49 @@ impl Layout {
         }
     }
 
-    pub fn wanted(&self, split: Split) -> f32 {
+    /// How high the history is wanted when it is open.
+    pub fn history(&self) -> f32 {
+        self.history
+    }
+
+    /// Resizes what lies at `split`, which keeps that size in every window.
+    pub fn resize(&mut self, split: Split, size: f32) {
         match split {
-            Split::Side => self.side,
-            Split::State => self.state,
-            Split::Dock => self.dock,
-            Split::History => self.history,
+            Split::Side => self.side = Some(size.clamp(280., 1200.)),
+            Split::State => self.state = Some(size.clamp(LEAST, 1600.)),
+            Split::Dock => self.dock = Some(size.clamp(LEAST, 1600.)),
+            Split::History => self.history = size.clamp(96., 1200.),
         }
     }
 
-    /// Resizes what lies at `split`.
-    pub fn resize(&mut self, split: Split, size: f32) {
-        let (wanted, least, most) = match split {
-            Split::Side => (&mut self.side, 280., 1200.),
-            Split::State => (&mut self.state, LEAST, 1600.),
-            Split::Dock => (&mut self.dock, LEAST, 1600.),
-            Split::History => (&mut self.history, 96., 1200.),
-        };
-        *wanted = size.clamp(least, most);
+    /// Forgets the size that was chosen at `split`.
+    pub fn reset(&mut self, split: Split) {
+        match split {
+            Split::Side => self.side = None,
+            Split::State => self.state = None,
+            Split::Dock => self.dock = None,
+            Split::History => self.history = Self::default().history,
+        }
     }
 
     /// As it is kept between sessions: a line for each thing, so that a file
-    /// from another version loses only what that version does not know.
+    /// from another version loses only what that version does not know. A
+    /// size is written only where somebody chose one.
     pub fn to_text(&self) -> String {
         let mut text = format!(
-            "side {}\nstate {}\ndock {}\nhistory {}\nhistory-open {}\n",
-            self.side, self.state, self.dock, self.history, self.history_open
+            "history {}\nhistory-open {}\n",
+            self.history, self.history_open
         );
+        let chosen = [
+            ("side", self.side),
+            ("state", self.state),
+            ("dock", self.dock),
+        ];
+        for (name, size) in chosen {
+            if let Some(size) = size {
+                text += &format!("{name} {size}\n");
+            }
+        }
         for group in Group::ALL {
             let active = self.active[group as usize].name();
             let collapsed = self.collapsed[group as usize];
@@ -410,7 +443,7 @@ mod tests {
     fn code_keeps_its_room_in_every_window() {
         let layout = Layout::default();
         for (width, height) in [(800., 470.), (1000., 600.), (1260., 614.), (2540., 1350.)] {
-            let sizes = layout.sizes(width, height);
+            let sizes = layout.sizes(width, height, 0.);
             assert!(width - sizes.side >= CODE.min(width * 0.5), "{sizes:?}");
             assert!(
                 height - sizes.dock >= CODE_ROWS.min(height * 0.5),
@@ -419,23 +452,23 @@ mod tests {
             assert_eq!(sizes.state + sizes.inspect, height);
         }
         // Too narrow for a column worth having.
-        assert_eq!(layout.sizes(440., 600.).side, 0.);
+        assert_eq!(layout.sizes(440., 600., 0.).side, 0.);
     }
 
     #[test]
     fn a_folded_group_leaves_its_room_to_the_others() {
         let mut layout = Layout::default();
         layout.toggle(Panel::Value);
-        let sizes = layout.sizes(1400., 700.);
+        let sizes = layout.sizes(1400., 700., 0.);
         assert_eq!((sizes.state, sizes.inspect), (700., 0.));
         layout.toggle(Panel::Registers);
-        assert_eq!(layout.sizes(1400., 700.).side, 0.);
+        assert_eq!(layout.sizes(1400., 700., 0.).side, 0.);
         layout.toggle(Panel::Console);
-        assert_eq!(layout.sizes(1400., 700.).dock, 0.);
+        assert_eq!(layout.sizes(1400., 700., 0.).dock, 0.);
         // Asking for a panel brings its group back.
         layout.show(Panel::Memory);
         assert!(layout.shows(Panel::Memory) && !layout.shows(Panel::Console));
-        assert!(layout.sizes(1400., 700.).dock > 0.);
+        assert!(layout.sizes(1400., 700., 0.).dock > 0.);
     }
 
     #[test]
@@ -465,7 +498,7 @@ mod tests {
         for panel in [Panel::Console, Panel::Memory] {
             layout.move_to(panel, Group::State);
         }
-        assert_eq!(layout.sizes(1400., 700.).dock, 0.);
+        assert_eq!(layout.sizes(1400., 700., 0.).dock, 0.);
     }
 
     #[test]
@@ -499,5 +532,32 @@ mod tests {
         // What nobody understands changes nothing.
         let odd = "side wide\npanel memory attic\nfuture 3\n";
         assert_eq!(Layout::from_text(odd), Layout::default());
+    }
+
+    #[test]
+    fn sizes_follow_the_window_until_somebody_chooses_one() {
+        let mut layout = Layout::default();
+        let (small, large) = (
+            layout.sizes(1280., 634., 0.),
+            layout.sizes(2560., 1354., 0.),
+        );
+        assert!(large.side > small.side && large.dock > small.dock);
+        // A screen of 400 by 300 is shown whole at 1920 by 1080, with the tabs
+        // above it and the room around it, whether or not the history is open.
+        let (folded, open) = (
+            layout.sizes(1920., 994., 28.),
+            layout.sizes(1920., 790., 232.),
+        );
+        assert!(folded.dock >= 344.);
+        assert_eq!(folded.dock, open.dock);
+        // With little height, the registers leave room for a value.
+        assert!(layout.sizes(1280., 430., 0.).inspect >= VALUE);
+        layout.resize(Split::Side, 500.);
+        layout.resize(Split::Dock, 150.);
+        assert_eq!(layout.sizes(2560., 1354., 0.).side, 500.);
+        assert_eq!(layout.sizes(2560., 1354., 0.).dock, 150.);
+        assert_eq!(Layout::from_text(&layout.to_text()), layout);
+        layout.reset(Split::Side);
+        assert_eq!(layout.sizes(2560., 1354., 0.).side, large.side);
     }
 }

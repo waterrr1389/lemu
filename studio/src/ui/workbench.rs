@@ -35,8 +35,11 @@ pub enum Place {
     Group(Group),
     /// Alone in the main window.
     Large,
-    /// In a window of its own.
-    Window,
+    /// In a window of its own, whose upper and lower corners may be round.
+    Window {
+        top: bool,
+        bottom: bool,
+    },
 }
 
 /// A tab on its way to another group, or out of the window.
@@ -175,17 +178,23 @@ impl Studio {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    // Twice gives the border back to the window. It starts no
+                    // drag: what is shown is still the size just forgotten.
                     if e.click_count == 2 {
-                        this.layout.resize(split, Layout::default().wanted(split));
+                        this.drag = None;
+                        this.layout.reset(split);
                         this.keep_layout();
+                        return cx.notify();
                     }
                     this.drag = Some(Drag {
                         split,
                         from: e.position,
                         size: match split {
-                            // It may be shown lower than it is wanted.
+                            // What is shown may be less than what is wanted.
                             Split::History => this.timeline_height(),
-                            _ => this.layout.wanted(split),
+                            Split::Side => this.shown.side,
+                            Split::State => this.shown.state,
+                            Split::Dock => this.shown.dock,
                         },
                     });
                     cx.notify();
@@ -356,7 +365,7 @@ impl Studio {
         // Not on the buttons: the line of a panel's own window moves it.
         let press = |_: &MouseDownEvent, _: &mut Window, cx: &mut App| cx.stop_propagation();
         strip = match place {
-            Place::Window => strip
+            Place::Window { .. } => strip
                 .on_mouse_down(MouseButton::Left, |event, window, _| {
                     if event.click_count == 2 {
                         window.zoom_window();
@@ -408,10 +417,21 @@ impl Studio {
             Panel::Console | Panel::Screen => BG,
             _ => PANEL,
         };
+        // What is painted here does not stand out of a round window.
+        let (top, bottom) = match place {
+            Place::Window { top, bottom } => (top, bottom),
+            _ => (false, false),
+        };
         column()
             .size_full()
             .bg(rgb(ground))
-            .child(strip.bg(rgb(PANEL)))
+            .when(top, |s| s.rounded_t(frame::RADIUS))
+            .when(bottom, |s| s.rounded_b(frame::RADIUS))
+            .child(
+                strip
+                    .bg(rgb(PANEL))
+                    .when(top, |s| s.rounded_t(frame::RADIUS)),
+            )
             .child(match there {
                 true => self.panel_body(active, cx),
                 false => text("This machine has nothing to show here.", FAINT)
@@ -446,7 +466,7 @@ impl Studio {
                         .bg(rgb(ACCENT)),
                 )
             })
-            .when(place != Place::Window, |s| {
+            .when(!matches!(place, Place::Window { .. }), |s| {
                 // Dragging a tab takes its panel to another group, or out of
                 // the window.
                 s.on_drag(DraggedTab(panel), move |tab, _, _, cx| {
@@ -471,7 +491,7 @@ impl Studio {
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    let floats = place == Place::Window;
+                    let floats = matches!(place, Place::Window { .. });
                     let others = Group::ALL.into_iter();
                     let others = others.filter(|other| floats || *other != group);
                     let to = |to: Group| {
@@ -651,7 +671,8 @@ impl Studio {
                 cx,
             ));
         }
-        let sizes = self.layout.sizes(width, height);
+        let sizes = self.layout.sizes(width, height, time);
+        self.shown = sizes;
         let mut left = column()
             .flex_1()
             .min_w_0()

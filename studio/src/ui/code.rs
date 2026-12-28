@@ -76,13 +76,19 @@ impl Studio {
         )
         .track_scroll(&w.code_scroll)
         .flex_1();
-        let function = w.function_at(w.state().pc());
+        // At full speed the list does not follow, and the name would stand
+        // over other code.
+        let function = w.is_readable().then(|| w.function_at(w.state().pc()));
+        let function = function.flatten();
         let scroll = w.code_scroll.0.borrow().base_handle.clone();
         column()
             .flex_1()
             .bg(rgb(BG))
             .child(
-                header("Code").children(function.map(|f| mono(f.name.clone(), FAINT).truncate())),
+                // As high as the tabs beside it.
+                header("Code")
+                    .h(px(workbench::TABS))
+                    .children(function.map(|f| mono(f.name.clone(), FAINT).truncate())),
             )
             .child(column().relative().flex_1().child(list).child(scrollbar(
                 "code",

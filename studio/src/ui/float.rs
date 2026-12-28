@@ -201,9 +201,10 @@ impl Studio {
         cx: &mut Context<Self>,
     ) -> Div {
         let here = window.window_handle().window_id();
-        let (_, bottom) = frame::rounded_corners(window);
+        let (top, bottom) = frame::rounded_corners(window);
         self.settle(window, cx);
-        let body = self.framed(vec![panel], panel, workbench::Place::Window, cx);
+        let place = workbench::Place::Window { top, bottom };
+        let body = self.framed(vec![panel], panel, place, cx);
         self.page(focus, cx)
             .when(bottom, |s| s.rounded_b(frame::RADIUS))
             .overflow_hidden()

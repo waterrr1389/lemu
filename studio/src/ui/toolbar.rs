@@ -131,7 +131,7 @@ impl Studio {
         let right = side()
             .gap_1()
             .child(match &view {
-                Some(w) => self.activity(w, width >= WIDE, cx),
+                Some(w) => self.activity(w, width, cx),
                 None => div().flex_1(),
             })
             // A narrow window leaves these to their keys and the commands.
@@ -216,9 +216,17 @@ impl Studio {
     }
 
     /// What the machine is doing and where it is, or that the past is shown.
-    fn activity(&self, w: &View, wide: bool, cx: &mut Context<Self>) -> Div {
+    fn activity(&self, w: &View, width: f32, cx: &mut Context<Self>) -> Div {
+        let wide = width >= WIDE;
         let steps = count(w.state().position());
         if w.is_past() {
+            // A narrow window has the step in the line at its lower edge, and
+            // the narrowest only the way back: words cut short say nothing.
+            let words = match width {
+                WIDE.. => Some(format!("Looking at step {steps}")),
+                680.0.. => Some("The past".to_string()),
+                _ => None,
+            };
             // Whoever sees this drives nothing: the present is elsewhere.
             let past = row()
                 .min_w_0()
@@ -228,17 +236,7 @@ impl Studio {
                 .gap_2()
                 .rounded_md()
                 .bg(rgb(CHANGED_BG))
-                .child(
-                    // A narrow window has the step in the line at its lower edge.
-                    text(
-                        match wide {
-                            true => format!("Looking at step {steps}"),
-                            false => "The past".into(),
-                        },
-                        CHANGED,
-                    )
-                    .truncate(),
-                )
+                .children(words.map(|words| text(words, CHANGED).truncate()))
                 .child(
                     self.button(Action::BackToNow, "Back to now", cx)
                         .h(px(20.))
@@ -558,7 +556,11 @@ impl Studio {
                     }))
             }
             _ if past => {
-                let (_, activity) = self.status_words(w);
+                // What stopped the machine is said here as it is in the present.
+                let activity = match &w.frame.status {
+                    Status::Fault { reason, .. } => reason.to_string(),
+                    _ => self.status_words(w).1,
+                };
                 let now = count(w.frame.state.position());
                 text(format!("The present, at step {now}: {activity}"), FAINT)
             }
@@ -650,6 +652,7 @@ impl Studio {
         let sides = sides
             .into_iter()
             .map(|side| column().min_w_0().gap_4().children(side));
+        let (top, bottom) = frame::rounded_corners(window);
         div()
             .id("help-backdrop")
             .absolute()
@@ -660,6 +663,9 @@ impl Studio {
             .justify_center()
             .p_3()
             .bg(scrim())
+            // The veil ends where a round window does.
+            .when(top, |s| s.rounded_t(frame::RADIUS))
+            .when(bottom, |s| s.rounded_b(frame::RADIUS))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.help = false;
                 cx.notify();

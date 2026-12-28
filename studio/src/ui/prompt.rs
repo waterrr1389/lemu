@@ -127,12 +127,19 @@ impl Studio {
                                         this.answer(yes, cx);
                                     }))
                             };
+                            // The button says what it does.
+                            let go_on = match &self.pending {
+                                Some(Pending::Quit) => "Quit",
+                                Some(Pending::Open(_) | Pending::Source(_, None)) => "Open",
+                                Some(Pending::Source(_, Some(_))) => "Start",
+                                Some(Pending::Close) | None => "Close",
+                            };
                             row()
                                 .px_1()
                                 .gap_2()
                                 .justify_end()
                                 .child(answer("confirm-no", "Cancel", false))
-                                .child(answer("confirm-yes", "Go on", true))
+                                .child(answer("confirm-yes", go_on, true))
                         })),
                 ),
         )

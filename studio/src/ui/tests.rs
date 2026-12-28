@@ -278,10 +278,17 @@ fn borders_between_panels_can_be_dragged(cx: &mut TestAppContext) {
         (Split::State, "State", point(px(0.), px(30.)), 30.),
         (Split::Dock, "Dock", point(px(0.), px(-50.)), 50.),
     ] {
-        let before = rig.with(|studio, _| studio.layout.wanted(split));
+        let shown = |studio: &mut Studio| match split {
+            Split::Side => studio.shown.side,
+            Split::State => studio.shown.state,
+            _ => studio.shown.dock,
+        };
+        rig.with(|_, cx| cx.notify());
         let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
         window.run_until_parked();
         let from = window.debug_bounds(name).unwrap().center();
+        let before = rig.with(|studio, _| shown(studio));
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
         let held = MouseButton::Left;
         window.simulate_mouse_down(from, held, Modifiers::default());
         window.simulate_mouse_move(
@@ -293,7 +300,8 @@ fn borders_between_panels_can_be_dragged(cx: &mut TestAppContext) {
         window.simulate_mouse_up(from + by, held, Modifiers::default());
         // Nothing follows the pointer any more.
         window.simulate_mouse_move(from, None, Modifiers::default());
-        let after = rig.with(|studio, _| studio.layout.wanted(split));
+        window.run_until_parked();
+        let after = rig.with(|studio, _| shown(studio));
         assert_eq!(after - before, wider, "{split:?}");
     }
 }
@@ -1546,4 +1554,34 @@ fn commands_that_wait_leave_room_for_those_that_do_not(cx: &mut TestAppContext) 
         window.run_until_parked();
         assert!(window.debug_bounds("refused").is_none());
     }
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn a_border_pressed_twice_follows_the_window_again(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "basic", 10);
+    let size = rig.with(|studio, cx| {
+        let size = studio.layout.clone();
+        studio.layout.resize(Split::Side, 300.);
+        cx.notify();
+        size
+    });
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.run_until_parked();
+    let at = window.debug_bounds("Side").unwrap().center();
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    // A hand is not quite still.
+    let near = at + point(px(-1.), px(0.));
+    window.simulate_mouse_move(near, MouseButton::Left, Modifiers::default());
+    window.simulate_mouse_up(near, MouseButton::Left, Modifiers::default());
+    rig.with(|studio, _| assert!(studio.layout == size));
 }

@@ -159,6 +159,8 @@ pub struct Studio {
     choice: Option<usize>,
     /// How far the list of keys is scrolled.
     keys_scroll: ScrollHandle,
+    /// The sizes that the panels were last drawn in.
+    shown: layout::Sizes,
     /// How far the page of what can be opened is scrolled, and whether the
     /// chosen line is still to be brought into sight.
     page: ScrollHandle,
@@ -219,6 +221,7 @@ impl Studio {
             choice: None,
             page: ScrollHandle::new(),
             keys_scroll: ScrollHandle::new(),
+            shown: layout::Sizes::default(),
             reveals_choice: Rc::default(),
             scrolls: Default::default(),
             history_limit: f32::MAX,
