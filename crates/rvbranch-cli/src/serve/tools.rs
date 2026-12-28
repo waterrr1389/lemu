@@ -482,13 +482,17 @@ fn run(server: &mut Server, arguments: &Arguments) -> Outcome {
         result.insert("stop".into(), point.map(|point| point.text.clone()).into());
         match &hit.detail {
             Detail::Reached => {}
+            Detail::Unasked(why) => {
+                let why = format!("the condition cannot be asked here: {why}");
+                result.insert("problem".into(), why.into());
+            }
             Detail::Changed(old, new) => {
                 result.insert("before".into(), old.map(hex).into());
                 result.insert("after".into(), new.map(hex).into());
             }
             Detail::Accessed(_) => {}
         }
-        if hit.detail != Detail::Reached {
+        if matches!(hit.detail, Detail::Changed(..) | Detail::Accessed(_)) {
             let done = subject.step_at(hit.step);
             let done = done.map(|done| present::step(subject, &done));
             result.insert("step".into(), done.into());

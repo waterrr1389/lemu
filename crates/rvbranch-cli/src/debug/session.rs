@@ -184,9 +184,18 @@ impl Subject {
         }
     }
 
-    /// `CONDITION`, to be asked before every step.
+    /// `CONDITION`, to be asked before every step, whatever process or kernel
+    /// runs then. So it is about the memory that it uses now: otherwise it would
+    /// begin to hold whenever a variable comes back into view.
     pub fn when_point(&self, text: &str) -> Result<Kind, String> {
-        self.condition(text, None).map(Kind::When)
+        let expression = self.placed(text, self.condition(text, None)?)?;
+        match expression.unplaced(self.machine()) {
+            None => Ok(Kind::When(expression)),
+            Some(addr) => Err(format!(
+                "`{text}` needs memory at {addr:#x}, which is not there now; \
+                 set this stop where it is"
+            )),
+        }
     }
 
     /// An address to run to, or a condition.
@@ -605,6 +614,10 @@ impl Subject {
                 };
                 match &hit.detail {
                     Detail::Reached => format!("Stopped at {}: {text}", hit.id),
+                    Detail::Unasked(why) => format!(
+                        "Stopped at {}: {text}, whose condition cannot be asked here: {why}",
+                        hit.id
+                    ),
                     Detail::Changed(old, new) => {
                         let (old, new) = (show(*old), show(*new));
                         format!(

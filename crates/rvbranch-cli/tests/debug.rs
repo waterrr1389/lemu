@@ -470,6 +470,38 @@ fn a_stop_never_asks_about_the_memory_of_another_process() {
 }
 
 #[test]
+fn a_stop_is_not_missed_or_repeated_where_its_memory_is_out_of_view() {
+    let monitor = concat!(env!("CARGO_MANIFEST_DIR"), "/../../studio/demo/monitor.elf");
+    // A system that only enters a process, and gets its first page fault. The process
+    // does not see the memory of the system.
+    let user = format!("{monitor}@-0x7fff0000");
+    let (text, _) = debug_with(
+        &["--machine", "virt", "--user-symbols", &user],
+        Path::new(monitor),
+        "set u32[0x80300000] = 0x30200073\nset u32[0x80300010] = 0x0000006f\n\
+         set u32[0x80301000] = 0x200c0801\nset u32[0x80302040] = 0x200000df\n\
+         set pmpaddr0 = -1\nset pmpcfg0 = 31\n\
+         set satp = 1 << 31 | 0x80301\nset mstatus = 0\nset mepc = 0x10000\n\
+         set mtvec = 0x80300010\nset pc = 0x80300000\n\
+         when u32[0x80300010] != 0\ncontinue 200\ngoto start\n\
+         break monitor.elf:_start if u32[0x80300010] != 0\ncontinue 200\n\
+         when u32[0x80300010] == 0\n",
+    );
+    assert_order(
+        &text,
+        &[
+            // It held from the beginning.
+            "> continue 200\n0x80300010 ",
+            "> goto start",
+            "> continue 200\nStopped at 2: monitor.elf:_start if u32[0x80300010] != 0, \
+             whose condition cannot be asked here: there is no memory at 0x80300010\n",
+            "0x00010000 <_start> ",
+            "Error: `u32[0x80300010] == 0` needs memory at 0x80300010, which is not there now",
+        ],
+    );
+}
+
+#[test]
 fn a_user_program_has_names_in_its_own_process_only() {
     let monitor = concat!(env!("CARGO_MANIFEST_DIR"), "/../../studio/demo/monitor.elf");
     // The program runs a second time, in user mode at 0x10000. An mret goes

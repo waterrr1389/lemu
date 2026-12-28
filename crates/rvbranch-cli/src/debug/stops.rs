@@ -42,6 +42,9 @@ pub struct Hit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Detail {
     Reached,
+    /// The place was reached, but its condition could not be asked, for this
+    /// reason. Going on would hide a stop that may have been meant.
+    Unasked(String),
     /// The value before and after; `None` where it could not be read.
     Changed(Option<u64>, Option<u64>),
     Accessed(Access),
@@ -221,11 +224,12 @@ impl<C: Computer> Observer<C> for Lookout<'_> {
                 } = &point.kind
                     && *addr == pc
                     && owner.as_ref().is_none_or(|owner| owner.is_at(computer, pc))
-                    && condition
-                        .as_ref()
-                        .is_none_or(|c| c.eval(computer).is_ok_and(|value| value != 0))
                 {
-                    self.found(index, position, Detail::Reached);
+                    match condition.as_ref().map_or(Ok(1), |c| c.eval(computer)) {
+                        Ok(0) => {}
+                        Ok(_) => self.found(index, position, Detail::Reached),
+                        Err(why) => self.found(index, position, Detail::Unasked(why)),
+                    }
                 }
             }
         }

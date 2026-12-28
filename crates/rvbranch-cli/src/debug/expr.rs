@@ -549,6 +549,23 @@ impl Expr {
         }
     }
 
+    /// A fixed address of which [`placed`](Self::placed) did not find the place.
+    pub fn unplaced<C: Computer>(&self, computer: &C) -> Option<u64> {
+        match self {
+            Self::Load(addr, _) if addr.reads() == Reads::default() => addr.eval(computer).ok(),
+            Self::Load(value, _)
+            | Self::LoadPhysical(value, _)
+            | Self::Not(value)
+            | Self::Invert(value)
+            | Self::Negate(value) => value.unplaced(computer),
+            Self::Binary(_, left, right) => {
+                let left = left.unplaced(computer);
+                left.or_else(|| right.unplaced(computer))
+            }
+            _ => None,
+        }
+    }
+
     /// The user program whose symbols this uses, one of them if several.
     pub fn owner(&self) -> Option<&Owner> {
         self.other_owner(None)
