@@ -18,6 +18,12 @@ mod search;
 mod tests;
 mod trace;
 
+/// Panics if a computer has several harts. For what would read the state of
+/// another hart than the one that made a step, or keep only one of each value.
+fn assert_one_hart<C: crate::Computer>(computer: &C, what: &str) {
+    assert!(computer.harts() == 1, "{what} works only for one hart yet");
+}
+
 pub use breakpoints::{Accesses, Breakpoints, Hit, Lookout, Watch};
 pub use calls::{CallSearch, Frame, Stepper};
 pub use compare::{Comparison, Difference, compare, compare_machines};

@@ -70,8 +70,10 @@ impl Breakpoints {
 
     /// Looks for the first hit after the present position of `computer`. A
     /// breakpoint right there does not count, so that running on from one makes
-    /// progress.
+    /// progress. Panics if the computer has several harts, for which this does not
+    /// work yet.
     pub fn lookout<C: Computer>(&self, computer: &C) -> Lookout {
+        super::assert_one_hart(computer, "a lookout");
         Lookout::new(self, true, computer.position().saturating_add(1), u64::MAX)
     }
 }
@@ -162,7 +164,8 @@ impl<C: Computer> Observer<C> for Lookout {
 impl<C: Computer> Execution<C> {
     /// Runs at most `limit` steps to the first hit after the present position.
     /// An error tells why the run ended without one. See
-    /// [`Breakpoints::lookout`] for a run in several parts.
+    /// [`Breakpoints::lookout`] for a run in several parts. Panics if the machine
+    /// has several harts, for which this does not work yet.
     pub fn run_to(&mut self, limit: u64, places: &Breakpoints) -> Result<Hit, Stop<C::Trap>> {
         let mut lookout = places.lookout(self.machine());
         let stop = self.run_with(limit, &mut lookout);
@@ -174,8 +177,10 @@ impl<C: Computer> Recording<C> {
     /// The first hit after `position`, as [`Execution::run_to`] would find it.
     /// For a watch, that is an access by the step from `position` or a later
     /// one. `None` if there is none, if `position` is not in the recording, or
-    /// if this was [cancelled](Self::with_progress).
+    /// if this was [cancelled](Self::with_progress). Panics if the machine has
+    /// several harts, for which this does not work yet.
     pub fn next_hit(&self, position: u64, places: &Breakpoints) -> Option<Hit> {
+        super::assert_one_hart(self.first(), "a search for breakpoints");
         let end = self.end();
         let mut lookout = Lookout::new(places, true, position.checked_add(1)?, end);
         let machine = self.replay(position, end, &mut lookout)?;
@@ -192,8 +197,10 @@ impl<C: Computer> Recording<C> {
     /// The last hit before `position`: an instruction with a breakpoint, or a
     /// step with an access, whichever is later. Asking again with the
     /// [`step`](Hit::step) of the answer goes on backwards. `None` if there is
-    /// none, or if this was [cancelled](Self::with_progress).
+    /// none, or if this was [cancelled](Self::with_progress). Panics if the machine
+    /// has several harts, for which this does not work yet.
     pub fn last_hit(&self, position: u64, places: &Breakpoints) -> Option<Hit> {
+        super::assert_one_hart(self.first(), "a search for breakpoints");
         // Only writes leave traces in the snapshots.
         let writes = |watch: &Watch| watch.accesses == Accesses::Writes;
         let only_writes = places.code.is_empty() && places.watches.iter().all(writes);

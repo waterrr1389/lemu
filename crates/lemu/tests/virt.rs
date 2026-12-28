@@ -48,25 +48,23 @@ fn set_csr(machine: &mut Machine, name: &str, value: u64) {
 /// Stores a word with one instruction, `sw a1, 0(a0)`, as a driver would.
 fn store(run: &mut Execution<Machine>, addr: u64, value: u64) {
     const STORE: u64 = RAM_BASE + 0x800;
+    let hart = run.machine().hart();
     for edit in [
         Edit::Memory {
             addr: STORE,
             bytes: 0x00b5_2023u32.to_le_bytes().into(),
         },
         Edit::Register {
-            hart: 0,
+            hart,
             index: A0,
             value: addr,
         },
         Edit::Register {
-            hart: 0,
+            hart,
             index: A1,
             value,
         },
-        Edit::Pc {
-            hart: 0,
-            value: STORE,
-        },
+        Edit::Pc { hart, value: STORE },
     ] {
         run.edit(edit).unwrap();
     }
@@ -375,6 +373,46 @@ fn a_place_on_the_disk_is_traced_to_the_request_that_wrote_it() {
     let end = run.position();
     for (sector, expected) in [(11, Some(late)), (3, Some(writes[2].0)), (12, None)] {
         assert_eq!(last_write(&run, end, 512 * sector, 512, 1 << 20), expected);
+    }
+}
+
+#[test]
+fn a_place_on_the_disk_is_found_whichever_hart_wrote_it() {
+    const BUFFER: u64 = RAM_BASE + 0x5000;
+    let config = Config {
+        harts: 2,
+        turns: Turns {
+            mean: 1 << 30,
+            seed: None,
+        },
+        ..Config::virt()
+    };
+    let mut run = Execution::new(machine_with(&[], config));
+    start_disk(&mut run);
+    let mut writes = vec![];
+    for (count, sector) in (1..).zip([3, 5, 3, 7, 5, 9, 3]) {
+        let hart = (count / 2 % 2) as u8;
+        let steps = 1 << 30;
+        assert!(run.send(Input::Turn { hart, steps }));
+        // Every third request reads.
+        transfer(&mut run, count, sector, BUFFER, count % 3 != 0);
+        let step = run.position() - 1;
+        assert_eq!(run.recording().at(step).unwrap().hart(), hart);
+        if count % 3 != 0 {
+            writes.push((step, sector));
+        }
+    }
+    for before in 0..=run.position() {
+        for sector in [3, 5, 7, 9, 11] {
+            let offset = 512 * sector + 8;
+            let mut search = run
+                .recording()
+                .search(Sought::Disk { offset, len: 4 }, 0..before);
+            let found = std::iter::repeat_with(|| search.run(3)).flatten().next();
+            let mut done = writes.iter();
+            let expected = done.rfind(|write| write.0 < before && write.1 == sector);
+            assert_eq!(found, Some(expected.map(|write| write.0)));
+        }
     }
 }
 

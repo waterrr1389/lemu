@@ -263,7 +263,7 @@ impl Machine {
         };
         match self.run.run_with(1, &mut step) {
             lemu::Stop::Limit => {
-                step.next = self.machine().pc_of(hart);
+                step.next = self.machine().pc_of(step.hart);
                 Ok(self.describe(step, position))
             }
             stop => Err(Stopped::new_err(Stop::new(stop, self.run.position()))),

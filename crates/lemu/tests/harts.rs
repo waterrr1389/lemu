@@ -1,8 +1,15 @@
 //! Several harts in one machine.
 
 use lemu::{
-    Computer, Config, Input, Machine, Stop, Wait,
+    Access, Breakpoints, Computer, Config, Edit, Execution, Input, Location, Machine, Observer,
+    Saved, Sought, Source, Step, Stepper, Stop, Symbols, Trace, Trap, Wait, WrittenBy, compare,
+    compare_machines,
+    history::Nearby,
     riscv::{Ebreak, RAM_BASE, Turns, Xlen},
+};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
 };
 
 const DATA: u64 = RAM_BASE + 0x1000;
@@ -624,4 +631,388 @@ fn harts_that_sleep_change_nothing_for_the_one_that_runs() {
     };
     let alone = run(1);
     assert_eq!(alone, run(3));
+}
+
+/// What a run tells an observer, with the hart of each step.
+#[derive(Clone, Default, PartialEq, Debug)]
+struct Heard {
+    /// Asked about last: position and hart.
+    now: (u64, u8),
+    /// By position: hart, address, and the registers and stores.
+    steps: Vec<Told>,
+    /// How often another hart than expected was announced.
+    announced: u32,
+}
+
+#[derive(Clone, Default, PartialEq, Debug)]
+struct Told {
+    position: u64,
+    hart: u8,
+    pc: u64,
+    registers: Vec<(u8, u64)>,
+    stores: Vec<u64>,
+    trapped: bool,
+}
+
+impl Heard {
+    /// That of the step from the present position.
+    fn step(&mut self) -> &mut Told {
+        let (position, hart) = self.now;
+        if self
+            .steps
+            .last()
+            .is_none_or(|step| step.position != position)
+        {
+            self.steps.push(Told {
+                position,
+                hart,
+                ..Told::default()
+            });
+        }
+        self.steps.last_mut().unwrap()
+    }
+}
+
+impl Observer<Machine> for Heard {
+    fn stop(&mut self, machine: &Machine) -> bool {
+        self.now = (machine.position(), machine.hart());
+        false
+    }
+    fn hart(&mut self, hart: u8, pc: u64) {
+        assert_ne!(hart, self.now.1);
+        self.now.1 = hart;
+        self.announced += 1;
+        self.step().pc = pc;
+    }
+    fn fetch(&mut self, pc: u64, _: u32, _: u8) {
+        let step = self.step();
+        assert!(
+            step.pc == 0 || step.pc == pc,
+            "the wrong address was announced"
+        );
+        step.pc = pc;
+    }
+    fn register(&mut self, index: u8, value: u64) {
+        self.step().registers.push((index, value));
+    }
+    fn access(&mut self, access: Access) {
+        if access.kind.writes() {
+            self.step().stores.push(access.addr);
+        }
+    }
+    fn trap(&mut self, _: Trap, _: u64) {
+        self.step().trapped = true;
+    }
+}
+
+/// Each hart sleeps, notes that it woke, and sleeps again. Interrupts come from
+/// outside, for one hart after the other in no order.
+fn woken(harts: u8) -> (Execution<Machine>, Heard) {
+    // The software interrupt of supervisor mode, which a program can clear:
+    // wfi; addi a2, a2, 1; sd a2, 0(s0); csrw mip, zero; j wfi; and the handler
+    // that is never entered, because interrupts are off
+    let code = [WFI, 0x0016_0613, 0x00c4_3023, 0x3440_1073, 0xff1f_f06f];
+    let turns = Turns {
+        mean: 3,
+        seed: Some(4),
+    };
+    let mut m = machine(config(harts, turns), &code);
+    for hart in 0..harts {
+        assert!(m.set_control_of(hart, MIE, 1 << 1));
+        m.set_register_of(hart, S0, DATA + 8 * u64::from(hart));
+    }
+    let mut run = Execution::new(m);
+    let mut position = 0;
+    for i in 0..200u64 {
+        let hart = (i * i / 3 % u64::from(harts)) as u8;
+        position += i % 17;
+        assert!(run.schedule(position, Input::Interrupt { hart, cause: 1 }));
+        if i % 5 == 0 && harts > 1 {
+            // It keeps its position, even if all sleep before.
+            assert!(run.schedule(position + 1, Input::Turn { hart, steps: i % 4 }));
+        }
+    }
+    let mut heard = Heard::default();
+    assert_eq!(
+        run.run_with(5000, &mut heard),
+        Stop::Waiting(Wait::Interrupt)
+    );
+    (run, heard)
+}
+
+#[test]
+fn a_run_and_its_replay_tell_the_same_about_every_hart() {
+    let (run, heard) = woken(3);
+    assert!(heard.announced > 20, "{}", heard.announced);
+    let end = run.position();
+    assert_eq!(heard.steps.len() as u64, end);
+    let past = run.recording();
+    let mut again = Heard::default();
+    assert!(past.replay(0, end, &mut again).unwrap() == *run.machine());
+    assert_eq!(heard.steps, again.steps);
+    let mut nearby = Nearby::default();
+    for position in (0..end).rev().step_by(7) {
+        // Whose step it was is what the state before says.
+        let step = &heard.steps[position as usize];
+        let before = past.at(position).unwrap();
+        assert_eq!((before.hart(), before.pc()), (step.hart, step.pc));
+        assert!(nearby.at(past, position).unwrap() == before);
+        let taken = Step::take(&mut before.clone()).unwrap();
+        assert_eq!((taken.hart, taken.pc), (step.hart, step.pc));
+        assert_eq!(taken.registers, step.registers);
+    }
+    // A fork at any position repeats the rest.
+    for position in (0..end).step_by(11) {
+        let mut fork = run.fork_at(position).unwrap();
+        let mut rest = Heard::default();
+        fork.run_with(5000, &mut rest);
+        assert!(fork.machine() == run.machine(), "{position}");
+        let steps = &rest.steps[..];
+        assert_eq!(steps, &heard.steps[position as usize..]);
+    }
+}
+
+#[test]
+fn a_step_knows_the_hart_that_an_input_woke() {
+    let mut m = machine(config(2, equal(100)), &[WFI, STAY]);
+    for hart in 0..2 {
+        assert!(m.set_control_of(hart, MIE, SOFTWARE));
+    }
+    assert!(m.write(RAM_BASE + 0x100, &WFI.to_le_bytes()));
+    m.set_pc_of(1, RAM_BASE + 0x100);
+    let mut run = Execution::new(m);
+    assert_eq!(run.run(9), Stop::Waiting(Wait::Interrupt));
+    assert_eq!((run.position(), run.machine().hart()), (2, 1));
+    assert!(run.schedule(5, Input::Interrupt { hart: 0, cause: 3 }));
+    let mut step = Step {
+        hart: 1,
+        pc: run.machine().pc(),
+        ..Step::default()
+    };
+    assert_eq!(run.run_with(1, &mut step), Stop::Limit);
+    assert_eq!((step.hart, step.pc), (0, RAM_BASE + 4));
+}
+
+#[test]
+fn a_turn_does_not_come_early_because_all_sleep() {
+    let mut m = machine(config(2, equal(100)), &[WFI, NOP, NOP, STAY]);
+    for hart in 0..2 {
+        assert!(m.set_control_of(hart, MIE, SOFTWARE));
+    }
+    let mut run = Execution::new(m);
+    assert!(run.schedule(5, Input::Turn { hart: 1, steps: 1 }));
+    assert!(run.schedule(9, Input::Interrupt { hart: 1, cause: 3 }));
+    assert!(run.schedule(9, Input::Interrupt { hart: 0, cause: 3 }));
+    assert_eq!(run.run(20), Stop::Limit);
+    let events: Vec<_> = run.recording().events().iter().map(|e| e.0).collect();
+    // Both sleep at position 2. One interrupt is enough to get to the turn.
+    assert_eq!(events, [2, 5, 9]);
+    // With nothing but turns to come, it sleeps on.
+    let mut run = run.fork_at(0).unwrap();
+    run.forget_schedule();
+    assert!(run.schedule(5, Input::Turn { hart: 1, steps: 1 }));
+    assert_eq!(run.run(20), Stop::Waiting(Wait::Interrupt));
+    assert_eq!(run.scheduled().count(), 1);
+}
+
+#[test]
+fn searches_tell_the_harts_apart() {
+    let (run, heard) = woken(3);
+    let past = run.recording();
+    let end = run.position();
+    let last = |before: u64, did: &dyn Fn(&Told) -> bool| {
+        let steps = &heard.steps[..before as usize];
+        let found = steps.iter().rfind(|step| did(step));
+        found.map_or(WrittenBy::Initial, |step| WrittenBy::Step(step.position))
+    };
+    for position in (0..=end).step_by(5) {
+        for hart in 0..3 {
+            let register = Location::Register { hart, index: A2 };
+            let expected = last(position, &|step| {
+                step.hart == hart && step.registers.len() == 1
+            });
+            assert_eq!(past.last_write(register, position), Some(expected));
+            let mut search = past.search(Sought::Write(register), 0..position);
+            let found = std::iter::repeat_with(|| search.run(10)).flatten().next();
+            let found = found.unwrap().map_or(WrittenBy::Initial, WrittenBy::Step);
+            assert_eq!(found, expected);
+            let addr = DATA + 8 * u64::from(hart);
+            let memory = Location::Memory { addr, size: 8 };
+            let expected = last(position, &|step| step.stores.contains(&addr));
+            assert_eq!(past.last_write(memory, position), Some(expected));
+            let found = past.last_access(position, |access| access.addr == addr);
+            let found = found.map_or(WrittenBy::Initial, WrittenBy::Step);
+            assert_eq!(found, expected);
+        }
+    }
+    let stored = |machine: &Machine| word(machine, DATA + 8) == 2;
+    let (first, final_) = (
+        past.find(0, stored).unwrap(),
+        past.rfind(end, stored).unwrap(),
+    );
+    assert!(first < final_);
+    assert!(stored(&past.at(first).unwrap()) && !stored(&past.at(first - 1).unwrap()));
+    assert!(stored(&past.at(final_).unwrap()) && !stored(&past.at(final_ + 1).unwrap()));
+}
+
+#[test]
+fn an_execution_of_several_harts_can_be_built_again() {
+    let (mut run, _) = woken(2);
+    run.edit(Edit::Pc {
+        hart: 1,
+        value: RAM_BASE + 4,
+    })
+    .unwrap();
+    assert!(run.send(Input::Turns(equal(2))));
+    run.run(7);
+    let past = run.recording();
+    let events = past.events().iter().cloned();
+    let again = Execution::repeat(past.first().clone(), events, run.position()).unwrap();
+    assert!(again.machine() == run.machine());
+}
+
+#[test]
+fn what_knows_only_one_hart_refuses_several() {
+    let (run, _) = woken(2);
+    let (alone, _) = woken(1);
+    let places = Breakpoints::default();
+    let symbols = Arc::new(Symbols::default());
+    let source = Source {
+        name: String::new(),
+        file: vec![],
+        board: "basic".into(),
+        rv64: true,
+        memory: None,
+        disk: None,
+    };
+    type Use<'a> = &'a dyn Fn(&Execution<Machine>);
+    let uses: [(&str, Use); 13] = [
+        ("Trace::new", &|run| {
+            Trace::new(run.recording(), 0..1, symbols.clone());
+        }),
+        ("Recording::call_stack", &|run| {
+            run.recording().call_stack(1, &symbols);
+        }),
+        ("Recording::calls_at", &|run| {
+            run.recording().calls_at(1, &symbols);
+        }),
+        ("Stepper::over", &|run| {
+            Stepper::over(run.machine(), &symbols);
+        }),
+        ("Stepper::out", &|run| {
+            Stepper::out(run.machine(), &symbols);
+        }),
+        ("Execution::step_over", &|run| {
+            run.clone().step_over(1, &symbols);
+        }),
+        ("Execution::step_out", &|run| {
+            run.clone().step_out(1, &symbols);
+        }),
+        ("Breakpoints::lookout", &|run| {
+            places.lookout(run.machine());
+        }),
+        ("Execution::run_to", &|run| {
+            let _ = run.clone().run_to(1, &places);
+        }),
+        ("Recording::next_hit and last_hit", &|run| {
+            let past = run.recording().clone();
+            let next = catch_unwind(AssertUnwindSafe(|| past.next_hit(0, &places)));
+            let last = catch_unwind(AssertUnwindSafe(|| past.last_hit(1, &places)));
+            assert_eq!(next.is_err(), last.is_err());
+            next.unwrap();
+        }),
+        ("compare", &|run| {
+            compare(run.recording(), run.recording());
+        }),
+        ("compare_machines", &|run| {
+            compare_machines(run.machine(), run.machine());
+        }),
+        ("Saved::new", &|run| {
+            Saved::new(source.clone(), run, 0);
+        }),
+    ];
+    for (name, wants_one) in uses {
+        let refused = |run| catch_unwind(AssertUnwindSafe(|| wants_one(run))).is_err();
+        assert!(refused(&run), "{name}");
+        assert!(!refused(&alone), "{name}");
+    }
+}
+
+/// Which steps fetch, trap and write control registers, and whose they are.
+#[derive(Default)]
+struct Kinds {
+    now: (u64, u8),
+    fetches: Vec<(u64, u64)>,
+    traps: Vec<(u64, u64)>,
+    /// Position, hart and register.
+    controls: Vec<(u64, u8, u16)>,
+}
+
+impl Observer<Machine> for Kinds {
+    fn stop(&mut self, machine: &Machine) -> bool {
+        self.now = (machine.position(), machine.hart());
+        false
+    }
+    fn fetch(&mut self, pc: u64, _: u32, _: u8) {
+        self.fetches.push((self.now.0, pc));
+    }
+    fn control(&mut self, index: u16, _: u64) {
+        self.controls.push((self.now.0, self.now.1, index));
+    }
+    fn trap(&mut self, trap: Trap, _: u64) {
+        self.traps.push((self.now.0, trap.cause));
+    }
+}
+
+#[test]
+fn searches_for_control_registers_instructions_and_traps_know_several_harts() {
+    const MSCRATCH: u16 = 0x340;
+    const CALL: u64 = 11;
+    // Hart 0 begins at the first instruction, hart 1 at the third one, which is
+    // not a part of the loop of hart 0:
+    // csrw mscratch, a2; j .-4; csrw sscratch, a2; ecall
+    let code = [0x3406_1073, 0xffdf_f06f, 0x1406_1073, 0x0000_0073];
+    let turns = Turns {
+        mean: 4,
+        seed: Some(3),
+    };
+    let mut m = machine(config(2, turns), &code);
+    for hart in 0..2 {
+        assert!(m.set_control_of(hart, MTVEC, RAM_BASE + 8));
+    }
+    m.set_pc_of(1, RAM_BASE + 8);
+    let mut run = Execution::new(m);
+    let mut kinds = Kinds::default();
+    assert_eq!(run.run_with(300, &mut kinds), Stop::Limit);
+    let past = run.recording();
+    let search = |sought, before| {
+        let mut search = past.search(sought, 0..before);
+        std::iter::repeat_with(|| search.run(7)).flatten().next()
+    };
+    for before in 0..=300 {
+        for hart in 0..2 {
+            for index in [MSCRATCH, 0x140, MEPC, MSTATUS] {
+                let location = Location::Control { hart, index };
+                let mut steps = kinds.controls.iter();
+                let wanted = |c: &&(u64, u8, u16)| c.0 < before && (c.1, c.2) == (hart, index);
+                let expected = steps.rfind(wanted).map(|c| c.0);
+                assert_eq!(search(Sought::Write(location), before), Some(expected));
+                let written = expected.map_or(WrittenBy::Initial, WrittenBy::Step);
+                assert_eq!(past.last_write(location, before), Some(written));
+            }
+        }
+        for pc in (RAM_BASE..RAM_BASE + 20).step_by(4) {
+            let mut steps = kinds.fetches.iter();
+            let expected = steps.rfind(|f| f.0 < before && f.1 == pc).map(|f| f.0);
+            assert_eq!(search(Sought::Fetch(pc), before), Some(expected));
+        }
+        let mut steps = kinds.traps.iter();
+        let expected = steps.rfind(|t| t.0 < before && t.1 == CALL).map(|t| t.0);
+        let found = search(Sought::Trap(|trap| trap.cause == CALL), before);
+        assert_eq!(found, Some(expected));
+    }
+    // Both harts have written something, and only one of them has trapped.
+    let wrote = |hart, index| kinds.controls.iter().any(|c| (c.1, c.2) == (hart, index));
+    assert!(wrote(0, MSCRATCH) && wrote(1, 0x140) && wrote(1, MEPC));
+    assert!(!wrote(1, MSCRATCH) && !wrote(0, MEPC));
 }

@@ -118,7 +118,13 @@ or that stops the machine with a fault, has not happened.
 
 What a step did belongs to the hart that made it. After the step, the machine may
 be about to go on with another one. So whoever reads the machine to learn what a
-step did remembers the hart from before.
+step did remembers the hart from before. Only one thing can change it in between: if all
+harts sleep and an input wakes another one, `Observer::hart` tells whose step comes
+now, because an observer is asked only once about each position.
+
+Running, forking, replaying and searching work for any number of harts. Traces, calls,
+breakpoints, comparisons and saved executions refuse more than one with a panic,
+since they would mix up the harts.
 
 Memory is asked about by physical address, because a program may use a place
 under several others. `Computer::translate_of` tells what an address means to a

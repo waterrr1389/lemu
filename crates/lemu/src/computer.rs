@@ -249,6 +249,15 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
         let _ = input;
         false
     }
+    /// Whether an input may wake a machine that sleeps. An [`Execution`] hands
+    /// it over early then, because a machine that sleeps does not get to a later
+    /// position.
+    ///
+    /// [`Execution`]: crate::Execution
+    fn wakes(input: &Self::Input) -> bool {
+        let _ = input;
+        true
+    }
     /// Where the instruction `raw`, as given to [`Observer::fetch`], makes
     /// execution go on.
     fn flow(&self, raw: u32) -> Flow;

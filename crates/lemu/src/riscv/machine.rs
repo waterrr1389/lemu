@@ -885,6 +885,9 @@ impl Computer for Machine {
     fn is_answer(input: &Input) -> bool {
         matches!(input, Input::Answer(_) | Input::BusError)
     }
+    fn wakes(input: &Input) -> bool {
+        !matches!(input, Input::Turn { .. } | Input::Turns(_))
+    }
     fn flow(&self, raw: u32) -> Flow {
         super::explain::flow(raw, self.xlen)
     }

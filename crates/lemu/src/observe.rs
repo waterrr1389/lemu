@@ -11,12 +11,24 @@ use crate::{Computer, Stop};
 /// machine does not complete and may still have reported a beginning, so they
 /// count once the position has advanced. The order is [`fetch`](Self::fetch) or
 /// [`trap`](Self::trap), then effects as they happen.
+///
+/// What a step did belongs to the hart that makes it, which is
+/// [`Computer::hart`] when [`stop`](Self::stop) is asked before the step. After
+/// the step, the computer may be about to go on with another one. There is one
+/// exception, see [`hart`](Self::hart).
 pub trait Observer<C: ?Sized> {
     /// Asked before every step, and once more after the last. True stops the
     /// run there.
     fn stop(&mut self, computer: &C) -> bool {
         let _ = computer;
         false
+    }
+    /// Another hart than the last question was about makes the step from there,
+    /// and `pc` is where it is. That happens when all harts slept and something
+    /// from outside woke this one: the position is the same, and nobody is asked
+    /// twice about one.
+    fn hart(&mut self, hart: u8, pc: u64) {
+        let _ = (hart, pc);
     }
     /// The instruction at `pc` is executed. `raw` holds its first bytes, as
     /// many as it has up to four, in the low bits.
@@ -176,6 +188,9 @@ impl Step {
 }
 
 impl<C: ?Sized> Observer<C> for Step {
+    fn hart(&mut self, hart: u8, pc: u64) {
+        (self.hart, self.pc) = (hart, pc);
+    }
     fn fetch(&mut self, _: u64, raw: u32, len: u8) {
         self.inst = Some((raw, len));
     }

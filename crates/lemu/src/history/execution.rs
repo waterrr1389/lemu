@@ -126,17 +126,23 @@ impl<C: Computer> Execution<C> {
 
     /// Runs at most `limit` steps while `observer` listens.
     pub fn run_with<O: Observer<C>>(&mut self, limit: u64, observer: &mut O) -> Stop<C::Trap> {
-        self.run_parts(limit, |machine, steps, skip| {
-            machine.run_with(steps, &mut Part { observer, skip })
+        self.run_parts(limit, |machine, steps, (skip, answered)| {
+            let mut part = Part {
+                observer,
+                skip,
+                answered,
+            };
+            machine.run_with(steps, &mut part)
         })
     }
 
     /// Runs in parts, between which snapshots are taken and inputs arrive. `run`
-    /// executes one, given its length and the [`Part::skip`] for an observer.
+    /// executes one, given its length and [`Part::skip`] and [`Part::answered`] for
+    /// an observer.
     fn run_parts(
         &mut self,
         limit: u64,
-        mut run: impl FnMut(&mut C, u64, [Option<u64>; 2]) -> Stop<C::Trap>,
+        mut run: impl FnMut(&mut C, u64, (Option<u64>, Option<(u64, u8)>)) -> Stop<C::Trap>,
     ) -> Stop<C::Trap> {
         let end = self.position().saturating_add(limit);
         let mut answered = None;
@@ -148,14 +154,15 @@ impl<C: Computer> Execution<C> {
             let next = self.schedule.front().map_or(ON_DEMAND, |next| next.0);
             let until = end.min(next).min(self.recording.next_mark());
             let inner = until < end;
-            let skip = [inner.then_some(until), answered.take()];
+            let skip = (inner.then_some(until), answered.take());
             let stop = run(&mut self.machine, until - now, skip);
             self.recording.follow(&mut self.machine);
+            let asked = (self.position(), self.machine.hart());
             match stop {
                 // The observer has not been asked here, which may matter even
                 // if the machine cannot go on.
                 _ if inner && self.position() == until => {}
-                Stop::Waiting(wait) if self.supply(wait) => answered = Some(self.position()),
+                Stop::Waiting(wait) if self.supply(wait) => answered = Some(asked),
                 stop => return stop,
             }
         }
@@ -184,7 +191,8 @@ impl<C: Computer> Execution<C> {
     /// machine has nothing that could take it.
     ///
     /// A machine that can only wait gets it earlier: an answer when a read asks
-    /// for one, and anything when the program sleeps until an interrupt.
+    /// for one, and what may [wake](Computer::wakes) it when the program sleeps until
+    /// an interrupt.
     #[must_use]
     pub fn schedule(&mut self, position: u64, input: C::Input) -> bool {
         // Only a machine can tell. One that is frozen is cheap to copy.
@@ -308,11 +316,11 @@ impl<C: Computer> Execution<C> {
     fn supply(&mut self, wait: Wait) -> bool {
         let next = match wait {
             Wait::Answer { .. } => self.next_answer(),
-            // The position does not advance in its sleep, so whatever comes
-            // next comes now.
-            Wait::Interrupt => self.schedule.front().and_then(|next| {
-                let timed = next.0 != ON_DEMAND;
-                timed.then_some(0)
+            // The position does not advance in its sleep, so what comes next and
+            // may wake it comes now. The rest keeps its position.
+            Wait::Interrupt => self.schedule.iter().position(|(position, input)| {
+                let timed = *position != ON_DEMAND;
+                timed && C::wakes(input)
             }),
         };
         next.inspect(|&next| self.arrive(next)).is_some()

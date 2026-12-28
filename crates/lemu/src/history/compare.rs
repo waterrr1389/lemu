@@ -27,8 +27,12 @@ pub struct Difference {
 }
 
 /// Compares two machines as they are now. Memory that they share is skipped, so
-/// comparing forks is fast.
+/// comparing forks is fast. Panics if one of them has several harts, for which
+/// this does not work yet.
 pub fn compare_machines<C: Computer>(a: &C, b: &C) -> Difference {
+    for computer in [a, b] {
+        super::assert_one_hart(computer, "a comparison");
+    }
     if a == b {
         return Difference {
             equal: true,
@@ -110,8 +114,12 @@ pub struct Comparison {
 ///
 /// Where they are the same follows from their events. After that both are
 /// executed again side by side until their paths part, which takes as long as
-/// that does.
+/// that does. Panics if one of the machines has several harts, for which this does
+/// not work yet.
 pub fn compare<C: Computer>(a: &Recording<C>, b: &Recording<C>) -> Option<Comparison> {
+    for recording in [a, b] {
+        super::assert_one_hart(recording.first(), "a comparison");
+    }
     let start = a.start().max(b.start());
     let end = a.end().min(b.end());
     if start > end {

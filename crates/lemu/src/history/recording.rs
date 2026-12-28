@@ -517,8 +517,13 @@ impl<'a, C: Computer> Replay<'a, C> {
     /// every other position after that.
     pub fn run<O: Observer<C>>(&mut self, to: u64, observer: &mut O) -> bool {
         self.run_parts(to, |computer, steps, skip| {
-            let skip = [skip, None];
-            computer.run_with(steps, &mut Part { observer, skip })
+            let answered = None;
+            let mut part = Part {
+                observer,
+                skip,
+                answered,
+            };
+            computer.run_with(steps, &mut part)
         })
     }
 
@@ -592,14 +597,34 @@ impl<'a, C: Computer> Replay<'a, C> {
 /// asked twice at one position whether to stop.
 pub(super) struct Part<'a, O> {
     pub observer: &'a mut O,
-    /// Positions at which it is not asked.
-    pub skip: [Option<u64>; 2],
+    /// The end of this part, if another one follows, where it is not asked.
+    pub skip: Option<u64>,
+    /// Where it was asked before something came that the machine waited for, and
+    /// the hart that it was asked about.
+    pub answered: Option<(u64, u8)>,
 }
 
 impl<C: Computer, O: Observer<C>> Observer<C> for Part<'_, O> {
     #[inline(always)]
     fn stop(&mut self, computer: &C) -> bool {
-        !self.skip.contains(&Some(computer.position())) && self.observer.stop(computer)
+        let position = Some(computer.position());
+        if self.skip == position {
+            return false;
+        }
+        if let Some((at, asked)) = self.answered
+            && position == Some(at)
+        {
+            let hart = computer.hart();
+            if hart != asked {
+                self.observer.hart(hart, computer.pc_of(hart));
+            }
+            return false;
+        }
+        self.observer.stop(computer)
+    }
+    #[inline(always)]
+    fn hart(&mut self, hart: u8, pc: u64) {
+        self.observer.hart(hart, pc);
     }
     #[inline(always)]
     fn fetch(&mut self, pc: u64, raw: u32, len: u8) {

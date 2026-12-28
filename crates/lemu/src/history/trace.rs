@@ -568,12 +568,14 @@ impl<C: Computer> State<'_, C> {
 impl<C: Computer> Trace<C> {
     /// Indexes the steps from position `window.start` to `window.end`, at most
     /// 2^30 of them. `None` if they are not all in the recording, or if it was
-    /// [cancelled](Recording::with_progress).
+    /// [cancelled](Recording::with_progress). Panics if the machine has several
+    /// harts, for which this does not work yet.
     pub fn new(
         recording: &Recording<C>,
         window: Range<u64>,
         symbols: Arc<Symbols>,
     ) -> Option<Self> {
+        super::assert_one_hart(recording.first(), "a trace");
         if window.start > window.end || window.end > recording.end() {
             return None;
         }

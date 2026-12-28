@@ -159,13 +159,15 @@ const OPEN: u64 = u64::MAX;
 
 impl Calls {
     /// Begins with a computer as it is. If `partial`, it may be in the middle of
-    /// calls. The frames that ended are kept if `keep`.
+    /// calls. The frames that ended are kept if `keep`. Panics if the computer has
+    /// several harts.
     pub fn new<C: Computer>(
         computer: &C,
         symbols: Arc<Symbols>,
         partial: bool,
         keep: bool,
     ) -> Self {
+        super::assert_one_hart(computer, "following calls");
         let hart = computer.hart();
         let mut calls = Self {
             symbols,
@@ -628,11 +630,13 @@ pub struct Stepper {
 
 impl Stepper {
     /// Stops at the next instruction of the present function, or in its caller.
+    /// Panics if the computer has several harts, for which this does not work yet.
     pub fn over<C: Computer>(computer: &C, symbols: &Arc<Symbols>) -> Self {
         Self::new(computer, symbols, false)
     }
 
-    /// Stops where the present function has returned to.
+    /// Stops where the present function has returned to. Panics if the computer has
+    /// several harts, for which this does not work yet.
     pub fn out<C: Computer>(computer: &C, symbols: &Arc<Symbols>) -> Self {
         Self::new(computer, symbols, true)
     }
@@ -678,7 +682,8 @@ impl<C: Computer> Recording<C> {
     ///
     /// This says the same as a [`Trace`](super::Trace) from the start, and needs
     /// no memory for the steps, but executes all of them again. `None` if the
-    /// position is not in the recording or if this was cancelled.
+    /// position is not in the recording or if this was cancelled. Panics if the
+    /// machine has several harts, for which this does not work yet.
     pub fn call_stack(&self, position: u64, symbols: &Arc<Symbols>) -> Option<Vec<Frame>> {
         if !(self.start()..=self.end()).contains(&position) {
             return None;
@@ -696,7 +701,8 @@ impl<C: Computer> Recording<C> {
     }
 
     /// Prepares to find the [`call_stack`](Self::call_stack) at `position` in
-    /// parts. A position after the end counts as the end.
+    /// parts. A position after the end counts as the end. Panics if the machine has
+    /// several harts, for which this does not work yet.
     pub fn calls_at(&self, position: u64, symbols: &Arc<Symbols>) -> CallSearch<C> {
         let computer = self.replay_from(0).computer;
         CallSearch {
@@ -748,13 +754,15 @@ impl<C: Computer> CallSearch<C> {
 impl<C: Computer> Execution<C> {
     /// Executes a step and, if it enters a function or handler, everything up
     /// to the return from there. `Met` means that it got there within `limit`
-    /// steps. Use a [`Stepper`] to do this in several parts.
+    /// steps. Use a [`Stepper`] to do this in several parts. Panics if the machine
+    /// has several harts, for which this does not work yet.
     pub fn step_over(&mut self, limit: u64, symbols: &Arc<Symbols>) -> Stop<C::Trap> {
         let mut stepper = Stepper::over(self.machine(), symbols);
         self.run_with(limit, &mut stepper)
     }
 
-    /// Runs until the present function has returned.
+    /// Runs until the present function has returned. Panics if the machine has
+    /// several harts, for which this does not work yet.
     pub fn step_out(&mut self, limit: u64, symbols: &Arc<Symbols>) -> Stop<C::Trap> {
         let mut stepper = Stepper::out(self.machine(), symbols);
         self.run_with(limit, &mut stepper)
