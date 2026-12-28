@@ -1,6 +1,7 @@
 //! What GDB can ask for, and what it means for a machine with a past.
 
 use super::{
+    calls::Detour,
     memory,
     packet::{LARGEST, escape, hex, unescape, unhex},
     registers,
@@ -96,11 +97,10 @@ pub struct Server {
     /// does that at every stop, and puts them back in whatever address space is
     /// the present one then.
     removed: Vec<Mark>,
+    /// Futures that may be for calls, the outer ones first.
+    detours: Vec<Detour>,
     /// Features that the connected GDB has.
     features: Vec<String>,
-    /// What to tell the user as soon as GDB listens to that, which it does only
-    /// while the machine runs.
-    notices: Vec<String>,
 }
 
 impl Live for &mut Console {
@@ -162,8 +162,8 @@ impl Server {
             interrupted,
             marks: vec![],
             removed: vec![],
+            detours: vec![],
             features: vec![],
-            notices: vec![],
         })
     }
 
@@ -175,6 +175,8 @@ impl Server {
     pub fn forget_client(&mut self) {
         self.marks.clear();
         self.removed.clear();
+        // A future that nobody has been told of yet is news for the next one.
+        self.detours.retain(|detour| !detour.has_run());
         self.features.clear();
     }
 
@@ -217,7 +219,8 @@ impl Server {
             b'g' => hex(&registers::read_general(self.machine())).into(),
             b'G' => {
                 let bytes = unhex(rest).ok_or("the registers are no digits")?;
-                self.change(registers::write_general(self.machine(), &bytes)?)?
+                self.change(registers::write_general(self.machine(), &bytes)?)?;
+                self.end_call()?
             }
             b'p' => {
                 let register = u32::try_from(number(rest)?).ok();
@@ -229,7 +232,8 @@ impl Server {
                 let register = u32::try_from(number(register)?).unwrap_or(u32::MAX);
                 let bytes = unhex(value).ok_or("the value is no digits")?;
                 let edit = registers::write(self.machine(), register, &bytes)?;
-                self.change(edit.into_iter().collect())?
+                self.change(edit.into_iter().collect())?;
+                self.end_call()?
             }
             b'm' => {
                 let (addr, size) = range(rest)?;
@@ -249,7 +253,11 @@ impl Server {
                 };
                 let bytes = bytes.filter(|bytes| bytes.len() as u64 == size);
                 let bytes = bytes.ok_or("the data has another length than it says")?;
-                self.change(memory::write(self.machine(), addr, &bytes)?)?
+                self.change(memory::write(self.machine(), addr, &bytes)?)?;
+                if let Some(detour) = self.detours.last_mut() {
+                    detour.wrote(addr, size);
+                }
+                b"OK".into()
             }
             b'Z' | b'z' => self.mark(first == b'Z', rest)?,
             b'c' | b'C' | b's' | b'S' => {
@@ -379,24 +387,46 @@ impl Server {
 
     /// Changes the machine. In the past that begins another future, as in every
     /// debugger of LeMU, and the old one is kept.
-    fn change(&mut self, edits: Vec<Edit>) -> Result<Vec<u8>, Failure> {
-        if !edits.is_empty() {
-            let kept = self
-                .session
-                .change(self.current, |timeline| timeline.change_all(edits, vec![]))?;
-            self.notices.extend(kept.map(|kept| {
-                format!(
-                    "This is another future now. The one before the change is kept as `{kept}`."
-                )
-            }));
+    fn change(&mut self, edits: Vec<Edit>) -> Result<(), Failure> {
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let mut detour = Detour::new(self.machine());
+        let kept = self
+            .session
+            .change(self.current, |timeline| timeline.change_all(edits, vec![]))?;
+        if let Some(kept) = kept {
+            detour.kept = kept;
+            self.detours.push(detour);
+        }
+        Ok(())
+    }
+
+    /// Leaves the future of a call if GDB has written the last register back.
+    fn end_call(&mut self) -> Result<Vec<u8>, Failure> {
+        let machine = self.machine();
+        let over = self.detours.iter().rposition(|d| d.is_over(machine));
+        if let Some(over) = over {
+            let Detour { kept, position, .. } = &self.detours[over];
+            self.current = self.session.drop_change(self.current, kept, *position)?;
+            // Calls within this one went with it.
+            self.detours.truncate(over);
         }
         Ok(b"OK".into())
     }
 
     /// What is due before every movement. Returns what to stop at.
     fn prepare(&mut self, step: bool, send: Send) -> Vec<Point> {
-        for notice in self.notices.drain(..) {
-            send(&console_output(&notice));
+        // GDB shows text of the server only while the machine runs.
+        let machine = self.session.subjects[self.current].machine();
+        if let Some(detour) = self.detours.last_mut()
+            && !detour.is_call(machine)
+        {
+            send(&console_output(&format!(
+                "This is another future now. The one before the change is kept as `{}`.",
+                detour.kept
+            )));
+            self.detours.pop();
         }
         // A step may be one over a breakpoint, for which GDB takes others away.
         if !step {
@@ -482,6 +512,16 @@ impl Server {
     fn report(&mut self, reason: &Reason, send: Send) -> Vec<u8> {
         // A step may end by itself before anybody looks at the request.
         let interrupted = self.interrupted.swap(false, Relaxed);
+        let machine = self.session.subjects[self.current].machine();
+        if let Some(detour) = self.detours.last_mut()
+            && detour.stopped_inside(machine)
+        {
+            send(&console_output(&format!(
+                "This call runs in a future of its own, which is dropped when it returns. \
+                 The one it was made in is kept as `{}`.",
+                detour.kept
+            )));
+        }
         match reason {
             Reason::Hit(hit) => self.stopped(signal::TRAP, &self.cause(hit)),
             Reason::Start => self.stopped(signal::TRAP, "replaylog:begin;"),

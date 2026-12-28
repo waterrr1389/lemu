@@ -498,3 +498,148 @@ fn a_step_back_goes_past_interrupts_that_follow_each_other() {
     let (stop, _) = client.go("vCont;c");
     assert!(stop.contains("20:1c000080;"), "{stop}");
 }
+
+/// Runs to its end, and has a function besides, which adds 5 to a0 and stores
+/// that. It is saved after two steps.
+fn before_a_call(name: &str) -> Server {
+    let code = [
+        0x8000_2137_u32, // lui sp, 0x80002
+        0x0010_0513,     // li a0, 1
+        0x0015_0513,     // addi a0, a0, 1
+        0x0010_0073,     // ebreak
+        0x0055_0513,     // function: addi a0, a0, 5
+        0x8000_1337,     // lui t1, 0x80001
+        0x00a3_2023,     // sw a0, 0(t1)
+        0x0000_8067,     // ret
+    ];
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let image: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
+    std::fs::write(&path, image).unwrap();
+    Server::start(&saved(&path, "continue\ngoto 2\n"))
+}
+
+/// What GDB sends to call the function, up to where it runs.
+const CALL: [&str; 5] = [
+    "M80001ff0,4:73001000",
+    "P1=f01f0080",
+    "P2=f01f0080",
+    "P20=10000080",
+    "Z0,80001ff0,4",
+];
+/// What it sends afterwards, only for registers that are not as they were.
+const RESTORE: [&str; 5] = [
+    "P1=00000000",
+    "P2=00200080",
+    "P6=00000000",
+    "Pa=01000000",
+    "P20=08000080",
+];
+
+impl Client {
+    fn all_are_well(&mut self, packets: &[&str]) {
+        for packet in packets {
+            assert_eq!(self.ask(packet), "OK", "{packet}");
+        }
+    }
+}
+
+#[test]
+fn a_call_in_the_past_leaves_nothing_behind() {
+    let server = before_a_call("called.bin");
+    let mut client = Client::plainly(&server);
+    for _ in 0..2 {
+        client.all_are_well(&CALL);
+        let (stop, told) = client.go("vCont;c");
+        assert!(stop.contains("20:f01f0080;"), "{stop}");
+        assert_eq!(told, "");
+        assert_eq!(client.ask("m80001000,4"), "06000000");
+        client.all_are_well(&RESTORE);
+        client.all_are_well(&["z0,80001ff0,4"]);
+        assert_eq!(client.ask("m80001000,4"), "00000000");
+        assert_eq!(client.ask("p20"), "08000080");
+    }
+    let (_, told) = client.go("vCont;c");
+    assert_eq!(told, "lemu: the program ended with exit code 2\n");
+}
+
+#[test]
+fn a_call_that_stops_can_be_finished() {
+    let server = before_a_call("stopping.bin");
+    let mut client = Client::plainly(&server);
+    client.all_are_well(&CALL);
+    client.all_are_well(&["Z0,80000014,4"]);
+    let (stop, told) = client.go("vCont;c");
+    assert!(stop.contains("20:14000080;"), "{stop}");
+    assert!(told.contains("a future of its own"), "{told}");
+    let (_, told) = client.go("vCont;c");
+    assert_eq!(told, "");
+    client.all_are_well(&RESTORE);
+    assert_eq!(client.ask("m80001000,4"), "00000000");
+}
+
+#[test]
+fn a_change_before_a_call_is_kept() {
+    let server = before_a_call("changed.bin");
+    let mut client = Client::plainly(&server);
+    client.all_are_well(&["M80001100,4:07000000"]);
+    client.all_are_well(&CALL);
+    let (_, told) = client.go("vCont;c");
+    assert!(told.contains("another future now"), "{told}");
+    client.all_are_well(&RESTORE);
+    assert_eq!(client.ask("m80001100,4"), "07000000");
+    assert_eq!(client.ask("m80001000,4"), "06000000");
+}
+
+#[test]
+fn a_new_future_is_told_to_the_next_client() {
+    let server = before_a_call("told.bin");
+    let mut client = Client::plainly(&server);
+    client.all_are_well(&["Pf=4d000000", "D"]);
+    let mut client = Client::plainly(&server);
+    let (_, told) = client.go("vCont;s");
+    assert!(told.contains("another future now"), "{told}");
+    client.all_are_well(&["D"]);
+    // Only once.
+    let mut client = Client::plainly(&server);
+    let (_, told) = client.go("bs");
+    assert_eq!(told, "");
+}
+
+#[test]
+fn a_call_of_a_client_that_left_is_not_taken_back() {
+    let server = before_a_call("left.bin");
+    let mut client = Client::plainly(&server);
+    client.all_are_well(&CALL);
+    client.go("vCont;c");
+    client.all_are_well(&["D"]);
+    let mut client = Client::plainly(&server);
+    client.all_are_well(&RESTORE);
+    assert_eq!(client.ask("m80001000,4"), "06000000");
+}
+
+#[test]
+fn registers_that_come_back_by_hand_end_no_call() {
+    let server = before_a_call("by-hand.bin");
+    let mut client = Client::plainly(&server);
+    client.all_are_well(&["M80001100,4:07000000"]);
+    client.go("vCont;s");
+    client.all_are_well(&["Pa=01000000", "P20=08000080"]);
+    assert_eq!(client.ask("m80001100,4"), "07000000");
+}
+
+#[test]
+fn a_register_that_was_changed_before_a_call_is_kept() {
+    let server = before_a_call("register.bin");
+    let mut client = Client::plainly(&server);
+    client.all_are_well(&["Pf=4d000000"]);
+    client.all_are_well(&CALL);
+    // Nothing shows yet that this is more than a call.
+    let (_, told) = client.go("vCont;c");
+    assert_eq!(told, "");
+    client.all_are_well(&RESTORE);
+    assert_eq!(client.ask("pf"), "4d000000");
+    let (stop, told) = client.go("vCont;s");
+    assert!(stop.contains("20:0c000080;"), "{stop}");
+    assert!(told.contains("another future now"), "{told}");
+    assert!(!told.contains("dropped"), "{told}");
+}

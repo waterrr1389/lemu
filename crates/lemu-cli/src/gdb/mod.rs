@@ -1,5 +1,6 @@
 //! `lemu gdb`: a machine for GDB to debug, by its remote protocol.
 
+mod calls;
 mod memory;
 mod packet;
 mod peers;

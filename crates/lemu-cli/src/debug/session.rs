@@ -798,6 +798,32 @@ impl Session {
         self.subjects.push(old);
         Ok(Some(kept))
     }
+
+    /// Takes back a [`change`](Self::change) that kept a machine as `kept`: that
+    /// one has its place and name again, at `position`, and what the change led
+    /// to is dropped. Returns where the machine is among the others now.
+    pub fn drop_change(
+        &mut self,
+        index: usize,
+        kept: &str,
+        position: u64,
+    ) -> Result<usize, String> {
+        let old = self.find(kept)?;
+        self.subjects[old].timeline.go_to(position)?;
+        self.subjects.swap(index, old);
+        let changed = self.subjects.remove(old);
+        let index = if old < index { index - 1 } else { index };
+        // Others may have been forked from the kept one under that name.
+        for subject in &mut self.subjects {
+            if let Some((parent, _)) = &mut subject.parent
+                && parent == kept
+            {
+                parent.clone_from(&changed.name);
+            }
+        }
+        self.subjects[index].name = changed.name;
+        Ok(index)
+    }
 }
 
 /// Used where nobody exchanges input and output while a machine runs.
