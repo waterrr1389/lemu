@@ -37,6 +37,7 @@ use lemu::{
     history::{Accesses, Edit, Execution, Progress, Watch},
     riscv::Board,
 };
+use lemu_studio::engine::examples::EXAMPLES;
 use lemu_studio::engine::{
     keys::{machine_key, terminal_bytes},
     listing::Listing,
@@ -84,6 +85,26 @@ enum Purpose {
     Rename,
     /// A position in time to go to.
     Step,
+    /// Whether to go on with what forgets the runs of the program.
+    Confirm,
+}
+
+/// Files that are offered again at most.
+const RECENT: usize = 8;
+
+/// What was opened before, as it is written down now.
+fn read_recent(folder: &Path) -> Option<Vec<Files>> {
+    let text = settings::read(folder, "recent")?;
+    let files = text.lines().filter_map(Files::from_line);
+    Some(files.take(RECENT).collect())
+}
+
+/// What forgets the runs of the program that is open.
+enum Pending {
+    Close,
+    Quit,
+    Open(Files),
+    Source(Source, Option<&'static Board>),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -129,6 +150,17 @@ pub struct Studio {
     history_limit: f32,
     /// The bar that is being dragged of those beside what scrolls.
     grip: Grip,
+    /// What waits for an answer to whether the runs may be forgotten.
+    pending: Option<Pending>,
+    /// What was opened before, the latest first.
+    recent: Vec<Files>,
+    /// The line that the keyboard has chosen where nothing is open: one of
+    /// what was opened before, then of the examples.
+    choice: Option<usize>,
+    /// How far the page of what can be opened is scrolled, and whether the
+    /// chosen line is still to be brought into sight.
+    page: ScrollHandle,
+    reveals_choice: Rc<Cell<bool>>,
     /// How far each panel is scrolled that keeps no account of it elsewhere.
     scrolls: [ScrollHandle; 9],
     /// Whether the window is drawn again and again because a search goes on.
@@ -180,6 +212,11 @@ impl Studio {
             at: None,
             search_watched: false,
             grip: Grip::default(),
+            pending: None,
+            recent: vec![],
+            choice: None,
+            page: ScrollHandle::new(),
+            reveals_choice: Rc::default(),
             scrolls: Default::default(),
             history_limit: f32::MAX,
             help: false,
@@ -200,6 +237,7 @@ impl Studio {
         if let Some(text) = settings::read(&folder, "layout") {
             self.layout = Layout::from_text(&text);
         }
+        self.recent = read_recent(&folder).unwrap_or_default();
         self.settings = Some(folder);
     }
 
@@ -351,10 +389,7 @@ impl Studio {
 
     /// Opens a program, which may come with its disk.
     fn open(&mut self, files: Files, cx: &mut Context<Self>) {
-        let names = files.opened.iter().filter_map(|path| path.file_name());
-        let names: Vec<_> = names.map(|name| name.to_string_lossy()).collect();
-        let name = names.join(" and ");
-        self.prepare(name, move || Prepared::new(files.read()?, None), cx);
+        self.guarded(Pending::Open(files.absolute()), cx);
     }
 
     fn open_source(
@@ -363,8 +398,101 @@ impl Studio {
         board: Option<&'static Board>,
         cx: &mut Context<Self>,
     ) {
-        let name = source.name.clone();
-        self.prepare(name, move || Prepared::new(source, board), cx);
+        self.guarded(Pending::Source(source, board), cx);
+    }
+
+    /// Does what forgets the runs of the open program, after asking if they
+    /// hold something that running the program again would not bring back.
+    fn guarded(&mut self, what: Pending, cx: &mut Context<Self>) {
+        if !self.workspace.as_ref().is_some_and(Workspace::has_work) {
+            return self.carry_out(what, cx);
+        }
+        self.pending = Some(what);
+        // Nothing stands over the question that the keyboard answers.
+        self.palette = None;
+        self.menu = None;
+        self.context = None;
+        self.help = false;
+        self.field = Some(Field {
+            purpose: Purpose::Confirm,
+            input: TextInput::selected(String::new()),
+            problem: None,
+        });
+        cx.notify();
+    }
+
+    fn carry_out(&mut self, what: Pending, cx: &mut Context<Self>) {
+        match what {
+            Pending::Close => self.close(),
+            Pending::Quit => cx.quit(),
+            Pending::Open(files) => {
+                let (name, _) = files.title();
+                let kept = files.clone();
+                let load = move || Prepared::new(files.read()?, None);
+                self.prepare(name, Some(kept), load, cx);
+            }
+            Pending::Source(source, board) => {
+                let name = source.name.clone();
+                self.prepare(name, None, move || Prepared::new(source, board), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Puts files first among those that were opened before, and writes the
+    /// list down.
+    fn note_recent(&mut self, files: Files) {
+        // Another Studio may have added to it.
+        if let Some(kept) = self.settings.as_deref().and_then(read_recent) {
+            self.recent = kept;
+        }
+        // Files that are chosen together arrive in any order.
+        let same = |known: &Files| {
+            known.opened.len() == files.opened.len()
+                && known.opened.iter().all(|path| files.opened.contains(path))
+        };
+        self.recent.retain(|known| !same(known));
+        self.recent.insert(0, files);
+        self.recent.truncate(RECENT);
+        if let Some(folder) = &self.settings {
+            let lines: Vec<_> = self.recent.iter().filter_map(Files::to_line).collect();
+            settings::write(folder, "recent", &lines.join("\n"));
+        }
+    }
+
+    /// Ends the question whether the runs may be forgotten.
+    fn answer(&mut self, yes: bool, cx: &mut Context<Self>) {
+        self.field = None;
+        if let Some(what) = self.pending.take().filter(|_| yes) {
+            self.carry_out(what, cx);
+        }
+        cx.notify();
+    }
+
+    /// Ends Studio when its main window is to be closed, and asks there first
+    /// if that forgets something.
+    pub fn leave(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.at = Some(window.window_handle().window_id());
+        self.guarded(Pending::Quit, cx);
+    }
+
+    /// Opens the line that the keyboard chose where nothing is open.
+    fn open_choice(&mut self, choice: usize, cx: &mut Context<Self>) {
+        if let Some(files) = self.recent.get(choice) {
+            return self.open(files.clone(), cx);
+        }
+        let Some(example) = EXAMPLES.get(choice - self.recent.len()) else {
+            return;
+        };
+        let source = Source {
+            name: example.name.into(),
+            bytes: example.file.into(),
+            disk: example.disk.map(Into::into),
+            answers: (example.answers)(),
+            about: Some(example.about),
+            names: vec![],
+        };
+        self.open_source(source, Board::find(example.board), cx);
     }
 
     /// Loads in the background and then replaces what is open. A program that
@@ -372,6 +500,7 @@ impl Studio {
     fn prepare(
         &mut self,
         name: String,
+        files: Option<Files>,
         load: impl FnOnce() -> Result<Prepared, String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -392,6 +521,12 @@ impl Studio {
                 match result.and_then(|prepared| Workspace::new(prepared, cx)) {
                     Ok(workspace) => {
                         this.workspace = Some(workspace);
+                        this.choice = None;
+                        this.pending = None;
+                        // Only what could be opened is offered again.
+                        if let Some(files) = files {
+                            this.note_recent(files);
+                        }
                         this.typing = Typing::Commands;
                         this.field = None;
                         this.palette = None;
@@ -488,7 +623,7 @@ impl Studio {
                 self.help = true;
                 return;
             }
-            Quit => return cx.quit(),
+            Quit => return self.guarded(Pending::Quit, cx),
             DarkTheme => return self.choose_theme(Theme::Dark),
             LightTheme => return self.choose_theme(Theme::Light),
             _ => {}
@@ -657,10 +792,12 @@ impl Studio {
             }
             ClearSelection => {
                 // One thing at a time, the most recent first.
-                if self.message.take().is_none()
-                    && w.cursor.take().is_none()
-                    && w.selection.take().is_none()
-                {
+                let cleared = self.message.take().is_some()
+                    || match w.line_is_newer {
+                        true => w.cursor.take().is_some() || w.selection.take().is_some(),
+                        false => w.selection.take().is_some() || w.cursor.take().is_some(),
+                    };
+                if !cleared {
                     w.leave_mark();
                     w.back_to_now();
                 }
@@ -686,7 +823,7 @@ impl Studio {
             LargeScreen => self.maximize(Panel::Screen),
             ChooseMachine => self.menu = Some(Menu::Machine),
             ChooseSpeed => self.menu = Some(Menu::Speed),
-            Welcome => self.close(),
+            Welcome => self.guarded(Pending::Close, cx),
             ToggleRegisters => self.toggle(Panel::Registers, cx),
             ToggleFloat => self.toggle(Panel::Float, cx),
             ToggleControl => self.toggle(Panel::Control, cx),
@@ -906,6 +1043,23 @@ impl Studio {
                 return self.console_key(event, cx);
             }
         }
+        // Where nothing is open, the keyboard chooses among what can be.
+        if self.workspace.is_none() && !keystroke.modifiers.modified() {
+            let lines = self.recent.len() + EXAMPLES.len();
+            let choice = match (key, self.choice) {
+                ("down" | "j", None) => Some(0),
+                ("down" | "j", Some(at)) => Some((at + 1) % lines),
+                ("up" | "k", None) => Some(lines - 1),
+                ("up" | "k", Some(at)) => Some((at + lines - 1) % lines),
+                ("enter", Some(at)) => return self.open_choice(at, cx),
+                _ => None,
+            };
+            if choice.is_some() {
+                self.choice = choice;
+                self.reveals_choice.set(true);
+                return cx.notify();
+            }
+        }
         if let Some(action) = actions::action_for(keystroke) {
             self.act(action, cx);
         }
@@ -966,6 +1120,15 @@ impl Studio {
 
     fn field_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let Some(field) = &mut self.field else { return };
+        if field.purpose == Purpose::Confirm {
+            return match event.keystroke.key.as_str() {
+                "escape" => self.answer(false, cx),
+                // Not the key that is still down from choosing the command.
+                "enter" if !event.is_held => self.answer(true, cx),
+                // There is nothing to type where the answer is yes or no.
+                _ => {}
+            };
+        }
         match event.keystroke.key.as_str() {
             "escape" => self.field = None,
             "enter" => {
@@ -1017,6 +1180,8 @@ impl Studio {
                 w.leave_mark();
                 w.look_at(position);
             }
+            // Answered by the key, before anything is read.
+            Purpose::Confirm => {}
             Purpose::Rename => {
                 let name = text.trim();
                 if name.is_empty() {
@@ -1097,7 +1262,9 @@ impl Render for Studio {
         let asked_here = self.asked_here(window);
         let content = self
             .page(&focus, cx)
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                // What it may ask is asked where the files were dropped.
+                this.at = Some(window.window_handle().window_id());
                 this.open(Files::from(paths.paths().to_vec()), cx);
             }))
             .child(self.toolbar(window, cx))

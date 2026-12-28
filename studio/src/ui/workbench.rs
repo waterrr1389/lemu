@@ -640,7 +640,7 @@ impl Studio {
         let bars = fixed + time;
         let (width, height) = (f32::from(area.width), f32::from(area.height) - bars);
         if self.workspace.is_none() {
-            return self.welcome(cx);
+            return div().flex().flex_1().min_h_0().child(self.welcome(cx));
         }
         self.settle(window, cx);
         if let Some(panel) = self.layout.maximized() {

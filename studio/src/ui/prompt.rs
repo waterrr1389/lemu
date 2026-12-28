@@ -35,6 +35,27 @@ impl Studio {
                     vec!["Enter shows the machine as it was after so many steps."],
                 )
             }
+            Purpose::Confirm => {
+                let title = match &self.pending {
+                    Some(Pending::Open(files)) => format!("Open {}?", files.title().0),
+                    Some(Pending::Source(source, Some(board))) => {
+                        format!("Start {} on {}?", source.name, board.name)
+                    }
+                    Some(Pending::Source(source, None)) => format!("Open {}?", source.name),
+                    Some(Pending::Quit) => "Quit LeMU Studio?".into(),
+                    Some(Pending::Close) | None => "Close this program?".into(),
+                };
+                let lost = match w.frame.runs.len() {
+                    1 => "What was typed or changed in this run is forgotten.".to_string(),
+                    runs => format!(
+                        "The {runs} runs and what was typed or changed in them are forgotten."
+                    ),
+                };
+                (
+                    format!("{title} {lost}"),
+                    vec!["Enter goes on, Esc leaves everything as it is."],
+                )
+            }
             Purpose::Rename => (
                 format!("Rename {}", w.run().name),
                 vec!["Enter keeps the name."],
@@ -64,6 +85,7 @@ impl Studio {
                 .pt(px(48.))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.field = None;
+                    this.pending = None;
                     cx.notify();
                 }))
                 .child(
@@ -85,10 +107,33 @@ impl Studio {
                             text(title, MUTED)
                                 .px_1()
                                 .font_weight(FontWeight::MEDIUM)
-                                .truncate(),
+                                // A question is read whole, a title can be cut.
+                                .map(|s| match field.purpose {
+                                    Purpose::Confirm => s.text_color(rgb(TEXT)),
+                                    _ => s.truncate(),
+                                }),
                         )
-                        .child(widgets::field(&field.input, "new value", true))
-                        .child(below.px_1().text_size(px(11.5))),
+                        .children(
+                            (field.purpose != Purpose::Confirm)
+                                .then(|| widgets::field(&field.input, "new value", true)),
+                        )
+                        .child(below.px_1().text_size(px(11.5)))
+                        // A question can be answered without the keyboard.
+                        .children((field.purpose == Purpose::Confirm).then(|| {
+                            let answer = |name: &'static str, words: &'static str, yes: bool| {
+                                widgets::button(name, words)
+                                    .debug_selector(move || name.into())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.answer(yes, cx);
+                                    }))
+                            };
+                            row()
+                                .px_1()
+                                .gap_2()
+                                .justify_end()
+                                .child(answer("confirm-no", "Cancel", false))
+                                .child(answer("confirm-yes", "Go on", true))
+                        })),
                 ),
         )
     }

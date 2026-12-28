@@ -1136,6 +1136,86 @@ fn no_bar_is_in_the_way_where_nothing_scrolls(cx: &mut TestAppContext) {
     rig.with(|studio, _| assert_eq!(studio.grip.get(), None));
 }
 
+#[test]
+fn files_are_kept_as_a_line_of_text() {
+    let files = Files {
+        opened: vec!["/a/kernel.elf".into(), "/a/disk with space.img".into()],
+        names: vec![("/a/k.elf".into(), false), ("/a/sh".into(), true)],
+    };
+    let line = files.to_line().unwrap();
+    assert!(Files::from_line(&line) == Some(files));
+    // A name that would read as two is not kept, and nonsense is not read.
+    assert!(Files::from(vec!["/a\tb".into()]).to_line().is_none());
+    assert!(Files::from_line("x/a.elf").is_none());
+    assert!(Files::from_line("k/a/names").is_none());
+}
+
+#[gpui::test]
+fn what_was_opened_is_offered_again(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let folder = std::env::temp_dir().join(format!("lemu-recent-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let program = folder.join("count.bin");
+    let bytes: Vec<u8> = COUNT.iter().flat_map(|i| i.to_le_bytes()).collect();
+    std::fs::write(&program, bytes).unwrap();
+    let window = cx.add_window(|window, cx| Studio::new(Files::default(), window, cx));
+    let mut rig = Rig { window, cx };
+    let opened = |rig: &mut Rig| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !rig.with(|studio, _| studio.workspace.is_some()) {
+            assert!(Instant::now() < deadline);
+            rig.cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    rig.with(|studio, cx| {
+        studio.remember_in(folder.join("settings"));
+        // One that cannot be opened is not offered again.
+        studio.open(Files::from(vec![folder.join("missing")]), cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !rig.with(|studio, _| studio.failed.is_some()) {
+        assert!(Instant::now() < deadline);
+        rig.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    rig.with(|studio, cx| studio.open(Files::from(vec![program.clone()]), cx));
+    opened(&mut rig);
+    rig.with(|studio, cx| {
+        assert!(studio.recent == [Files::from(vec![program.clone()])]);
+        studio.act(Action::Welcome, cx);
+        assert!(studio.workspace.is_none());
+    });
+    let kept = std::fs::read_to_string(folder.join("settings").join("recent")).unwrap();
+    assert_eq!(kept, format!("o{}", program.display()));
+    // The keyboard chooses it, as the first of what can be opened.
+    press(&mut rig, "down enter");
+    opened(&mut rig);
+    rig.with(|studio, _| assert_eq!(studio.workspace().source.name, "count.bin"));
+    std::fs::remove_dir_all(&folder).ok();
+}
+
+#[gpui::test]
+fn closing_asks_if_the_runs_hold_what_running_again_does_not_bring(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 10);
+    // A change is not made again by running the program.
+    rig.with(|studio, _| studio.workspace().change(T1, 77, false));
+    rig.until(|w| w.has_work());
+    rig.act(Action::Welcome);
+    press(&mut rig, "x escape");
+    rig.with(|studio, _| assert!(studio.workspace.is_some() && studio.field.is_none()));
+    rig.act(Action::Welcome);
+    press(&mut rig, "enter");
+    rig.with(|studio, _| assert!(studio.workspace.is_none()));
+}
+
+#[gpui::test]
+fn closing_does_not_ask_when_nothing_would_be_lost(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 10);
+    rig.act(Action::Welcome);
+    rig.with(|studio, _| assert!(studio.workspace.is_none() && studio.field.is_none()));
+}
+
 /// The first example, which has names and more code than a window shows.
 fn long_program<'a>(cx: &'a mut TestAppContext) -> Rig<'a> {
     let example = &EXAMPLES[0];
@@ -1260,4 +1340,73 @@ fn a_menu_stays_in_a_window_that_is_lower_than_it(cx: &mut TestAppContext) {
     // Its rows are as high as in a window with room for them.
     let row = window.debug_bounds("context-0").unwrap();
     assert_eq!(row.size.height, px(26.));
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn what_forgets_the_runs_is_answered_with_the_pointer_too(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 10);
+    rig.with(|studio, _| studio.workspace().change(T1, 77, false));
+    rig.until(|w| w.has_work());
+    // Leaving Studio forgets as much as closing the program.
+    rig.act(Action::Quit);
+    rig.with(|studio, _| assert!(studio.field.is_some() && studio.workspace.is_some()));
+    click(&mut rig, "confirm-no");
+    rig.with(|studio, _| {
+        assert!(studio.field.is_none() && studio.pending.is_none());
+        assert!(studio.workspace.is_some());
+        // The question is not hidden behind what was open before it.
+        studio.help = true;
+    });
+    rig.act(Action::Welcome);
+    rig.with(|studio, _| assert!(!studio.help));
+    click(&mut rig, "confirm-yes");
+    rig.with(|studio, _| assert!(studio.workspace.is_none() && studio.pending.is_none()));
+}
+
+#[gpui::test]
+fn what_comes_with_an_example_is_no_work_but_what_is_added_is(cx: &mut TestAppContext) {
+    let example = EXAMPLES.iter().find(|example| example.title == "Overflow");
+    let example = example.unwrap();
+    let source = Source {
+        name: example.name.into(),
+        bytes: example.file.into(),
+        disk: None,
+        answers: (example.answers)(),
+        about: None,
+        names: vec![],
+    };
+    let mut rig = open(cx, source, example.board);
+    rig.act(Action::Run);
+    rig.until(|w| matches!(w.frame.status, Status::Halted(_)));
+    rig.with(|studio, _| assert!(!studio.workspace().has_work()));
+    // An interrupt that somebody sent is not sent again by itself.
+    rig.act(Action::Reset);
+    rig.until(|w| w.frame.state.position() == 0);
+    rig.with(|studio, _| assert!(!studio.workspace().has_work()));
+    rig.act(Action::SendInterrupt);
+    press(&mut rig, "enter");
+    rig.until(|w| w.has_work());
+}
+
+#[gpui::test]
+fn escape_clears_what_was_selected_last(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "nemu", 10);
+    rig.act(Action::CursorDown);
+    rig.with(|studio, cx| studio.select(T1, cx));
+    press(&mut rig, "escape");
+    rig.with(|studio, _| {
+        let w = studio.workspace();
+        assert!(w.selection.is_none() && w.cursor.is_some());
+    });
+    rig.with(|studio, cx| studio.select(T1, cx));
+    rig.act(Action::CursorUp);
+    press(&mut rig, "escape");
+    rig.with(|studio, _| {
+        let w = studio.workspace();
+        assert!(w.selection.is_some() && w.cursor.is_none());
+    });
 }

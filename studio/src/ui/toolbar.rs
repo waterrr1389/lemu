@@ -162,7 +162,11 @@ impl Studio {
                 s.child(tool("minimize", "minimize", true).on_click(|_, w, _| w.minimize_window()))
                     .child(tool("maximize", "maximize", true).on_click(|_, w, _| w.zoom_window()))
                     // Panels in windows of their own do not outlive this one.
-                    .child(tool("close", "close", true).on_click(|_, _, cx| cx.quit()))
+                    .child(
+                        tool("close", "close", true).on_click(
+                            cx.listener(|this, _, _, cx| this.guarded(Pending::Quit, cx)),
+                        ),
+                    )
             });
         row()
             .h(px(HEIGHT))

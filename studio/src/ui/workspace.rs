@@ -1,7 +1,7 @@
 //! An open program: its machine, and how it is being looked at.
 
 use super::{screen::ScreenView, text_input::TextInput, viewport::Viewport, *};
-use lemu::{Computer, Input, Isa, Snapshot, Symbols, riscv::Board};
+use lemu::{Computer, Input, Isa, Snapshot, Symbols, history::Event, riscv::Board};
 use lemu_studio::engine::{
     listing::Listing,
     machine::{has_console, takes_disk},
@@ -38,7 +38,7 @@ pub struct Prepared {
 }
 
 /// What to open.
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Files {
     /// A program, which may come with a disk. Files that are chosen together
     /// arrive in any order, so the program has to be recognizable then.
@@ -78,6 +78,58 @@ impl Files {
             return Err("Names belong to a program, which is missing".into());
         }
         Ok(files)
+    }
+
+    /// The same files, named from the root, so that they are found again from
+    /// wherever Studio is started the next time.
+    pub fn absolute(self) -> Self {
+        let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
+        Self {
+            opened: self.opened.into_iter().map(absolute).collect(),
+            names: self
+                .names
+                .into_iter()
+                .map(|(path, user)| (absolute(path), user))
+                .collect(),
+        }
+    }
+
+    /// As one line of text: each file with a letter for what it is.
+    pub fn to_line(&self) -> Option<String> {
+        let opened = self.opened.iter().map(|path| ('o', path));
+        let names = self.names.iter();
+        let names = names.map(|(path, user)| (if *user { 'u' } else { 'k' }, path));
+        let mut fields = vec![];
+        for (kind, path) in opened.chain(names) {
+            // A name that would read as two cannot be kept.
+            let path = path.to_str().filter(|path| !path.contains(['\t', '\n']))?;
+            fields.push(format!("{kind}{path}"));
+        }
+        Some(fields.join("\t"))
+    }
+
+    pub fn from_line(line: &str) -> Option<Self> {
+        let mut files = Self::default();
+        for field in line.split('\t') {
+            let mut letters = field.chars();
+            let kind = letters.next()?;
+            let path = PathBuf::from(letters.as_str());
+            match kind {
+                'o' => files.opened.push(path),
+                'k' | 'u' => files.names.push((path, kind == 'u')),
+                _ => return None,
+            }
+        }
+        (!files.opened.is_empty()).then_some(files)
+    }
+
+    /// The names of the files, and the folder of the first.
+    pub fn title(&self) -> (String, String) {
+        let names = self.opened.iter().filter_map(|path| path.file_name());
+        let names: Vec<_> = names.map(|name| name.to_string_lossy()).collect();
+        let folder = self.opened.first().and_then(|path| path.parent());
+        let folder = folder.map_or(String::new(), |folder| folder.display().to_string());
+        (names.join(" and "), folder)
     }
 
     pub fn read(&self) -> Result<Source, String> {
@@ -802,6 +854,22 @@ impl Workspace {
                 return code::reveal(&self.code_scroll, at);
             }
         }
+    }
+
+    /// Whether closing the program forgets something that cannot be had
+    /// again by running it: a branch, a change, or what somebody typed.
+    pub fn has_work(&self) -> bool {
+        let runs = &self.frame.runs;
+        let made = |run: &Run| {
+            // What comes with an example is typed again by itself.
+            let mut given = self.source.answers.iter();
+            let mut events = run.recording.events().iter();
+            events.any(|(_, event)| match event {
+                Event::Input(Input::Answer(value)) => given.next() != Some(value),
+                Event::Input(_) | Event::Edit(_) => true,
+            })
+        };
+        runs.len() > 1 || runs.iter().any(made)
     }
 
     /// Moves the cursor and the code by as many rows as are in sight.
