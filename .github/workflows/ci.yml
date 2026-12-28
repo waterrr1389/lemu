@@ -59,7 +59,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y qemu-system-misc
+      - run: sudo apt-get update && sudo apt-get install -y qemu-system-riscv
       - run: cargo test --release --test lockstep --test devices --locked -- --ignored
       - run: cargo test --release --test xv6 --locked
 
