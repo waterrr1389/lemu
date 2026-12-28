@@ -28,7 +28,8 @@ pub struct Frame {
     pub start: u64,
     /// The first step after it.
     pub end: u64,
-    /// Address the function was entered at.
+    /// Address the function was entered at. If nothing in the window entered
+    /// it, that of the function that the thread was in.
     pub func: u64,
     /// The step that entered it: a call, a jump, or one that trapped. `None` if
     /// nothing in the window did.
@@ -164,7 +165,7 @@ impl Calls {
     }
 
     fn push_bottom(&mut self, start: u64, pc: u64, partial: bool) {
-        let function = self.symbols.function_at(pc).filter(|_| partial);
+        let function = self.symbols.function_at(pc);
         let func = function.map_or(pc, |f| f.addr);
         self.push(Open {
             start,
@@ -343,10 +344,11 @@ impl Calls {
         }
     }
 
-    /// Goes on in the unknown caller of the partial frame at the bottom.
+    /// Goes on in the unknown caller of the frame at the bottom.
     fn leave(&mut self, end: u64, next: u64) {
+        let partial = self.stack.open[0].partial;
         self.unwind(0, end);
-        self.push_bottom(end, next, true);
+        self.push_bottom(end, next, partial);
         self.left |= self.stack.thread == 0;
     }
 

@@ -754,6 +754,52 @@ fn a_return_to_another_stack_goes_on_in_its_thread() {
     assert!(seen.iter().all(|&count| count > 50), "{seen:?}");
 }
 
+/// Also if it begins in the middle of a function. That its callers are not known
+/// is not because they came before the window.
+#[test]
+fn a_new_thread_is_in_a_function_from_the_start() {
+    let code = [
+        0x0000_0097, // boot: auipc ra, 0
+        0x0200_8113, // addi sp, ra, 32
+        0x3411_1073, // csrw mepc, sp
+        0x0140_8093, // addi ra, ra, 20
+        0x3020_0073, // mret, into the middle of fork
+        0x0080_00ef, // parent: jal fork
+        0x0000_006f, // j .
+        0x0000_0013, // fork: nop
+        0x0000_8067, // ret, where the thread begins
+    ];
+    let named = functions(
+        &code,
+        &[
+            ("boot", RAM_BASE, 20),
+            ("parent", RAM_BASE + 20, 8),
+            ("fork", RAM_BASE + 28, 8),
+        ],
+    );
+    for symbols in [named, Arc::default()] {
+        let mut run = load(&code);
+        run.run(7);
+        let trace = whole(&run, symbols.clone());
+        let at = |position| {
+            let functions = |stack: Vec<Frame>| -> Vec<_> {
+                let frames = stack.iter();
+                frames.map(|f| (f.func - RAM_BASE, f.thread)).collect()
+            };
+            let stack = run.recording().call_stack(position, &symbols).unwrap();
+            assert!(stack.iter().all(|frame| !frame.partial));
+            let stack = functions(stack);
+            assert_eq!(stack, functions(trace.call_stack(position)));
+            stack
+        };
+        let is_named = symbols.function_at(RAM_BASE).is_some();
+        assert_eq!(at(4), [(0, 0)]);
+        assert_eq!(at(5), [(if is_named { 28 } else { 32 }, 1)]);
+        assert_eq!(at(6), [(20, 1)]);
+        assert_eq!(at(7), [(20, 1), (28, 1)]);
+    }
+}
+
 /// Where the processes of [`three_processes`] begin.
 const USER: u64 = 0x1_0000;
 const SATP: u16 = 0x180;
