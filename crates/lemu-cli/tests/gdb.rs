@@ -886,3 +886,43 @@ fn a_function_of_xv6_can_be_called() {
         ],
     );
 }
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn a_variable_of_a_process_is_watched_while_the_kernel_writes_it() {
+    if only_lemu("it watches the addresses of the process, and the kernel uses others") {
+        return;
+    }
+    let mut server = Server::xv6();
+    let gdb = Gdb::xv6(
+        &server,
+        &[
+            "break kexec if path[0] == 'l'",
+            "continue",
+            "add-symbol-file user/_ls",
+            "break ls",
+            "continue",
+            "watch -l st.type",
+            // Where the address of the variable means nothing.
+            "break sys_fstat",
+            "continue",
+            "continue",
+            "backtrace",
+        ],
+    );
+    server.output.wait_for("init: starting sh\n$ ");
+    server.enter("ls\n");
+    let (text, _) = gdb.finish();
+    assert_order(
+        &text,
+        &[
+            "Breakpoint 2, ls (path=",
+            "Hardware watchpoint 3: -location st.type",
+            "Breakpoint 4, sys_fstat ()",
+            "Hardware watchpoint 3: -location st.type",
+            "memmove (dst=",
+            "in copyout (",
+            "in sys_fstat ()",
+        ],
+    );
+}
