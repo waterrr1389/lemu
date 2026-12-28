@@ -12,7 +12,7 @@ const QUESTION: &str = "\x1b[6n";
 /// asks for the next one. An error if the machine ends instead.
 fn enter(run: &mut Execution<Machine>, line: &str) -> Result<String, String> {
     if !line.is_empty() {
-        for byte in line.bytes().chain([b'\r']) {
+        for byte in line.bytes().chain(*b"\r") {
             assert!(run.send(Input::Serial(byte)));
         }
     }

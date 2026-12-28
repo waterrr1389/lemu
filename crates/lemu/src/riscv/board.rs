@@ -67,13 +67,14 @@ impl Board {
             .saturating_add(putch.size as usize)
             .min(segment.data.len());
         // LUI, with any destination, loads the upper bits of the address.
-        segment.data[start..end].chunks_exact(4).find_map(|word| {
-            match u32::from_le_bytes([word[0], word[1], word[2], word[3]]) & !0xf80 {
+        let (words, _) = segment.data[start..end].as_chunks();
+        words
+            .iter()
+            .find_map(|&word| match u32::from_le_bytes(word) & !0xf80 {
                 0xa000_0037 => Self::find("nemu"),
                 0x1000_0037 => Self::find("npc"),
                 _ => None,
-            }
-        })
+            })
     }
 
     /// AM ends file names with the architecture, which is all that tells what a

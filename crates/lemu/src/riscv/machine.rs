@@ -805,8 +805,10 @@ impl Computer for Machine {
             width: display.width.into(),
             height: display.height.into(),
             pixels: bytes
-                .chunks_exact(4)
-                .map(|p| u32::from_le_bytes([p[0], p[1], p[2], 0]))
+                .as_chunks()
+                .0
+                .iter()
+                .map(|&[a, b, c, _]| u32::from_le_bytes([a, b, c, 0]))
                 .collect(),
             frames: display.frames,
         })

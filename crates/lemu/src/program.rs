@@ -164,7 +164,7 @@ impl Program {
         let has_tree = config.device_tree;
         let mut machine = Machine::new(config)?;
         // It is passed on in the register for the second argument.
-        let tree = Some(machine.register(11)).filter(|_| has_tree);
+        let tree = has_tree.then_some(machine.register(11));
         for Segment { addr, data, size } in &self.segments {
             let end = addr.saturating_add(*size);
             let fits = |ram: Range<u64>| ram.start <= *addr && end <= ram.end;

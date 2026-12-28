@@ -335,7 +335,7 @@ impl Calls {
             self.push(Open {
                 start: end,
                 func: next,
-                call: Some(position).filter(|_| !partial),
+                call: (!partial).then_some(position),
                 returns_to: returns_to.filter(|_| replaced),
                 called_with: called_with.filter(|_| replaced),
                 trapped_at: None,
