@@ -251,6 +251,6 @@ your option.
 ## The name
 
 LeMU (レミュウ) is the underwater park in the visual novel *Ever17*, a story of
-time and points of view, and its name ends like *emulator*. *Blickwinkel* is
-German for a point of view. This is an independent project without any
-connection to the makers of the game.
+time and points of view, and its name ends the way *emulator* begins.
+*Blickwinkel* is German for a point of view. This is an independent project
+without any connection to the makers of the game.
