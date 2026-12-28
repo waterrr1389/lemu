@@ -6,6 +6,8 @@ may change the interface.
 
 ## Unreleased
 
+Version 0.2.0, the first to be published, will be called *Infinity*.
+
 ### Added
 
 The machine:
