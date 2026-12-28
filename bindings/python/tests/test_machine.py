@@ -382,3 +382,16 @@ def test_the_next_instruction_is_found_under_virtual_memory():
     texts = [str(instruction) for instruction in machine.disassemble(count=2)]
     assert texts == ["nop", "li a0, 5"]
     assert [machine.step().text for _ in range(2)] == texts
+
+
+def test_a_stop_tells_where_the_machine_is():
+    # lui t0, 0x100; li t1, 0x5555; sw t1, 0(t0), which switches the machine off
+    program = assemble(0x0010_02B7, 0x0000_5337, 0x5553_0313, 0x0062_A023)
+    runs = [rvbranch.Machine(program, board="virt") for _ in range(3)]
+    by_condition = runs[0].run_until(lambda _: False)
+    assert (by_condition.kind, by_condition.position) == ("ended", runs[0].position)
+    assert runs[1].run() == by_condition
+    runs[2].run(3)
+    with pytest.raises(rvbranch.Stopped) as stopped:
+        runs[2].step()
+    assert stopped.value.args[0] == by_condition

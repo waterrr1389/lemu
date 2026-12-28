@@ -263,7 +263,7 @@ impl Machine {
                 step.next = self.machine().pc();
                 Ok(self.describe(step, position))
             }
-            stop => Err(Stopped::new_err(Stop::new(stop, position))),
+            stop => Err(Stopped::new_err(Stop::new(stop, self.run.position()))),
         }
     }
 
@@ -312,7 +312,7 @@ impl Machine {
                     stop => stop,
                 }
             };
-            return Ok(Stop::new(stop, position));
+            return Ok(Stop::new(stop, run.position()));
         }
     }
 
