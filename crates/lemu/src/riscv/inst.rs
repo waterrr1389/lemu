@@ -601,26 +601,89 @@ pub(super) const ROWS: &[Encoding] = {
     ]
 };
 
-fn imm_i(raw: u32) -> i32 {
-    raw as i32 >> 20
+/// Joins fields to one number, the highest first, as `{...}` does in Verilog:
+///
+/// ```text
+/// join!(inst[31:25], inst[11:7])     a field is value[high:low]
+/// join!(inst[31], inst[30:21], 0)    or value[bit]; a 0 alone is one zero bit
+/// join!(inst[31:12], 0[11:0])        a number can be the value: twelve zeros
+/// ```
+///
+/// The value is a `u32`: a name, a number or anything in parentheses.
+macro_rules! join {
+    // One field, as its bits and their number.
+    (@ 0) => { (0, 1) };
+    (@ $value:tt[$at:literal]) => { join!(@ $value[$at:$at]) };
+    (@ $value:tt[$high:literal:$low:literal]) => {{
+        const {
+            assert!(
+                $low <= $high && $high < 32,
+                concat!(
+                    "`", stringify!($value[$high:$low]), "` is not a field: ",
+                    "write [high:low], with bits from 31 to 0"
+                )
+            )
+        };
+        ($crate::riscv::inst::bits($value, $high, $low), $high - $low + 1)
+    }};
+    (@ $($field:tt)*) => {
+        compile_error!(concat!(
+            "`", stringify!($($field)*), "` is not a field: ",
+            "write value[high:low], value[bit] or 0"
+        ))
+    };
+    ($($value:tt $([$($at:tt)*])?),+ $(,)?) => {
+        $crate::riscv::inst::concatenate([$(join!(@ $value $([$($at)*])?)),+])
+    };
+}
+pub(super) use join;
+
+/// `value[high:low]`, for [`join!`].
+pub(super) const fn bits(value: u32, high: u32, low: u32) -> u32 {
+    value >> low & u32::MAX >> (31 - (high - low))
 }
 
-fn imm_s(raw: u32) -> i32 {
-    (raw as i32 >> 25) << 5 | (raw >> 7 & 0x1f) as i32
+/// Puts fields next to each other, for [`join!`]. Each is a value and its
+/// width; together they have at most 32 bits.
+pub(super) const fn concatenate<const N: usize>(fields: [(u32, u32); N]) -> u32 {
+    // A field of 32 bits shifts by as many, which a `u32` does not allow.
+    let mut all = 0u64;
+    let mut total = 0;
+    let mut i = 0;
+    while i < N {
+        let (value, width) = fields[i];
+        all = all << width | value as u64;
+        total += width;
+        i += 1;
+    }
+    debug_assert!(total <= 32, "join! has more than 32 bits");
+    all as u32
 }
 
-fn imm_b(raw: u32) -> i32 {
-    (raw as i32 >> 31) << 12
-        | (raw << 4 & 0x800) as i32
-        | (raw >> 20 & 0x7e0) as i32
-        | (raw >> 7 & 0x1e) as i32
+/// Copies bit `sign`, the highest one that `value` has, to all bits above it.
+pub(super) const fn sign_extend(value: u32, sign: u32) -> u32 {
+    let above = 31 - sign;
+    ((value << above) as i32 >> above) as u32
 }
 
-fn imm_j(raw: u32) -> i32 {
-    (raw as i32 >> 31) << 20
-        | (raw & 0xf_f000) as i32
-        | (raw >> 9 & 0x800) as i32
-        | (raw >> 20 & 0x7fe) as i32
+const fn imm_i(inst: u32) -> u32 {
+    sign_extend(join!(inst[31:20]), 11)
+}
+
+const fn imm_s(inst: u32) -> u32 {
+    sign_extend(join!(inst[31:25], inst[11:7]), 11)
+}
+
+const fn imm_b(inst: u32) -> u32 {
+    sign_extend(join!(inst[31], inst[7], inst[30:25], inst[11:8], 0), 12)
+}
+
+const fn imm_u(inst: u32) -> u32 {
+    join!(inst[31:12], 0[11:0])
+}
+
+const fn imm_j(inst: u32) -> u32 {
+    sign_extend(join!(inst[31], inst[19:12], inst[20], inst[30:21], 0), 20)
 }
 
 /// Rows by opcode, so that decoding looks at a few of them only.
@@ -648,41 +711,42 @@ impl Inst {
         row: 0,
     };
 
-    /// Decodes the instruction in the low bits of `raw`. `None` if there is no
+    /// Decodes the instruction in the low bits of `inst`. `None` if there is no
     /// such instruction, which executes as an illegal one.
-    pub fn decode(raw: u32, xlen: Xlen) -> Option<Self> {
-        if raw & 3 != 3 {
-            let full = super::compressed::expand(raw as u16, xlen)?;
+    pub fn decode(inst: u32, xlen: Xlen) -> Option<Self> {
+        if inst & 3 != 3 {
+            let full = super::compressed::expand(inst as u16, xlen)?;
             return Some(Self {
                 len: 2,
                 ..Self::decode(full, xlen)?
             });
         }
-        let row = *candidates(raw).iter().find(|&&row| {
+        let row = *candidates(inst).iter().find(|&&row| {
             let encoding = &TABLE[row as usize];
-            raw & encoding.mask == encoding.bits && encoding.only.is_none_or(|only| only == xlen)
+            inst & encoding.mask == encoding.bits && encoding.only.is_none_or(|only| only == xlen)
         })?;
         let encoding = &TABLE[row as usize];
         // Rounding modes 5 and 6 do not exist.
         if let Op::Float(f, _) = encoding.op
             && f.rounds()
-            && matches!(raw >> 12 & 7, 5 | 6)
+            && matches!(join!(inst[14:12]), 5 | 6)
         {
             return None;
         }
-        let field = |shift: u32| (raw >> shift & 0x1f) as u8;
-        let (rd, rs1, rs2) = (field(7), field(15), field(20));
+        let rd = join!(inst[11:7]) as u8;
+        let rs1 = join!(inst[19:15]) as u8;
+        let rs2 = join!(inst[24:20]) as u8;
         let (rd, rs1, rs2, imm) = match encoding.format {
             Format::R => (rd, rs1, rs2, 0),
-            Format::Amo => (rd, rs1, rs2, (raw >> 25 & 3) as i32),
-            Format::I | Format::Load | Format::FloatLoad => (rd, rs1, 0, imm_i(raw)),
-            Format::Shift => (rd, rs1, 0, (raw >> 20 & 0x3f) as i32),
-            Format::S | Format::FloatStore => (0, rs1, rs2, imm_s(raw)),
-            Format::B => (0, rs1, rs2, imm_b(raw)),
-            Format::U => (rd, 0, 0, (raw & 0xffff_f000) as i32),
-            Format::J => (rd, 0, 0, imm_j(raw)),
-            Format::Csr | Format::CsrImm => (rd, rs1, 0, (raw >> 20) as i32),
-            Format::Fence => (0, 0, 0, (raw >> 20) as i32),
+            Format::Amo => (rd, rs1, rs2, join!(inst[26:25])),
+            Format::I | Format::Load | Format::FloatLoad => (rd, rs1, 0, imm_i(inst)),
+            Format::Shift => (rd, rs1, 0, join!(inst[25:20])),
+            Format::S | Format::FloatStore => (0, rs1, rs2, imm_s(inst)),
+            Format::B => (0, rs1, rs2, imm_b(inst)),
+            Format::U => (rd, 0, 0, imm_u(inst)),
+            Format::J => (rd, 0, 0, imm_j(inst)),
+            Format::Csr | Format::CsrImm => (rd, rs1, 0, join!(inst[31:20])),
+            Format::Fence => (0, 0, 0, join!(inst[31:20])),
             Format::Sfence => (0, rs1, rs2, 0),
             Format::None => (0, 0, 0, 0),
             Format::Float => {
@@ -690,7 +754,7 @@ impl Inst {
                     Op::Float(f, _) if matches!(f.sources(), Sources::Two | Sources::Three) => rs2,
                     _ => 0,
                 };
-                (rd, rs1, second, (raw >> 27 << 3 | raw >> 12 & 7) as i32)
+                (rd, rs1, second, join!(inst[31:27], inst[14:12]))
             }
         };
         Some(Self {
@@ -699,7 +763,7 @@ impl Inst {
             rs1,
             rs2,
             len: 4,
-            imm,
+            imm: imm as i32,
             row,
         })
     }
@@ -740,6 +804,7 @@ mod tests {
         assert_eq!(imm(0xfc97_9ae3), -44); // bne a5, s1, -44
         assert_eq!(imm(0x0020_80e3), 2048); // beq ra, sp, +2048
         assert_eq!(imm(0x0ec0_00ef), 0xec); // jal ra, +0xec
+        assert_eq!(imm(0x0010_00ef), 2048); // jal ra, +2048
         assert_eq!(imm(0xffdf_f06f), -4); // j -4
         assert_eq!(imm(0x3057_1073), 0x305); // csrw mtvec, a4
     }
