@@ -46,7 +46,7 @@ pub struct Options {
 }
 
 /// How a run is connected to the outside.
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 pub struct ConsoleOptions {
     /// Stop after this many steps, such as 5000 or 2G
@@ -93,7 +93,7 @@ pub struct Ended {
 pub type Run = Execution<Machine>;
 
 /// Steps between looks at the terminal. The machine's clock advances by 2 ms.
-const BURST: u64 = 200_000;
+pub const BURST: u64 = 200_000;
 /// How far the clock may run ahead in real time, in its ticks of 100 ns.
 const AHEAD: u64 = 20_000;
 /// The longest pause without a look at the terminal and at signals.
@@ -233,13 +233,15 @@ fn describe(stop: Option<Stop<Exception>>, machine: &Machine) -> (u8, String) {
 }
 
 /// Everything between the machine and the terminal.
-struct Console {
-    interrupted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+pub struct Console {
+    /// Becomes true when the user or the system wants the process to end.
+    pub interrupted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     raw: Option<Raw>,
     display: Option<terminal::Display>,
     /// Whether more can arrive on standard input.
     open: bool,
     realtime: bool,
+    clock: Clock,
     limit: u64,
     /// Output so far, while the display covers the terminal.
     output: Vec<u8>,
@@ -249,7 +251,7 @@ struct Console {
 }
 
 impl Console {
-    fn new(options: &ConsoleOptions, run: &mut Run) -> Result<Self, String> {
+    pub fn new(options: &ConsoleOptions, run: &mut Run) -> Result<Self, String> {
         let mut open = options.input.is_none();
         let file = match &options.input {
             Some(path) => Some(fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?),
@@ -287,6 +289,7 @@ impl Console {
             display,
             open,
             realtime: options.realtime || options.screen || system,
+            clock: Clock::set(run),
             limit: options.limit.unwrap_or(u64::MAX),
             output: vec![],
             sender,
@@ -296,16 +299,15 @@ impl Console {
 
     /// Runs the machine to its end; `None` if the user interrupted it.
     fn follow(&mut self, run: &mut Run) -> Result<Option<Stop<Exception>>, String> {
-        let mut clock = Clock::set(run);
+        self.keep_time(run);
         let mut drawn = None;
         loop {
             let left = self.limit - run.position().min(self.limit);
-            let mut stop = if self.realtime && left > 0 {
-                // A sleeping program moves the clock on within a burst.
-                let due = clock.time() + AHEAD;
-                run.run_until(left.min(BURST), |machine| machine.time() > due)
-            } else {
-                run.run(left.min(BURST))
+            let mut stop = match self.due() {
+                Some(due) if left > 0 => {
+                    run.run_until(left.min(BURST), |machine| machine.time() > due)
+                }
+                _ => run.run(left.min(BURST)),
             };
             if stop == Stop::Limit && run.position() < self.limit {
                 stop = Stop::Met;
@@ -325,30 +327,52 @@ impl Console {
             if self.interrupted.load(Ordering::Relaxed) {
                 return Ok(None);
             }
-            let waiting = matches!(stop, Stop::Waiting(_));
-            if waiting && !self.open {
+            if !self.listen_or_rest(run, matches!(stop, Stop::Waiting(_))) {
                 return Ok(Some(stop));
-            }
-            self.release(run);
-            let mut patience = if waiting { PAUSE } else { 0 };
-            if self.realtime && !waiting {
-                let ahead = run.machine().time().saturating_sub(clock.time());
-                patience = (ahead / TICKS_PER_MILLISECOND).min(PAUSE.into()) as u32;
-            }
-            if self.open {
-                let heard = self.listen(run, patience);
-                // The clock may be at the end of a sleep that this interrupts.
-                // The answer is not to wait for the rest of it.
-                if heard && run.machine().time() > clock.time() {
-                    clock = Clock::set(run);
-                }
-            } else {
-                std::thread::sleep(Duration::from_millis(patience.into()));
             }
         }
     }
 
-    fn print(&mut self, run: &mut Run) -> Result<(), String> {
+    /// Begins to count real time now, from the present time of the machine.
+    pub fn keep_time(&mut self, run: &Run) {
+        self.clock = Clock::set(run);
+    }
+
+    /// The time at which the machine has to pause so as not to be ahead of the
+    /// real clock, if it follows that. A sleeping program may get there within
+    /// few steps.
+    pub fn due(&self) -> Option<u64> {
+        self.realtime.then(|| self.clock.time() + AHEAD)
+    }
+
+    /// Between two bursts, passes on what was typed, and pauses while the machine
+    /// is ahead of the real clock or is `waiting` for something from outside.
+    /// False if it waits and nothing more can come.
+    pub fn listen_or_rest(&mut self, run: &mut Run, waiting: bool) -> bool {
+        if waiting && !self.open {
+            return false;
+        }
+        self.release(run);
+        let mut patience = if waiting { PAUSE } else { 0 };
+        if self.realtime && !waiting {
+            let ahead = run.machine().time().saturating_sub(self.clock.time());
+            patience = (ahead / TICKS_PER_MILLISECOND).min(PAUSE.into()) as u32;
+        }
+        if self.open {
+            let heard = self.listen(run, patience);
+            // The clock may be at the end of a sleep that this interrupts.
+            // The answer is not to wait for the rest of it.
+            if heard && run.machine().time() > self.clock.time() {
+                self.keep_time(run);
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(patience.into()));
+        }
+        true
+    }
+
+    /// Shows what the program has printed.
+    pub fn print(&mut self, run: &mut Run) -> Result<(), String> {
         let output = run.take_output();
         if output.is_empty() {
             return Ok(());
