@@ -559,13 +559,19 @@ impl Workspace {
     pub fn zoom(&mut self, factor: f64) {
         let shown = self.timeline_bounds[timeline::Time::Main as usize].get();
         let width = timeline::plot_width(f32::from(shown.size.width));
+        let x = self.playhead_x(width);
+        self.set_view(self.view.zoomed(factor, x, width, self.longest()));
+    }
+
+    /// Where time is zoomed around the position shown, in a plot `width`
+    /// wide: there, or in the middle while it is out of sight.
+    pub fn playhead_x(&self, width: f32) -> f32 {
         let x = self.view.x(self.wanted() as f64, width);
-        let x = if (0. ..=width).contains(&x) {
+        if (0. ..=width).contains(&x) {
             x
         } else {
             width / 2.
-        };
-        self.set_view(self.view.zoomed(factor, x, width, self.longest()));
+        }
     }
 
     pub fn show_all(&mut self) {

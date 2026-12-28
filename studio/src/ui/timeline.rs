@@ -955,10 +955,17 @@ impl Studio {
             w.view.panned(-dx, width, longest)
         } else {
             let factor = (-f64::from(dy) * 0.006).exp();
-            // The beginning and the present are where time is zoomed into
-            // most, and the pointer rarely meets them to the pixel.
-            let edges = [0, w.frame.state.position()];
-            let x = w.view.anchor(x.clamp(0., width), width, &edges, EDGE);
+            // With the key that commands take, around the playhead wherever
+            // the pointer is: a place is pressed once, then zoomed into.
+            // Otherwise around the pointer, and the beginning and the present,
+            // where time is zoomed into most, draw it to them.
+            let x = match secondary(e.modifiers) {
+                true => w.playhead_x(width),
+                false => {
+                    let edges = [0, w.frame.state.position()];
+                    w.view.anchor(x.clamp(0., width), width, &edges, EDGE)
+                }
+            };
             w.view.zoomed(factor, x, width, longest)
         });
         cx.notify();
@@ -1393,6 +1400,15 @@ impl Scene {
         pen.window.paint_layer(|_| ());
         pen.rounded(at, y, w, 18., 4., rgb(RAISED));
         pen.text(text, at + 7., y, 18., label(rgb(MUTED), 11., w));
+    }
+}
+
+/// Whether the key that commands take is held: Command on macOS, Control
+/// elsewhere.
+pub(super) fn secondary(modifiers: Modifiers) -> bool {
+    match cfg!(target_os = "macos") {
+        true => modifiers.platform,
+        false => modifiers.control,
     }
 }
 

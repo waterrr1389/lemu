@@ -1758,3 +1758,44 @@ fn a_stretch_dragged_on_the_ruler_fills_the_view(cx: &mut TestAppContext) {
     window.simulate_mouse_up(on_ruler(0.5), held, none);
     rig.with(|studio, _| assert!(studio.workspace().shows_all));
 }
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn the_wheel_with_ctrl_zooms_around_the_playhead(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "basic", 100_000);
+    rig.act(Action::ToggleTimeline);
+    rig.with(|studio, _| studio.workspace().look_at(30_000));
+    rig.until(|w| w.is_past() && w.state().position() == 30_000);
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.run_until_parked();
+    let plot = window.debug_bounds("timeline").unwrap();
+    let width = f32::from(plot.size.width) - 14.;
+    let before = rig.with(|studio, _| studio.workspace().view);
+    // Far from the playhead, which stays where it is.
+    let wheel = |modifiers| ScrollEvent {
+        position: point(plot.left() + plot.size.width * 0.8, plot.top() + px(40.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(100.))),
+        modifiers,
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    };
+    let ctrl = Modifiers {
+        control: !cfg!(target_os = "macos"),
+        platform: cfg!(target_os = "macos"),
+        ..Modifiers::default()
+    };
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.simulate_event(wheel(ctrl));
+    let after = rig.with(|studio, _| studio.workspace().view);
+    assert!(after.span < before.span * 0.9, "{before:?} {after:?}");
+    let playhead = |view: viewport::Viewport| view.x(30_000., width);
+    assert!((playhead(after) - playhead(before)).abs() < 0.5);
+    // Without it, around the pointer: the playhead moves away from it.
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.simulate_event(wheel(Modifiers::default()));
+    let last = rig.with(|studio, _| studio.workspace().view);
+    assert!(playhead(last) < playhead(after) - 1.);
+}
