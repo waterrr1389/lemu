@@ -36,7 +36,8 @@ pub(super) fn explain(step: &Step, xlen: Xlen, maker: &dyn Fn(u8) -> Option<u32>
     // Marks in page tables come between the accesses that the instruction means.
     let accesses = step.accesses.iter().copied();
     let accesses: Vec<_> = accesses.filter(|a| a.kind.by_instruction()).collect();
-    let mut hart = Tracker {
+    let mut tracker = Tracker {
+        hart: step.hart,
         accesses: &accesses,
         raises: step.controls.iter().any(|c| c.0 == FCSR),
         gives_nan: step.registers.iter().any(|r| r.1 == NAN),
@@ -44,14 +45,16 @@ pub(super) fn explain(step: &Step, xlen: Xlen, maker: &dyn Fn(u8) -> Option<u32>
         maker,
         found: Explanation::default(),
     };
-    let Ok(_) = execute_any(&mut hart, &inst);
-    hart.found
+    let Ok(_) = execute_any(&mut tracker, &inst);
+    tracker.found
 }
 
 /// What a register holds after an operation on singles, one of which was none.
 const NAN: u64 = Format::Single.boxed(Format::Single.nan());
 
 struct Tracker<'a> {
+    /// Whose registers the instruction means.
+    hart: u8,
     /// Those that no operation has claimed yet.
     accesses: &'a [Access],
     /// Whether the instruction raised a floating point flag.
@@ -115,10 +118,10 @@ impl Tracker<'_> {
     /// What the instruction that made a register did, if it has one source
     /// register and a constant.
     fn made(&self, value: &Value) -> Option<Inst> {
-        let Derivation::Copy(Location::Register(register)) = value.origin else {
+        let Derivation::Copy(Location::Register { index, .. }) = value.origin else {
             return None;
         };
-        Inst::decode((self.maker)(register)?, self.xlen)
+        Inst::decode((self.maker)(index)?, self.xlen)
     }
 
     /// Recognizes results that are a value or a constant in disguise.
@@ -142,7 +145,7 @@ impl Tracker<'_> {
                     _ => 32,
                 };
                 let pair = first.op == Op::Imm(Alu::Sll, width) && i64::from(first.imm) == amount;
-                let Derivation::Copy(Location::Register(shifted)) = a.origin else {
+                let Derivation::Copy(Location::Register { index: shifted, .. }) = a.origin else {
                     return None;
                 };
                 (pair && matches!(bits - amount, 8 | 16 | 32)).then(|| {
@@ -172,14 +175,25 @@ impl Hart for Tracker<'_> {
         if index == 0 {
             return self.constant(0);
         }
-        self.reads(Location::Register(index));
-        Derivation::Copy(Location::Register(index)).into()
+        self.reads(Location::Register {
+            hart: self.hart,
+            index,
+        });
+        Derivation::Copy(Location::Register {
+            hart: self.hart,
+            index,
+        })
+        .into()
     }
     fn set_register(&mut self, index: u8, value: Value) {
         if index != 0 {
-            self.found
-                .results
-                .push((Location::Register(index), value.origin));
+            self.found.results.push((
+                Location::Register {
+                    hart: self.hart,
+                    index,
+                },
+                value.origin,
+            ));
         }
     }
     fn relative(&mut self, _: i64) -> Value {
@@ -252,17 +266,27 @@ impl Hart for Tracker<'_> {
     }
 
     fn csr(&mut self, csr: u16, change: Option<(CsrOp, Value)>) -> Result<Value, Infallible> {
-        self.reads(Location::Control(csr));
-        let old = Value::from(Derivation::Copy(Location::Control(csr)));
+        self.reads(Location::Control {
+            hart: self.hart,
+            index: csr,
+        });
+        let old = Value::from(Derivation::Copy(Location::Control {
+            hart: self.hart,
+            index: csr,
+        }));
         if let Some((op, value)) = change {
             let new = match op {
                 CsrOp::Write => value,
                 CsrOp::Set => self.compute(Alu::Or, Width::Full, old.clone(), value),
                 CsrOp::Clear => self.compute(Alu::Sub, Width::Full, old.clone(), value),
             };
-            self.found
-                .results
-                .push((Location::Control(csr), new.origin));
+            self.found.results.push((
+                Location::Control {
+                    hart: self.hart,
+                    index: csr,
+                },
+                new.origin,
+            ));
         }
         Ok(old)
     }
@@ -274,12 +298,18 @@ impl Hart for Tracker<'_> {
         Ok(())
     }
     fn float(&mut self, index: u8) -> Value {
-        let location = Location::Register(32 + index);
+        let location = Location::Register {
+            hart: self.hart,
+            index: 32 + index,
+        };
         self.reads(location);
         Derivation::Copy(location).into()
     }
     fn set_float(&mut self, index: u8, _: Format, value: Value) {
-        let location = Location::Register(32 + index);
+        let location = Location::Register {
+            hart: self.hart,
+            index: 32 + index,
+        };
         self.found.results.push((location, value.origin));
     }
     fn calculate<const N: usize>(
@@ -291,7 +321,10 @@ impl Hart for Tracker<'_> {
     ) -> Result<Value, Infallible> {
         // The mode in FCSR counts like a condition, not like a source.
         if rounding == Some(7) {
-            self.reads(Location::Control(FCSR));
+            self.reads(Location::Control {
+                hart: self.hart,
+                index: FCSR,
+            });
         }
         let mut from = vec![];
         for source in operands.iter().flat_map(sources) {
@@ -300,9 +333,18 @@ impl Hart for Tracker<'_> {
             }
         }
         if self.raises {
-            let flags = from.iter().copied().chain([Location::Control(FCSR)]);
+            let flags = from.iter().copied().chain([Location::Control {
+                hart: self.hart,
+                index: FCSR,
+            }]);
             let flags = Derivation::Computed(flags.collect());
-            self.found.results.push((Location::Control(FCSR), flags));
+            self.found.results.push((
+                Location::Control {
+                    hart: self.hart,
+                    index: FCSR,
+                },
+                flags,
+            ));
         }
         let copies = match f {
             Fpu::BitsToInteger | Fpu::BitsFromInteger => true,
@@ -325,6 +367,11 @@ impl Hart for Tracker<'_> {
 mod tests {
     use super::*;
 
+    /// A register of the only hart.
+    fn register(index: u8) -> Location {
+        Location::Register { hart: 0, index }
+    }
+
     /// Derivation of the only result of an instruction that accesses no memory.
     fn origin(raw: u32, xlen: Xlen, maker: Option<u32>) -> Derivation {
         let step = Step {
@@ -338,7 +385,7 @@ mod tests {
 
     #[test]
     fn copies_keep_the_value_and_name_its_source() {
-        let copy = Derivation::Copy(Location::Register(11));
+        let copy = Derivation::Copy(register(11));
         for raw in [
             0x0005_8513, // mv a0, a1
             0x00b0_0533, // add a0, zero, a1
@@ -353,7 +400,7 @@ mod tests {
             0x0005_f513, // andi a0, a1, 0
             0x0015_8513, // addi a0, a1, 1
         ] {
-            let computed = Derivation::Computed(vec![Location::Register(11)]);
+            let computed = Derivation::Computed(vec![register(11)]);
             assert_eq!(origin(raw, Xlen::Rv32, None), computed, "{raw:#x}");
         }
         assert_eq!(origin(0x0005_851b, Xlen::Rv64, None), copy); // sext.w a0, a1
@@ -371,7 +418,7 @@ mod tests {
         let shifts = Some(0x0186_1593); // slli a1, a2, 24
         assert_eq!(origin(0x4185_d513, Xlen::Rv32, shifts), extended);
         // The same amount leaves 40 bits here.
-        let computed = Derivation::Computed(vec![Location::Register(11)]);
+        let computed = Derivation::Computed(vec![register(11)]);
         assert_eq!(origin(0x4185_d513, Xlen::Rv64, shifts), computed);
     }
 
@@ -383,7 +430,13 @@ mod tests {
             ..Step::default()
         };
         let results = explain(&step, Xlen::Rv32, &|_| None).results;
-        let (sp, mscratch) = (Location::Register(2), Location::Control(0x340));
+        let (sp, mscratch) = (
+            register(2),
+            Location::Control {
+                hart: 0,
+                index: 0x340,
+            },
+        );
         assert_eq!(
             results,
             [
@@ -419,11 +472,32 @@ mod tests {
             };
             explain(&step, Xlen::Rv64, &|_| None).results.remove(0).1
         };
-        let source = Location::Register(43);
+        let source = register(43);
         let (single, double) = (0x20b5_8553, 0x22b5_8553); // fmv.s, fmv.d fa0, fa1
         assert_eq!(fmv(single, NAN), Derivation::Computed(vec![source]));
         assert_eq!(fmv(double, NAN), Derivation::Copy(source));
         let one = Format::Single.boxed(0x3f80_0000);
         assert_eq!(fmv(single, one), Derivation::Copy(source));
+    }
+
+    #[test]
+    fn locations_are_those_of_the_hart_that_made_the_step() {
+        let step = Step {
+            hart: 2,
+            inst: Some((0x3400_9573, 4)), // csrrw a0, mscratch, ra
+            ..Step::default()
+        };
+        let found = explain(&step, Xlen::Rv64, &|_| None);
+        let register = |index| Location::Register { hart: 2, index };
+        let mscratch = Location::Control {
+            hart: 2,
+            index: 0x340,
+        };
+        assert_eq!(found.reads, [register(1), mscratch]);
+        let results = [
+            (mscratch, Derivation::Copy(register(1))),
+            (register(10), Derivation::Copy(mscratch)),
+        ];
+        assert_eq!(found.results, results);
     }
 }

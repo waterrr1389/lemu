@@ -189,7 +189,8 @@ impl Machine {
     #[setter]
     fn set_pc(&mut self, value: Address) -> PyResult<()> {
         let pc = self.resolve(value)?;
-        self.edit(Edit::Pc(pc))
+        let hart = self.machine().hart();
+        self.edit(Edit::Pc { hart, value: pc })
     }
     #[getter]
     fn registers(this: Py<Self>) -> Registers {
@@ -389,7 +390,10 @@ impl Machine {
         let before = self.past(before)?;
         let location = match place {
             Range::Byte(Address::Name(ref name)) if self.register(name).is_some() => {
-                Location::Register(self.register(name).unwrap_or_default())
+                Location::Register {
+                    hart: self.machine().hart(),
+                    index: self.register(name).unwrap_or_default(),
+                }
             }
             place => {
                 let (addr, size) = place.resolve(&self.program.symbols)?;
@@ -583,11 +587,20 @@ impl Registers {
         let mut bytes = arguments::number_bytes(value, size)?;
         bytes.resize(8, 0);
         let value = u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
+        let hart = this.machine().hart();
         let edit = if self.controls {
             let known = csr_number(name).filter(|&i| this.machine().control(i).is_some());
-            Edit::Control(known.ok_or_else(|| unknown(name))?, value)
+            Edit::Control {
+                hart,
+                index: known.ok_or_else(|| unknown(name))?,
+                value,
+            }
         } else {
-            Edit::Register(this.register(name).ok_or_else(|| unknown(name))?, value)
+            Edit::Register {
+                hart,
+                index: this.register(name).ok_or_else(|| unknown(name))?,
+                value,
+            }
         };
         this.edit(edit)
     }

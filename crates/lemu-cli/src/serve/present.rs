@@ -143,7 +143,10 @@ pub fn step(subject: &Subject, done: &Done) -> Value {
     }
     if !step.controls.is_empty() {
         let written = step.controls.iter().map(|(number, value)| {
-            let location = Location::Control(*number);
+            let location = Location::Control {
+                hart: step.hart,
+                index: *number,
+            };
             (
                 describe::location(location, None, machine, &symbols),
                 *value,
@@ -220,7 +223,15 @@ fn difference(end: &Difference, a: &Subject, b: &Subject) -> Value {
         out.insert(name.into(), json!([held(*x), held(*y)]));
     }
     for (index, x, y) in &end.controls {
-        let name = describe::location(Location::Control(*index), None, machine, &symbols);
+        let name = describe::location(
+            Location::Control {
+                hart: machine.hart(),
+                index: *index,
+            },
+            None,
+            machine,
+            &symbols,
+        );
         out.insert(name, json!([hex(*x), hex(*y)]));
     }
     let ranges = end.memory.iter().take(MOST).map(|range| {

@@ -791,7 +791,7 @@ impl Workspace {
     pub fn is_float(&self, location: Location) -> bool {
         // The program counter is shown as a register that no machine has.
         let exists = |index| usize::from(index) < self.isa.registers.len();
-        matches!(location, Location::Register(index)
+        matches!(location, Location::Register { index, .. }
             if exists(index) && self.isa.is_float(index))
     }
 
@@ -997,8 +997,15 @@ impl Workspace {
     /// this replaces what it writes.
     pub fn change(&mut self, location: Location, value: u64, start: bool) {
         let edit = match location {
-            Location::Register(index) => Edit::Register(index, value),
-            Location::Control(number) => Edit::Control(number, value),
+            Location::Register { hart, index } => Edit::Register { hart, index, value },
+            Location::Control {
+                hart,
+                index: number,
+            } => Edit::Control {
+                hart,
+                index: number,
+                value,
+            },
             Location::Memory { addr, size } => Edit::Memory {
                 addr,
                 bytes: value.to_le_bytes()[..usize::from(size)].into(),
@@ -1068,8 +1075,11 @@ fn tints(symbols: &Symbols) -> HashMap<u64, Tint> {
 
 fn value_in(state: &Machine, location: Location) -> Option<u64> {
     match location {
-        Location::Register(index) => Some(state.register(index)),
-        Location::Control(number) => state.control(number),
+        Location::Register { hart, index } => Some(state.register_of(hart, index)),
+        Location::Control {
+            hart,
+            index: number,
+        } => state.control_of(hart, number),
         Location::Memory { addr, size } => {
             let mut bytes = [0; 8];
             state

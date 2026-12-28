@@ -96,14 +96,23 @@ pub fn write(machine: &Machine, number: u32, bytes: &[u8]) -> Result<Option<Edit
     if new == value(machine, place) {
         return Ok(None);
     }
+    let hart = machine.hart();
     match place {
-        Place::Register(register) => Ok(Some(Edit::Register(register, new))),
-        Place::Pc => Ok(Some(Edit::Pc(new))),
+        Place::Register(register) => Ok(Some(Edit::Register {
+            hart,
+            index: register,
+            value: new,
+        })),
+        Place::Pc => Ok(Some(Edit::Pc { hart, value: new })),
         // The upper two bits of the number say that nobody can write it.
         Place::Control(control) if control >> 10 == 3 => {
             Err("this control register cannot be written".into())
         }
-        Place::Control(control) => Ok(Some(Edit::Control(control, new))),
+        Place::Control(control) => Ok(Some(Edit::Control {
+            hart,
+            index: control,
+            value: new,
+        })),
         Place::Privilege => Err("the privilege level cannot be changed from here".into()),
     }
 }

@@ -644,8 +644,16 @@ mod tests {
         let program = Program::load("test", &[0; 4]).unwrap();
         let mut run = Execution::new(program.machine_with(Config::default()).unwrap());
         for edit in [
-            Edit::Register(10, 7),
-            Edit::Register(2, 0x8000_0100),
+            Edit::Register {
+                hart: 0,
+                index: 10,
+                value: 7,
+            },
+            Edit::Register {
+                hart: 0,
+                index: 2,
+                value: 0x8000_0100,
+            },
             Edit::Memory {
                 addr: 0x8000_0100,
                 bytes: vec![0x44, 0x33, 0x22, 0x11],

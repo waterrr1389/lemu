@@ -822,7 +822,13 @@ mod tests {
         let mut timeline = counting();
         timeline.forward(60, &[], &quiet(), |_| {});
         // Between two steps, somebody changes what the points look at.
-        timeline.edit(Edit::Register(10, 1000)).unwrap();
+        timeline
+            .edit(Edit::Register {
+                hart: 0,
+                index: 10,
+                value: 1000,
+            })
+            .unwrap();
         let bytes = vec![9, 9];
         let addr = 0x8000_1004;
         timeline.edit(Edit::Memory { addr, bytes }).unwrap();
@@ -843,8 +849,19 @@ mod tests {
         let mut timeline = counting();
         timeline.forward(HALF, &[], &quiet(), |_| {});
         let left = timeline.machine().pc();
-        timeline.edit(Edit::Register(10, 1_000_000)).unwrap();
-        timeline.edit(Edit::Pc(BASE + 4)).unwrap();
+        timeline
+            .edit(Edit::Register {
+                hart: 0,
+                index: 10,
+                value: 1_000_000,
+            })
+            .unwrap();
+        timeline
+            .edit(Edit::Pc {
+                hart: 0,
+                value: BASE + 4,
+            })
+            .unwrap();
         assert_ne!(left, BASE + 4);
         timeline.forward(HALF, &[], &quiet(), |_| {});
         let symbols = Symbols::default();
@@ -956,14 +973,30 @@ mod tests {
         timeline.forward(100, &[], &quiet(), |_| {});
         let count = timeline.machine().register(10);
         timeline.go_to(50).unwrap();
-        let old = timeline.edit(Edit::Register(10, 7000)).unwrap().unwrap();
+        let old = timeline
+            .edit(Edit::Register {
+                hart: 0,
+                index: 10,
+                value: 7000,
+            })
+            .unwrap()
+            .unwrap();
         assert_eq!((timeline.position(), timeline.end()), (50, 50));
         timeline.forward(50, &[], &quiet(), |_| {});
         assert!(timeline.machine().register(10) > 7000);
         assert_eq!(old.position(), 100);
         assert_eq!(old.machine().register(10), count);
         // At the end there is no other future to keep.
-        assert!(timeline.edit(Edit::Register(10, 1)).unwrap().is_none());
+        assert!(
+            timeline
+                .edit(Edit::Register {
+                    hart: 0,
+                    index: 10,
+                    value: 1
+                })
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

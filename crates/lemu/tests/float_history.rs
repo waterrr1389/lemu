@@ -6,9 +6,20 @@ use lemu::{
     riscv::{Ebreak, RAM_BASE, Xlen},
 };
 
+/// A register of the only hart.
+fn register(index: u8) -> Location {
+    Location::Register { hart: 0, index }
+}
+
 const DATA: u64 = RAM_BASE + 0x1000;
-const FCSR: Location = Location::Control(0x003);
-const MSTATUS: Location = Location::Control(0x300);
+const FCSR: Location = Location::Control {
+    hart: 0,
+    index: 0x003,
+};
+const MSTATUS: Location = Location::Control {
+    hart: 0,
+    index: 0x300,
+};
 
 const A0: u32 = 10;
 /// The register for floating point with the number that `A0` has among the others.
@@ -68,16 +79,12 @@ fn a_number_is_followed_through_registers_and_memory() {
         let quotient = Some((10.0f64 / 3.0).to_bits());
         let trace = Trace::new(run.recording(), 0..END, Default::default()).unwrap();
         assert_eq!(trace.value(word(16), END), quotient);
-        assert_eq!(trace.value(Location::Register(FA0 + 3), END), quotient);
+        assert_eq!(trace.value(register(FA0 + 3), END), quotient);
         assert_eq!(run.machine().registers()[A0 as usize], 3);
 
         let origin = trace.origin(word(16), END);
         let way: Vec<_> = origin.iter().map(|hop| hop.location).collect();
-        let copies = [
-            word(16),
-            Location::Register(FA0 + 3),
-            Location::Register(FA0 + 2),
-        ];
+        let copies = [word(16), register(FA0 + 3), register(FA0 + 2)];
         assert_eq!(way, copies);
         let Via::Computed {
             at: DIVIDE,
@@ -88,7 +95,7 @@ fn a_number_is_followed_through_registers_and_memory() {
         };
         let places: Vec<_> = sources.iter().map(|source| source.0).collect();
         // The rounding mode is no source, but a condition that was read.
-        let operands = [Location::Register(FA0), Location::Register(FA0 + 1)];
+        let operands = [register(FA0), register(FA0 + 1)];
         assert_eq!(places, operands);
         assert_eq!(
             run.recording().last_write(word(16), END),
@@ -103,7 +110,13 @@ fn a_flag_comes_from_the_first_instruction_that_raised_it() {
         let run = run(xlen);
         let trace = Trace::new(run.recording(), 0..END, Default::default()).unwrap();
         // Under both names: all of it, and only the flags.
-        for place in [FCSR, Location::Control(0x001)] {
+        for place in [
+            FCSR,
+            Location::Control {
+                hart: 0,
+                index: 0x001,
+            },
+        ] {
             let by_division = Some(WrittenBy::Step(DIVIDE));
             assert_eq!(run.recording().last_write(place, END), by_division);
             assert_eq!(trace.last_write(place, END), by_division);
@@ -122,7 +135,12 @@ fn another_number_in_the_past_leads_to_another_future() {
         let before = run(xlen);
         let mut run = before.fork_at(DIVIDE).unwrap();
         assert_eq!(run.machine().control(0x003), Some(0));
-        run.edit(Edit::Register(FA0 + 1, 2.5f64.to_bits())).unwrap();
+        run.edit(Edit::Register {
+            hart: 0,
+            index: FA0 + 1,
+            value: 2.5f64.to_bits(),
+        })
+        .unwrap();
         run.run(100);
         assert_eq!(run.machine().registers()[A0 as usize], 4);
         assert_eq!(run.machine().control(0x003), Some(0), "10 / 2.5 is exact");

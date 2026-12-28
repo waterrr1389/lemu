@@ -100,8 +100,10 @@ pub struct Saved {
 }
 
 impl Saved {
-    /// `execution` must have started with a new machine of `source`.
+    /// `execution` must have started with a new machine of `source`. Panics if
+    /// that has several harts, which the format cannot tell apart yet.
     pub fn new(source: Source, execution: &Execution<Machine>, position: u64) -> Self {
+        assert_eq!(execution.machine().harts(), 1, "the format has no harts");
         Self {
             source,
             events: execution.recording().events().to_vec(),
@@ -271,9 +273,9 @@ impl Writer {
             Event::Input(Input::Key { code, down: true }) => (2, code.into(), None),
             Event::Input(Input::Key { code, down: false }) => (3, code.into(), None),
             Event::Input(Input::Interrupt(cause)) => (4, cause.into(), None),
-            Event::Edit(Edit::Register(index, value)) => (5, index.into(), Some(value)),
-            Event::Edit(Edit::Control(index, value)) => (6, index.into(), Some(value)),
-            Event::Edit(Edit::Pc(pc)) => (7, pc, None),
+            Event::Edit(Edit::Register { index, value, .. }) => (5, index.into(), Some(value)),
+            Event::Edit(Edit::Control { index, value, .. }) => (6, index.into(), Some(value)),
+            Event::Edit(Edit::Pc { value: pc, .. }) => (7, pc, None),
             Event::Edit(Edit::Memory { addr, .. }) => (8, addr, None),
         };
         self.0.push(kind);
@@ -351,9 +353,20 @@ impl<'a> Reader<'a> {
             },
             kind => {
                 return Some(Event::Edit(match kind {
-                    5 => Edit::Register(self.small()?, self.number()?),
-                    6 => Edit::Control(self.small()?, self.number()?),
-                    7 => Edit::Pc(self.number()?),
+                    5 => Edit::Register {
+                        hart: 0,
+                        index: self.small()?,
+                        value: self.number()?,
+                    },
+                    6 => Edit::Control {
+                        hart: 0,
+                        index: self.small()?,
+                        value: self.number()?,
+                    },
+                    7 => Edit::Pc {
+                        hart: 0,
+                        value: self.number()?,
+                    },
                     8 => Edit::Memory {
                         addr: self.number()?,
                         bytes: self.bytes()?.into(),
@@ -434,7 +447,12 @@ mod tests {
         assert!(run.provide(Input::Answer(40)));
         assert!(run.provide(Input::Answer(u64::MAX)));
         run.run(3);
-        run.edit(Edit::Register(7, 1 << 40 | 30)).unwrap();
+        run.edit(Edit::Register {
+            hart: 0,
+            index: 7,
+            value: 1 << 40 | 30,
+        })
+        .unwrap();
         run.edit(Edit::Memory {
             addr: 0x8000_1000,
             bytes: vec![1, 2, 3],
@@ -542,9 +560,20 @@ mod tests {
                 down: false,
             }),
             Event::Input(Input::Interrupt(11)),
-            Event::Edit(Edit::Register(31, 1 << 63)),
-            Event::Edit(Edit::Control(0xfff, 0)),
-            Event::Edit(Edit::Pc(0x8000_0000)),
+            Event::Edit(Edit::Register {
+                hart: 0,
+                index: 31,
+                value: 1 << 63,
+            }),
+            Event::Edit(Edit::Control {
+                hart: 0,
+                index: 0xfff,
+                value: 0,
+            }),
+            Event::Edit(Edit::Pc {
+                hart: 0,
+                value: 0x8000_0000,
+            }),
             Event::Edit(Edit::Memory {
                 addr: 0,
                 bytes: vec![],

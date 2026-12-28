@@ -71,7 +71,11 @@ fn main() -> Result<(), String> {
     let mut register = original.fork_at(now).ok_or("no such position")?;
     let mut memory = register.clone();
     let mut input = register.clone();
-    register.edit(Edit::Register(S0, 9))?;
+    register.edit(Edit::Register {
+        hart: 0,
+        index: S0,
+        value: 9,
+    })?;
     memory.edit(set_limit(40))?;
     assert!(input.replace_answer(Input::Answer(99)));
     for (name, fork) in [
@@ -98,7 +102,7 @@ fn main() -> Result<(), String> {
     let names = register.machine().isa().registers;
     for hop in trace.origin(limit, end) {
         let place = match hop.location {
-            Location::Register(index) => names[usize::from(index)].into(),
+            Location::Register { hart: 0, index } => names[usize::from(index)].into(),
             place => format!("{place:x?}"),
         };
         println!(

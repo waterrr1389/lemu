@@ -626,7 +626,7 @@ impl Worker {
     }
 
     fn edit(&mut self, edit: Edit) {
-        let moved = matches!(edit, Edit::Pc(_));
+        let moved = matches!(edit, Edit::Pc { .. });
         if let Err(problem) = self.life().execution.edit(edit) {
             return self.refuse(format!("Nothing was changed: {problem}."));
         }

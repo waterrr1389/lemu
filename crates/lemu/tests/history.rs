@@ -57,7 +57,13 @@ fn a_changed_answer_leaves_the_others_as_they_were() {
 
     // Also those that are read again after the fork.
     let mut earlier = second.fork_at(1).unwrap();
-    earlier.edit(Edit::Register(7, 1)).unwrap();
+    earlier
+        .edit(Edit::Register {
+            hart: 0,
+            index: 7,
+            value: 1,
+        })
+        .unwrap();
     earlier.run(100);
     assert_eq!(earlier.recording().output(), b"CD");
     assert_eq!(run.recording().output(), b"AB");
@@ -87,10 +93,22 @@ fn answers_are_matched_by_read_wherever_it_happens() {
     assert_eq!(run.run(100), Stop::Halted(42));
     // The reads come later, or earlier than in the original.
     let mut later = run.fork_at(0).unwrap();
-    later.edit(Edit::Register(6, 20)).unwrap();
+    later
+        .edit(Edit::Register {
+            hart: 0,
+            index: 6,
+            value: 20,
+        })
+        .unwrap();
     assert_eq!(later.run(100), Stop::Halted(42));
     let mut sooner = later.fork_at(0).unwrap();
-    sooner.edit(Edit::Register(6, 1)).unwrap();
+    sooner
+        .edit(Edit::Register {
+            hart: 0,
+            index: 6,
+            value: 1,
+        })
+        .unwrap();
     assert_eq!(sooner.run(100), Stop::Halted(42));
     // Without them, somebody has to answer again.
     let mut alone = run.fork_at(0).unwrap();
@@ -116,7 +134,12 @@ const SLEEPER: [u32; 10] = [
 #[test]
 fn what_comes_next_wakes_a_program_that_sleeps() {
     let mut run = execution(&SLEEPER);
-    run.edit(Edit::Control(0x300, 0x1888)).unwrap();
+    run.edit(Edit::Control {
+        hart: 0,
+        index: 0x300,
+        value: 0x1888,
+    })
+    .unwrap();
     for at in [1_000_000, 2_000_000, 3_000_000] {
         assert!(run.schedule(at, Input::Interrupt(11)));
     }
@@ -184,7 +207,7 @@ fn a_cancelled_search_answers_nothing() {
     run.run(3_000_000);
     let progress = Arc::new(Progress::default());
     let past = run.recording().with_progress(progress.clone());
-    let register = Location::Register(1);
+    let register = Location::Register { hart: 0, index: 1 };
     assert_eq!(
         past.last_write(register, past.end()),
         Some(WrittenBy::Initial)
@@ -278,7 +301,16 @@ fn traps_and_returns_write_control_registers() {
     let mut run = execution(&code);
     run.run(6);
     let past = run.recording();
-    let last = |csr, at| past.last_write(Location::Control(csr), at).unwrap();
+    let last = |csr, at| {
+        past.last_write(
+            Location::Control {
+                hart: 0,
+                index: csr,
+            },
+            at,
+        )
+        .unwrap()
+    };
     let (mstatus, mepc, mcause, mtval) = (0x300, 0x341, 0x342, 0x343);
     assert_eq!(last(mcause, 4), WrittenBy::Step(3));
     for csr in [mstatus, mepc, mcause, mtval] {
@@ -318,7 +350,12 @@ fn the_culprit_is_found_and_the_run_repaired() {
     assert_eq!(value, [0, 0x10, 0, 0x80]);
 
     let mut repaired = run.fork_at(3).unwrap();
-    repaired.edit(Edit::Pc(RAM_BASE + 16)).unwrap();
+    repaired
+        .edit(Edit::Pc {
+            hart: 0,
+            value: RAM_BASE + 16,
+        })
+        .unwrap();
     assert_eq!(repaired.run(100), Stop::Halted(0x8000_1000));
     let bytes = vec![0; 4];
     repaired.edit(Edit::Memory { addr: DATA, bytes }).unwrap();
@@ -337,11 +374,30 @@ fn impossible_edits_change_nothing() {
         bytes: vec![1; count],
     };
     for edit in [
-        Edit::Register(0, 1),
-        Edit::Register(32, 1),
-        Edit::Register(1, 1 << 32),
-        Edit::Control(0x7ff, 1),
-        Edit::Pc(1 << 32),
+        Edit::Register {
+            hart: 0,
+            index: 0,
+            value: 1,
+        },
+        Edit::Register {
+            hart: 0,
+            index: 32,
+            value: 1,
+        },
+        Edit::Register {
+            hart: 0,
+            index: 1,
+            value: 1 << 32,
+        },
+        Edit::Control {
+            hart: 0,
+            index: 0x7ff,
+            value: 1,
+        },
+        Edit::Pc {
+            hart: 0,
+            value: 1 << 32,
+        },
         memory(0x1000_0000, 1),
         memory(u64::MAX, 4),
         memory(RAM_BASE + (128 << 20) - 1, 2),
@@ -364,7 +420,11 @@ fn events_that_cannot_have_happened_are_refused() {
     assert!(repeat(&[answer(2), answer(1)], 6).is_err());
     assert!(repeat(&[answer(1)], 6).unwrap_err().contains("ends at 2"));
     assert!(repeat(&[answer(1), answer(2)], 7).is_err());
-    let edit = Event::Edit(Edit::Register(99, 0));
+    let edit = Event::Edit(Edit::Register {
+        hart: 0,
+        index: 99,
+        value: 0,
+    });
     assert!(repeat(&[(0, edit)], 0).is_err());
 }
 
@@ -414,7 +474,10 @@ fn a_bus_error_for_a_store_is_repeated_by_a_fork() {
         assert!(fork.machine() == run.machine(), "from {position}");
         assert_eq!(fork.recording().events(), run.recording().events());
     }
-    let cause = Location::Control(0x342);
+    let cause = Location::Control {
+        hart: 0,
+        index: 0x342,
+    };
     let last = run.recording().last_write(cause, run.position());
     assert_eq!(last, Some(WrittenBy::Step(failed)));
 }
@@ -426,7 +489,11 @@ const IDLE: [u32; 5] = [0x13, 0x13, 0x13, 0x13, 0x6f];
 fn a_breakpoint_at_the_end_is_met_where_an_edit_led() {
     let mut run = execution(&IDLE);
     run.run(2);
-    run.edit(Edit::Pc(RAM_BASE + 16)).unwrap();
+    run.edit(Edit::Pc {
+        hart: 0,
+        value: RAM_BASE + 16,
+    })
+    .unwrap();
     // The answer does not depend on whether the recording goes on.
     for _ in 0..2 {
         let hit = |pc| {
@@ -445,10 +512,49 @@ fn a_breakpoint_at_the_end_is_met_where_an_edit_led() {
 fn a_traced_step_continues_where_it_did_before_an_edit() {
     let mut run = execution(&IDLE);
     run.run(2);
-    run.edit(Edit::Register(5, 1)).unwrap();
-    run.edit(Edit::Pc(RAM_BASE + 16)).unwrap();
+    run.edit(Edit::Register {
+        hart: 0,
+        index: 5,
+        value: 1,
+    })
+    .unwrap();
+    run.edit(Edit::Pc {
+        hart: 0,
+        value: RAM_BASE + 16,
+    })
+    .unwrap();
     run.run(1);
     let trace = Trace::new(run.recording(), 0..3, Arc::default()).unwrap();
     assert_eq!(trace.step(1).unwrap().next, RAM_BASE + 8);
     assert_eq!(trace.step(2).unwrap().pc, RAM_BASE + 16);
+}
+
+#[test]
+fn a_hart_that_is_not_there_has_nothing() {
+    let mut run = execution(&[0x0015_0513, EBREAK]); // addi a0, a0, 1
+    let (hart, index, value) = (1, 10, 5);
+    for edit in [
+        Edit::Register { hart, index, value },
+        Edit::Control {
+            hart,
+            index: 0x340,
+            value,
+        },
+        Edit::Pc {
+            hart,
+            value: RAM_BASE,
+        },
+    ] {
+        assert_eq!(run.edit(edit), Err("there is no hart 1".into()));
+    }
+    run.run(1);
+    let trace = Trace::new(run.recording(), 0..1, Arc::default()).unwrap();
+    let mscratch = Location::Control { hart, index: 0x340 };
+    for place in [Location::Register { hart, index }, mscratch] {
+        assert_eq!(trace.value(place, 1), None);
+        assert_eq!(trace.writes(place), []);
+        assert!(trace.origin(place, 1).is_empty());
+        let last = run.recording().last_write(place, 1);
+        assert_eq!(last, Some(WrittenBy::Initial));
+    }
 }

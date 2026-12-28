@@ -14,7 +14,7 @@
 //!
 //! // The same computer after its first step, with another value in a0.
 //! let mut other = run.fork_at(1).expect("it has been there");
-//! other.edit(Edit::Register(10, 40))?;
+//! other.edit(Edit::Register { hart: 0, index: 10, value: 40 })?;
 //! assert_eq!(other.run(1_000), Stop::Halted(42));
 //! # Ok::<(), String>(())
 //! ```

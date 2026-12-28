@@ -92,7 +92,12 @@ fn a_difference_that_vanishes_does_not_split_the_paths() {
     let mut run = load(&STORES);
     run.run(100);
     let mut fork = run.fork_at(2).unwrap();
-    fork.edit(Edit::Register(11, 5)).unwrap();
+    fork.edit(Edit::Register {
+        hart: 0,
+        index: 11,
+        value: 5,
+    })
+    .unwrap();
     fork.run(100);
     let found = compare(run.recording(), fork.recording()).unwrap();
     assert_eq!(
@@ -107,7 +112,11 @@ fn another_path_by_edit_splits_before_it() {
     let mut run = load(&STORES);
     run.run(100);
     let mut fork = run.fork_at(2).unwrap();
-    fork.edit(Edit::Pc(0x8000_000c)).unwrap();
+    fork.edit(Edit::Pc {
+        hart: 0,
+        value: 0x8000_000c,
+    })
+    .unwrap();
     fork.run(100);
     let found = compare(run.recording(), fork.recording()).unwrap();
     assert_eq!(
@@ -126,7 +135,12 @@ fn a_late_split_of_long_runs_is_found() {
     let run = |end| {
         let mut run = load(&code);
         run.run(10);
-        run.edit(Edit::Register(11, end)).unwrap();
+        run.edit(Edit::Register {
+            hart: 0,
+            index: 11,
+            value: end,
+        })
+        .unwrap();
         run.run(u64::MAX);
         run
     };
@@ -176,7 +190,12 @@ fn an_answer_replaced_by_its_equal_changes_nothing() {
     // Equal edits after it are recognized as equal, too.
     let edited = |run: &Execution<Machine>| {
         let mut fork = run.fork_at(2).unwrap();
-        fork.edit(Edit::Register(7, 1)).unwrap();
+        fork.edit(Edit::Register {
+            hart: 0,
+            index: 7,
+            value: 1,
+        })
+        .unwrap();
         fork.run(100);
         fork
     };

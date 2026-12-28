@@ -49,9 +49,20 @@ fn store(run: &mut Execution<Machine>, addr: u64, value: u64) {
             addr: STORE,
             bytes: 0x00b5_2023u32.to_le_bytes().into(),
         },
-        Edit::Register(A0, addr),
-        Edit::Register(A1, value),
-        Edit::Pc(STORE),
+        Edit::Register {
+            hart: 0,
+            index: A0,
+            value: addr,
+        },
+        Edit::Register {
+            hart: 0,
+            index: A1,
+            value,
+        },
+        Edit::Pc {
+            hart: 0,
+            value: STORE,
+        },
     ] {
         run.edit(edit).unwrap();
     }
@@ -160,12 +171,36 @@ fn a_character_wakes_supervisor_mode_through_the_controller() {
     store(&mut run, PLIC + 0x2080, 1 << 10);
     // The serial line has registers of one byte: sb a1, 0(a0)
     write(&mut run, RAM_BASE + 0x900, &0x00b5_0023u32.to_le_bytes());
-    run.edit(Edit::Register(A0, UART + 1)).unwrap();
-    run.edit(Edit::Register(A1, 1)).unwrap();
-    run.edit(Edit::Pc(RAM_BASE + 0x900)).unwrap();
+    run.edit(Edit::Register {
+        hart: 0,
+        index: A0,
+        value: UART + 1,
+    })
+    .unwrap();
+    run.edit(Edit::Register {
+        hart: 0,
+        index: A1,
+        value: 1,
+    })
+    .unwrap();
+    run.edit(Edit::Pc {
+        hart: 0,
+        value: RAM_BASE + 0x900,
+    })
+    .unwrap();
     assert_eq!(run.run(1), Stop::Limit);
-    run.edit(Edit::Register(A1, UART)).unwrap();
-    run.edit(Edit::Register(A2, PLIC + 0x20_1000)).unwrap();
+    run.edit(Edit::Register {
+        hart: 0,
+        index: A1,
+        value: UART,
+    })
+    .unwrap();
+    run.edit(Edit::Register {
+        hart: 0,
+        index: A2,
+        value: PLIC + 0x20_1000,
+    })
+    .unwrap();
 
     let mut machine = run.machine().clone();
     machine.set_pc(RAM_BASE);
@@ -234,8 +269,17 @@ fn a_word_from_the_disk_is_traced_to_the_request() {
     let end = run.position();
     // lw a2, 0(a0)
     write(&mut run, RAM_BASE + 0x900, &0x0005_2603u32.to_le_bytes());
-    run.edit(Edit::Register(A0, BUFFER + 8)).unwrap();
-    run.edit(Edit::Pc(RAM_BASE + 0x900)).unwrap();
+    run.edit(Edit::Register {
+        hart: 0,
+        index: A0,
+        value: BUFFER + 8,
+    })
+    .unwrap();
+    run.edit(Edit::Pc {
+        hart: 0,
+        value: RAM_BASE + 0x900,
+    })
+    .unwrap();
     assert_eq!(run.run(1), Stop::Limit);
     assert_eq!(run.machine().register(A2), 0x0303_0303);
 
@@ -252,7 +296,7 @@ fn a_word_from_the_disk_is_traced_to_the_request() {
     assert_ne!(run.recording().last_write(beyond, end), request);
 
     let trace = Trace::new(run.recording(), 0..run.position(), Default::default()).unwrap();
-    let hops = trace.origin(Location::Register(A2), run.position());
+    let hops = trace.origin(Location::Register { hart: 0, index: A2 }, run.position());
     let last = hops.last().unwrap();
     assert_eq!((last.step, &last.via), (Some(end - 1), &Via::Device));
 }
@@ -313,7 +357,11 @@ fn a_place_on_the_disk_is_traced_to_the_request_that_wrote_it() {
     // With snapshots in between, some stretches cannot have it.
     let sleep = |run: &mut Execution<Machine>| {
         write(run, RAM_BASE + 0x900, &0x0000_006fu32.to_le_bytes()); // j .
-        run.edit(Edit::Pc(RAM_BASE + 0x900)).unwrap();
+        run.edit(Edit::Pc {
+            hart: 0,
+            value: RAM_BASE + 0x900,
+        })
+        .unwrap();
         assert_eq!(run.run(5_000_000), Stop::Limit);
     };
     sleep(&mut run);
@@ -382,7 +430,11 @@ fn a_disk_can_replace_instructions_that_were_executed() {
     const CODE: u64 = RAM_BASE + 0x6000;
     for (count, code) in [(1, 1), (2, 2), (3, 1)] {
         transfer(&mut run, count, code - 1, CODE, false);
-        run.edit(Edit::Pc(CODE)).unwrap();
+        run.edit(Edit::Pc {
+            hart: 0,
+            value: CODE,
+        })
+        .unwrap();
         assert_eq!(run.run(10), Stop::Halted(code));
     }
 }

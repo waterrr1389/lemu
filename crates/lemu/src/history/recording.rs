@@ -26,11 +26,30 @@ const SLICE: u64 = 1 << 20;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Edit {
     /// Gives a register a value. One that it cannot hold is refused.
-    Register(u8, u64),
+    Register {
+        /// The hart that has it.
+        hart: u8,
+        /// Its number.
+        index: u8,
+        /// What to write.
+        value: u64,
+    },
     /// Writes a control register, which may keep only some of the bits.
-    Control(u16, u64),
-    /// Continues elsewhere, also after the program had ended.
-    Pc(u64),
+    Control {
+        /// The hart that has it.
+        hart: u8,
+        /// Its number.
+        index: u16,
+        /// What to write.
+        value: u64,
+    },
+    /// Lets a hart continue elsewhere, also after the program had ended.
+    Pc {
+        /// Which hart.
+        hart: u8,
+        /// The address where it goes on.
+        value: u64,
+    },
     /// Writes memory. All of it has to be RAM.
     Memory {
         /// Where the first byte goes.
@@ -44,9 +63,14 @@ impl Edit {
     /// Applies the edit, or changes nothing and tells why it is impossible.
     pub fn apply<C: Computer>(&self, computer: &mut C) -> Result<(), String> {
         let isa = computer.isa();
-        let hart = 0;
+        if let Self::Register { hart, .. } | Self::Control { hart, .. } | Self::Pc { hart, .. } =
+            *self
+            && hart >= computer.harts()
+        {
+            return Err(format!("there is no hart {hart}"));
+        }
         match *self {
-            Self::Register(index, value) => {
+            Self::Register { hart, index, value } => {
                 let name = isa
                     .registers
                     .get(usize::from(index))
@@ -58,12 +82,12 @@ impl Edit {
                     return Err(format!("{name} cannot hold {value:#x}"));
                 }
             }
-            Self::Control(index, value) => {
+            Self::Control { hart, index, value } => {
                 if !computer.set_control_of(hart, index, value) {
                     return Err(format!("there is no control register {index:#x}"));
                 }
             }
-            Self::Pc(pc) => {
+            Self::Pc { hart, value: pc } => {
                 if isa.word < 8 && pc >> (8 * u32::from(isa.word)) != 0 {
                     return Err(format!("{pc:#x} is not an address of {}", isa.name));
                 }

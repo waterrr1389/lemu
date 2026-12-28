@@ -37,10 +37,11 @@ fn compared(a: &Recording<Machine>, b: &Recording<Machine>) -> Option<Compared> 
     let (x, y) = (a.at(a.end())?, b.at(b.end())?);
     let size = x.isa().word;
     let end = &result.end;
+    let hart = x.hart();
     let mut values: Vec<_> = end
         .registers
         .iter()
-        .map(|&(r, x, y)| (Location::Register(r), x, y))
+        .map(|&(r, x, y)| (Location::Register { hart, index: r }, x, y))
         .collect();
     let word = |machine: &Machine, addr| {
         let mut bytes = [0; 8];

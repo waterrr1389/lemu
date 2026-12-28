@@ -602,7 +602,9 @@ impl Studio {
             Reset => w.frame.generation > 0,
             Watch => matches!(w.selection, Some(Location::Memory { .. })),
             ClearStops => !w.frame.stops.is_empty(),
-            Change => w.selection.is_some_and(|s| s != Location::Register(0)),
+            Change => w
+                .selection
+                .is_some_and(|s| !matches!(s, Location::Register { index: 0, .. })),
             SetPc => w.cursor.is_some() && !past,
             SendInterrupt => !past,
             // With nothing to clear, it leads back to now.
@@ -803,7 +805,10 @@ impl Studio {
                 }
             }
             SetPc => {
-                w.send(Command::Edit(Edit::Pc(w.line())));
+                w.send(Command::Edit(Edit::Pc {
+                    hart: w.state().hart(),
+                    value: w.line(),
+                }));
                 w.cursor = None;
             }
             SendInterrupt => {

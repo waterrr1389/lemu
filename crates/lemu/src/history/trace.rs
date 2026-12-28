@@ -124,9 +124,11 @@ struct Index {
     /// edit moved the program counter or another hart came next, with that
     /// address.
     moved: Vec<(u32, u64)>,
-    /// Values by register, over time.
+    /// Values by register, over time: those of the first hart, then those of the
+    /// next.
     register_values: Vec<Vec<(Time, u64)>>,
-    /// Of those that are not part of another one.
+    registers_of_hart: usize,
+    /// Of those that are not part of another one, by [`control_key`].
     control_values: AddressMap<Vec<(Time, u64)>>,
     memory: MemoryIndex,
     visits: AddressMap<Vec<u64>>,
@@ -199,7 +201,8 @@ impl Index {
             disk: vec![],
             traps: vec![],
             moved: vec![],
-            register_values: vec![vec![]; isa.registers.len()],
+            register_values: vec![vec![]; usize::from(computer.harts()) * isa.registers.len()],
+            registers_of_hart: isa.registers.len(),
             control_values: AddressMap::default(),
             memory: MemoryIndex::default(),
             visits: AddressMap::default(),
@@ -236,7 +239,8 @@ impl Index {
         let position = self.base + step as u64;
         let (registers, accesses, controls) = self.first;
         for &(register, value) in &self.registers[registers..] {
-            let values = &mut self.register_values[usize::from(register)];
+            let place = self.register_place(self.hart, register).expect("it exists");
+            let values = &mut self.register_values[place];
             match values.last_mut() {
                 Some(last) if last.0 == time => last.1 = value,
                 _ => values.push((time, value)),
@@ -263,7 +267,10 @@ impl Index {
             let control = computer.whole(control);
             // What it holds now, not what was written, can be recognized later.
             let value = computer.control_of(self.hart, control).unwrap_or(0);
-            let values = self.control_values.entry(control.into()).or_default();
+            let values = self
+                .control_values
+                .entry(control_key(self.hart, control))
+                .or_default();
             if values.last().is_none_or(|last| last.0 != time) {
                 values.push((time, value));
             }
@@ -328,9 +335,19 @@ impl Index {
         }
     }
 
-    /// The instruction that last wrote a register before a step.
+    /// Where the values of a register are. `None` if there is none.
+    fn register_place(&self, hart: u8, register: u8) -> Option<usize> {
+        let place = usize::from(hart) * self.registers_of_hart + usize::from(register);
+        let exists = usize::from(register) < self.registers_of_hart;
+        (exists && place < self.register_values.len()).then_some(place)
+    }
+
+    /// The instruction by which the hart of a step last wrote a register before
+    /// it.
     fn maker(&self, register: u8, step: usize) -> Option<usize> {
-        let values = self.register_values.get(usize::from(register))?;
+        let place =
+            self.register_place(self.steps.get(step).map_or(self.hart, |s| s.hart), register)?;
+        let values = &self.register_values[place];
         let last = seen(values, Time::visible(step)).checked_sub(1)?;
         values[last].0.step()
     }
@@ -381,7 +398,10 @@ impl Index {
 
     /// Follows the stack pointer, which step `i` changed to `value`.
     fn move_stack<C: Computer>(&mut self, computer: &C, i: usize, value: u64) {
-        let pointer = Location::Register(self.stack_pointer);
+        let pointer = Location::Register {
+            hart: self.hart,
+            index: self.stack_pointer,
+        };
         let relative = self
             .explain(computer, i)
             .results
@@ -401,7 +421,7 @@ impl Index {
     fn edits<C: Computer>(&mut self, computer: &C, events: &[(u64, Event<C::Input>)]) {
         if let Some(last) = self.steps.len().checked_sub(1) {
             let last = last as u32;
-            let moves = |e: &(u64, Event<_>)| matches!(e.1, Event::Edit(Edit::Pc(_)));
+            let moves = |e: &(u64, Event<_>)| matches!(e.1, Event::Edit(Edit::Pc { .. }));
             if events.iter().any(moves) && self.moved.last().is_none_or(|m| m.0 != last) {
                 self.moved.push((last, self.pc));
             }
@@ -416,19 +436,31 @@ impl Index {
     fn edit<C: Computer>(&mut self, computer: &C, edit: &Edit) {
         let time = Time::edit(self.steps.len());
         match *edit {
-            Edit::Register(register, value) => {
-                self.register_values[usize::from(register)].push((time, value));
+            Edit::Register {
+                hart,
+                index: register,
+                value,
+            } => {
+                let place = self.register_place(hart, register).expect("it exists");
+                self.register_values[place].push((time, value));
                 if register == self.stack_pointer {
                     self.stacks.jump(value);
                 }
             }
-            Edit::Control(control, _) => {
+            Edit::Control {
+                hart,
+                index: control,
+                value: _,
+            } => {
                 let control = computer.whole(control);
-                let value = computer.control_of(0, control).unwrap_or(0);
-                let values = self.control_values.entry(control.into()).or_default();
+                let value = computer.control_of(hart, control).unwrap_or(0);
+                let values = self
+                    .control_values
+                    .entry(control_key(hart, control))
+                    .or_default();
                 values.push((time, value));
             }
-            Edit::Pc(_) => {}
+            Edit::Pc { .. } => {}
             Edit::Memory { addr, ref bytes } => {
                 let size = bytes.len() as u64;
                 self.memory
@@ -472,6 +504,10 @@ impl<C: Computer> Observer<C> for Index {
     }
 }
 
+fn control_key(hart: u8, control: u16) -> u64 {
+    u64::from(hart) << 16 | u64::from(control)
+}
+
 /// The word at `addr`, with zeros where there is no memory.
 fn read_word<C: Computer>(computer: &C, addr: u64) -> u64 {
     let mut bytes = [0; 8];
@@ -508,11 +544,13 @@ impl<C: Computer> State<'_, C> {
     }
 
     /// Panics if there is no such register.
-    pub fn register(&self, register: u8) -> u64 {
-        let values = &self.trace.index.register_values[usize::from(register)];
+    pub fn register_of(&self, hart: u8, register: u8) -> u64 {
+        let index = &self.trace.index;
+        let place = index.register_place(hart, register);
+        let values = &index.register_values[place.expect("there is such a register")];
         match seen(values, Time::visible(self.at)).checked_sub(1) {
             Some(last) => values[last].1,
-            None => self.trace.start().register_of(0, register),
+            None => self.trace.start().register_of(hart, register),
         }
     }
 
@@ -674,11 +712,20 @@ impl<C: Computer> Trace<C> {
     pub fn value(&self, location: Location, position: u64) -> Option<u64> {
         let state = self.state(position)?;
         match location {
-            Location::Register(register) => {
-                let exists = usize::from(register) < self.index.register_values.len();
-                exists.then(|| state.register(register))
+            Location::Register {
+                hart,
+                index: register,
+            } => {
+                let exists = self.index.register_place(hart, register).is_some();
+                exists.then(|| state.register_of(hart, register))
             }
-            Location::Control(control) => self.machine(position)?.control_of(0, control),
+            Location::Control {
+                hart,
+                index: control,
+            } => {
+                let machine = self.machine(position)?;
+                (hart < machine.harts()).then(|| machine.control_of(hart, control))?
+            }
             Location::Memory { addr, size } => {
                 let mut bytes = [0; 8];
                 let buf = bytes.get_mut(..usize::from(size))?;
@@ -721,10 +768,14 @@ impl<C: Computer> Trace<C> {
             Some(values[last].0)
         };
         match location {
-            Location::Register(register) => {
-                last(self.index.register_values.get(usize::from(register))?)
-            }
-            Location::Control(control) => last(self.index.control_values.get(&control.into())?),
+            Location::Register {
+                hart,
+                index: register,
+            } => last(&self.index.register_values[self.index.register_place(hart, register)?]),
+            Location::Control {
+                hart,
+                index: control,
+            } => last(self.index.control_values.get(&control_key(hart, control))?),
             Location::Memory { addr, size } => self
                 .index
                 .memory
@@ -765,12 +816,18 @@ impl<C: Computer> Trace<C> {
             steps.map(|i| self.position(i)).collect()
         };
         match location.whole(self.start()) {
-            Location::Register(register) => {
-                let values = self.index.register_values.get(usize::from(register));
-                values.map_or(vec![], |values| steps(values))
+            Location::Register {
+                hart,
+                index: register,
+            } => {
+                let place = self.index.register_place(hart, register);
+                place.map_or(vec![], |place| steps(&self.index.register_values[place]))
             }
-            Location::Control(control) => {
-                let values = self.index.control_values.get(&control.into());
+            Location::Control {
+                hart,
+                index: control,
+            } => {
+                let values = self.index.control_values.get(&control_key(hart, control));
                 values.map_or(vec![], |values| steps(values))
             }
             Location::Memory { addr, size } => {
@@ -831,13 +888,23 @@ impl<C: Computer> Trace<C> {
             let step = time.and_then(Time::step);
             return (at, step, self.computed(at, &parts), None);
         }
-        if let Location::Control(control) = location.whole(self.start()) {
-            let value = self.value(Location::Control(control), self.position(at));
+        if let Location::Control {
+            hart,
+            index: control,
+        } = location.whole(self.start())
+        {
+            let value = self.value(
+                Location::Control {
+                    hart,
+                    index: control,
+                },
+                self.position(at),
+            );
             let written = time.and_then(|time| {
-                let values = &self.index.control_values[&control.into()];
+                let values = &self.index.control_values[&control_key(hart, control)];
                 Some(values[seen(values, time).checked_sub(1)?].1)
             });
-            if written.or(self.start().control_of(0, control)) != value {
+            if written.or(self.start().control_of(hart, control)) != value {
                 return (at, None, Via::Machine, None);
             }
         }
@@ -870,7 +937,7 @@ impl<C: Computer> Trace<C> {
         let part = results
             .iter()
             .find(|(to, _)| *to != location && to.whole(self.start()) == holder);
-        if let (Location::Control(_), Some((_, origin))) = (location, part) {
+        if let (Location::Control { .. }, Some((_, origin))) = (location, part) {
             // Written under another name, which stands for other parts of it.
             let mut from = match origin {
                 Derivation::Copy(from) => vec![*from],
@@ -915,7 +982,15 @@ impl<C: Computer> Trace<C> {
             Derivation::Copy(from) => (Via::Copy, Some((from, i))),
             Derivation::CopyBefore { shifted, from } => {
                 let maker = self.index.maker(shifted, i);
-                let from = maker.map(|maker| (Location::Register(from), maker));
+                let from = maker.map(|maker| {
+                    (
+                        Location::Register {
+                            hart: self.index.steps[i].hart,
+                            index: from,
+                        },
+                        maker,
+                    )
+                });
                 (Via::Copy, from)
             }
             Derivation::Computed(from) => (self.computed(i, &from), None),

@@ -113,7 +113,12 @@ fn culprit_is_found_after(steps: u64) {
     let clock = Instant::now();
     let mut repaired = run.fork_at(culprit).unwrap();
     println!("fork there: {:?}", clock.elapsed());
-    repaired.edit(Edit::Pc(STRAY + 4)).unwrap();
+    repaired
+        .edit(Edit::Pc {
+            hart: 0,
+            value: STRAY + 4,
+        })
+        .unwrap();
     assert_eq!(repaired.run(u64::MAX), Stop::Halted(42));
     println!(
         "repaired and run to its end: {:?}, {}",

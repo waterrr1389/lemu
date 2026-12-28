@@ -197,12 +197,20 @@ fn running_to_an_address_and_changing_the_present() {
     let frame = rig.status(Status::Paused(Cause::Asked));
     assert_eq!(frame.state.pc(), RAM_BASE + 4);
     rig.send([
-        Command::Edit(Edit::Register(6, 99)),
+        Command::Edit(Edit::Register {
+            hart: 0,
+            index: 6,
+            value: 99,
+        }),
         Command::Edit(Edit::Memory {
             addr: RAM_BASE + 4,
             bytes: EBREAK.to_le_bytes().into(),
         }),
-        Command::Edit(Edit::Register(10, 5)),
+        Command::Edit(Edit::Register {
+            hart: 0,
+            index: 10,
+            value: 5,
+        }),
         Command::Run,
     ]);
     assert_eq!(rig.status(Status::Halted(5)).state.register(6), 99);
@@ -276,10 +284,17 @@ fn an_ended_program_stays_ended_unless_it_is_moved() {
     let rig = rig(basic(), &[EBREAK, LOOP]);
     rig.send([Command::Run]);
     rig.status(Status::Halted(0));
-    rig.send([Command::Edit(Edit::Register(10, 3))]);
+    rig.send([Command::Edit(Edit::Register {
+        hart: 0,
+        index: 10,
+        value: 3,
+    })]);
     let frame = rig.until(|f| f.state.register(10) == 3);
     assert_eq!(frame.status, Status::Halted(0));
-    rig.send([Command::Edit(Edit::Pc(RAM_BASE + 4))]);
+    rig.send([Command::Edit(Edit::Pc {
+        hart: 0,
+        value: RAM_BASE + 4,
+    })]);
     rig.status(Status::Paused(Cause::Asked));
     rig.send([Command::Run]);
     rig.until(|f| f.status == Status::Running && f.state.position() > 1000);
@@ -322,7 +337,11 @@ fn a_branch_becomes_the_present_and_its_parent_stays() {
     rig.send([Command::Branch {
         run: parent.run,
         position: 500,
-        change: Some(Change::Edit(Edit::Register(6, 0))),
+        change: Some(Change::Edit(Edit::Register {
+            hart: 0,
+            index: 6,
+            value: 0,
+        })),
         start: false,
     }]);
     let branch = rig.until(|f| f.run != parent.run);
@@ -433,7 +452,11 @@ fn typing_in_a_branch_is_not_mixed_with_what_was_typed_later() {
     assert_eq!(explored.runs[1].dropped, Some(0));
 
     // Made to see what one change does, until somebody types.
-    let edit = Change::Edit(Edit::Register(6, 0));
+    let edit = Change::Edit(Edit::Register {
+        hart: 0,
+        index: 6,
+        value: 0,
+    });
     rig.send([branch(150, Some(edit))]);
     let changed = rig.until(|f| f.run == 2);
     assert_eq!((changed.runs[2].coming, changed.runs[2].dropped), (1, None));
@@ -633,7 +656,14 @@ fn stops_and_steps_survive_what_arrives_between_slices() {
         rig.send([stops(), Command::StepOver]);
         let ended = |f: &Frame| f.state.position() > 0 && f.status != Status::Running;
         while !ended(&rig.session.frame()) {
-            rig.send([stops(), Command::Edit(Edit::Register(20, 1))]);
+            rig.send([
+                stops(),
+                Command::Edit(Edit::Register {
+                    hart: 0,
+                    index: 20,
+                    value: 1,
+                }),
+            ]);
             std::thread::sleep(Duration::from_micros(200));
         }
         let frame = rig.session.frame();

@@ -88,8 +88,13 @@ pub fn writes(step: &Step, location: Location, machine: &Machine) -> bool {
     // Every write of a control register that is a part of another one is reported
     // as one of that, but not the other way around.
     match location.whole(machine) {
-        Location::Register(index) => step.registers.iter().any(|(r, _)| *r == index),
-        Location::Control(number) => step.controls.iter().any(|(c, _)| *c == number),
+        Location::Register { hart, index } => {
+            step.hart == hart && step.registers.iter().any(|(r, _)| *r == index)
+        }
+        Location::Control {
+            hart,
+            index: number,
+        } => step.hart == hart && step.controls.iter().any(|(c, _)| *c == number),
         Location::Memory { addr, size } => step.accesses.iter().any(|access| {
             let (end, access_end) = (addr + u64::from(size), access.addr + u64::from(access.size));
             changes_memory(access.kind) && access.addr < end && addr < access_end
@@ -463,6 +468,8 @@ fn back(
 fn next_write(recording: &Recording<Machine>, location: Location, position: u64) -> Option<u64> {
     struct Next {
         location: Location,
+        /// The hart that makes the step from `now`.
+        hart: u8,
         now: u64,
         first: u64,
         writes: bool,
@@ -470,16 +477,25 @@ fn next_write(recording: &Recording<Machine>, location: Location, position: u64)
     impl Observer<Machine> for Next {
         fn stop(&mut self, machine: &Machine) -> bool {
             let done = self.writes && machine.position() > self.now;
+            self.hart = machine.hart();
             if !done {
                 (self.now, self.writes) = (machine.position(), false);
             }
             done && self.now >= self.first
         }
         fn register(&mut self, index: u8, _: u64) {
-            self.writes |= self.location == Location::Register(index);
+            self.writes |= self.location
+                == Location::Register {
+                    hart: self.hart,
+                    index,
+                };
         }
         fn control(&mut self, index: u16, _: u64) {
-            self.writes |= self.location == Location::Control(index);
+            self.writes |= self.location
+                == Location::Control {
+                    hart: self.hart,
+                    index,
+                };
         }
         fn access(&mut self, access: Access) {
             if let Location::Memory { addr, size } = self.location {
@@ -506,6 +522,7 @@ fn next_write(recording: &Recording<Machine>, location: Location, position: u64)
     }
     let mut next = Next {
         location,
+        hart: 0,
         now: first,
         first,
         writes: false,
@@ -611,6 +628,11 @@ mod tests {
         time::Duration,
     };
 
+    /// A register of the only hart.
+    fn register(index: u8) -> Location {
+        Location::Register { hart: 0, index }
+    }
+
     const BASE: u64 = 0x8000_0000;
     const PROGRAM: [u32; 6] = [
         0x1000_02b7, // lui t0, 0x10000
@@ -685,12 +707,22 @@ mod tests {
     fn a_change_is_made_where_it_lasts() {
         let run = recorded(100);
         let past = past();
-        let change = |position, register| {
-            let edit = Edit::Register(register, 7);
+        let change = |position, index| {
+            let edit = Edit::Register {
+                hart: 0,
+                index,
+                value: 7,
+            };
             let moment = ask(&past, &run, Question::At(position));
-            moment.change(Location::Register(register), 7, edit)
+            moment.change(register(index), 7, edit)
         };
-        let edited = |register| Change::Edit(Edit::Register(register, 7));
+        let edited = |register| {
+            Change::Edit(Edit::Register {
+                hart: 0,
+                index: register,
+                value: 7,
+            })
+        };
         // The step from 1 reads a0, the one from 3 sets t1.
         assert_eq!(change(1, 10), (1, Change::Answer(7)));
         assert_eq!(change(2, 10), (1, Change::Answer(7)));
@@ -708,8 +740,14 @@ mod tests {
             0x1ab5_f553, // fdiv.d fa0, fa1, fa1
             0x0000_006f, // j .
         ];
-        const FFLAGS: Location = Location::Control(0x001);
-        const SSTATUS: Location = Location::Control(0x100);
+        const FFLAGS: Location = Location::Control {
+            hart: 0,
+            index: 0x001,
+        };
+        const SSTATUS: Location = Location::Control {
+            hart: 0,
+            index: 0x100,
+        };
         let image: Vec<u8> = PROGRAM.iter().flat_map(|i| i.to_le_bytes()).collect();
         let program = Program::flat("test", &image, BASE).unwrap();
         let board = lemu::riscv::Board::find("virt").unwrap();
@@ -717,10 +755,18 @@ mod tests {
         run.run(10);
         let past = past();
         for (location, step) in [(SSTATUS, 1), (FFLAGS, 2)] {
-            let Location::Control(number) = location else {
+            let Location::Control {
+                hart: 0,
+                index: number,
+            } = location
+            else {
                 unreachable!()
             };
-            let edit = Edit::Control(number, 1);
+            let edit = Edit::Control {
+                hart: 0,
+                index: number,
+                value: 1,
+            };
             let before = ask(&past, &run, Question::At(step));
             assert!(writes(
                 before.next.as_ref().unwrap(),
@@ -736,13 +782,18 @@ mod tests {
     #[test]
     fn an_edit_belongs_to_its_position() {
         let mut run = recorded(50);
-        run.edit(Edit::Register(6, 1000)).unwrap();
+        run.edit(Edit::Register {
+            hart: 0,
+            index: 6,
+            value: 1000,
+        })
+        .unwrap();
         run.run(10);
         let past = past();
         let edited = ask(&past, &run, Question::At(50));
         assert_eq!(edited.state.register(6), 1000);
         assert!(edited.last.is_none() && edited.next.is_some());
-        let write = Question::LastWrite(Location::Register(6), 50);
+        let write = Question::LastWrite(register(6), 50);
         assert_eq!(ask(&past, &run, write).state.position(), 50);
     }
 
@@ -760,15 +811,15 @@ mod tests {
         assert_eq!(before.state.position(), 96);
         let after = ask(&past, &run, Question::NextHit(places.into(), 96));
         assert_eq!(after.state.position(), 98);
-        let write = Question::LastWrite(Location::Register(10), 100);
+        let write = Question::LastWrite(register(10), 100);
         assert_eq!(ask(&past, &run, write).state.position(), 1);
-        let next = |from| Question::NextWrite(Location::Register(6), from);
+        let next = |from| Question::NextWrite(register(6), from);
         assert_eq!(ask(&past, &run, next(3)).state.position(), 4);
         assert_eq!(ask(&past, &run, next(4)).state.position(), 6);
         for never in [
-            Question::LastWrite(Location::Register(20), 100),
-            Question::NextWrite(Location::Register(5), 0),
-            Question::NextWrite(Location::Register(6), 100),
+            Question::LastWrite(register(20), 100),
+            Question::NextWrite(register(5), 0),
+            Question::NextWrite(register(6), 100),
         ] {
             let (ticket, _) = past.0.ask(run.recording(), never);
             assert!(matches!(answer_to(&past, ticket), Answer::Nothing));
@@ -831,7 +882,7 @@ mod tests {
     fn a_new_question_ends_a_long_search() {
         let run = recorded(300_000_000);
         let past = past();
-        let never = Question::LastWrite(Location::Register(20), run.position());
+        let never = Question::LastWrite(register(20), run.position());
         let (_, search) = past.0.ask(run.recording(), never);
         // Wait until it is at work.
         while search.position() == 0 {
@@ -847,13 +898,23 @@ mod tests {
     #[test]
     fn edits_are_writes_in_both_directions() {
         let mut run = recorded(40);
-        run.edit(Edit::Register(6, 1000)).unwrap();
+        run.edit(Edit::Register {
+            hart: 0,
+            index: 6,
+            value: 1000,
+        })
+        .unwrap();
         run.run(3);
-        run.edit(Edit::Register(20, 7)).unwrap();
+        run.edit(Edit::Register {
+            hart: 0,
+            index: 20,
+            value: 7,
+        })
+        .unwrap();
         run.run(5);
         let past = past();
         let at = |question| ask(&past, &run, question).state.position();
-        let (t1, s4) = (Location::Register(6), Location::Register(20));
+        let (t1, s4) = (register(6), register(20));
         // The step from every even position from 4 on writes t1.
         assert_eq!(at(Question::NextWrite(t1, 38)), 40);
         assert_eq!(at(Question::NextWrite(t1, 40)), 42);

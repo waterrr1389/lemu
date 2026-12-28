@@ -761,11 +761,11 @@ impl Session {
                 let from = moved.find_map(|m| Some(m.offset + within_transfer(m.addr, m, addr)?));
                 from.map(|at| Json::object().raw("disk", at).end())
             }
-            (Place::Machine(Location::Register(_)), Op::Load { .. } | Op::FloatLoad(_)) => {
+            (Place::Machine(Location::Register { .. }), Op::Load { .. } | Op::FloatLoad(_)) => {
                 let load = step.accesses.iter().find(|a| a.kind == AccessKind::Load);
                 load.map(|load| Json::object().hex("addr", load.virt).end())
             }
-            (Place::Machine(Location::Register(_)), Op::Imm(..)) => register(inst.rs1),
+            (Place::Machine(Location::Register { .. }), Op::Imm(..)) => register(inst.rs1),
             (Place::Machine(Location::Memory { .. }), Op::Store { .. })
                 if writer == Some(AccessKind::Store) =>
             {
@@ -939,6 +939,11 @@ fn register(index: u8) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// A register of the only hart.
+    fn register(index: u8) -> Location {
+        Location::Register { hart: 0, index }
+    }
+
     const SYSTEM: &[u8] = include_bytes!("../../../web/programs/system-nemu.elf");
     const FOREVER: u64 = u64::MAX;
 
@@ -1009,7 +1014,7 @@ mod tests {
             digits.parse::<u64>().unwrap()
         };
         session.go(number(&failure, "position"));
-        let base = Location::Register(number(&failure, "register") as u8);
+        let base = register(number(&failure, "register") as u8);
         assert!(last_write(&mut session, base).contains(&format!("{next:x}")));
     }
 
@@ -1052,7 +1057,15 @@ mod tests {
         session.advance(1 << 20, 200_000);
         let end = session.position();
         session.go(10);
-        assert!(session.edit(Edit::Register(40, 0)).is_err());
+        assert!(
+            session
+                .edit(Edit::Register {
+                    hart: 0,
+                    index: 40,
+                    value: 0
+                })
+                .is_err()
+        );
         session.go(end);
         assert_eq!(session.position(), end);
     }
@@ -1095,9 +1108,21 @@ mod tests {
             ("mstatus", 1 << 11),
         ] {
             let csr = lemu::riscv::csr_number(name).unwrap();
-            session.edit(Edit::Control(csr, value)).unwrap();
+            session
+                .edit(Edit::Control {
+                    hart: 0,
+                    index: csr,
+                    value,
+                })
+                .unwrap();
         }
-        session.edit(Edit::Register(2, 0)).unwrap();
+        session
+            .edit(Edit::Register {
+                hart: 0,
+                index: 2,
+                value: 0,
+            })
+            .unwrap();
         session.advance(2, u64::MAX);
         assert_eq!(session.machine().pc(), 8);
         assert!(
@@ -1108,7 +1133,7 @@ mod tests {
         assert_eq!(session.memory(4, 4), Some(file[4..8].to_vec()));
         assert_eq!(session.memory(0x4000_0000, 1), None);
         // What was read is followed by the address that the program used.
-        let read = last_write(&mut session, Location::Register(10));
+        let read = last_write(&mut session, register(10));
         assert!(read.contains("\"addr\":\"4\""), "{read}");
         session.set_word(0x100, 7).unwrap();
         assert_eq!(session.memory(0x100, 4), Some(vec![7, 0, 0, 0]));
@@ -1143,14 +1168,20 @@ mod tests {
             ("mstatus", 1 << 17 | 1 << 11), // MPRV, for supervisor mode
         ] {
             let csr = lemu::riscv::csr_number(name).unwrap();
-            session.edit(Edit::Control(csr, value)).unwrap();
+            session
+                .edit(Edit::Control {
+                    hart: 0,
+                    index: csr,
+                    value,
+                })
+                .unwrap();
         }
         let loaded = 0x0020_0513u32.to_le_bytes().to_vec();
         assert_eq!(session.memory(0x8000_0000, 4), Some(loaded));
         let listing = session.listing(0x8000_0000, 0, 1);
         assert!(listing.contains("\"a0, 1\""), "{listing}");
         session.advance(1, u64::MAX);
-        let written = last_write(&mut session, Location::Register(10));
+        let written = last_write(&mut session, register(10));
         assert!(written.contains("li a0, 1"), "{written}");
     }
 
@@ -1170,7 +1201,13 @@ mod tests {
     fn an_answer_is_the_same_whatever_was_asked_before() {
         let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
         session.advance(1 << 20, 200_000);
-        session.edit(Edit::Register(9, 5)).unwrap();
+        session
+            .edit(Edit::Register {
+                hart: 0,
+                index: 9,
+                value: 5,
+            })
+            .unwrap();
         session.advance(1000, FOREVER);
         type_line(&mut session, "ps");
         session.advance(1 << 18, 400_000);
@@ -1186,7 +1223,7 @@ mod tests {
         // Neighbours, far jumps, and both sides of the edit.
         let near = [edit - 1, edit, edit + 1, edit + 1, edit, edit - 1];
         let far = [end, end / 3, end - 1, end / 2, end, 0, 1, end];
-        for location in [Location::Register(9), Location::Register(3), word] {
+        for location in [register(9), register(3), word] {
             for position in near.into_iter().chain(far).chain(near) {
                 session.go(position);
                 let found = last_write(&mut session, location);
@@ -1203,13 +1240,13 @@ mod tests {
     fn a_question_ends_with_what_it_was_about() {
         let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
         session.advance(1 << 20, 200_000);
-        session.ask_write(Place::Machine(Location::Register(3)));
+        session.ask_write(Place::Machine(register(3)));
         assert_eq!(session.search(1), None);
         assert!(session.search_left() > 0);
         type_line(&mut session, "ps");
         assert_eq!(session.search_left(), 0);
         assert_eq!(session.search(1).as_deref(), Some("null"));
-        session.ask_write(Place::Machine(Location::Register(3)));
+        session.ask_write(Place::Machine(register(3)));
         session.cancel_search();
         assert_eq!(session.search(1).as_deref(), Some("null"));
     }
@@ -1258,10 +1295,25 @@ mod tests {
             session.edit(Edit::Memory { addr, bytes }).unwrap();
         };
         let store = |session: &mut Session, offset: u64, value| {
-            session.edit(Edit::Pc(0x8000_0000)).unwrap();
-            let device = Edit::Register(10, 0x1000_1000 + offset);
+            session
+                .edit(Edit::Pc {
+                    hart: 0,
+                    value: 0x8000_0000,
+                })
+                .unwrap();
+            let device = Edit::Register {
+                hart: 0,
+                index: 10,
+                value: 0x1000_1000 + offset,
+            };
             session.edit(device).unwrap();
-            session.edit(Edit::Register(11, value)).unwrap();
+            session
+                .edit(Edit::Register {
+                    hart: 0,
+                    index: 11,
+                    value,
+                })
+                .unwrap();
             assert!(session.advance(1, FOREVER));
         };
         for (offset, value) in [

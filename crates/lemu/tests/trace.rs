@@ -7,6 +7,11 @@ use lemu::{
 };
 use std::sync::Arc;
 
+/// A register of the only hart.
+fn register(index: u8) -> Location {
+    Location::Register { hart: 0, index }
+}
+
 /// A compiled program with calls, recursion, data and output: Studio's demo.
 const MONITOR: &[u8] = include_bytes!("../../../studio/demo/monitor.elf");
 const DATA: u64 = 0x8000_1000;
@@ -104,7 +109,7 @@ fn a_compiled_program_is_known_at_every_position() {
     for position in 0..trace.end() {
         let state = trace.state(position).unwrap();
         assert_eq!(state.pc(), machine.pc());
-        let registers: Vec<_> = (0..32).map(|r| state.register(r)).collect();
+        let registers: Vec<_> = (0..32).map(|r| state.register_of(0, r)).collect();
         assert_eq!(registers, machine.registers());
         let step = trace.step(position).unwrap();
         if let Some(input) = step.accesses.iter().find(|a| a.kind == AccessKind::Input) {
@@ -144,7 +149,7 @@ fn overlapping_writes_are_told_apart_by_byte() {
     assert_eq!(trace.value(mem(DATA + 5, 4), end), Some(0x3456_7800));
     assert_eq!(trace.value(mem(DATA, 9), end), None);
     assert_eq!(trace.value(mem(0x1000_0000, 4), end), None);
-    assert_eq!(trace.value(Location::Register(32), end), None);
+    assert_eq!(trace.value(register(32), end), None);
 
     assert_eq!(trace.stores(), [3, 4, 6, 9]);
     assert_eq!(trace.written_words(), [DATA, DATA + 8]);
@@ -158,7 +163,7 @@ fn the_window_does_not_claim_to_know_what_was_before() {
     assert_eq!(trace.last_write(mem(DATA, 4), 7), Some(WrittenBy::Earlier));
     assert_eq!(trace.last_write(mem(DATA, 4), 10), step(9));
     assert_eq!(trace.last_write(mem(DATA, 4), 4), None);
-    let origin = trace.origin(Location::Register(11), 6);
+    let origin = trace.origin(register(11), 6);
     assert_eq!((origin[1].position, &origin[1].via), (5, &Via::Earlier));
     // The recording goes on from there.
     let earlier = run.recording().last_write(mem(DATA, 4), 5);
@@ -169,7 +174,7 @@ fn the_window_does_not_claim_to_know_what_was_before() {
 #[test]
 fn origin_of_a_word_written_in_parts_lists_the_parts() {
     let trace = record(&MIXED_STORES, &[]);
-    let hops = trace.origin(Location::Register(11), 6);
+    let hops = trace.origin(register(11), 6);
     assert_eq!(hops.len(), 2);
     assert_eq!((hops[0].position, &hops[0].via), (6, &Via::Copy));
     assert_eq!((hops[1].position, hops[1].location), (5, mem(DATA, 4)));
@@ -210,7 +215,7 @@ const COPIES: [u32; 13] = [
 #[test]
 fn origin_follows_copies_to_the_input() {
     let trace = record(&COPIES, &[0xf0]);
-    let hops = trace.origin(Location::Register(13), trace.end());
+    let hops = trace.origin(register(13), trace.end());
     let path: Vec<_> = hops
         .iter()
         .map(|h| (h.position, h.location, h.value))
@@ -218,39 +223,36 @@ fn origin_follows_copies_to_the_input() {
     assert_eq!(
         path,
         [
-            (8, Location::Register(13), 0xffff_fff0),
-            (6, Location::Register(12), 0xf0),
+            (8, register(13), 0xffff_fff0),
+            (6, register(12), 0xf0),
             (5, mem(DATA + 5, 1), 0xf0),
-            (3, Location::Register(11), 0xf0),
-            (2, Location::Register(10), 0xf0),
+            (3, register(11), 0xf0),
+            (2, register(10), 0xf0),
         ]
     );
     assert_eq!(hops[4].via, Via::Input { index: 0 });
     // Before the read, the register held its initial value.
-    let before = trace.origin(Location::Register(10), 1);
+    let before = trace.origin(register(10), 1);
     assert_eq!((before[0].position, &before[0].via), (0, &Via::Initial));
 }
 
 #[test]
 fn origin_stops_where_a_value_is_made() {
     let trace = record(&COPIES, &[0xf0]);
-    let sum = trace.origin(Location::Register(17), trace.end());
-    let sources = vec![
-        (Location::Register(14), 0xffff_fff1),
-        (Location::Register(15), 3),
-    ];
+    let sum = trace.origin(register(17), trace.end());
+    let sources = vec![(register(14), 0xffff_fff1), (register(15), 3)];
     assert_eq!(sum.len(), 1);
     assert_eq!(sum[0].via, Via::Computed { at: 11, sources });
-    let three = trace.origin(Location::Register(15), 11);
+    let three = trace.origin(register(15), 11);
     assert_eq!(three[0].via, Via::Constant);
-    let untouched = trace.origin(Location::Register(16), trace.end());
+    let untouched = trace.origin(register(16), trace.end());
     let last = untouched.last().unwrap();
     assert_eq!(
         (&last.via, last.location),
         (&Via::Initial, mem(DATA + 16, 4))
     );
     assert!(trace.origin(mem(0, 4), 3).is_empty());
-    let read = [(Location::Register(8), DATA), (mem(DATA + 5, 1), 0xf0)];
+    let read = [(register(8), DATA), (mem(DATA + 5, 1), 0xf0)];
     assert_eq!(trace.sources(5), read);
 }
 
@@ -264,7 +266,7 @@ fn endless_copying_gives_a_bounded_origin() {
         ],
         &[],
     );
-    let hops = trace.origin(Location::Register(10), trace.end());
+    let hops = trace.origin(register(10), trace.end());
     assert!((2..1000).contains(&hops.len()));
     assert!(hops.is_sorted_by(|a, b| a.position > b.position));
 }
@@ -283,12 +285,12 @@ fn an_upper_byte_of_a_stored_word_is_not_a_copy() {
         ],
         &[],
     );
-    let upper = trace.origin(Location::Register(11), trace.end());
-    let sources = vec![(Location::Register(10), 0x1234_5678)];
+    let upper = trace.origin(register(11), trace.end());
+    let sources = vec![(register(10), 0x1234_5678)];
     assert_eq!((upper.len(), upper[1].value), (2, 0x56));
     assert_eq!(upper[1].via, Via::Computed { at: 3, sources });
-    let low = trace.origin(Location::Register(12), trace.end());
-    let a0 = Location::Register(10);
+    let low = trace.origin(register(12), trace.end());
+    let a0 = register(10);
     assert_eq!((&low[1].via, low[2].location), (&Via::Copy, a0));
 }
 
@@ -309,29 +311,32 @@ fn origin_passes_through_atomics_and_control_registers() {
         &[7],
     );
     let end = trace.end();
-    let hops = trace.origin(Location::Register(13), end);
+    let hops = trace.origin(register(13), end);
     let path: Vec<_> = hops.iter().map(|h| h.location).collect();
     let expected = [
-        Location::Register(13),
+        register(13),
         mem(DATA, 4),
-        Location::Register(11),
-        Location::Control(0x340),
-        Location::Register(10),
+        register(11),
+        Location::Control {
+            hart: 0,
+            index: 0x340,
+        },
+        register(10),
     ];
     assert_eq!(path, expected);
     assert_eq!(hops[4].via, Via::Input { index: 0 });
     let sum = trace.origin(mem(DATA, 4), end);
-    let sources = vec![(mem(DATA, 4), 7), (Location::Register(11), 7)];
+    let sources = vec![(mem(DATA, 4), 7), (register(11), 7)];
     assert_eq!(sum[0].via, Via::Computed { at: 6, sources });
     // Nobody wrote the counter.
-    let counter = trace.origin(Location::Register(14), end);
+    let counter = trace.origin(register(14), end);
     assert_eq!(counter[1].via, Via::Machine);
 }
 
 #[test]
 fn a_jump_leaves_a_constant() {
     let trace = record(&[0x0040_036f, EBREAK], &[]); // jal t1, +4
-    let hops = trace.origin(Location::Register(6), 1);
+    let hops = trace.origin(register(6), 1);
     assert_eq!((hops.len(), &hops[0].via), (1, &Via::Constant));
     assert_eq!(trace.step_over(u64::MAX, true), trace.end());
 }
@@ -344,10 +349,15 @@ fn edits_take_effect_at_their_position() {
     let addr = DATA + 2;
     let bytes = vec![0xff];
     fork.edit(Edit::Memory { addr, bytes }).unwrap();
-    fork.edit(Edit::Register(11, 7)).unwrap();
+    fork.edit(Edit::Register {
+        hart: 0,
+        index: 11,
+        value: 7,
+    })
+    .unwrap();
     finish(&mut fork, &[], 100);
     let trace = whole(&fork, Arc::default());
-    let a1 = Location::Register(11);
+    let a1 = register(11);
     assert_eq!(trace.value(mem(DATA, 4), 4), Some(0x1234_5678));
     assert_eq!(trace.value(mem(DATA, 4), 5), Some(0x12ff_0078));
     assert_eq!(trace.last_write(mem(DATA, 4), 4), step(3));
@@ -650,7 +660,13 @@ fn threads_have_stacks_of_their_own() {
     assert!(trace.frames(2).all(|f: Frame| f.trap));
     // No instruction says that it writes mepc, but a known step did.
     let (trapped, _) = trace.traps().next().unwrap();
-    let mepc = &trace.origin(Location::Control(0x341), trapped + 1)[0];
+    let mepc = &trace.origin(
+        Location::Control {
+            hart: 0,
+            index: 0x341,
+        },
+        trapped + 1,
+    )[0];
     assert_eq!((&mepc.via, mepc.step), (&Via::Machine, Some(trapped)));
     // Stepping over the yield comes back to the same thread.
     let yields = trace.visits(RAM_BASE + 76)[0];
@@ -1003,8 +1019,18 @@ fn an_interrupt_does_not_end_a_step() {
     ];
     let mut run = load(&code);
     run.run(4);
-    run.edit(Edit::Control(0x304, 0x800)).unwrap();
-    run.edit(Edit::Control(0x300, 0x1808)).unwrap();
+    run.edit(Edit::Control {
+        hart: 0,
+        index: 0x304,
+        value: 0x800,
+    })
+    .unwrap();
+    run.edit(Edit::Control {
+        hart: 0,
+        index: 0x300,
+        value: 0x1808,
+    })
+    .unwrap();
     assert!(run.send(Input::Interrupt(11)));
     assert_eq!(run.step_over(100, &Arc::default()), Stop::Met);
     // The interrupt, two instructions of the handler, and the one meant.
@@ -1016,7 +1042,7 @@ fn an_interrupt_does_not_end_a_step() {
 fn a_reserved_stack_object_is_still_stack() {
     let (_, trace) = monitor();
     let symbols = trace.symbols();
-    let sp = trace.state(200).unwrap().register(2);
+    let sp = trace.state(200).unwrap().register_of(0, 2);
     assert_eq!(symbols.object_at(sp).unwrap().name, "stack");
     assert!(trace.is_stack(sp));
     assert!(!trace.is_stack(symbols.find("limit").unwrap().addr));
@@ -1043,10 +1069,15 @@ fn wide_registers_are_traced_whole() {
     machine.set_register(8, 0);
     let mut run = Execution::new(machine);
     run.run(1);
-    run.edit(Edit::Register(8, DATA)).unwrap();
+    run.edit(Edit::Register {
+        hart: 0,
+        index: 8,
+        value: DATA,
+    })
+    .unwrap();
     finish(&mut run, &[], 100);
     let trace = whole(&run, Arc::default());
-    let hops = trace.origin(Location::Register(11), trace.end());
+    let hops = trace.origin(register(11), trace.end());
     let values: Vec<_> = hops.iter().map(|h| h.value).collect();
     assert_eq!(values, [0xffff_ffff, 0xffff_ffff, u64::MAX]);
     assert_eq!(hops[2].via, Via::Constant);
@@ -1062,7 +1093,7 @@ fn a_fault_keeps_what_was_before_it_and_can_be_repaired() {
     assert_eq!(run.position(), 1);
     let symbols = Arc::new(Symbols::default());
     let trace = Trace::new(run.recording(), 0..1, symbols).unwrap();
-    assert_eq!(trace.value(Location::Register(10), 1), Some(1));
+    assert_eq!(trace.value(register(10), 1), Some(1));
     assert_eq!(trace.step(1), None);
     assert_eq!(
         (trace.step_over(1, true), trace.step_over(1, false)),
@@ -1070,7 +1101,13 @@ fn a_fault_keeps_what_was_before_it_and_can_be_repaired() {
     );
 
     let mut repaired = run.fork_at(1).unwrap();
-    repaired.edit(Edit::Register(11, 0x8000_0000)).unwrap();
+    repaired
+        .edit(Edit::Register {
+            hart: 0,
+            index: 11,
+            value: 0x8000_0000,
+        })
+        .unwrap();
     assert_eq!(repaired.run(100), Stop::Halted(0x0015_0513));
     assert!(matches!(run.run(100), Stop::Fault(_)));
 }

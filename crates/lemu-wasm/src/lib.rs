@@ -283,7 +283,10 @@ pub extern "C" fn rv_send_key(down: bool) -> bool {
 /// Changes a register. Returns an error, or nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn rv_set_register(index: u8, value: u64) -> *const u8 {
-    let result = session(|s| s.edit(Edit::Register(index, value)).err());
+    let result = session(|s| {
+        let hart = s.machine().hart();
+        s.edit(Edit::Register { hart, index, value }).err()
+    });
     give(result.unwrap_or_default().into_bytes())
 }
 
@@ -297,7 +300,10 @@ pub extern "C" fn rv_set_word(addr: u64, value: u32) -> *const u8 {
 /// See [`Session::ask_write`]. [`rv_work`] finds the answer.
 #[unsafe(no_mangle)]
 pub extern "C" fn rv_ask_register_write(index: u8) {
-    session(|s| s.ask_write(Place::Machine(Location::Register(index))));
+    session(|s| {
+        let hart = s.machine().hart();
+        s.ask_write(Place::Machine(Location::Register { hart, index }));
+    });
 }
 
 /// See [`Session::ask_write`]. [`rv_work`] finds the answer.

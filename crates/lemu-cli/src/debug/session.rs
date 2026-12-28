@@ -113,7 +113,10 @@ impl Subject {
     pub fn show(&self, text: &str) -> Result<String, String> {
         let expression = self.parse(text)?;
         let register = match expression {
-            Expr::Register(register) => Some(Location::Register(register)),
+            Expr::Register(register) => Some(Location::Register {
+                hart: self.machine().hart(),
+                index: register,
+            }),
             _ => None,
         };
         let (value, wide) = expression.value(self.machine())?;
@@ -125,9 +128,9 @@ impl Subject {
     pub fn in_words(&self, value: u64, wide: bool, location: Option<Location>) -> String {
         let machine = self.machine();
         match location {
-            Some(Location::Register(register)) if machine.isa().is_float(register) => {
-                describe::held(register, value, machine)
-            }
+            Some(Location::Register {
+                index: register, ..
+            }) if machine.isa().is_float(register) => describe::held(register, value, machine),
             _ => {
                 let bits = if wide { 64 } else { machine.bits() };
                 describe::value(value, bits, &self.scope())
@@ -293,8 +296,18 @@ impl Subject {
         let machine = self.machine();
         let expr = self.parse(text)?;
         let addr = match &expr {
-            Expr::Register(index) => return Ok(Location::Register(*index)),
-            Expr::Control(index) => return Ok(Location::Control(*index)),
+            Expr::Register(index) => {
+                return Ok(Location::Register {
+                    hart: machine.hart(),
+                    index: *index,
+                });
+            }
+            Expr::Control(index) => {
+                return Ok(Location::Control {
+                    hart: machine.hart(),
+                    index: *index,
+                });
+            }
             Expr::Load(addr, size) => {
                 return self.memory_location(addr.eval(machine)?, *size);
             }
@@ -333,8 +346,8 @@ impl Subject {
     pub fn value(&self, location: Location) -> Option<u64> {
         let machine = self.machine();
         match location {
-            Location::Register(index) => Some(machine.register(index)),
-            Location::Control(index) => machine.control(index),
+            Location::Register { hart, index } => Some(machine.register_of(hart, index)),
+            Location::Control { hart, index } => machine.control_of(hart, index),
             Location::Memory { addr, size } => {
                 let mut bytes = [0; 8];
                 let read = machine.read(addr, &mut bytes[..usize::from(size)]);
@@ -350,7 +363,11 @@ impl Subject {
             && self.machine().isa().is_float(register)
             && let Some(bits) = number::float(value)
         {
-            return Ok(Edit::Register(register, bits));
+            return Ok(Edit::Register {
+                hart: self.machine().hart(),
+                index: register,
+                value: bits,
+            });
         }
         self.assignment(place, self.eval(value)?)
     }
@@ -358,11 +375,14 @@ impl Subject {
     /// The edit that gives a location a value.
     fn assignment(&self, place: &str, value: u64) -> Result<Edit, String> {
         if let Expr::Pc = self.parse(place)? {
-            return Ok(Edit::Pc(value));
+            return Ok(Edit::Pc {
+                hart: self.machine().hart(),
+                value,
+            });
         }
         Ok(match self.location(place)? {
-            Location::Register(index) => Edit::Register(index, value),
-            Location::Control(index) => Edit::Control(index, value),
+            Location::Register { hart, index } => Edit::Register { hart, index, value },
+            Location::Control { hart, index } => Edit::Control { hart, index, value },
             Location::Memory { addr, size } => {
                 let size = usize::from(size).min(8);
                 if size < 8 && value >> (8 * size) != 0 {

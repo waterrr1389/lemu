@@ -57,11 +57,11 @@ impl Studio {
                 .children(w.source.about.map(|about| text(about, MUTED)));
         };
         let detail = match location {
-            Location::Register(r) if w.is_float(location) => {
+            Location::Register { index: r, .. } if w.is_float(location) => {
                 format!("floating point register {}", r - w.isa.first_float)
             }
-            Location::Register(r) => format!("register {r}"),
-            Location::Control(number) => format!("control register {number:#x}"),
+            Location::Register { index: r, .. } => format!("register {r}"),
+            Location::Control { index: number, .. } => format!("control register {number:#x}"),
             Location::Memory { addr, size } => format!("{size} bytes at 0x{}", w.address(addr)),
         };
         let watched = matches!(location, Location::Memory { addr, size }

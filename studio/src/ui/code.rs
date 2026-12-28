@@ -282,7 +282,10 @@ pub fn describe(w: &View, step: &Step) -> Option<String> {
         });
     }
     let (register, value) = step.registers.first()?;
-    let register = Location::Register(*register);
+    let register = Location::Register {
+        hart: step.hart,
+        index: *register,
+    };
     let value = w.shown(register, *value);
     Some(format!("{} = {value}", w.name(register)))
 }

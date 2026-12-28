@@ -78,10 +78,20 @@ impl Isa {
 /// A place in a machine that holds a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Location {
-    /// The register with this number.
-    Register(u8),
-    /// The [control register](Computer::control_of) with this number.
-    Control(u16),
+    /// A register.
+    Register {
+        /// The hart that has it.
+        hart: u8,
+        /// Its number.
+        index: u8,
+    },
+    /// A [control register](Computer::control_of).
+    Control {
+        /// The hart that has it.
+        hart: u8,
+        /// Its number.
+        index: u16,
+    },
     /// Bytes in memory, the lowest one first.
     Memory {
         /// Address of the first one.

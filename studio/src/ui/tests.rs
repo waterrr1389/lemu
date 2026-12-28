@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 /// Counts in t1 forever.
 const COUNT: [u32; 2] = [0x0013_0313, 0xffdf_f06f];
-const T1: Location = Location::Register(6);
+const T1: Location = Location::Register { hart: 0, index: 6 };
 
 struct Rig<'a> {
     window: WindowHandle<Studio>,
@@ -254,7 +254,11 @@ fn asking_again_at_an_edit_goes_past_it(cx: &mut TestAppContext) {
     rig.with(|studio, _| {
         let w = studio.workspace();
         w.selection = Some(T1);
-        w.send(Command::Edit(Edit::Register(6, 7)));
+        w.send(Command::Edit(Edit::Register {
+            hart: 0,
+            index: 6,
+            value: 7,
+        }));
         w.send(Command::Step(10));
     });
     rig.until(|w| w.frame.state.position() == 1010);
@@ -695,7 +699,10 @@ fn floating_point_registers_are_numbers(cx: &mut TestAppContext) {
     rig.with(|studio, _| {
         let w = studio.workspace();
         let fa0 = w.isa.registers.iter().position(|name| *name == "fa0");
-        w.selection = Some(Location::Register(fa0.unwrap() as u8));
+        w.selection = Some(Location::Register {
+            hart: 0,
+            index: fa0.unwrap() as u8,
+        });
     });
     rig.act(Action::Change);
     press(&mut rig, "1 . 5 f enter");
@@ -706,7 +713,11 @@ fn floating_point_registers_are_numbers(cx: &mut TestAppContext) {
         let fa0 = view.selection.unwrap();
         assert_eq!((view.shown(fa0, bits), view.bits(fa0)), ("1.5f".into(), 64));
         assert!(!view.is_float(state::PC));
-        let edit = Change::Edit(Edit::Register(10, 7));
+        let edit = Change::Edit(Edit::Register {
+            hart: 0,
+            index: 10,
+            value: 7,
+        });
         assert_eq!(view.describe(&edit), "a0 = 7");
     });
 }
@@ -1025,7 +1036,9 @@ fn a_step_is_gone_to_by_its_number_and_come_back_from(cx: &mut TestAppContext) {
     };
     go(&mut rig, "4 0 enter", 40);
     // A search that finds nothing is no place to come back to.
-    rig.with(|studio, _| studio.workspace().selection = Some(Location::Register(20)));
+    rig.with(|studio, _| {
+        studio.workspace().selection = Some(Location::Register { hart: 0, index: 20 })
+    });
     rig.act(Action::LastWrite);
     rig.until(|w| !w.is_asking());
     rig.act(Action::JumpBack);

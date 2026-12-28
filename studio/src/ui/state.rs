@@ -15,11 +15,13 @@ impl Studio {
         let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
             return content;
         };
+        let hart = w.state().hart();
         let (cells, name) = match panel {
             Panel::Float => {
                 let names = w.isa.registers.iter().zip(0..);
                 let cells = names.filter(|(_, i)| w.isa.is_float(*i));
-                let cells = cells.map(|(name, i)| (name.to_string(), Location::Register(i)));
+                let cells = cells
+                    .map(|(name, i)| (name.to_string(), Location::Register { hart, index: i }));
                 (cells.collect(), 44.)
             }
             Panel::Control => {
@@ -28,14 +30,22 @@ impl Studio {
                 let value = |number| w.state().control(number).unwrap_or(0);
                 let numbered = |name: &str| name.contains(|c: char| c.is_ascii_digit());
                 let telling = controls.filter(|(n, name)| value(*n) != 0 || !numbered(name));
-                let cells = telling.map(|(number, name)| (name, Location::Control(number)));
+                let cells = telling.map(|(number, name)| {
+                    (
+                        name,
+                        Location::Control {
+                            hart,
+                            index: number,
+                        },
+                    )
+                });
                 (cells.collect(), 96.)
             }
             _ => {
                 let names = w.isa.registers.iter().zip(0..);
                 let names = names.filter(|(_, i)| !w.isa.is_float(*i));
                 let cells: Vec<_> = names
-                    .map(|(name, i)| (name.to_string(), Location::Register(i)))
+                    .map(|(name, i)| (name.to_string(), Location::Register { hart, index: i }))
                     .chain([("pc".to_string(), PC)])
                     .collect();
                 (cells, 44.)
@@ -143,4 +153,7 @@ impl Studio {
 
 /// Stands for the program counter, which is shown among the registers but
 /// changed by continuing elsewhere.
-pub const PC: Location = Location::Register(u8::MAX);
+pub const PC: Location = Location::Register {
+    hart: 0,
+    index: u8::MAX,
+};

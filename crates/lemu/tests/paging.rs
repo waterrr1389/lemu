@@ -6,6 +6,11 @@ use lemu::{
     riscv::{Ebreak, RAM_BASE, Xlen},
 };
 
+/// A register of the only hart.
+fn register(index: u8) -> Location {
+    Location::Register { hart: 0, index }
+}
+
 const ROOT: u64 = 0x8010_0000;
 const MIDDLE: u64 = 0x8010_1000;
 const LEAVES: u64 = 0x8010_2000;
@@ -101,14 +106,14 @@ fn a_value_is_followed_through_both_of_its_addresses() {
     let trace = Trace::new(run.recording(), 0..6, Default::default()).unwrap();
     // Read by its own address, stored by the other one.
     let places: Vec<_> = trace
-        .origin(Location::Register(14), 6)
+        .origin(register(14), 6)
         .into_iter()
         .map(|hop| (hop.location, hop.via))
         .collect();
     let expected = [
-        (Location::Register(14), Via::Copy),
+        (register(14), Via::Copy),
         (word(FIRST.1), Via::Copy),
-        (Location::Register(11), Via::Initial),
+        (register(11), Via::Initial),
     ];
     assert_eq!(places, expected);
     let store = trace.step(1).unwrap();
@@ -122,7 +127,7 @@ fn a_value_is_followed_through_both_of_its_addresses() {
 
     // The parts of a value that crosses pages are where memory has them.
     let half = |addr| Location::Memory { addr, size: 4 };
-    let origin = trace.origin(Location::Register(13), 6);
+    let origin = trace.origin(register(13), 6);
     let Via::Computed { at: 3, sources } = &origin[0].via else {
         panic!("{origin:?}");
     };
@@ -155,7 +160,16 @@ fn a_watch_sees_every_way_to_its_place() {
 
 #[test]
 fn a_control_register_is_written_under_each_of_its_names() {
-    let (mstatus, sstatus) = (Location::Control(0x300), Location::Control(0x100));
+    let (mstatus, sstatus) = (
+        Location::Control {
+            hart: 0,
+            index: 0x300,
+        },
+        Location::Control {
+            hart: 0,
+            index: 0x100,
+        },
+    );
     let code: [u32; 5] = [
         0x3002_9073, // csrw mstatus, t0
         0x1003_1073, // csrw sstatus, t1
@@ -172,7 +186,12 @@ fn a_control_register_is_written_under_each_of_its_names() {
     let program = Program::load("test", &image).unwrap();
     let mut run = Execution::new(program.machine_with(config).unwrap());
     run.run(2);
-    run.edit(Edit::Control(0x100, 2)).unwrap();
+    run.edit(Edit::Control {
+        hart: 0,
+        index: 0x100,
+        value: 2,
+    })
+    .unwrap();
     let edited = run.position();
     run.run(100);
     let trace = Trace::new(run.recording(), 0..run.position(), Default::default()).unwrap();
@@ -189,7 +208,7 @@ fn a_control_register_is_written_under_each_of_its_names() {
     }
     assert_eq!(trace.writes(mstatus), trace.writes(sstatus));
 
-    let (t0, t1) = (Location::Register(5), Location::Register(6));
+    let (t0, t1) = (register(5), register(6));
     let via = |place, at| trace.origin(place, at)[0].via.clone();
     assert_eq!((via(mstatus, 1), via(sstatus, 3)), (Via::Copy, Via::Copy));
     // One name stands for more than what was written by the other.

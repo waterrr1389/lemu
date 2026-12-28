@@ -205,9 +205,20 @@ fn random_input(random: &mut Random) -> Input {
 
 fn random_edit(random: &mut Random) -> Edit {
     match random.below(4) {
-        0 => Edit::Register(random.pick(&[1, 6, 10, 12]), random.below(1 << 32)),
-        1 => Edit::Control(0x340, random.below(1 << 32)),
-        2 => Edit::Pc(RAM_BASE + 4 * random.below(20)),
+        0 => Edit::Register {
+            hart: 0,
+            index: random.pick(&[1, 6, 10, 12]),
+            value: random.below(1 << 32),
+        },
+        1 => Edit::Control {
+            hart: 0,
+            index: 0x340,
+            value: random.below(1 << 32),
+        },
+        2 => Edit::Pc {
+            hart: 0,
+            value: RAM_BASE + 4 * random.below(20),
+        },
         _ => Edit::Memory {
             addr: DATA + random.below(64),
             bytes: vec![random.next() as u8; random.below(9) as usize],
@@ -451,8 +462,8 @@ fn the_events_of_a_recording_are_enough_to_repeat_it() {
 fn slow_last_step(sample: &Sample, location: Location, position: u64) -> Option<usize> {
     let steps = &sample.log.steps[..position as usize];
     steps.iter().rposition(|done| match location {
-        Location::Register(index) => done.registers.contains(&index),
-        Location::Control(index) => done.controls.contains(&index),
+        Location::Register { index, .. } => done.registers.contains(&index),
+        Location::Control { index, .. } => done.controls.contains(&index),
         Location::Memory { addr, size } => done.accesses.iter().any(|a| {
             let bytes = a.addr..a.addr + u64::from(a.size);
             let writes = !matches!(
@@ -470,8 +481,22 @@ fn slow_last_write(sample: &Sample, location: Location, position: u64) -> Writte
     let mut events = sample.run.recording().events().iter();
     let edit = events.rfind(|(at, event)| {
         let hit = match (event, location) {
-            (Event::Edit(Edit::Register(a, _)), Location::Register(b)) => *a == b,
-            (Event::Edit(Edit::Control(a, _)), Location::Control(b)) => *a == b,
+            (
+                Event::Edit(Edit::Register {
+                    hart: 0,
+                    index: a,
+                    value: _,
+                }),
+                Location::Register { hart: 0, index: b },
+            ) => *a == b,
+            (
+                Event::Edit(Edit::Control {
+                    hart: 0,
+                    index: a,
+                    value: _,
+                }),
+                Location::Control { hart: 0, index: b },
+            ) => *a == b,
             (Event::Edit(Edit::Memory { addr: a, bytes }), Location::Memory { addr, size }) => {
                 (0..bytes.len() as u64).any(|i| (addr..addr + u64::from(size)).contains(&(a + i)))
             }
@@ -495,8 +520,14 @@ fn searches_find_what_a_look_at_every_step_finds() {
         for _ in 0..12 {
             let position = random.below(recording.end() + 1);
             let location = match random.below(4) {
-                0 => Location::Register(random.pick(&[1, 6, 10, 30, 3])),
-                1 => Location::Control(0x340),
+                0 => Location::Register {
+                    hart: 0,
+                    index: random.pick(&[1, 6, 10, 30, 3]),
+                },
+                1 => Location::Control {
+                    hart: 0,
+                    index: 0x340,
+                },
                 _ => Location::Memory {
                     addr: DATA + random.below(80),
                     size: random.pick(&[1, 2, 4, 8]),
@@ -601,7 +632,12 @@ fn a_trace_knows_every_state_and_write_of_its_window() {
         let trace = Trace::new(recording, start..end, no_symbols()).unwrap();
         assert_eq!((trace.begin(), trace.end()), (start, end));
         assert!(end == recording.end() || trace.state(end + 1).is_none());
-        assert!(start == 0 || trace.last_write(Location::Register(1), start - 1).is_none());
+        assert!(
+            start == 0
+                || trace
+                    .last_write(Location::Register { hart: 0, index: 1 }, start - 1)
+                    .is_none()
+        );
         for _ in 0..10 {
             let position = start + random.below(end - start + 1);
             let machine = recording.at(position).unwrap();
@@ -609,7 +645,10 @@ fn a_trace_knows_every_state_and_write_of_its_window() {
             assert!(trace.machine(position).unwrap() == machine);
             assert_eq!(state.pc(), machine.pc());
             for register in 0..32 {
-                assert_eq!(state.register(register), machine.register(register));
+                assert_eq!(
+                    state.register_of(0, register),
+                    machine.register_of(0, register)
+                );
             }
             let (mut seen, mut expected) = ([0; 90], [0; 90]);
             assert!(state.read(DATA - 3, &mut seen) && machine.read(DATA - 3, &mut expected));
@@ -645,8 +684,14 @@ fn a_trace_knows_every_state_and_write_of_its_window() {
 
 fn random_location(random: &mut Random) -> Location {
     match random.below(4) {
-        0 => Location::Register(random.pick(&[1, 6, 10, 30, 3])),
-        1 => Location::Control(0x340),
+        0 => Location::Register {
+            hart: 0,
+            index: random.pick(&[1, 6, 10, 30, 3]),
+        },
+        1 => Location::Control {
+            hart: 0,
+            index: 0x340,
+        },
         _ => Location::Memory {
             addr: DATA + random.below(80),
             size: random.pick(&[1, 2, 4, 8]),

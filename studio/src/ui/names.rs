@@ -293,8 +293,8 @@ impl<'a> View<'a> {
 
     pub fn name(&self, location: Location) -> String {
         match location {
-            Location::Register(index) => self.isa.registers[usize::from(index)].into(),
-            Location::Control(number) => {
+            Location::Register { index, .. } => self.isa.registers[usize::from(index)].into(),
+            Location::Control { index: number, .. } => {
                 let controls = self.state().controls();
                 let found = controls.into_iter().find(|(n, _)| *n == number);
                 found.map_or(format!("control {number:#x}"), |(_, name)| name)
@@ -330,16 +330,28 @@ impl<'a> View<'a> {
     pub fn describe(&self, change: &Change) -> String {
         match change {
             Change::Answer(value) => format!("input {}", self.readable(*value)),
-            Change::Edit(Edit::Register(index, value)) => {
-                let register = Location::Register(*index);
+            Change::Edit(Edit::Register { hart, index, value }) => {
+                let register = Location::Register {
+                    hart: *hart,
+                    index: *index,
+                };
                 let value = self.shown(register, *value);
                 format!("{} = {value}", self.name(register))
             }
-            Change::Edit(Edit::Control(number, value)) => {
-                let name = self.name(Location::Control(*number));
+            Change::Edit(Edit::Control {
+                hart,
+                index: number,
+                value,
+            }) => {
+                let name = self.name(Location::Control {
+                    hart: *hart,
+                    index: *number,
+                });
                 format!("{name} = {}", self.readable(*value))
             }
-            Change::Edit(Edit::Pc(pc)) => format!("continued at {}", self.label(*pc)),
+            Change::Edit(Edit::Pc { value: pc, .. }) => {
+                format!("continued at {}", self.label(*pc))
+            }
             Change::Edit(Edit::Memory { addr, bytes }) => {
                 let mut value = [0; 8];
                 let len = bytes.len().min(8);

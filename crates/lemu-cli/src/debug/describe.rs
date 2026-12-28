@@ -173,7 +173,9 @@ pub fn origin(origin: &Origins, subject: &Subject) -> (String, String, String) {
 
 fn held_at(location: Location, value: u64, machine: &Machine) -> String {
     match location {
-        Location::Register(register) => held(register, value, machine),
+        Location::Register {
+            index: register, ..
+        } => held(register, value, machine),
         _ => format!("{value:#x}"),
     }
 }
@@ -194,8 +196,8 @@ pub fn location(
     symbols: &Scope<Machine>,
 ) -> String {
     match location {
-        Location::Register(index) => machine.isa().registers[usize::from(index)].into(),
-        Location::Control(index) => {
+        Location::Register { index, .. } => machine.isa().registers[usize::from(index)].into(),
+        Location::Control { index, .. } => {
             let controls = machine.controls();
             let name = controls.into_iter().find(|control| control.0 == index);
             name.map_or_else(
@@ -289,7 +291,15 @@ pub fn comparison(result: &Comparison, (a, b): (&Subject, &Subject)) -> String {
         say(format!("  {name}: {x}, {y}"));
     }
     for (index, x, y) in &end.controls {
-        let name = location(Location::Control(*index), None, machine, symbols);
+        let name = location(
+            Location::Control {
+                hart: machine.hart(),
+                index: *index,
+            },
+            None,
+            machine,
+            symbols,
+        );
         say(format!("  {name}: {}", pair((*x, *y))));
     }
     for range in end.memory.iter().take(MOST) {

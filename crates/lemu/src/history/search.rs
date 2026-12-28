@@ -39,7 +39,10 @@ impl Location {
     /// this place is reported as one of that place, too.
     pub fn whole<C: Computer>(self, computer: &C) -> Self {
         match self {
-            Self::Control(control) => Self::Control(computer.whole(control)),
+            Self::Control { hart, index } => Self::Control {
+                hart,
+                index: computer.whole(index),
+            },
             place => place,
         }
     }
@@ -47,8 +50,18 @@ impl Location {
     /// Whether an edit gives this location a value, perhaps the one it had.
     pub fn changed_by<C: Computer>(&self, edit: &Edit, computer: &C) -> bool {
         match (self, edit) {
-            (Self::Register(a), Edit::Register(b, _)) => a == b,
-            (&Self::Control(a), &Edit::Control(b, _)) => computer.whole(a) == computer.whole(b),
+            (
+                Self::Register { hart, index },
+                Edit::Register {
+                    hart: h, index: i, ..
+                },
+            ) => (hart, index) == (h, i),
+            (
+                &Self::Control { hart, index },
+                &Edit::Control {
+                    hart: h, index: i, ..
+                },
+            ) => hart == h && computer.whole(index) == computer.whole(i),
             (
                 &Self::Memory { addr, size },
                 &Edit::Memory {
@@ -65,7 +78,9 @@ impl Location {
 struct LastStep<F> {
     /// The position the machine was at when it was asked last.
     now: u64,
-    /// Whether the step from there did it, as far as it got.
+    /// The hart that makes the step from there.
+    hart: u8,
+    /// Whether that step did it, as far as it got.
     does: bool,
     found: Option<u64>,
     matches: F,
@@ -75,8 +90,9 @@ struct LastStep<F> {
 enum Effect<'a> {
     Fetch(u64),
     Trap(&'a Trap),
-    Register(u8),
-    Control(u16),
+    /// Hart and number.
+    Register(u8, u8),
+    Control(u8, u16),
     Access(&'a Access),
     Disk(&'a DiskTransfer),
 }
@@ -89,6 +105,7 @@ impl<C: Computer, F: Fn(Effect) -> bool> Observer<C> for LastStep<F> {
             self.found = Some(self.now);
         }
         self.now = position;
+        self.hart = computer.hart();
         false
     }
     #[inline]
@@ -101,11 +118,11 @@ impl<C: Computer, F: Fn(Effect) -> bool> Observer<C> for LastStep<F> {
     }
     #[inline]
     fn register(&mut self, index: u8, _: u64) {
-        self.does |= (self.matches)(Effect::Register(index));
+        self.does |= (self.matches)(Effect::Register(self.hart, index));
     }
     #[inline]
     fn control(&mut self, index: u16, _: u64) {
-        self.does |= (self.matches)(Effect::Control(index));
+        self.does |= (self.matches)(Effect::Control(self.hart, index));
     }
     #[inline]
     fn access(&mut self, access: Access) {
@@ -283,8 +300,10 @@ impl<C: Computer> Recording<C> {
             _ => false,
         };
         let step = self.last_step(since..position, skip, |effect| match effect {
-            Effect::Register(index) => location == Location::Register(index),
-            Effect::Control(index) => location == Location::Control(index).whole(computer),
+            Effect::Register(hart, index) => location == Location::Register { hart, index },
+            Effect::Control(hart, index) => {
+                location == Location::Control { hart, index }.whole(computer)
+            }
             Effect::Access(access) => location.written_by(access),
             _ => false,
         });
@@ -353,6 +372,7 @@ impl<C: Computer> Recording<C> {
         self.backwards(range, skip, |replay, part| {
             let mut last = LastStep {
                 now: part.start,
+                hart: replay.computer.hart(),
                 does: false,
                 found: None,
                 matches: &matches,
@@ -411,10 +431,8 @@ impl<C: Computer> Search<C> {
     pub fn run(&mut self, steps: u64) -> Option<Option<u64>> {
         match self.sought {
             Sought::Write(location) => self.run_for(steps, |effect| match effect {
-                Effect::Register(index) => location == Location::Register(index),
-                Effect::Control(index) => {
-                    matches!(location, Location::Control(whole) if whole == index)
-                }
+                Effect::Register(hart, index) => location == Location::Register { hart, index },
+                Effect::Control(hart, index) => location == Location::Control { hart, index },
                 Effect::Access(access) => location.written_by(access),
                 _ => false,
             }),
@@ -491,6 +509,7 @@ impl<C: Computer> Search<C> {
             } else {
                 let mut last = LastStep {
                     now,
+                    hart: replay.computer.hart(),
                     does: false,
                     found: stretch.found,
                     matches: &matches,
