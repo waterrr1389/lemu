@@ -120,6 +120,25 @@ lemu debug linux.elf --disk disk.img --symbols vmlinux --user-symbols init
 Symbols of a user program apply only to processes that run it. See
 `help add-symbols`.
 
+### With GDB
+
+`lemu gdb` is a server for GDB, in the place of QEMU's. GDB knows the source,
+the variables and the types; LeMU adds the way back. All the reverse commands of
+GDB work, and a watchpoint with `reverse-continue` stops at whoever wrote a
+value last:
+
+```sh
+lemu gdb kernel/kernel --disk fs.img
+riscv64-linux-gnu-gdb kernel/kernel -ex 'target remote :1234'      # in another terminal
+```
+
+A change in the past begins another future, and `monitor` passes commands such
+as `last` and `origin` to LeMU. However GDB leaves, even by `kill`, the machine
+is kept with its past for the next one; `monitor quit` ends it.
+
+[Debugging xv6 with GDB](docs/xv6.md) is a guide for students of MIT 6.1810;
+[xv6 in VS Code](docs/vscode.md) has the configuration for the editor.
+
 ## Automation
 
 `lemu serve` exposes the same functions to other programs. It reads one JSON
@@ -231,6 +250,8 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 - [Architecture](docs/architecture.md)
 - [Recording and history](docs/history.md)
+- [Debugging xv6 with GDB](docs/xv6.md)
+- [xv6 in VS Code](docs/vscode.md)
 - [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
 

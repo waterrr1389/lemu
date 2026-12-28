@@ -93,6 +93,19 @@ lemu debug linux.elf --disk disk.img --symbols vmlinux --user-symbols init
 
 用户程序的符号仅在运行该程序的进程中有效。参见 `help add-symbols`。
 
+### 使用 GDB
+
+`lemu gdb` 是供 GDB 连接的服务端，用来代替 QEMU 的服务端。GDB 了解源代码、变量和类型，LeMU 则提供回到过去的能力。GDB 的所有反向命令均可使用；设置观察点后执行 `reverse-continue`，会停在最后一次写入该值的位置：
+
+```sh
+lemu gdb kernel/kernel --disk fs.img
+riscv64-linux-gnu-gdb kernel/kernel -ex 'target remote :1234'      # in another terminal
+```
+
+在过去修改状态会产生新的时间线分支，原有的分支会保留。`monitor` 将 `last`、`origin` 等命令交给 LeMU 执行。无论 GDB 以何种方式退出，即使是 `kill`，机器及其历史都会保留，供下一个 GDB 连接；`monitor quit` 会结束 LeMU。
+
+[使用 GDB 调试 xv6](docs/xv6.md) 是面向 MIT 6.1810 学生的指南（英文），[在 VS Code 中调试 xv6](docs/vscode.md) 提供编辑器的配置（英文）。
+
 ## 自动化接口
 
 `lemu serve` 向其他程序提供相同的功能。每行读取一个 JSON 请求，并以一行作为响应：
@@ -190,6 +203,8 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 - [架构](docs/architecture.md)
 - [记录与历史](docs/history.md)
+- [使用 GDB 调试 xv6](docs/xv6.md)
+- [在 VS Code 中调试 xv6](docs/vscode.md)
 - [贡献指南](CONTRIBUTING.md)
 - [更新日志](CHANGELOG.md)
 

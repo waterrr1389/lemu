@@ -93,6 +93,19 @@ lemu debug linux.elf --disk disk.img --symbols vmlinux --user-symbols init
 
 ユーザプログラムのシンボルは、そのプログラムを実行しているプロセスでのみ有効です。詳細は `help add-symbols` を参照してください。
 
+### GDB を使う
+
+`lemu gdb` は、QEMU のサーバの代わりに GDB が接続するサーバです。ソースコード、変数、型は GDB が把握し、LeMU は過去に戻る機能を加えます。GDB の逆方向のコマンドはすべて使用できます。ウォッチポイントを設定して `reverse-continue` を実行すると、その値を最後に書き込んだ場所で停止します。
+
+```sh
+lemu gdb kernel/kernel --disk fs.img
+riscv64-linux-gnu-gdb kernel/kernel -ex 'target remote :1234'      # in another terminal
+```
+
+過去の状態を変更すると、別の未来が始まります。`monitor` は、`last` や `origin` などのコマンドを LeMU に渡します。GDB がどのように終了しても、`kill` の場合でも、マシンとその過去は次の GDB のために保持されます。`monitor quit` は LeMU を終了します。
+
+[GDB による xv6 のデバッグ](docs/xv6.md)は MIT 6.1810 の受講者向けのガイド（英語）で、[VS Code での xv6](docs/vscode.md) にはエディタの設定（英語）があります。
+
 ## 自動化
 
 `lemu serve` は、同じ機能をほかのプログラムに提供します。一行ごとに JSON のリクエストを読み取り、一行で応答します。
@@ -190,6 +203,8 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 - [アーキテクチャ](docs/architecture.md)
 - [記録と履歴](docs/history.md)
+- [GDB による xv6 のデバッグ](docs/xv6.md)
+- [VS Code での xv6](docs/vscode.md)
 - [コントリビューションガイド](CONTRIBUTING.md)
 - [変更履歴](CHANGELOG.md)
 

@@ -21,6 +21,10 @@ debugging:
   en: 35c54d3ff09861c8
   ja: 4b299cf544a1407b
   zh-CN: 3a3dc729024d45d3
+with-gdb:
+  en: 6fdce6ff51233fb2
+  ja: 8b1fcabe88f4c50e
+  zh-CN: a744fe6314de7ae6
 automation:
   en: 95f9403fe207663c
   ja: e166f1c0a7bbf0e0
@@ -50,9 +54,9 @@ limitations:
   ja: 3521ea7ed8e79c4a
   zh-CN: f0962be8a5d1141b
 documentation:
-  en: 7da1fc1a83e1dc2a
-  ja: 5b7285af77d2f6af
-  zh-CN: 545176d4989173cf
+  en: 456d57d1c9c96884
+  ja: 18b99a03fa13722b
+  zh-CN: 4b63bbbd4a3904fa
 license:
   en: 05c29c8ad9e124f8
   ja: d9353e5737e53712

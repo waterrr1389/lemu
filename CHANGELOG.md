@@ -39,6 +39,8 @@ The past:
 Its users:
 
 - `lemu run`, and `lemu debug`, which goes backwards too.
+- `lemu gdb`, a server for GDB with its reverse commands, and `monitor` for those
+  of `lemu debug`. Guides for xv6 and for VS Code are in `docs`.
 - `lemu nemu`, which takes NEMU's place in an AM workbench (`workbench/`).
 - `lemu serve`, for programs and agents: lines of JSON, or the Model Context
   Protocol.
