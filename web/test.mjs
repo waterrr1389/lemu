@@ -158,12 +158,15 @@ async function open(url) {
     || document.querySelector("#message")?.textContent.length > 0`);
 }
 
+// Opens a program that is included. The one before stays until it has arrived.
 async function pick(name) {
   await evaluate(`{
+    document.querySelector("#code").value = "of the program before";
     const select = document.querySelector("#program");
     select.value = ${quoted(name)};
     select.dispatchEvent(new Event("change"));
   }`);
+  await until(`the program ${name}`, `document.querySelector("#code").value === ""`);
 }
 
 // Waits until the panel about the selection says something.
@@ -236,6 +239,17 @@ const scenarios = {
     await picture("shared");
     await open(`${link.slice(0, -40)}`);
     assert.match(await text("#message"), /cannot be opened/);
+  },
+
+  async "a program goes on while its memory is looked at"() {
+    await open(page);
+    await until("the prompt", consoleShows("\n> "));
+    await click("#run");
+    await selectWord("tasks");
+    await explains(/Written|not changed/);
+    // The answer about the word is there at once, and the program runs already.
+    await type("ps\r");
+    await until("the list of tasks", consoleShows("primes\n"));
   },
 
   async "an operating system runs programs from its disk"() {

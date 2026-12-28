@@ -75,10 +75,10 @@ const breathe = () => new Promise((resolve) => {
   channel.port2.postMessage(null);
 });
 
-// Does the work of an engine and shows the progress in `box`. False if it was
-// cancelled or something else took its place. `cancelled` runs if the person
-// did that.
-async function finish(kind, worker, { text, show, cancelled }) {
+// Does the work of an engine, and lets `show` put the progress somewhere. Gives
+// { answer } with what `take` returns then, or null if the work was cancelled or
+// something else took its place. `cancelled` runs if the person did that.
+async function finish(kind, worker, { text, show, cancelled, take }) {
   stopWork(kind);
   const work = { shown: null };
   works.set(kind, work);
@@ -98,11 +98,20 @@ async function finish(kind, worker, { text, show, cancelled }) {
     }
     if (work.bar) work.bar.value = 1 - worker.workLeft() / all;
     await breathe();
-    if (works.get(kind) !== work) return false;
+    if (works.get(kind) !== work) return null;
   }
+  // The next call of the engine overwrites the answer, and whoever began a short
+  // work goes on with other calls before it waits for this. One of them may
+  // have stopped the work, too.
+  const answer = take?.();
+  await null;
+  if (works.get(kind) !== work) return null;
   stopWork(kind);
-  return true;
+  return { answer };
 }
+
+// Finds the answer to the question that the engine was asked last.
+const search = (options) => finish("search", engine, { ...options, take: () => engine.answer() });
 
 function stopWork(kind) {
   works.get(kind)?.shown?.remove();
@@ -659,9 +668,10 @@ async function findCalls() {
   const { position } = state;
   engine.askCalls();
   const text = "Looking for the calls that led here";
-  if (!(await finish("search", engine, { text, show: showWork, cancelled: stopSearch }))) return;
+  const found = await search({ text, show: showWork, cancelled: stopSearch });
+  if (!found) return;
   let from = position;
-  const calls = engine.answer().map((call) => {
+  const calls = found.answer.map((call) => {
     const at = from;
     from = call.call;
     return { ...call, at };
@@ -703,9 +713,9 @@ function goToCode(event) {
 async function goToLastRun() {
   engine.askExecution(codeAt);
   const text = "Looking for its last run";
-  if (!(await finish("search", engine, { text, show: showWork, cancelled: stopSearch }))) return;
-  const found = engine.answer();
-  if (found) go(found.position);
+  const found = await search({ text, show: showWork, cancelled: stopSearch });
+  if (!found) return;
+  if (found.answer) go(found.answer.position);
   else notify("It has not run before this position");
 }
 
@@ -751,8 +761,9 @@ function follow(position, place) {
 async function findCause() {
   engine.askFailure();
   const text = "Looking for the instruction that failed";
-  if (!(await finish("search", engine, { text, show: showWork, cancelled: stopSearch }))) return;
-  const failure = engine.answer();
+  const found = await search({ text, show: showWork, cancelled: stopSearch });
+  if (!found) return;
+  const failure = found.answer;
   if (failure) follow(failure.position, failure.source);
   else notify("No instruction failed; the program ended by itself");
 }
@@ -806,7 +817,7 @@ async function showCause() {
   if (register) engine.askRegisterWrite(register);
   else if (disk !== undefined) engine.askDiskWrite(disk, 4);
   else engine.askMemoryWrite(addr, 4);
-  const done = await finish("search", engine, {
+  const found = await search({
     text: "Looking for what wrote it",
     show: (shown) => box.replaceChildren(described, shown),
     cancelled: () => {
@@ -816,8 +827,8 @@ async function showCause() {
       box.replaceChildren(described, again);
     },
   });
-  if (!done) return;
-  const write = engine.answer();
+  if (!found) return;
+  const write = found.answer;
   const parts = [described];
   if (write.kind === "start") {
     parts.push(element("p", "quiet", "It has not changed since the start."));
