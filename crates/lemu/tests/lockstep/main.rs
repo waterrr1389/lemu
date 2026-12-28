@@ -12,6 +12,7 @@
 #![cfg(unix)]
 
 mod qemu;
+mod shared;
 
 use lemu::{
     Access, AccessKind, Computer, Config, Input, Machine, Observer, Stop, Trap,
@@ -614,7 +615,7 @@ impl Hart {
 }
 
 /// The last instruction and what became of it, for messages.
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct Last {
     pc: u64,
     raw: u32,
@@ -1014,14 +1015,20 @@ fn controls(kind: Hart, hart: u8, machine: &Machine, qemu: &mut Qemu) -> Vec<Str
     different
 }
 
-fn compare(hart: Hart) {
+/// Which programs to run.
+fn seeds() -> Range<u64> {
     let number = |name| std::env::var(name).ok()?.parse().ok();
-    let rounds = number("LEMU_ROUNDS").unwrap_or(100);
     let first = number("LEMU_SEED").unwrap_or(1);
+    first..first + number("LEMU_ROUNDS").unwrap_or(100)
+}
+
+fn compare(hart: Hart) {
+    let seeds = seeds();
+    let rounds = seeds.end - seeds.start;
     let mut qemu = hart.qemu();
     let mut steps = 0;
     let mut failures = vec![];
-    for seed in first..first + rounds {
+    for seed in seeds {
         match round(hart, &mut qemu, seed) {
             Ok(count) => steps += count,
             Err(failure) => failures.push(failure),
@@ -1202,7 +1209,7 @@ impl Observer<Machine> for Log {
 fn every_step_is_the_same_for_a_fresh_copy() {
     for seed in 0..60 {
         let hart = Hart {
-            harts: 1,
+            harts: if seed % 5 < 3 { 1 } else { 3 },
             xlen: if seed % 2 == 0 {
                 Xlen::Rv32
             } else {
