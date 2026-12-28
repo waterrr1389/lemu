@@ -270,6 +270,8 @@ const scenarios = {
   async "the page lives on while it searches a long past"() {
     await evaluate(`document.querySelector("#run").textContent === "Pause"
       && document.querySelector("#run").click()`);
+    // On a fast computer the searches would end before they show their progress.
+    await call("Emulation.setCPUThrottlingRate", { rate: 6 });
     // Nothing ever wrote to this word, but its neighbours change all the time.
     await selectWord("ticks+0x4");
     const there = await clickInSearch("#back");
@@ -293,6 +295,7 @@ const scenarios = {
     await picture("opening");
     await until("the saved run", `document.querySelector("#position")?.value.replaceAll(",", "") === "${at}"`, 60_000);
     assert.ok(await evaluate(`!document.querySelector("main").inert`));
+    await call("Emulation.setCPUThrottlingRate", { rate: 1 });
   },
 
   async "another command is typed before one that was typed"() {
