@@ -299,6 +299,18 @@ fn debug(server: &Server, commands: &[&str]) -> (String, String) {
     Gdb::start(server, Path::new(LEDGER), commands).finish()
 }
 
+/// As `debug`, from `main` on, with a past that GDB can go back to. LeMU always
+/// has one. With QEMU, GDB records it by itself, which needs GDB 17.
+#[track_caller]
+fn debug_past(server: &Server, commands: &[&str]) -> String {
+    let mut all = vec!["tbreak main", "continue"];
+    if is_qemu() {
+        all.push("record full");
+    }
+    all.extend(commands);
+    debug(server, &all).0
+}
+
 /// The texts appear in this order.
 #[track_caller]
 fn assert_order(text: &str, expected: &[&str]) {
@@ -800,7 +812,7 @@ fn steps_go_back_over_and_out_of_calls() {
 
 #[test]
 #[ignore = "needs GDB"]
-fn a_change_in_the_past_has_another_future() {
+fn a_change_in_the_past_keeps_the_old_future() {
     if only_lemu("it does not go back") {
         return;
     }
@@ -1113,6 +1125,323 @@ fn a_variable_of_a_process_is_watched_while_the_kernel_writes_it() {
             "memmove (dst=",
             "in copyout (",
             "in sys_fstat ()",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn going_back_to_a_watchpoint_finds_who_wrote_last() {
+    let server = Server::ledger();
+    let text = debug_past(
+        &server,
+        &[
+            "break halt",
+            "continue",
+            "print ledger.limit",
+            "watch ledger.limit",
+            "reverse-continue",
+            "print day",
+            "print ledger.limit",
+            "reverse-continue",
+            "print day",
+            "print ledger.limit",
+            "backtrace",
+            // The same writes again, in the other direction.
+            "continue",
+            "continue",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "Breakpoint 2, _start () at ./start.S:",
+            "$1 = 429496729690",
+            "+reverse-continue",
+            "Hardware watchpoint 3: ledger.limit",
+            // The machine is before the write.
+            "Old value = 429496729690",
+            "New value = 90",
+            "in main () at ./ledger.c:",
+            "ledger.receipts[day] = amount;",
+            "$2 = 9",
+            "$3 = 90",
+            "+reverse-continue",
+            "Old value = 90",
+            "New value = 5000",
+            "$4 = 8",
+            "$5 = 5000",
+            "#0  0x",
+            "in main ()",
+            "+continue",
+            "Old value = 5000",
+            "New value = 90",
+            "+continue",
+            "Old value = 90",
+            "New value = 429496729690",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_place_behind_a_pointer_is_watched_backwards() {
+    let server = Server::ledger();
+    let text = debug_past(
+        &server,
+        &[
+            "break deposit if amount == 50",
+            "continue",
+            "watch -l account->balance",
+            "reverse-continue",
+            "print amount",
+            "reverse-continue",
+            "print amount",
+            "print *account",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "Breakpoint 2, deposit (account=0x80001020 <wages>, amount=50)",
+            "Hardware watchpoint 3: -location account->balance",
+            // The day between belongs to the other account.
+            "Old value = 1040",
+            "New value = 1010",
+            "= 30",
+            "Old value = 1010",
+            "New value = 1000",
+            "= 10",
+            "balance = 1000, deposits = 0,",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn going_back_stops_at_breakpoints() {
+    let server = Server::ledger();
+    let text = debug_past(
+        &server,
+        &[
+            "break print_number",
+            "continue",
+            "break deposit",
+            "reverse-continue",
+            "backtrace",
+            "print ledger.total",
+            "reverse-continue",
+            "print ledger.total",
+            "condition 3 amount == 30",
+            "reverse-continue",
+            "print ledger.total",
+            "delete 3",
+            "continue",
+            "print ledger.total",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "Breakpoint 2, print_number (value=550)",
+            "Breakpoint 3, deposit (account=0x80001000 <savings>, amount=100)",
+            "#1  0x",
+            "in pay (account=0x80001000 <savings>, day=10)",
+            "in main ()",
+            "$1 = 450",
+            "Breakpoint 3, deposit (account=0x80001020 <wages>, amount=90)",
+            "$2 = 360",
+            "Breakpoint 3, deposit (account=0x80001020 <wages>, amount=30)",
+            "$3 = 30",
+            // GDB says there that its own recording ends, not the breakpoint.
+            "print_number (value=550)",
+            "$4 = 550",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn steps_go_back_over_the_lines_of_the_source() {
+    let server = Server::ledger();
+    let text = debug_past(
+        &server,
+        &[
+            // What comes next is in the past, too.
+            "tbreak print_number",
+            "continue",
+            "tbreak deposit if amount == 30",
+            "reverse-continue",
+            "step",
+            "print $here = $pc",
+            "stepi",
+            "print $pc == $here",
+            "reverse-stepi",
+            "print $pc == $here",
+            "print account->balance",
+            "reverse-step",
+            "print account->balance",
+            // Out of the function, at the call.
+            "reverse-step",
+            "reverse-step",
+            "next",
+            "next",
+            // Over the call, and into it from behind.
+            "reverse-next",
+            "print ledger.total",
+            "next",
+            "reverse-step",
+            "print ledger.total",
+            "reverse-finish",
+            "print ledger.total",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "deposit (account=0x80001020 <wages>, amount=30)",
+            "+step",
+            "account->deposits++;",
+            "+stepi",
+            "= 0",
+            "+reverse-stepi",
+            "= 1",
+            "= 1040",
+            "+reverse-step",
+            "account->balance += amount;",
+            "= 1010",
+            "+reverse-step",
+            "pay (account=0x80001020 <wages>, day=3)",
+            "deposit(account, amount);",
+            "+reverse-step",
+            "int amount = day * 10;",
+            "+next",
+            "deposit(account, amount);",
+            "+next",
+            "return amount;",
+            "+reverse-next",
+            "deposit(account, amount);",
+            "= 30",
+            "+next",
+            "return amount;",
+            "+reverse-step",
+            "deposit (account=0x80001020 <wages>, amount=30)",
+            "}",
+            "= 60",
+            "+reverse-finish",
+            "in pay (account=0x80001020 <wages>, day=3)",
+            "deposit(account, amount);",
+            "= 30",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn going_back_ends_where_the_past_begins() {
+    let server = Server::ledger();
+    let text = debug_past(
+        &server,
+        &[
+            "tbreak deposit",
+            "continue",
+            "reverse-continue",
+            "print $start = $pc",
+            "reverse-stepi",
+            "print $pc == $start",
+            "tbreak deposit",
+            "continue",
+        ],
+    );
+    let refused = "Backward execution from here not possible.";
+    let start = if is_qemu() {
+        "main () at"
+    } else {
+        "_start () at"
+    };
+    assert_order(
+        &text,
+        &[
+            "+reverse-continue",
+            refused,
+            start,
+            "+reverse-stepi",
+            refused,
+            "$2 = 1",
+            "deposit (account=0x80001020 <wages>, amount=10)",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_change_in_the_past_gives_another_future() {
+    let server = Server::ledger();
+    let text = debug_past(
+        &server,
+        &[
+            "break print_number",
+            "continue",
+            "tbreak deposit if amount == 70",
+            "reverse-continue",
+            "set variable amount = 1070",
+            "continue",
+            "print savings.balance + wages.balance",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "print_number (value=550)",
+            "deposit (account=0x80001020 <wages>, amount=70)",
+            "+continue",
+            "print_number (value=1550)",
+            "= 2550",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn the_past_of_xv6_tells_who_let_a_process_run() {
+    if only_lemu("GDB cannot record what a kernel does") {
+        return;
+    }
+    let mut server = Server::xv6();
+    let gdb = Gdb::xv6(
+        &server,
+        &[
+            "break kexec if path[0] == 'l'",
+            "continue",
+            "print cpus[0].proc->pid",
+            "watch -l cpus[0].proc->state",
+            "reverse-continue",
+            "backtrace 1",
+            "print p->pid",
+            "delete",
+            "break kfork",
+            "reverse-continue",
+            "print cpus[0].proc->name",
+            "backtrace",
+        ],
+    );
+    server.output.wait_for("init: starting sh\n$ ");
+    server.enter("ls\n");
+    let (text, _) = gdb.finish();
+    assert_order(
+        &text,
+        &[
+            "Breakpoint 1, kexec (path=",
+            "$1 = 3",
+            "Hardware watchpoint 2: -location cpus[0].proc->state",
+            "Old value = RUNNING",
+            "New value = RUNNABLE",
+            "scheduler () at kernel/proc.c:",
+            "$2 = 3",
+            "Breakpoint 3, kfork () at kernel/proc.c:",
+            "\"sh\"",
+            "in sys_fork () at kernel/sysproc.c:",
+            "in usertrap () at kernel/trap.c:",
         ],
     );
 }
