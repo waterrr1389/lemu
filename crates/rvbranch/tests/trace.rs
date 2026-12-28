@@ -758,6 +758,50 @@ fn a_return_to_another_stack_goes_on_in_its_thread() {
 const USER: u64 = 0x1_0000;
 const SATP: u16 = 0x180;
 
+/// A new process begins in the function that made it, whose caller called it in
+/// another process.
+#[test]
+fn a_new_thread_leaves_the_function_that_it_begins_in() {
+    let code = [
+        0x0000_0297, // auipc t0, 0
+        0x0182_8293, // addi t0, t0, 24: fork
+        0x3412_9073, // csrw mepc, t0
+        0x0102_8093, // addi ra, t0, 16: parent, behind its call
+        0x8001_0137, // lui sp, 0x80010
+        0x3020_0073, // mret
+        0x0000_0513, // fork: li a0, 0
+        0x0000_8067, // ret
+        0x0000_0013, // parent: nop
+        0xff5f_f0ef, // jal fork
+        0x0000_0013, // nop
+        0x0080_00ef, // jal leaf
+        0xffdf_f06f, // j .-4
+        0x0000_0013, // leaf: nop
+        0xffdf_f06f, // j leaf
+    ];
+    let names = [
+        ("kernel", RAM_BASE, 24),
+        ("fork", RAM_BASE + 24, 8),
+        ("parent", RAM_BASE + 32, 20),
+        ("leaf", RAM_BASE + 52, 8),
+    ];
+    let symbols = functions(&code, &names);
+    let mut run = load(&code);
+    finish(&mut run, &[], 30);
+    for start in [0, 2] {
+        let trace = Trace::new(run.recording(), start..run.position(), symbols.clone()).unwrap();
+        let stack = |position| -> Vec<String> {
+            let frames = trace.call_stack(position);
+            frames.iter().map(|f| trace.function_name(f.func)).collect()
+        };
+        assert_eq!(stack(6), ["fork"], "{start}");
+        assert_eq!(stack(8), ["parent"], "{start}");
+        assert_eq!(stack(run.position()), ["parent", "leaf"], "{start}");
+    }
+    let frames = run.recording().call_stack(8, &symbols).unwrap();
+    assert_eq!(frames.last().unwrap().func, RAM_BASE + 32);
+}
+
 /// Three processes with the same code at the same addresses and the same stack
 /// pointer, which take turns with every trap, and their address spaces. They go
 /// on `skip` bytes after what trapped. Without their `code`, it is that they

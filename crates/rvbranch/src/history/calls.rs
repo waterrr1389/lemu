@@ -304,7 +304,10 @@ impl Calls {
             {
                 return self.unwind(depth + 1, end);
             }
-            if self.stack.open.len() == 1 && self.stack.open[0].partial {
+            // The first thread begins with the program, so nobody called it. A
+            // later one may begin inside calls, as a process that is forked does.
+            let is_called = self.stack.open[0].partial || self.stack.thread != 0;
+            if self.stack.open.len() == 1 && is_called {
                 return self.leave(end, next);
             }
         }
