@@ -18,6 +18,7 @@ use std::{
 };
 
 const LEDGER: &str = "ledger.elf";
+const CALLS: &str = "calls.elf";
 /// The directory of the program, which its debug information starts from.
 const SOURCES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/gdb");
 /// Much longer than anything here takes.
@@ -1784,4 +1785,394 @@ fn a_step_goes_back_over_the_time_of_other_processes() {
             "$5 = 2",
         ],
     );
+}
+
+/// What LeMU says when a change in the past begins another future.
+const ANOTHER_FUTURE: &str = "This is another future now.";
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_call_in_the_past_changes_nothing_there() {
+    if only_lemu("GDB does not go back after a call") {
+        return;
+    }
+    let server = Server::ledger();
+    let (text, errors) = debug(
+        &server,
+        &[
+            "tbreak halt",
+            "continue",
+            "tbreak deposit if amount == 70",
+            "reverse-continue",
+            "print $here = $pc",
+            // It changes two variables on its way.
+            "print pay(&savings, 5)",
+            "print pay(&savings, 6)",
+            "print savings.balance",
+            "print ledger.total",
+            "print $pc == $here",
+            "watch ledger.limit",
+            "continue",
+            "print ledger.total",
+            "reverse-continue",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "deposit (account=0x80001020 <wages>, amount=70)",
+            "$2 = 50",
+            "$3 = 60",
+            "+print savings.balance",
+            "= 120",
+            "= 210",
+            "= 1",
+            "Old value = 5000",
+            "New value = 90",
+            "= 450",
+            "Old value = 90",
+            "New value = 5000",
+        ],
+    );
+    assert!(!(text + &errors).contains(ANOTHER_FUTURE));
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_call_in_the_past_can_stop_and_be_finished() {
+    if only_lemu("GDB does not go back after a call") {
+        return;
+    }
+    let server = Server::ledger();
+    let (text, errors) = debug(
+        &server,
+        &[
+            "tbreak halt",
+            "continue",
+            "tbreak deposit if amount == 70",
+            "reverse-continue",
+            "tbreak deposit",
+            "print pay(&savings, 5)",
+            "backtrace",
+            "next",
+            "print savings.balance",
+            "finish",
+            "finish",
+            "print savings.balance",
+            "backtrace 1",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "+print pay(&savings, 5)",
+            "deposit (account=0x80001000 <savings>, amount=50)",
+            "in pay (account=0x80001000 <savings>, day=5)",
+            "<function called from gdb>",
+            "in pay (account=0x80001020 <wages>, day=7)",
+            "+next",
+            "= 170",
+            "+finish",
+            "pay (account=0x80001000 <savings>, day=5)",
+            "+finish",
+            "= 50",
+            "+print savings.balance",
+            "= 120",
+            "#0  deposit (account=0x80001020 <wages>, amount=70)",
+        ],
+    );
+    let all = text + &errors;
+    assert!(all.contains("in a future of its own"), "{all}");
+    assert!(!all.contains(ANOTHER_FUTURE), "{all}");
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_call_after_a_change_in_the_past_is_part_of_the_new_future() {
+    if only_lemu("GDB does not go back after a call") {
+        return;
+    }
+    let server = Server::ledger();
+    let (text, errors) = debug(
+        &server,
+        &[
+            "break print_number",
+            "continue",
+            "tbreak deposit if amount == 70",
+            "reverse-continue",
+            "set variable savings.balance = 1",
+            "set $s11 = 77",
+            "print pay(&savings, 5)",
+            "print savings.balance",
+            "print $s11",
+            "continue",
+            "print savings.balance",
+            "print ledger.total",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "+print pay(&savings, 5)",
+            "= 50",
+            "= 51",
+            "= 77",
+            "print_number (value=600)",
+            // The days 8 and 10 were still to come.
+            "= 231",
+            "= 600",
+        ],
+    );
+    let all = text + &errors;
+    assert_eq!(all.matches(ANOTHER_FUTURE).count(), 1, "{all}");
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn leaving_a_function_in_the_past_gives_another_future() {
+    if only_lemu("GDB does not go back after it") {
+        return;
+    }
+    for leave in ["return", "jump 33"] {
+        let server = Server::ledger();
+        let (text, errors) = debug(
+            &server,
+            &[
+                "break print_number",
+                "continue",
+                "tbreak deposit if amount == 70",
+                "reverse-continue",
+                leave,
+                "continue",
+            ],
+        );
+        let total = if leave == "return" { 480 } else { 550 };
+        let value = format!("print_number (value={total})");
+        assert_order(&text, &["amount=70)", leave, &value]);
+        let all = text + &errors;
+        assert!(all.contains(ANOTHER_FUTURE), "{all}");
+    }
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_call_stops_at_a_breakpoint_on_its_first_instruction() {
+    let server = Server::ledger();
+    let (text, _) = debug(
+        &server,
+        &[
+            "tbreak main",
+            "continue",
+            "tbreak *pay",
+            "print pay(&savings, 5)",
+            "print $pc == pay",
+            "finish",
+            "print savings.balance",
+            "tbreak *deposit",
+            "set $ra = $pc",
+            "set $pc = deposit",
+            "continue",
+            "print $pc == deposit",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "Temporary breakpoint 2, pay (",
+            "= 1",
+            "+finish",
+            "= 50",
+            // The present is changed by a call, as in every GDB.
+            "= 50",
+            "Temporary breakpoint 3, deposit (",
+            "= 1",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_call_passes_arguments_of_every_kind() {
+    let server = Server::start(&Path::new(SOURCES).join(CALLS));
+    let mut commands = vec!["break doubled", "continue"];
+    if !is_qemu() {
+        commands.extend(["tbreak halt", "continue", "reverse-continue"]);
+    }
+    commands.extend([
+        "delete",
+        "print calls",
+        "print divide(1, 8)",
+        "print add_pair(pair)",
+        "print add_ends(many)",
+        "print doubled(many)",
+        "print add_last(0, 0, 0, 0, 0, 0, 0, 0, 20, 30)",
+        "print many",
+        "print calls",
+        "print quotient",
+    ]);
+    let (text, _) = Gdb::start(&server, Path::new(CALLS), &commands).finish();
+    // The past stays as it was, the present does not.
+    let (calls, quotient) = if is_qemu() { (9, 0.125) } else { (4, 0.5) };
+    assert_order(
+        &text,
+        &[
+            "doubled (many=",
+            "+print calls",
+            "= 4",
+            "+print divide",
+            "= 0.125",
+            "= 15",
+            "= 7",
+            "= {values = {2, 4, 6, 8, 10, 12}}",
+            "= 50",
+            "= {values = {1, 2, 3, 4, 5, 6}}",
+            "+print calls",
+            &format!("= {calls}"),
+            &format!("= {quotient}"),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn a_function_of_xv6_can_be_called_in_the_past() {
+    if only_lemu("GDB cannot record what a kernel does") {
+        return;
+    }
+    let mut server = Server::xv6();
+    let gdb = Gdb::xv6(
+        &server,
+        &[
+            "tbreak kexec if path[0] == 'l'",
+            "continue",
+            "tbreak uvmcopy",
+            "reverse-continue",
+            "print myproc()->pid",
+            "print *myproc()",
+            "print myproc()->name",
+            "tbreak kexec",
+            "continue",
+            "print myproc()->pid",
+        ],
+    );
+    server.output.wait_for("init: starting sh\n$ ");
+    server.enter("ls\n");
+    let (text, errors) = gdb.finish();
+    assert_order(
+        &text,
+        &[
+            "kexec (path=",
+            "uvmcopy (old=",
+            "$1 = 2",
+            "$2 = {lock = {",
+            "pid = 2,",
+            "= \"sh\"",
+            "kexec (path=",
+            "\"ls\"",
+            "= 3",
+        ],
+    );
+    assert!(!(text + &errors).contains(ANOTHER_FUTURE));
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn monitor_finds_where_a_field_of_xv6_comes_from() {
+    if only_lemu("its monitor has other commands") {
+        return;
+    }
+    let server = Server::xv6();
+    let gdb = Gdb::xv6(
+        &server,
+        &[
+            "break uvmcopy",
+            "continue",
+            "up",
+            // GDB knows the types, LeMU the past.
+            "eval \"monitor last u32[%p]\", &np->pid",
+            "eval \"monitor origin u32[%p]\", &np->pid",
+            "eval \"monitor last u32[%p]\", &np->pid",
+            "monitor mark fork",
+            "monitor goto last",
+            "stepi",
+            "backtrace",
+            "print p->pid",
+            "monitor goto fork",
+            "stepi",
+            "up",
+            "print np->pid",
+            "monitor step",
+        ],
+    );
+    let (text, errors) = gdb.finish();
+    assert_order(
+        &text,
+        &[
+            "Breakpoint 1, uvmcopy (",
+            "+stepi",
+            "allocproc () at kernel/proc.c:",
+            "in kfork () at kernel/proc.c:",
+            "in sys_fork () at kernel/sysproc.c:",
+            "= 0",
+            "+stepi",
+            "uvmcopy (old=",
+            "= 2",
+        ],
+    );
+    assert_order(
+        &errors,
+        &[
+            "allocproc",
+            "wrote 0x2",
+            "allocpid",
+            "nextpid",
+            "use `stepi` of GDB, without `monitor`",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn monitor_switches_between_two_futures_of_xv6() {
+    if only_lemu("its monitor has other commands") {
+        return;
+    }
+    let server = Server::xv6();
+    let gdb = Gdb::xv6(
+        &server,
+        &[
+            "break uvmcopy",
+            "continue",
+            "tbreak allocpid",
+            "reverse-continue",
+            "set variable nextpid = 41",
+            "continue",
+            "up",
+            "print np->pid",
+            "monitor machines",
+            "monitor switch main.2",
+            "stepi",
+            "up",
+            "print np->pid",
+            "monitor switch main",
+            "stepi",
+            "up",
+            "print np->pid",
+        ],
+    );
+    let (text, errors) = gdb.finish();
+    assert_order(
+        &text,
+        &[
+            "allocpid () at kernel/proc.c:",
+            "Breakpoint 1, uvmcopy (",
+            "$1 = 41",
+            "+monitor switch main.2",
+            "$2 = 2",
+            "+monitor switch main",
+            "$3 = 41",
+        ],
+    );
+    let all = text + &errors;
+    assert!(all.contains(ANOTHER_FUTURE), "{all}");
 }

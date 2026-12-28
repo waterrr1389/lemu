@@ -1,9 +1,10 @@
 # Programs for the tests of `lemu gdb`
 
-`ledger.elf` is what most of `tests/gdb.rs` debugs. It is made from `ledger.c`
-and `start.S` by `build.sh`, for the board `basic`, with debug information and
-without optimization. It also runs on QEMU's `virt`, whose GDB server is the
-independent reference for these tests.
+`ledger.elf` is what most of `tests/gdb.rs` debugs, and `calls.elf` has
+functions for GDB to call. `build.sh` makes each from its C file and `start.S`,
+for the board `basic`, with debug information and without optimization. They
+also run on QEMU's `virt`, whose GDB server is the independent reference for
+these tests.
 
 ```sh
 # with riscv64-linux-gnu-gdb, gdb-multiarch, gdb, or what LEMU_GDB names
