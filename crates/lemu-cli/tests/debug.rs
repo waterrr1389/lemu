@@ -613,3 +613,42 @@ fn floating_point_registers_hold_numbers() {
         ],
     );
 }
+
+#[test]
+fn every_future_is_seen_from_above() {
+    let path = program("above.bin");
+    let (text, _) = debug(
+        &path,
+        "answer 3\ncontinue\ngoto 3\nset a0 = 100\ncontinue\nblickwinkel\nhelp\n",
+    );
+    let line = |name: &str| {
+        let mut lines = text
+            .lines()
+            .skip_while(|line| !line.starts_with("Seen from"));
+        lines
+            .find(|line| line.get(2..).is_some_and(|rest| rest.starts_with(name)))
+            .unwrap()
+    };
+    // The one that was changed left the other one halfway.
+    let (kept, changed) = (line("main.2 "), line("main "));
+    assert!(kept.contains("──") && !kept.contains('└'), "{text}");
+    assert!(
+        changed.starts_with('*') && changed.contains("  └──"),
+        "{text}"
+    );
+    assert_order(&text, &["main.2  ─", "* main ", "└"]);
+    // The help does not give it away.
+    assert_eq!(text.matches("blickwinkel").count(), 1, "{text}");
+}
+
+#[test]
+fn seventeen_is_noticed() {
+    let path = file("seventeen.bin");
+    // j .
+    std::fs::write(&path, 0x0000_006f_u32.to_le_bytes()).unwrap();
+    let (text, _) = debug(&path, "step 20\ngoto 16\ngoto 17\n");
+    assert_eq!(text.matches("Seventeen, now and ever.").count(), 1);
+    let (text, _) = debug(&path, &"fork\n".repeat(18));
+    assert_order(&text, &["`main.17`", "The seventeenth.", "`main.18`"]);
+    assert_eq!(text.matches("The seventeenth.").count(), 1);
+}

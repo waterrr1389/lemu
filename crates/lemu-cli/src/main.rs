@@ -22,9 +22,15 @@ mod exit {
     pub const INTERRUPTED: u8 = 130;
 }
 
+/// What `--version` prints; the first line is that of `-V`.
+const WELCOME: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "\nWelcome to LeMU, 51 metres below the surface."
+);
+
 /// Run a computer, stop it anywhere, go back, and change what happens next.
 #[derive(Parser)]
-#[command(name = "lemu", version, max_term_width = 90)]
+#[command(name = "lemu", version, long_version = WELCOME, max_term_width = 90)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

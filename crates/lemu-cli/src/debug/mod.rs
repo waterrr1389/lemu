@@ -1,6 +1,7 @@
 //! The debugger: a machine that can be stopped, looked at, changed, and moved
 //! forwards and backwards in time.
 
+mod above;
 mod commands;
 pub mod describe;
 pub mod expr;
