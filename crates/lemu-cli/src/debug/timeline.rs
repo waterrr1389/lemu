@@ -4,6 +4,7 @@ use super::{
     memory,
     stops::{Hit, Lookout, Point},
 };
+use crate::run::Due;
 use lemu::{
     Access, Computer, Edit, Event, Execution, Flow, Input, Machine, Observer, Progress, Recording,
     Step, Stop, Trap,
@@ -44,9 +45,9 @@ pub trait Live {
         let _ = run;
         !waiting
     }
-    /// The most steps of the next part, and the time of the machine's clock at
-    /// which it ends early.
-    fn part(&self) -> (u64, Option<u64>) {
+    /// The most steps of the next part, and when it ends early because the
+    /// machine has to wait for the real clock.
+    fn part(&self) -> (u64, Option<Due>) {
         (SLICE, None)
     }
 }
@@ -173,7 +174,7 @@ struct Listener<'a> {
     lookout: Lookout<'a>,
     goal: Goal,
     arrived: bool,
-    due: Option<u64>,
+    due: Option<Due>,
     /// Whether there is a goal or a time, so that runs with only points ask
     /// once before each step.
     more: bool,
@@ -186,10 +187,10 @@ impl Listener<'_> {
             Goal::Step(stepper) => stepper.stop(machine),
             Goal::Leave(leaving) => leaving.arrived(machine),
         };
-        self.arrived || self.due.is_some_and(|due| machine.time() > due)
+        self.arrived || self.due.is_some_and(|due| due.has_passed(machine))
     }
 
-    fn set_due(&mut self, due: Option<u64>) {
+    fn set_due(&mut self, due: Option<Due>) {
         self.due = due;
         self.more = due.is_some() || !matches!(self.goal, Goal::Nothing);
     }
@@ -414,7 +415,7 @@ impl Timeline {
             let plain = points.is_empty() && matches!(listener.goal, Goal::Nothing);
             let stop = match due {
                 None if plain => self.run.run(steps),
-                Some(due) if plain => self.run.run_until(steps, |machine| machine.time() > due),
+                Some(due) if plain => self.run.run_until(steps, |machine| due.has_passed(machine)),
                 _ => self.run.run_with(steps, &mut listener),
             };
             live.exchange(&mut self.run);

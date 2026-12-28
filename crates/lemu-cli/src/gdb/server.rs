@@ -13,7 +13,7 @@ use crate::{
         timeline::{Live, Reason},
     },
     load::Loaded,
-    run::{BURST, Console, Run},
+    run::{BURST, Console, Due, Run},
 };
 use lemu::{Accesses, Computer, Edit, Machine, Stop, Watch, riscv::Exception};
 use std::{
@@ -129,7 +129,7 @@ impl Live for &mut Console {
     fn go_on(&mut self, run: &mut Run, waiting: bool) -> bool {
         self.listen_or_rest(run, waiting)
     }
-    fn part(&self) -> (u64, Option<u64>) {
+    fn part(&self) -> (u64, Option<Due>) {
         (BURST, self.due())
     }
 }
