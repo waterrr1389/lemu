@@ -4,10 +4,13 @@
 //! With `LEMU_GDB_SERVER=qemu` the same tests ask the GDB server of QEMU, an
 //! independent reference. What a program does is the same there, and so is what
 //! GDB says about it. Tests of what only LeMU does pass over it.
+//!
+//! Tests with xv6 need `LEMU_XV6=DIR`, where DIR is from `tests/xv6/build.sh`,
+//! and are for release builds.
 
 use std::{
-    io::{BufRead, BufReader, Read},
-    path::Path,
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
     process::{Child, ChildStderr, ChildStdin, Command, Stdio},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
@@ -94,23 +97,30 @@ struct Server {
     port: u16,
     /// The console of the machine.
     output: Output,
-    _input: ChildStdin,
+    input: ChildStdin,
     _errors: Output,
 }
 
 impl Server {
     fn start(program: &Path) -> Self {
+        Self::with_disk(program, None)
+    }
+
+    fn with_disk(program: &Path, disk: Option<&Path>) -> Self {
         if is_qemu() {
-            return Self::start_qemu(program);
+            return Self::start_qemu(program, disk);
         }
         let mut lemu = Command::new(env!("CARGO_BIN_EXE_lemu"));
         lemu.arg("gdb").arg(program).args(["--port", "0"]);
+        if let Some(disk) = disk {
+            lemu.arg("--disk").arg(disk);
+        }
         Self::spawn(&mut lemu, |line| {
             line.strip_prefix("Waiting for gdb on 127.0.0.1:")
         })
     }
 
-    fn start_qemu(program: &Path) -> Self {
+    fn start_qemu(program: &Path, disk: Option<&Path>) -> Self {
         const ELF_CLASS: usize = 4;
         let bits = match std::fs::read(program).unwrap()[ELF_CLASS] {
             1 => 32,
@@ -125,6 +135,16 @@ impl Server {
             .args(["-S", "-chardev", socket, "-gdb", "chardev:gdb"])
             .arg("-kernel")
             .arg(program);
+        if let Some(disk) = disk {
+            // As xv6's Makefile does, but the file stays as it is.
+            let drive = "if=none,format=raw,id=x0,snapshot=on,file=";
+            qemu.args(["-global", "virtio-mmio.force-legacy=false"])
+                .args([
+                    "-device",
+                    "virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
+                ])
+                .args(["-drive", &format!("{drive}{}", disk.display())]);
+        }
         Self::spawn(&mut qemu, |line| {
             let (_, address) = line.split_once("disconnected:tcp:127.0.0.1:")?;
             Some(address.split_once(',')?.0)
@@ -142,7 +162,7 @@ impl Server {
         Self {
             port: port.unwrap_or_else(|| panic!("no port in {line:?}")),
             output: Output::of(child.stdout.take().unwrap()),
-            _input: child.stdin.take().unwrap(),
+            input: child.stdin.take().unwrap(),
             _errors: Output::of(errors),
             child,
         }
@@ -151,6 +171,17 @@ impl Server {
     fn ledger() -> Self {
         Self::start(&Path::new(SOURCES).join(LEDGER))
     }
+
+    fn xv6() -> Self {
+        let tree = xv6();
+        Self::with_disk(&tree.join("kernel/kernel"), Some(&tree.join("fs.img")))
+    }
+
+    /// Types into the console of the machine.
+    fn enter(&mut self, text: &str) {
+        self.input.write_all(text.as_bytes()).unwrap();
+        self.input.flush().unwrap();
+    }
 }
 
 impl Drop for Server {
@@ -158,6 +189,12 @@ impl Drop for Server {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// The tree of xv6 with everything built.
+fn xv6() -> PathBuf {
+    let folder = std::env::var("LEMU_XV6").expect("LEMU_XV6 names a folder");
+    std::fs::canonicalize(folder).unwrap()
 }
 
 fn gdb_program() -> String {
@@ -183,6 +220,29 @@ struct Gdb {
 
 impl Gdb {
     fn start(server: &Server, program: &Path, commands: &[&str]) -> Self {
+        let mut gdb = Self::command(Path::new(SOURCES));
+        gdb.arg(program)
+            .args(["-ex", &format!("target remote 127.0.0.1:{}", server.port)]);
+        Self::spawn(gdb, commands)
+    }
+
+    /// As in the course: GDB is started in the tree without a program, and
+    /// xv6's own `.gdbinit` does the rest.
+    fn xv6(server: &Server, commands: &[&str]) -> Self {
+        let tree = xv6();
+        let settings = std::fs::read_to_string(tree.join(".gdbinit.tmpl-riscv")).unwrap();
+        assert!(settings.contains(":1234"), "{settings}");
+        // Its Makefile fills the port in, too.
+        let settings = settings.replace(":1234", &format!(":{}", server.port));
+        let name = format!("xv6-{}.gdbinit", server.port);
+        let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        std::fs::write(&file, settings).unwrap();
+        let mut gdb = Self::command(&tree);
+        gdb.arg("-x").arg(file);
+        Self::spawn(gdb, commands)
+    }
+
+    fn command(directory: &Path) -> Command {
         let mut gdb = Command::new(gdb_program());
         // Neither the user's settings nor the network matter here, and a GDB
         // may be installed without the files that its Python needs.
@@ -190,14 +250,16 @@ impl Gdb {
             .args(["-iex", "set debuginfod enabled off"])
             .args(["-iex", "set python print-stack none"])
             .args(["-ex", "set width 0"])
-            .args(["-ex", &format!("target remote 127.0.0.1:{}", server.port)]);
+            .current_dir(directory);
+        gdb
+    }
+
+    fn spawn(mut gdb: Command, commands: &[&str]) -> Self {
         for command in commands {
             // `set trace-commands` prints them elsewhere in newer versions.
             gdb.args(["-ex", &format!("echo +{command}\\n"), "-ex", command]);
         }
         let mut child = gdb
-            .arg(program)
-            .current_dir(SOURCES)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -643,4 +705,184 @@ fn a_program_of_32_bits_has_registers_of_32_bits() {
     );
     let (text, _) = gdb.finish();
     assert_order(&text, &["Breakpoint 1, 0x", "in main ()", "= 4", "<main"]);
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn the_kernel_of_xv6_stops_where_it_copies_a_process() {
+    let server = Server::xv6();
+    let gdb = Gdb::xv6(
+        &server,
+        &[
+            "break kernel/vm.c:uvmcopy",
+            "continue",
+            "backtrace",
+            "up",
+            "print *p",
+            "print np->pid",
+            "print/x $scause",
+            "print/x (unsigned long) $satp >> 60",
+            "print cpus[0].proc == p",
+            "print *(int *) 0x1000",
+            "info threads",
+        ],
+    );
+    let (text, errors) = gdb.finish();
+    assert_order(
+        &text,
+        &[
+            "Breakpoint 1, uvmcopy (old=0x",
+            "at kernel/vm.c:",
+            "for (i = 0; i < sz; i += PGSIZE) {",
+            "#0  uvmcopy (",
+            "in kfork () at kernel/proc.c:",
+            "in sys_fork () at kernel/sysproc.c:",
+            "in syscall () at kernel/syscall.c:",
+            "in usertrap () at kernel/trap.c:",
+            "+up",
+            "if (uvmcopy(p->pagetable, np->pagetable, p->sz) < 0) {",
+            "= {lock = {locked = 0, name = 0x",
+            "\"proc\", cpu = 0x0}, state = RUNNING,",
+            "pid = 1, parent = 0x0,",
+            "name = \"init\",",
+            "$2 = 2",
+            // A system call, with Sv39.
+            "$3 = 0x8",
+            "$4 = 0x8",
+            "$5 = 1",
+            "+info threads",
+            "* 1 ",
+        ],
+    );
+    let expected = "Cannot access memory at address 0x1000";
+    assert!(errors.contains(expected), "{errors}");
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn a_user_program_of_xv6_has_its_own_names_and_memory() {
+    let mut server = Server::xv6();
+    let gdb = Gdb::xv6(
+        &server,
+        &[
+            // Other programs have code at the same address, so the breakpoint
+            // is not set before this one is about to run.
+            "break kexec if path[0] == 'l'",
+            "continue",
+            "print cpus[0].proc->name",
+            "add-symbol-file user/_ls",
+            "break ls",
+            "continue",
+            "backtrace 3",
+            "print path",
+            "x/s path",
+            "next",
+            "next",
+            "print fd",
+            "print st.type",
+            "next",
+            "print st.type",
+            "break sys_close",
+            "continue",
+            "backtrace",
+            "print cpus[0].proc->name",
+        ],
+    );
+    server.output.wait_for("init: starting sh\n$ ");
+    server.enter("ls\n");
+    let (text, _) = gdb.finish();
+    assert_order(
+        &text,
+        &[
+            "Breakpoint 1, kexec (path=",
+            "\"ls\"",
+            "= \"sh\"",
+            "Breakpoint 2, ls (path=",
+            "\".\") at user/ls.c:",
+            "#0  ls (path=",
+            "in main (argc=",
+            "at user/ls.c:",
+            "in start (argc=",
+            "at user/ulib.c:",
+            "+print path",
+            "\".\"",
+            "+x/s path",
+            "\".\"",
+            "if ((fd = open(path, O_RDONLY)) < 0) {",
+            "if (fstat(fd, &st) < 0) {",
+            "= 3",
+            "= 0",
+            // The kernel has written into the memory of the program.
+            "switch (st.type) {",
+            "= 1",
+            "Breakpoint 3, sys_close () at kernel/sysfile.c:",
+            "in syscall () at kernel/syscall.c:",
+            "in usertrap () at kernel/trap.c:",
+            "= \"ls\"",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn the_shell_of_xv6_can_be_used_under_the_debugger() {
+    let mut server = Server::xv6();
+    let gdb = Gdb::xv6(
+        &server,
+        &[
+            "continue",
+            // It may have been in a user program, where the memory of the
+            // kernel cannot be seen.
+            "break clockintr",
+            "continue",
+            // The first tick is counted after the breakpoint.
+            "continue",
+            "print ticks > 0",
+            "kill",
+        ],
+    );
+    server.output.wait_for("init: starting sh\n$ ");
+    server.enter("echo hello > note\n");
+    server.output.wait_for("> note\n$ ");
+    server.enter("cat note\n");
+    server.output.wait_for("cat note\nhello\n$ ");
+    gdb.interrupt();
+    let (text, _) = gdb.finish();
+    assert_order(
+        &text,
+        &[
+            "Program received signal SIGINT, Interrupt.",
+            "Breakpoint 1, clockintr ()",
+            "= 1",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn a_function_of_xv6_can_be_called() {
+    let server = Server::xv6();
+    let gdb = Gdb::xv6(
+        &server,
+        &[
+            "break sys_fork",
+            "continue",
+            "print $before = $pc",
+            "print myproc()->pid",
+            "print $pc == $before",
+            "delete",
+            "break sys_wait",
+            "continue",
+        ],
+    );
+    let (text, _) = gdb.finish();
+    assert_order(
+        &text,
+        &[
+            "Breakpoint 1, sys_fork ()",
+            "$2 = 1",
+            "$3 = 1",
+            "Breakpoint 2, sys_wait ()",
+        ],
+    );
 }
