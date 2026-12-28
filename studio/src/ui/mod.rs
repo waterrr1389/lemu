@@ -60,6 +60,7 @@ use workbench::{Do, follow_drag};
 // Named, so that it is this one and not that of gpui.
 use theme::rgb;
 use theme::*;
+pub use widgets::learn_pointer;
 pub use workspace::Files;
 use workspace::{Otherwise, Prepared, Source, Workspace};
 

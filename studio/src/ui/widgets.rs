@@ -5,7 +5,11 @@ use super::{
     theme::{rgb, *},
 };
 use gpui::{prelude::*, *};
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
 
 pub fn row() -> Div {
     div().flex().items_center()
@@ -280,8 +284,50 @@ struct Tooltip {
     key: SharedString,
 }
 
+/// Height of the pointer that the desktop draws, in pixels of the window.
+static POINTER: AtomicU32 = AtomicU32::new(DEFAULT_POINTER);
+const DEFAULT_POINTER: u32 = 24;
+
+/// How far below its tip the pointer covers what is under it.
+pub fn pointer_height() -> f32 {
+    POINTER.load(Relaxed) as f32
+}
+
+/// Learns how large the desktop draws the pointer. On Linux, the desktop
+/// portal says so, as KDE and GNOME set it; older desktops set XCURSOR_SIZE.
+pub fn learn_pointer(cx: &mut App) {
+    let take = |size: u32| POINTER.store(size.clamp(16, 128), Relaxed);
+    if let Some(size) = std::env::var("XCURSOR_SIZE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        take(size);
+    }
+    #[cfg(target_os = "linux")]
+    cx.background_spawn(async move {
+        use ashpd::desktop::settings::Settings;
+        let settings = Settings::new().await.ok()?;
+        let size = settings.read::<i32>("org.gnome.desktop.interface", "cursor-size");
+        take(u32::try_from(size.await.ok()?).ok()?);
+        Some(())
+    })
+    .detach();
+    #[cfg(not(target_os = "linux"))]
+    let _ = cx;
+}
+
 impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // gpui puts a tooltip just below and right of the tip of the pointer,
+        // where the arrow covers it. Room as high as the arrow moves it below.
+        // Near the lower edge it goes above the tip, where the room is above
+        // what is shown and covers nothing.
+        div().pt(px(pointer_height() * 0.75)).child(self.tip())
+    }
+}
+
+impl Tooltip {
+    fn tip(&self) -> Div {
         row()
             .gap_2()
             .px_2()

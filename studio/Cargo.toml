@@ -11,6 +11,11 @@ image = { version = "0.25", default-features = false }
 gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
 lemu = { package = "lemu-emulator", path = "../crates/lemu" }
 
+# How large the desktop draws the pointer, which gpui reads but does not tell.
+# The same version and features as gpui's, so that nothing more is built.
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"] }
+
 # The window is tested without a display.
 [dev-dependencies]
 gpui = { version = "0.3", features = ["test-support"] }

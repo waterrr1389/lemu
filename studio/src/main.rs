@@ -24,6 +24,7 @@ fn main() -> ExitCode {
             if let Err(error) = ui::assets::load_fonts(cx) {
                 eprintln!("Cannot load the bundled fonts: {error:#}");
             }
+            ui::learn_pointer(cx);
             let settings = ui::settings_folder();
             if let Some(folder) = &settings {
                 ui::theme::remember_in(folder.join("theme"));

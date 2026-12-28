@@ -2930,6 +2930,7 @@ name = "lemu-studio"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ashpd 0.13.13",
  "async-channel",
  "gpui",
  "gpui_platform",
