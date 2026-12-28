@@ -43,6 +43,8 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       # What decides whether a downloaded program may run on the host.
       - run: python3 -I crates/lemu/tests/alpine/test_verify.py
+      # The README says the same in every language.
+      - run: python3 -I docs/check_translations.py
 
   oldest-rust:
     runs-on: ubuntu-latest

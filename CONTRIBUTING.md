@@ -46,6 +46,9 @@ code relies on. The ones broken most easily:
   how it came about, belongs in the commit message.
 - A new dependency has to earn its place. The core library has none.
 - Test programs from elsewhere keep their licence next to them.
+- The README exists in three languages. Change all of them, then run
+  `python3 docs/check_translations.py --write`; CI notices a language that was
+  left behind. Corrections by native speakers are very welcome.
 
 Contributions are licensed under both the [MIT](LICENSE-MIT) and the
 [Apache 2.0](LICENSE-APACHE) licence, as the project is.

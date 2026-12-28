@@ -1,0 +1,55 @@
+# A hash of every section of the README in each language, without its code. After
+# a change, bring the other languages along, and then record all of them with
+#   python3 docs/check_translations.py --write
+lemu:
+  en: ffa7d98c447efa02
+  ja: 443f030ee4afa96c
+  zh-CN: 28e04474c4d7acc7
+try-it-in-a-browser:
+  en: c3ab1cc57deeba27
+  ja: efb1b1083db271f0
+  zh-CN: ba77f112a5ae18c5
+run-a-program:
+  en: cb29b4fac95f59c3
+  ja: fb96cbbcb9822dc6
+  zh-CN: f3e3432c34e6e91f
+find-out-what-happened:
+  en: 0b40748ef1698589
+  ja: 8cb0cdfa002636da
+  zh-CN: 646cad472c92aefa
+let-a-program-or-an-agent-do-it:
+  en: 35cd3d2c6e94ecaf
+  ja: 3833990b4659239a
+  zh-CN: ce22e9f4895e47a9
+use-it-from-python:
+  en: 2900e500baa5f3eb
+  ja: 98afdb5b10347f7d
+  zh-CN: 7d4aef68effec550
+check-a-risc-v-design:
+  en: d44bafd7c676f5c5
+  ja: d128b1eb231ac616
+  zh-CN: ceb6683c88ed6d66
+use-it-as-a-library:
+  en: 696e3079f52accbc
+  ja: 7ae3fb33b6f3e2f9
+  zh-CN: 020a6a14f8a8c7a5
+how-it-is-checked:
+  en: f795046e5abe339f
+  ja: f16872bfe8a3db91
+  zh-CN: 665376dd017f638e
+what-is-not-there-yet:
+  en: 7f823226d1958d4c
+  ja: a5f31d07f6b0a00d
+  zh-CN: cff98be703cdc971
+studio:
+  en: e249cf85500d5396
+  ja: 520088567bda3560
+  zh-CN: 4dd766ee67c43a06
+more:
+  en: 36ac0fc8f01f221b
+  ja: d0ae97bc086b207f
+  zh-CN: 62d21984facfa827
+the-name:
+  en: a1289668ac570e81
+  ja: 1ccd72ca46d3caba
+  zh-CN: 2cf5c6d216abda7b
