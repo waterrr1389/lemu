@@ -23,6 +23,15 @@ impl Viewport {
         }
     }
 
+    /// Shows the time between two positions, in either order.
+    pub fn between(a: f64, b: f64, longest: u64) -> Self {
+        Self {
+            start: a.min(b),
+            span: (a - b).abs(),
+        }
+        .clamped(longest)
+    }
+
     pub fn end(&self) -> f64 {
         self.start + self.span
     }
@@ -156,6 +165,18 @@ mod tests {
             span: 100_000.,
         };
         assert_eq!(view.anchor(5., 1000., &[0], 32.), 5.);
+    }
+
+    #[test]
+    fn a_stretch_of_time_fills_the_view() {
+        let view = Viewport::between(3_000., 1_000., 10_000);
+        assert_eq!((view.start, view.span), (1_000., 2_000.));
+        assert_eq!(view.at(0., 800.), 1_000.);
+        assert_eq!(view.at(800., 800.), 3_000.);
+        // No closer than the closest zoom, and inside the recording.
+        assert_eq!(Viewport::between(9_999., 9_999., 10_000).span, MIN_SPAN);
+        let late = Viewport::between(10_500., 20_000., 10_000);
+        assert!(late.end() <= extent(10_000));
     }
 
     #[test]

@@ -1711,3 +1711,50 @@ fn click_in(rig: &mut Rig, window: AnyWindowHandle, name: &'static str) {
     let at = window.debug_bounds(name).unwrap().center();
     window.simulate_click(at, Modifiers::default());
 }
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn a_stretch_dragged_on_the_ruler_fills_the_view(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "basic", 100_000);
+    rig.act(Action::ToggleTimeline);
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.run_until_parked();
+    let plot = window.debug_bounds("timeline").unwrap();
+    let (held, none) = (MouseButton::Left, Modifiers::default());
+    let on_ruler = |share: f32| point(plot.left() + plot.size.width * share, plot.top() + px(8.));
+    let before = rig.with(|studio, _| studio.workspace().view);
+    let width = f32::from(plot.size.width) - 14.;
+    let at = |share: f32| before.at(f32::from(plot.size.width) * share, width);
+    // From a little right of the beginning, which it is drawn to, to a third.
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    let (from, to) = (on_ruler(0.004), on_ruler(0.3));
+    window.simulate_mouse_down(from, held, none);
+    window.simulate_mouse_move(on_ruler(0.15), held, none);
+    window.simulate_mouse_move(to, held, none);
+    window.simulate_mouse_up(to, held, none);
+    window.run_until_parked();
+    rig.with(|studio, _| {
+        let w = studio.workspace();
+        assert_eq!(w.view.start, 0.);
+        assert!((w.view.end() - at(0.3)).abs() < 1., "{:?}", w.view);
+        assert!(!w.is_past());
+    });
+    // A press without a drag goes to its place.
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.simulate_click(on_ruler(0.5), none);
+    rig.until(|w| w.is_past());
+    // Pressed twice, it shows all of time again.
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.simulate_event(MouseDownEvent {
+        button: held,
+        position: on_ruler(0.5),
+        modifiers: none,
+        click_count: 2,
+        first_mouse: false,
+    });
+    window.simulate_mouse_up(on_ruler(0.5), held, none);
+    rig.with(|studio, _| assert!(studio.workspace().shows_all));
+}

@@ -1289,6 +1289,12 @@ impl Studio {
                     cx.stop_active_drag(window);
                     return cx.notify();
                 }
+                // So does a stretch of time that is being chosen.
+                let range = matches!(this.time_drag, Some((_, timeline::Drag::Range { .. })));
+                if range && event.keystroke.key == "escape" {
+                    this.time_drag = None;
+                    return cx.notify();
+                }
                 this.key(event, cx);
             }))
             .on_key_up(cx.listener(|this, event, _, _| this.key_up(event)))

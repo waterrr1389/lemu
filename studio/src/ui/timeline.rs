@@ -50,6 +50,9 @@ const SPEAKS: f32 = 3.;
 const SNAP: f32 = 5.;
 /// The wheel zooms around an edge of time within this distance.
 const EDGE: f32 = 32.;
+/// A stretch chosen on the ruler is shown if it is at least this wide; a
+/// shorter one was meant as a press.
+const STRETCH: f32 = 4.;
 
 pub fn plot_width(width: f32) -> f32 {
     (width - RIGHT).max(1.)
@@ -67,7 +70,14 @@ pub enum Time {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Drag {
     Playhead,
-    Pan { x: f32 },
+    Pan {
+        x: f32,
+    },
+    /// A stretch of time chosen on the ruler, between two positions.
+    Range {
+        from: f64,
+        to: f64,
+    },
 }
 
 /// How the room for time is divided.
@@ -166,6 +176,8 @@ struct Scene {
     writes: Vec<u64>,
     /// Where the pointer is over the plot, and what is there.
     hover: Option<(f32, f32, u64, String)>,
+    /// The stretch of time being chosen on the ruler.
+    range: Option<(f64, f64)>,
 }
 
 impl Studio {
@@ -343,6 +355,10 @@ impl Studio {
             survey: w.any_survey().cloned(),
             rows,
             hover,
+            range: match self.time_drag {
+                Some((at, Drag::Range { from, to })) if at == time => Some((from, to)),
+                _ => None,
+            },
         };
         let bounds = w.timeline_bounds[time as usize].clone();
         let studio = cx.weak_entity();
@@ -379,6 +395,19 @@ impl Studio {
                 this.hover = Some((time, e.position));
                 cx.notify();
             }))
+            .relative()
+            // The ruler is dragged along to choose a stretch of time.
+            .when(rows.open(), |s| {
+                s.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(RULER))
+                        .cursor(CursorStyle::ResizeLeftRight),
+                )
+            })
             .child(
                 canvas(
                     move |b, _, _| bounds.set(b),
@@ -398,12 +427,7 @@ impl Studio {
                         window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture {
                                 studio
-                                    .update(cx, |this, cx| {
-                                        if this.time_drag.is_some_and(|(at, _)| at == time) {
-                                            this.time_drag = None;
-                                            cx.notify();
-                                        }
-                                    })
+                                    .update(cx, |this, cx| this.end_time_drag(time, cx))
                                     .ok();
                             }
                         });
@@ -809,8 +833,23 @@ impl Studio {
         self.message = None;
         let rows = self.rows(time);
         let Some(w) = &mut self.workspace else { return };
-        let origin = w.timeline_bounds[time as usize].get().origin;
+        let bounds = w.timeline_bounds[time as usize].get();
+        let origin = bounds.origin;
         let y = f32::from(e.position.y - origin.y) - rows.ruler;
+        // On the ruler, a press goes to its place when it is let go, a drag
+        // chooses a stretch of time to show, and pressing twice shows all.
+        if rows.open() && y < 0. {
+            if e.click_count == 2 {
+                w.show_all();
+                self.time_drag = None;
+            } else {
+                let width = plot_width(f32::from(bounds.size.width));
+                let at = ruler_position(w, f32::from(e.position.x - origin.x), width);
+                let range = Drag::Range { from: at, to: at };
+                self.time_drag = Some((time, range));
+            }
+            return cx.notify();
+        }
         if rows.open() && y >= 0. {
             let order = tree(&w.frame.runs);
             let row = (y / rows.row) as usize;
@@ -855,6 +894,12 @@ impl Studio {
         let bounds = w.timeline_bounds[time as usize].get();
         let width = plot_width(f32::from(bounds.size.width));
         match drag {
+            Drag::Range { from, .. } => {
+                let x = f32::from(e.position.x - bounds.origin.x);
+                let to = ruler_position(w, x, width);
+                self.time_drag = Some((time, Drag::Range { from, to }));
+                cx.notify();
+            }
             Drag::Playhead => {
                 let x = f32::from(e.position.x - bounds.origin.x);
                 // Dragging past an edge scrolls time under the pointer.
@@ -870,6 +915,28 @@ impl Studio {
                 self.time_drag = Some((time, Drag::Pan { x }));
                 cx.notify();
             }
+        }
+    }
+
+    /// Lets go of what was dragged on time. A stretch of time chosen on the
+    /// ruler is shown; one too short to be a stretch was a press there.
+    fn end_time_drag(&mut self, time: Time, cx: &mut Context<Self>) {
+        let Some((at, drag)) = self.time_drag.filter(|(at, _)| *at == time) else {
+            return;
+        };
+        self.time_drag = None;
+        cx.notify();
+        let Drag::Range { from, to } = drag else {
+            return;
+        };
+        let Some(w) = &mut self.workspace else { return };
+        let width = plot_width(f32::from(w.timeline_bounds[at as usize].get().size.width));
+        let (a, b) = (w.view.x(from, width), w.view.x(to, width));
+        if (a - b).abs() >= STRETCH {
+            w.set_view(Viewport::between(from, to, w.longest()));
+        } else {
+            w.leave_mark();
+            self.seek(time, a, cx);
         }
     }
 
@@ -1035,7 +1102,31 @@ impl Scene {
             }
         });
         self.paint_playhead(&mut pen, width, height);
+        self.paint_range(&mut pen, width, height);
         self.paint_hover(&mut pen, width, height);
+    }
+
+    /// The stretch of time being chosen, and where it begins and ends. It
+    /// stands over the flag of the playhead while it is dragged.
+    fn paint_range(&self, pen: &mut Pen, width: f32, height: f32) {
+        let Some((from, to)) = self.range else { return };
+        let (low, high) = (from.min(to), from.max(to));
+        let a = self.view.x(low, width).max(0.);
+        let b = self.view.x(high, width).min(width);
+        if b - a < STRETCH {
+            return;
+        }
+        pen.window.paint_layer(|_| ());
+        pen.fill(a, 0., b - a, height, shade(ACCENT, 0x22));
+        pen.fill(a, 0., 1., height, rgb(ACCENT));
+        pen.fill(b - 1., 0., 1., height, rgb(ACCENT));
+        let (low, high) = (low.round() as u64, high.round() as u64);
+        let text = format!("{} – {}", count(low), count(high));
+        let w = text.chars().count() as f32 * 6.6 + 12.;
+        let at = ((a + b - w) / 2.).clamp(0., (width + RIGHT - w).max(0.));
+        let y = self.rows.flag();
+        pen.rounded(at, y, w, 17., 4., rgb(ACCENT_BG));
+        pen.text(&text, at + 6., y, 17., label(rgb(ACCENT), 11., w).medium());
     }
 
     fn end(&self, run: &Run) -> u64 {
@@ -1303,6 +1394,15 @@ impl Scene {
         pen.rounded(at, y, w, 18., 4., rgb(RAISED));
         pen.text(text, at + 7., y, 18., label(rgb(MUTED), 11., w));
     }
+}
+
+/// The position on the ruler under `x`, which stays in the plot. The
+/// beginning and the present attract it, as they are where a stretch of time
+/// is most often chosen from.
+fn ruler_position(w: &Workspace, x: f32, width: f32) -> f64 {
+    let edges = [0, w.frame.state.position()];
+    let x = w.view.anchor(x.clamp(0., width), width, &edges, SNAP * 2.);
+    w.view.at(x, width).max(0.)
 }
 
 /// Where words `w` wide stand on a line at `y`, `clear` beside a pointer at
