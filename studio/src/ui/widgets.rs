@@ -1,6 +1,9 @@
 //! Small building blocks with the same look everywhere.
 
-use super::{text_input::TextInput, theme::*};
+use super::{
+    text_input::TextInput,
+    theme::{rgb, *},
+};
 use gpui::{prelude::*, *};
 
 pub fn row() -> Div {

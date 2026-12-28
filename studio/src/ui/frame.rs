@@ -1,6 +1,7 @@
 //! Window frame drawn by the application where the desktop leaves it to us.
 //! The toolbar then doubles as the title bar.
 
+use super::theme::rgb;
 use gpui::{prelude::*, *};
 
 /// Transparent margin that holds the shadow and the resize handles.

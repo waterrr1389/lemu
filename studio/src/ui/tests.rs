@@ -700,3 +700,14 @@ fn floating_point_registers_are_numbers(cx: &mut TestAppContext) {
         assert_eq!(view.describe(&edit), "a0 = 7");
     });
 }
+
+#[gpui::test]
+fn the_window_dives_to_lemu_and_comes_up_again(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, "basic", 10);
+    let dry = theme::rgb(BG);
+    press(&mut rig, "ctrl-p l e m u enter");
+    rig.with(|studio, _| assert!(studio.palette.is_none()));
+    assert!(theme::is_deep() && theme::rgb(BG) != dry);
+    press(&mut rig, "ctrl-p l e m u enter");
+    assert!(!theme::is_deep() && theme::rgb(BG) == dry);
+}

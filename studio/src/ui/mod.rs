@@ -49,6 +49,8 @@ use std::{
     sync::Arc,
 };
 use text_input::{TextInput, float_text, parse_float, parse_value};
+// Named, so that it is this one and not that of gpui.
+use theme::rgb;
 use theme::*;
 pub use workspace::Files;
 use workspace::{Otherwise, Prepared, Source, Workspace};

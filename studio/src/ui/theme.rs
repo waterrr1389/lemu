@@ -1,6 +1,7 @@
 //! Colours, fonts and metrics shared by every view.
 
-use gpui::{Hsla, Rgba, rgb, rgba};
+use gpui::{Hsla, Rgba};
+use std::cell::Cell;
 
 pub const SANS: &str = "Inter";
 pub const MONO: &str = "JetBrains Mono";
@@ -28,6 +29,48 @@ pub const INPUT: u32 = 0x5fb9d3;
 /// Identifies a run everywhere it appears: its track, its values, its name.
 const RUNS: [u32; 6] = [0x8fb0dc, 0xe0935f, 0x7cc0a4, 0xc094dd, 0xd9c46c, 0xe08aa8];
 
+thread_local! {
+    /// Whether the window is under water. Views are drawn on one thread.
+    static DEEP: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Lets the window sink to the depth of LeMU, or come up again.
+pub fn dive() {
+    DEEP.set(!DEEP.get());
+}
+
+pub fn is_deep() -> bool {
+    DEEP.get()
+}
+
+/// A colour of the theme as it looks at the present depth.
+pub fn rgb(color: u32) -> Rgba {
+    match is_deep() {
+        true => sunken(color),
+        false => gpui::rgb(color),
+    }
+}
+
+/// Water swallows red first. Only greys change, so what a colour means stays.
+fn sunken(color: u32) -> Rgba {
+    match color {
+        ACCENT => return gpui::rgb(0x58cfe0),
+        ACCENT_BG => return gpui::rgb(0x0f3d56),
+        _ => {}
+    }
+    let dry = gpui::rgb(color);
+    let is_grey = dry.b >= dry.r && dry.b - dry.r < 0.1;
+    if !is_grey {
+        return dry;
+    }
+    Rgba {
+        r: dry.r * (0.35 + 0.6 * dry.r),
+        g: (dry.g * 1.02 + 0.02).min(1.),
+        b: (dry.b * 1.1 + 0.06).min(1.),
+        a: dry.a,
+    }
+}
+
 pub fn run_color(run: usize) -> Rgba {
     rgb(RUNS[run % RUNS.len()])
 }
@@ -39,7 +82,10 @@ pub fn alpha(color: impl Into<Hsla>, a: f32) -> Hsla {
 }
 
 pub fn shade(color: u32, a: u8) -> Rgba {
-    rgba(color << 8 | u32::from(a))
+    Rgba {
+        a: f32::from(a) / 255.,
+        ..rgb(color)
+    }
 }
 
 /// How time in a function is drawn: its fill and its name.
@@ -90,4 +136,36 @@ fn oklch(lightness: f32, chroma: f32, hue: f32) -> Hsla {
         a: 1.,
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brightness(color: Rgba) -> f32 {
+        let linear = |x: f32| match x <= 0.040_45 {
+            true => x / 12.92,
+            false => ((x + 0.055) / 1.055).powf(2.4),
+        };
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    }
+
+    /// As WCAG measures it.
+    fn contrast(a: Rgba, b: Rgba) -> f32 {
+        let (a, b) = (brightness(a) + 0.05, brightness(b) + 0.05);
+        a.max(b) / a.min(b)
+    }
+
+    #[test]
+    fn everything_stays_readable_under_water() {
+        for color in [TEXT, MUTED, ACCENT, CHANGED, ERROR, OK, INPUT] {
+            for ground in [BG, PANEL, RAISED, HOVER] {
+                let contrast = contrast(sunken(color), sunken(ground));
+                assert!(contrast >= 4.5, "{color:06x} on {ground:06x}: {contrast}");
+            }
+        }
+        for color in [CHANGED, ERROR, OK, INPUT] {
+            assert_eq!(sunken(color), gpui::rgb(color));
+        }
+    }
 }

@@ -25,6 +25,7 @@ enum Go {
     Memory(u64, u8),
     /// Toggles a breakpoint in one of the programs that a system runs.
     Stop(usize, u64),
+    Dive,
 }
 
 /// How well `text` matches: words in the order typed, earlier is better.
@@ -154,6 +155,16 @@ impl Studio {
                 }
             }
         }
+        // Not in the table of commands, where everybody would read of it.
+        if palette.commands && query == "lemu" {
+            let label = match theme::is_deep() {
+                true => "Return to the surface",
+                false => "Dive to LeMU",
+            };
+            let (label, detail) = (label.into(), "51 m".into());
+            let go = Go::Dive;
+            found.push((0, Found { label, detail, go }));
+        }
         // Without a query the table's own order is the best one.
         if !query.is_empty() {
             found.sort_by_key(|(at, found)| (*at, found.label.len()));
@@ -194,6 +205,7 @@ impl Studio {
                 self.select(Location::Memory { addr, size }, cx);
             }
             Go::Code(addr) => self.show_code(addr, cx),
+            Go::Dive => theme::dive(),
             Go::Stop(index, addr) => {
                 if let Some(w) = &mut self.workspace
                     && let Some(program) = w.symbols.programs().get(index).cloned()
