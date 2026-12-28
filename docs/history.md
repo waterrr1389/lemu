@@ -76,12 +76,22 @@ recording and needs another `Nearby`.
 `Recording::replayed` counts the steps that answers have cost. Tests of speed
 compare that number, which does not depend on the host.
 
-The ignored test `long_run` goes through two billion steps. On a desktop with 16
-processors that did other work, too, two runs of it took 22 and 27 seconds up to
-the end and used 253 MB. Finding the last write one billion steps back took 2 to
-3 seconds, and one step back from the end 5 to 8 milliseconds. Recording costs
-about 5 % more processor cycles for that program, comparing the best of five
-runs with and without; it depends on how much memory a program keeps changing.
+The ignored test `long_run` goes through two billion steps of a program that
+fills 1 MiB again and again, and prints what it takes. On a desktop with 16
+processors (Ryzen 9 7940HX) that did other work, too, it reached the end in 7 to
+9 seconds. The process had then used 491 MiB at most (`VmHWM` of Linux): 478
+snapshots, with 1 MiB each that the program had changed. A longer run takes
+little more, because snapshots are dropped then: they may take 512 MiB unless
+`set_memory` says otherwise. Finding the last write one billion steps back took
+0.03 seconds, and one step back from the end 2.5 milliseconds.
+
+Recording costs that program little: about 2 % more processor cycles in the best
+and the median of five runs each, `Machine::run` against `Execution::run`, which
+is less than single runs differ (up to 17 %). `perf stat -e cycles:u` does not
+count the kernel's work for new pages; by the clock the median was 5 % longer.
+It depends on how much memory a program keeps changing. The times that
+`long_run` prints with and without a recording are further apart, because it
+also checks a condition at each step while it records.
 
 ## Searching backwards
 
