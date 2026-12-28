@@ -1,8 +1,13 @@
 # LeMU
 
-A programmable instruction set emulator. A computer is an ordinary value: run
-it, stop it anywhere, copy it, change it, let the copies run on, and compare
-what became of them.
+**English** · [日本語](README.ja.md) · [简体中文](README.zh-CN.md)
+
+A reversible RISC-V emulator with branching timelines.
+
+It is a library in which a computer is an ordinary value: run it, stop it
+anywhere, copy it, change it, let the copies run on, and compare what became of
+them. The command line, a desktop window, a web page and Python use the same
+library.
 
 - **Complete state in your hands.** Registers, control registers, memory,
   devices and time can be read and changed at any instruction. There is no
@@ -102,6 +107,7 @@ This is another future now. The one before the change is `main.2`.
 
 `stack` shows the calls that led somewhere, `origin` where a value came from,
 copy by copy, and `save FILE` keeps the whole run for later or for others.
+`blickwinkel` shows all machines from above, and where each left another.
 `help` lists the commands. `lemu run --debug` opens the debugger when the
 program has ended, and `lemu run --save FILE` keeps the run for it. Without
 `--batch`, `lemu nemu` opens it too, and it knows the commands of NEMU's
@@ -239,8 +245,12 @@ On Linux it needs a Vulkan driver. It has not been tried on macOS.
 - [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
 
-The name is that of the underwater park in the visual novel *Ever17*, with which
-this project has no other connection.
-
 Licensed under either [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at
 your option.
+
+## The name
+
+LeMU (レミュウ) is the underwater park in the visual novel *Ever17*, a story of
+time and points of view, and its name ends like *emulator*. *Blickwinkel* is
+German for a point of view. This is an independent project without any
+connection to the makers of the game.
