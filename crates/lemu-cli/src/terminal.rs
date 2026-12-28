@@ -77,16 +77,19 @@ impl Raw {
     }
 }
 
-#[cfg(unix)]
 impl Drop for Raw {
     fn drop(&mut self) {
-        use rustix::termios::{OptionalActions, tcsetattr};
-        let _ = tcsetattr(rustix::stdio::stdin(), OptionalActions::Now, &self.before);
+        #[cfg(unix)]
+        {
+            use rustix::termios::{OptionalActions, tcsetattr};
+            let _ = tcsetattr(rustix::stdio::stdin(), OptionalActions::Now, &self.before);
+        }
     }
 }
 
 pub enum Typed {
     Bytes(Vec<u8>),
+    #[cfg_attr(not(unix), expect(dead_code, reason = "nothing waits there"))]
     Nothing,
     /// No more will come.
     Closed,
