@@ -1028,13 +1028,28 @@ fn steps_in_a_trace_lead_to_the_closest_step_of_the_thread() {
         }
         assert_eq!(run.run(700), Stop::Limit);
         for window in [0..700, 137..500] {
-            let trace = Trace::new(run.recording(), window.clone(), symbols(names)).unwrap();
+            let symbols = symbols(names);
+            let trace = Trace::new(run.recording(), window.clone(), symbols.clone()).unwrap();
             let frames: Vec<_> = (window.start..=window.end)
                 .map(|at| trace.frame_at(at))
                 .collect();
             let frame = |at: u64| &frames[(at - window.start) as usize];
-            for from in window.start..=window.end {
-                let (depth, thread) = (frame(from).0, frame(from).1.thread);
+            // What each hart is in, also where another one makes the step.
+            let harts = |at| (0..3).map(move |hart| (at, hart));
+            for (from, hart) in (window.start..=window.end).flat_map(harts) {
+                let (depth, thread) = trace.frame_of(hart, from);
+                let thread = thread.thread;
+                if window.start == 0 {
+                    let known = |f: &Frame| (f.func, f.call, f.trap, f.thread, f.hart);
+                    let stack = trace.call_stack_of(hart, from);
+                    let expected = calls(run.recording(), from, hart, &symbols);
+                    assert_eq!(
+                        stack.iter().map(known).collect::<Vec<_>>(),
+                        expected.iter().map(known).collect::<Vec<_>>(),
+                        "hart {hart} at {from}"
+                    );
+                }
+                let next = trace.state(from).unwrap().hart() == hart;
                 let closest = |depth: usize, forward: bool| {
                     let fits = |&at: &u64| frame(at).1.thread == thread && frame(at).0 <= depth;
                     if forward {
@@ -1045,9 +1060,13 @@ fn steps_in_a_trace_lead_to_the_closest_step_of_the_thread() {
                     }
                 };
                 for forward in [false, true] {
-                    assert_eq!(trace.step_over(from, forward), closest(depth, forward));
+                    let over = closest(depth, forward);
+                    assert_eq!(trace.step_over_of(hart, from, forward), over);
+                    assert!(!next || trace.step_over(from, forward) == over);
                     if let Some(caller) = depth.checked_sub(1) {
-                        assert_eq!(trace.step_out(from, forward), closest(caller, forward));
+                        let out = closest(caller, forward);
+                        assert_eq!(trace.step_out_of(hart, from, forward), out);
+                        assert!(!next || trace.step_out(from, forward) == out);
                     }
                 }
             }

@@ -1122,13 +1122,25 @@ impl<C: Computer> Trace<C> {
     /// step that comes next. Positions outside the window count as its closest
     /// one.
     pub fn frame_at(&self, position: u64) -> (usize, Frame) {
+        self.frame_of(self.next_hart(position), position)
+    }
+
+    /// The frame that a hart is in at `position`, with its depth, whether or not
+    /// it makes the step from there. Panics if there is no such hart.
+    pub fn frame_of(&self, hart: u8, position: u64) -> (usize, Frame) {
+        assert!(hart < self.start().harts(), "there is no hart {hart}");
         let position = position.clamp(self.index.base, self.end());
-        let step = self.index.steps.get((position - self.index.base) as usize);
-        let depth = step.map_or(self.index.calls.depth(self.index.hart), |s| {
-            s.depth as usize
-        });
-        let hart = self.index.hart_at((position - self.index.base) as usize);
+        // Only its own steps lead a hart into calls and out of them.
+        let steps = &self.index.steps[(position - self.index.base) as usize..];
+        let step = steps.iter().find(|step| step.hart == hart);
+        let depth = step.map_or(self.index.calls.depth(hart), |s| s.depth as usize);
         (depth, self.containing(hart, depth, position))
+    }
+
+    /// The hart that makes the step from a position, or the next one at the end.
+    fn next_hart(&self, position: u64) -> u8 {
+        let position = position.clamp(self.index.base, self.end());
+        self.index.hart_at((position - self.index.base) as usize)
     }
 
     fn containing(&self, hart: u8, depth: usize, position: u64) -> Frame {
@@ -1139,7 +1151,13 @@ impl<C: Computer> Trace<C> {
     /// there, outermost first. If the first
     /// one is [partial](Frame::partial), it has callers that are not known.
     pub fn call_stack(&self, position: u64) -> Vec<Frame> {
-        let (depth, innermost) = self.frame_at(position);
+        self.call_stack_of(self.next_hart(position), position)
+    }
+
+    /// The frames that are open at `position` on a hart, whether or not it makes
+    /// the step from there. Panics if there is no such hart.
+    pub fn call_stack_of(&self, hart: u8, position: u64) -> Vec<Frame> {
+        let (depth, innermost) = self.frame_of(hart, position);
         let frames = 0..=depth;
         frames
             .map(|depth| self.containing(innermost.hart, depth, innermost.start))
@@ -1169,14 +1187,27 @@ impl<C: Computer> Trace<C> {
     /// after the step that led there, when it is perhaps not the turn of that
     /// hart.
     pub fn step_over(&self, position: u64, forward: bool) -> u64 {
-        let (depth, frame) = self.frame_at(position);
+        self.step_over_of(self.next_hart(position), position, forward)
+    }
+
+    /// As [`step_over`](Self::step_over), for the thread that a hart runs at
+    /// `position`, where another one may make the step. Panics if there is no such
+    /// hart.
+    pub fn step_over_of(&self, hart: u8, position: u64, forward: bool) -> u64 {
+        let (depth, frame) = self.frame_of(hart, position);
         self.travel(position, forward, frame.thread, depth)
     }
 
     /// The position after the present call returned, or the one before it was
     /// made. Ends with the window.
     pub fn step_out(&self, position: u64, forward: bool) -> u64 {
-        let (depth, frame) = self.frame_at(position);
+        self.step_out_of(self.next_hart(position), position, forward)
+    }
+
+    /// As [`step_out`](Self::step_out), for the thread that a hart runs at
+    /// `position`. Panics if there is no such hart.
+    pub fn step_out_of(&self, hart: u8, position: u64, forward: bool) -> u64 {
+        let (depth, frame) = self.frame_of(hart, position);
         match depth.checked_sub(1) {
             Some(caller) => self.travel(position, forward, frame.thread, caller),
             None if forward => self.end(),
