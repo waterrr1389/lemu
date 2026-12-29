@@ -151,6 +151,8 @@ pub struct Studio {
     tab_drag: Option<Panel>,
     /// Whether the history is being dragged out of the window.
     history_drag: bool,
+    /// What part of the main window takes the pointer.
+    reach: Rc<frame::Reach>,
     /// What the pointer is on, for the status bar to say what the mouse does
     /// with it.
     pointing: Option<workbench::Pointing>,
@@ -230,6 +232,7 @@ impl Studio {
             floats: vec![],
             tab_drag: None,
             history_drag: false,
+            reach: Rc::default(),
             pointing: None,
             at: None,
             search_watched: false,
@@ -1413,6 +1416,6 @@ impl Render for Studio {
             )
             .child(self.name_watcher(cx))
             .children(asked_here.then(|| self.overlays(true, window, cx)));
-        frame::frame(content, window)
+        frame::frame(content, window, &self.reach)
     }
 }

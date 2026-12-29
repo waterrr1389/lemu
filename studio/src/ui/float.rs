@@ -35,6 +35,8 @@ pub struct Floating {
     studio: Entity<Studio>,
     away: Away,
     focus: FocusHandle,
+    /// What part of the window takes the pointer.
+    reach: Rc<frame::Reach>,
     _watch: Subscription,
 }
 
@@ -70,6 +72,7 @@ impl Floating {
             studio,
             away,
             focus,
+            reach: Rc::default(),
             _watch: watch,
         }
     }
@@ -81,7 +84,7 @@ impl Render for Floating {
         let content = self
             .studio
             .update(cx, |studio, cx| studio.floating(away, &focus, window, cx));
-        frame::frame(content, window)
+        frame::frame(content, window, &self.reach)
     }
 }
 

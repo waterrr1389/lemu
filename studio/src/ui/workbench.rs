@@ -583,7 +583,7 @@ impl Studio {
                     return;
                 }
                 // The margin with the shadow is outside, as it looks.
-                let area = Bounds::new(frame::content_origin(window), frame::content_size(window));
+                let area = frame::content_bounds(window);
                 let at = event.position;
                 let end = |this: &mut Studio, cx: &mut Context<Studio>| {
                     let away = match (this.tab_drag.take(), this.history_drag) {
