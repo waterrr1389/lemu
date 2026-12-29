@@ -391,12 +391,55 @@ mod tests {
         }
     }
 
+    /// All of them, with the number that the test counts conversions to integers by.
+    const MODES: [(usize, Rounding); 5] = [
+        (7, Rounding::TowardZero),
+        (12, Rounding::NearestEven),
+        (13, Rounding::Down),
+        (14, Rounding::Up),
+        (15, Rounding::NearestAway),
+    ];
+
+    /// Where rounding to an integer is decided: zeros, halves and the ends of the ranges,
+    /// with the numbers next to each of them.
+    #[test]
+    fn integers_are_rounded_alike_where_it_is_decided() {
+        use Format::{Double, Single};
+        let mut fractions = [0u32; 5];
+        for to in [Integer::I32, Integer::U32, Integer::I64, Integer::U64] {
+            let (least, most) = to.range();
+            let ends = [least, most].map(|end| end as f64);
+            let small = (-4..=4).map(f64::from);
+            for middle in small.chain(ends).chain([1e18, -1e18]) {
+                for by in [-1.5, -1.0, -0.5, -0.0, 0.5, 1.0, 1.5] {
+                    let double = (middle + by).to_bits();
+                    let single = ((middle + by) as f32).to_bits();
+                    for (x, bits) in [(Double, double), (Single, single.into())] {
+                        // The sign turned around gives the other zero as well.
+                        for a in [bits.wrapping_sub(1), bits, bits + 1, negate(x, bits)] {
+                            // There is nothing below zero.
+                            let a = if a == u64::MAX { 1 } else { a };
+                            for ((_, r), found) in MODES.into_iter().zip(&mut fractions) {
+                                let exact = exact::to_integer(x, r, to, a);
+                                if let Some(host) = host::to_integer(x, r, to, a) {
+                                    assert_eq!(host, exact, "{a:#x} {r:?} {to:?}");
+                                    *found += u32::from(host.1 == Flags::INEXACT);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(fractions.iter().all(|&n| n > 100), "{fractions:?}");
+    }
+
     #[test]
     fn shortcuts_agree_with_the_exact_way() {
         use Format::{Double, Single};
         let mut random = Random(3);
         // How often each function took its shortcut, of how many tries.
-        let mut taken = [(0u32, 0u32); 12];
+        let mut taken = [(0u32, 0u32); 17];
         let mut check = |i: usize, host: Option<Rounded>, exact: Rounded, of: [u64; 3]| {
             taken[i].1 += 1;
             if let Some(host) = host {
@@ -460,13 +503,20 @@ mod tests {
                 for i in [Integer::I32, Integer::U32, Integer::I64, Integer::U64] {
                     let number = exact::from_integer(x, r, i, bits);
                     check(6, host::from_integer(x, r, i, bits), number, [bits; 3]);
-                    let r = Rounding::TowardZero;
+                    for (_, r) in MODES {
+                        for bits in [bits, 0] {
+                            let exact = exact::from_integer(x, r, i, bits);
+                            check(16, host::from_integer(x, r, i, bits), exact, [bits; 3]);
+                        }
+                    }
                     // An eighth of an integer often has a fraction.
                     let eight = exact::from_integer(x, r, i, 8).0;
                     let eighth = exact::divide(x, r, number.0, eight).0;
-                    for a in [eighth, a] {
-                        let exact = exact::to_integer(x, r, i, a);
-                        check(7, host::to_integer(x, r, i, a), exact, [a; 3]);
+                    for (function, r) in MODES {
+                        for a in [eighth, a] {
+                            let exact = exact::to_integer(x, r, i, a);
+                            check(function, host::to_integer(x, r, i, a), exact, [a; 3]);
+                        }
                     }
                 }
             }

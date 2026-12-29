@@ -346,31 +346,54 @@ pub fn from_integer(
     bits: u64,
 ) -> Option<Rounded> {
     let value = i64::try_from(from.value(bits)).ok()?;
-    // Those are exact as doubles.
-    if !applies(rounding) || value.unsigned_abs() >= 1 << 53 {
+    // Those are exact as doubles, so that no mode makes a difference.
+    if !RELIABLE || value.unsigned_abs() >= 1 << 53 {
         return None;
     }
     let value = value as f64;
     match format {
-        Format::Single if value == 0.0 => Some((0, Flags::NONE)),
-        Format::Single => narrow(value, false),
         Format::Double => give(value, false),
+        Format::Single if value == 0.0 => Some((0, Flags::NONE)),
+        Format::Single if applies(rounding) => narrow(value, false),
+        Format::Single => None,
     }
 }
 
-/// Programs convert to integers toward zero nearly always.
+/// How far the rounded integer is from `cut`, the number without its fraction `rest`.
+fn step(rounding: Rounding, cut: i64, rest: f64) -> i64 {
+    let away = match rounding {
+        Rounding::TowardZero => false,
+        Rounding::Down => rest < 0.0,
+        Rounding::Up => rest > 0.0,
+        Rounding::NearestEven => rest.abs() > 0.5 || rest.abs() == 0.5 && cut & 1 == 1,
+        Rounding::NearestAway => rest.abs() >= 0.5,
+    };
+    match away {
+        true if rest < 0.0 => -1,
+        true => 1,
+        false => 0,
+    }
+}
+
+/// In every mode. The C library rounds a number down, up or to the nearest integer by
+/// converting it, and back with [`from_integer`].
 pub fn to_integer(format: Format, rounding: Rounding, to: Integer, a: u64) -> Option<Rounded> {
     let a = match format {
         Format::Single => single(a).into(),
         Format::Double => f64::from_bits(a),
     };
-    if !RELIABLE || rounding != Rounding::TowardZero || a.is_nan() || a.abs() >= 1e18 {
+    if !RELIABLE || a.is_nan() || a.abs() >= 1e18 {
         return None;
     }
-    let value = a as i64;
+    let cut = a as i64;
+    let whole = cut as f64;
+    let value = match rounding {
+        // What C does with `(int)x`, so by far the most common one.
+        Rounding::TowardZero => cut,
+        // The rest is exact: a number that has one is so small that all its digits fit.
+        _ => cut + step(rounding, cut, a - whole),
+    };
     let (least, most) = to.range();
     let fits = (least..=most).contains(&value.into());
-    // The integers that need all bits are not among the inexact results.
-    let inexact = value as f64 != a;
-    fits.then(|| (to.register(value.into()), Flags::INEXACT.when(inexact)))
+    fits.then(|| (to.register(value.into()), Flags::INEXACT.when(whole != a)))
 }
