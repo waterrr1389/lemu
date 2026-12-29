@@ -6,6 +6,7 @@ use ui::{Files, Studio};
 
 const USAGE: &str = "\
 Usage: lemu-studio [PROGRAM [DISK]] [--harts N] [--symbols FILE]... [--user-symbols FILE]...
+       lemu-studio SAVED_RUN [--symbols FILE]... [--user-symbols FILE]...
 
   --harts N            a machine with N harts, from 1 to 8
   --symbols FILE       names of a kernel or firmware that the program loads

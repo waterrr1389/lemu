@@ -121,7 +121,8 @@ impl Studio {
                     )
                     .child(text(
                         "Drop a RISC-V program on this window: an ELF file or a flat image. \
-                         An operating system can bring its disk along.",
+                         An operating system can bring its disk along. \
+                         A run saved with `lemu run --save` opens as well.",
                         MUTED,
                     ))
                     .child(

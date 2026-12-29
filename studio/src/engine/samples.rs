@@ -1,5 +1,7 @@
 //! Where a run was, taken now and then: enough to draw billions of steps.
 
+use lemu::{Computer, Machine, history::Recording};
+
 /// Samples kept at most.
 const MOST: usize = 4096;
 
@@ -15,6 +17,21 @@ pub struct Samples {
 }
 
 impl Samples {
+    /// Those that a recording has already, for a run that nobody sampled.
+    pub fn of(recording: &Recording<Machine>) -> Self {
+        let mut samples = Self::default();
+        for state in recording.snapshots() {
+            let hart = state.hart();
+            samples.take(state.position(), state.pc_of(hart), hart);
+        }
+        // What comes next is sampled as if all before had been, or it would soon push
+        // these few out.
+        let steps = recording.end() - recording.start();
+        samples.spacing = samples.spacing.max(steps / (MOST as u64 / 2));
+        samples.next = recording.end();
+        samples
+    }
+
     pub fn points(&self) -> &[(u64, u64, u8)] {
         &self.points
     }

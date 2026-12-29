@@ -143,8 +143,8 @@ impl Studio {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(name)
         };
-        let left = match (&self.opening, &self.workspace) {
-            (Some(opening), _) => left.child(text(opening.clone(), ACCENT).px_1().truncate()),
+        let left = match (self.opening_words(), &self.workspace) {
+            (Some(opening), _) => left.child(text(opening, ACCENT).px_1().truncate()),
             (None, None) => left.child(name("LeMU Studio".into())),
             (None, Some(w)) => {
                 let harts = match w.source.harts {

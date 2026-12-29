@@ -49,7 +49,7 @@ pub enum Command {
     Step(u64),
     /// Moves this hart, while the others take their turns.
     Move(u8, Move),
-    /// Starts the program again, as it was opened.
+    /// Starts the program again from its beginning.
     Reset,
     Speed(Speed),
     Send(Input),
@@ -196,9 +196,20 @@ pub struct Session {
 }
 
 impl Session {
-    /// Takes over an execution as it is and leaves it stopped.
+    /// Takes over a program that has not run, and leaves it stopped.
     pub fn start(
         execution: Execution<Machine>,
+        symbols: Arc<Symbols>,
+        changed: impl Fn() + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        Self::resume(execution.clone(), execution, symbols, changed)
+    }
+
+    /// Takes over an execution as it is and leaves it stopped. `origin` is what
+    /// a reset leads to.
+    pub fn resume(
+        execution: Execution<Machine>,
+        origin: Execution<Machine>,
         symbols: Arc<Symbols>,
         changed: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
@@ -212,6 +223,19 @@ impl Session {
         };
         let now = Instant::now();
         let mut state = machine.clone();
+        let recording = execution.recording();
+        let has_run = machine.position() > recording.start();
+        let status = match machine.halted() {
+            Some(code) => Status::Halted(code),
+            None if has_run => Status::Paused(Cause::Asked),
+            None => Status::Paused(Cause::Start),
+        };
+        let samples = match has_run {
+            true => Samples::of(recording),
+            false => Samples::default(),
+        };
+        let console = Console::resume(recording.output(), recording.printed());
+        let generation = u64::from(has_run);
         let life = Life {
             run: Run {
                 id: 0,
@@ -219,14 +243,14 @@ impl Session {
                 name: "Run 1".into(),
                 parent: None,
                 change: None,
-                status: Status::Paused(Cause::Start),
+                status,
                 coming: execution.scheduled().count(),
                 dropped: None,
-                recording: execution.recording().clone(),
-                samples: Arc::default(),
+                recording: recording.clone(),
+                samples: Arc::new(samples.clone()),
             },
-            samples: Samples::default(),
-            console: Console::default(),
+            samples,
+            console: console.clone(),
             dropped: vec![],
             execution: execution.clone(),
         };
@@ -236,8 +260,8 @@ impl Session {
             status: life.run.status.clone(),
             ended_with: (0, state.hart()),
             state: Arc::new(Snapshot::of(&mut state)),
-            generation: 0,
-            console: Console::default(),
+            generation,
+            console,
             speed,
             rate: 0.,
             stops: Stops::default(),
@@ -251,7 +275,7 @@ impl Session {
         let (commands, inbox) = channel();
         let worker = Worker {
             pace: Pace::new(speed, now, elapsed(machine), machine.position()),
-            origin: execution,
+            origin,
             symbols,
             lives: vec![life],
             present: 0,
@@ -266,7 +290,7 @@ impl Session {
             lookout: None,
             mover: None,
             slice: 100_000,
-            generation: 0,
+            generation,
             refusal: None,
             shown: now,
             handed_out: now,
@@ -395,7 +419,7 @@ impl Life {
 }
 
 struct Worker {
-    /// The program as it was opened.
+    /// The program before it ran.
     origin: Execution<Machine>,
     symbols: Arc<Symbols>,
     lives: Vec<Life>,

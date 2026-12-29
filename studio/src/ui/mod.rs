@@ -64,7 +64,7 @@ use theme::rgb;
 use theme::*;
 pub use widgets::learn_pointer;
 pub use workspace::Files;
-use workspace::{Otherwise, Prepared, Source, Workspace};
+use workspace::{Otherwise, Prepared, Repeating, Source, Workspace};
 
 /// Where the keyboard goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +126,8 @@ pub struct Studio {
     workspace: Option<Workspace>,
     /// The file being opened.
     opening: Option<SharedString>,
+    /// How far the saved run is that is being opened.
+    repeating: Arc<Repeating>,
     /// Number of files opened; only the latest one is installed.
     opened: usize,
     layout: Layout,
@@ -212,6 +214,7 @@ impl Studio {
         let mut studio = Self {
             workspace: None,
             opening: None,
+            repeating: Arc::default(),
             opened: 0,
             layout: Layout::default(),
             drag: None,
@@ -451,12 +454,14 @@ impl Studio {
             Pending::Open(files) => {
                 let (name, _) = files.title();
                 let kept = files.clone();
-                let load = move || Prepared::new(files.read()?, None);
+                let load =
+                    move |repeating: &Repeating| Prepared::new(files.read()?, None, repeating);
                 self.prepare(name, Some(kept), load, cx);
             }
             Pending::Source(source, board) => {
                 let name = source.name.clone();
-                self.prepare(name, None, move || Prepared::new(source, board), cx);
+                let load = move |repeating: &Repeating| Prepared::new(source, board, repeating);
+                self.prepare(name, None, load, cx);
             }
         }
         cx.notify();
@@ -525,7 +530,7 @@ impl Studio {
         &mut self,
         name: String,
         files: Option<Files>,
-        load: impl FnOnce() -> Result<Prepared, String> + Send + 'static,
+        load: impl FnOnce(&Repeating) -> Result<Prepared, String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         self.opening = Some(format!("Opening {name}").into());
@@ -534,7 +539,14 @@ impl Studio {
         self.menu = None;
         self.opened += 1;
         let ticket = self.opened;
-        let work = cx.background_executor().spawn(async move { load() });
+        // Nobody waits any longer for what was being opened before.
+        self.repeating.give_up();
+        self.repeating = Arc::default();
+        let repeating = self.repeating.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { load(&repeating) });
+        self.watch_opening(cx);
         cx.spawn(async move |this, cx| {
             let result = work.await;
             this.update(cx, |this, cx| {
@@ -566,6 +578,38 @@ impl Studio {
         })
         .detach();
         cx.notify();
+    }
+
+    /// What is being opened, and how far a saved run is.
+    fn opening_words(&self) -> Option<SharedString> {
+        let opening = self.opening.clone()?;
+        let [done, end] = [&self.repeating.done, &self.repeating.end]
+            .map(|number| number.load(std::sync::atomic::Ordering::Relaxed));
+        // Most are opened before anybody could read it.
+        if done == 0 {
+            return Some(opening);
+        }
+        let percent = (u128::from(done) * 100 / u128::from(end.max(1))) as u64;
+        Some(format!("{opening}: {percent} % of {} steps", widgets::count(end)).into())
+    }
+
+    /// Has the window say how far the opening is, as long as it lasts.
+    fn watch_opening(&self, cx: &mut Context<Self>) {
+        let ticket = self.opened;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let pause = std::time::Duration::from_millis(200);
+                cx.background_executor().timer(pause).await;
+                let go_on = |this: &mut Self, cx: &mut Context<Self>| {
+                    cx.notify();
+                    this.opened == ticket && this.opening.is_some()
+                };
+                if !this.update(cx, go_on).unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn say(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -1326,6 +1370,12 @@ impl Studio {
             .children(self.prompt_overlay(cx))
             .children(self.context_overlay(window, cx))
             .children(self.help.then(|| self.help_overlay(window, cx)))
+    }
+}
+
+impl Drop for Studio {
+    fn drop(&mut self) {
+        self.repeating.give_up();
     }
 }
 

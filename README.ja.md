@@ -174,6 +174,7 @@ cargo run --release --locked                      # choose an example, such as x
 cargo run --release --locked -- path/to/prog.elf
 cargo run --release --locked -- kernel fs.img      # an operating system and its disk
 cargo run --release --locked -- --harts 4 kernel fs.img
+cargo run --release --locked -- failed.lemu         # a run that `lemu run --save` wrote
 cargo run --release --locked -- linux.elf disk.img --symbols vmlinux --user-symbols init
 ```
 
@@ -196,8 +197,8 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 - ベクトル拡張には対応していません。
 - ネットワークデバイスには対応していません。
-- 複数の hart はコマンドライン、ライブラリ、Studio だけで使えます。Studio は保存した実行をまだ
-  開けません。Python と Web ページは hart が 1 つです。
+- 複数の hart はコマンドライン、ライブラリ、Studio だけで使えます。Python と
+  Web ページは hart が 1 つです。
 - 対応するアーキテクチャは RISC-V のみです。AArch64 への対応を予定しています。
 - Windows の `lemu run` が受け付ける入力は、ファイルまたはパイプからのものに限られ、端末からの入力には対応していません。
 

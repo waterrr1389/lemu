@@ -39,7 +39,7 @@ fn rig<'a>(cx: &'a mut TestAppContext, board: &str, steps: u64) -> Rig<'a> {
 fn open<'a>(cx: &'a mut TestAppContext, source: Source, board: &str) -> Rig<'a> {
     cx.executor().allow_parking();
     let window = cx.add_window(|window, cx| Studio::new(Files::default(), window, cx));
-    let prepared = Prepared::new(source, Board::find(board)).unwrap();
+    let prepared = Prepared::new(source, Board::find(board), &Repeating::default()).unwrap();
     let mut rig = Rig { window, cx };
     rig.with(|studio, cx| studio.workspace = Some(Workspace::new(prepared, cx).unwrap()));
     rig
@@ -331,9 +331,9 @@ fn a_program_and_its_disk_are_told_apart() {
         let source = Files::from(paths.to_vec()).read().unwrap();
         assert_eq!(source.name, "kernel");
         assert_eq!(source.disk.as_deref(), Some(&[7; 1024][..]));
-        let prepared = Prepared::new(source.clone(), None).unwrap();
+        let prepared = Prepared::new(source.clone(), None, &Repeating::default()).unwrap();
         assert_eq!(prepared.board.name, "virt");
-        assert!(Prepared::new(source, Board::find("basic")).is_err());
+        assert!(Prepared::new(source, Board::find("basic"), &Repeating::default()).is_err());
     }
     assert!(
         Files::from(vec![kernel.clone()])
@@ -353,32 +353,6 @@ fn a_program_and_its_disk_are_told_apart() {
             .is_err()
     );
     assert!(Files::from([kernel, disk, other].to_vec()).read().is_err());
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn a_saved_run_is_no_program_and_no_disk() {
-    let source = lemu::Source {
-        name: "count".into(),
-        file: COUNT.iter().flat_map(|word| word.to_le_bytes()).collect(),
-        board: "basic".into(),
-        rv64: false,
-        memory: None,
-        disk: None,
-        harts: 2,
-        turns: Default::default(),
-    };
-    let run = lemu::Execution::new(source.machine().unwrap().1);
-    let saved = lemu::Saved::new(source, &run, 0).to_bytes();
-    let dir = std::env::temp_dir().join(format!("lemu-studio-saved-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (saved_run, program) = (dir.join("harts.lemu"), dir.join("program.elf"));
-    std::fs::write(&saved_run, saved).unwrap();
-    std::fs::write(&program, EXAMPLES[0].file).unwrap();
-    for files in [vec![saved_run.clone()], vec![program, saved_run]] {
-        let refused = Files::from(files).read().err().unwrap();
-        assert!(refused.contains("harts.lemu is a saved run"), "{refused}");
-    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1912,3 +1886,6 @@ fn the_status_bar_says_what_the_mouse_does_where_it_is(cx: &mut TestAppContext) 
 
 #[deny(clippy::disallowed_methods)]
 mod harts;
+
+#[deny(clippy::disallowed_methods)]
+mod saved;

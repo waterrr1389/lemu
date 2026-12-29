@@ -120,7 +120,8 @@ same mistake at the same step, and xv6 goes on from there. Opening it takes abou
 long as the run did without the pauses in which nothing happened, so about ten
 minutes for a whole `kalloctest`, and tells how long is left. Use the same version of
 LeMU; another one may refuse the file. `lemu debug` and `lemu gdb` open it too;
-there is an [example](#example-two-harts-and-one-list) below.
+there is an [example](#example-two-harts-and-one-list) below. So does LeMU Studio, whose
+history shows when each hart had its turn.
 
 A mistake shows here only if the harts change at the wrong moment. If the tests
 pass but you doubt your code, let the harts change more often, and in other orders:

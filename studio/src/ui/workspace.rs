@@ -1,7 +1,7 @@
 //! An open program: its machine, and how it is being looked at.
 
 use super::{screen::ScreenView, text_input::TextInput, viewport::Viewport, *};
-use lemu::{Computer, Input, Isa, Saved, Snapshot, Symbols, history::Event, riscv::Board};
+use lemu::{Computer, Config, Input, Isa, Saved, Snapshot, Symbols, history::Event, riscv::Board};
 use lemu_studio::engine::{
     harts::Move,
     listing::Listing,
@@ -10,6 +10,7 @@ use lemu_studio::engine::{
     session::{Cause, Change, Command, Frame, Run, RunId, Session, Status},
     stops::Stops,
 };
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::{
     collections::{BTreeSet, HashMap},
     time::{Duration, Instant},
@@ -22,6 +23,7 @@ pub const HARTS: std::ops::RangeInclusive<u8> = 1..=8;
 #[derive(Clone)]
 pub struct Source {
     pub name: String,
+    /// A program, or a saved run, which has its program and disk in it.
     pub bytes: Arc<[u8]>,
     /// What the disk of the machine contains at the start.
     pub disk: Option<Arc<[u8]>>,
@@ -40,7 +42,28 @@ pub struct Prepared {
     pub board: &'static Board,
     pub program: Program,
     pub execution: Execution<Machine>,
+    /// Where a reset leads, if that is not `execution` itself.
+    pub origin: Option<Execution<Machine>>,
+    /// The position to look at, and the hart that goes on there, if it is in the past.
+    pub shown: Option<(u64, u8)>,
+    /// What happened in a saved run, and what will still arrive.
+    pub saved: Vec<(u64, Event<Input>)>,
     pub listing: Listing,
+}
+
+/// How far a saved run is executed again. Whoever waits for that can give it up.
+#[derive(Default)]
+pub struct Repeating {
+    pub done: AtomicU64,
+    /// Zero until it is known.
+    pub end: AtomicU64,
+    given_up: AtomicBool,
+}
+
+impl Repeating {
+    pub fn give_up(&self) {
+        self.given_up.store(true, Relaxed);
+    }
 }
 
 /// What to open.
@@ -167,11 +190,10 @@ impl Files {
         let mut files = Vec::new();
         for path in &self.opened {
             let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            // It would be taken for a flat image, or for the disk of a program.
-            if Saved::is_saved(&bytes) {
+            if Saved::is_saved(&bytes) && (self.opened.len() > 1 || self.harts.is_some()) {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 return Err(format!(
-                    "{name} is a saved run, which Studio cannot open; `lemu debug` can"
+                    "{name} is a saved run, which has its program, disk and harts in it. Open it alone"
                 ));
             }
             files.push((path, bytes));
@@ -201,12 +223,92 @@ impl Files {
 }
 
 impl Prepared {
-    pub fn new(source: Source, board: Option<&'static Board>) -> Result<Self, String> {
-        let name = &source.name;
-        let mut program = Program::load(name, &source.bytes).map_err(|e| format!("{name}: {e}"))?;
+    /// Makes a machine for a program, or repeats a saved run. With a `board`, the
+    /// program of a saved run begins anew on a machine with that one, and with the
+    /// harts of the source. On the same board it keeps its arguments.
+    pub fn new(
+        source: Source,
+        board: Option<&'static Board>,
+        repeating: &Repeating,
+    ) -> Result<Self, String> {
+        if !Saved::is_saved(&source.bytes) {
+            return Self::program(source, board);
+        }
+        let named = |e: String| format!("{}: {e}", source.name);
+        let saved = Saved::from_bytes(&source.bytes).map_err(named)?;
+        match board {
+            None => Self::saved(source, saved, repeating),
+            Some(board) => {
+                let from = &saved.source;
+                // How much memory was chosen for a machine is about that one.
+                let memory = from.memory.filter(|_| from.board == board.name);
+                let from = lemu::Source {
+                    board: board.name.into(),
+                    memory,
+                    harts: source.harts,
+                    ..saved.source.clone()
+                };
+                let same = saved.source.board == board.name;
+                let (program, config) = from.config().map_err(named)?;
+                let mut new = Self::new_machine(source, board, program, config)?;
+                // Registers may be those of a hart that is not there any more.
+                let arguments = first_edits(&saved.events)
+                    .filter(|edit| same && matches!(edit, Edit::Memory { .. }));
+                for edit in arguments {
+                    new.execution.edit(edit.clone())?;
+                    new.saved.push((0, Event::Edit(edit.clone())));
+                }
+                Ok(new)
+            }
+        }
+    }
+
+    fn saved(mut source: Source, saved: Saved, repeating: &Repeating) -> Result<Self, String> {
+        /// Takes some tenths of a second.
+        const PART: u64 = 20_000_000;
+        let named = |e: String| format!("{}: {e}", source.name);
+        repeating.end.store(saved.end, Relaxed);
+        let mut opening = saved.opening(u64::MAX).map_err(named)?;
+        while !opening.run(PART).map_err(named)? {
+            repeating.done.store(saved.end - opening.left(), Relaxed);
+            if repeating.given_up.load(Relaxed) {
+                return Err("The saved run was not opened to its end".into());
+            }
+        }
+        let (mut program, execution) = opening.finish().map_err(named)?;
+        let mut origin = Execution::new(saved.source.machine().map_err(named)?.1);
+        for edit in first_edits(&saved.events) {
+            origin.edit(edit.clone()).map_err(named)?;
+        }
+        let board = Board::find(&saved.source.board).expect("it made a machine");
         for file in &source.names {
             file.add_to(Arc::make_mut(&mut program.symbols))?;
         }
+        let listing = Listing::new(OnHart::next(execution.machine()), &program.symbols);
+        // The window would wait for this.
+        let past = (saved.position < execution.position())
+            .then(|| execution.recording().at(saved.position))
+            .flatten();
+        let shown = past.map(|state| (saved.position, state.hart()));
+        source.harts = saved.source.harts;
+        let mut events = saved.events;
+        let scheduled = saved.scheduled.into_iter();
+        events.extend(scheduled.map(|(position, input)| (position, Event::Input(input))));
+        Ok(Self {
+            source,
+            board,
+            program,
+            execution,
+            origin: Some(origin),
+            shown,
+            saved: events,
+            listing,
+        })
+    }
+
+    fn program(source: Source, board: Option<&'static Board>) -> Result<Self, String> {
+        let name = &source.name;
+        let program = Program::load(name, &source.bytes).map_err(|e| format!("{name}: {e}"))?;
         let with_disk = || Board::ALL.iter().find(|board| takes_disk(board));
         let board = board
             .or_else(|| source.disk.as_ref().and_then(|_| with_disk()))
@@ -221,8 +323,20 @@ impl Prepared {
                 board.name
             ));
         }
+        Self::new_machine(source, board, program, config)
+    }
+
+    fn new_machine(
+        source: Source,
+        board: &'static Board,
+        mut program: Program,
+        config: Config,
+    ) -> Result<Self, String> {
+        for file in &source.names {
+            file.add_to(Arc::make_mut(&mut program.symbols))?;
+        }
         let machine = program.machine_with(config);
-        let machine = machine.map_err(|e| format!("{name}: {e}"))?;
+        let machine = machine.map_err(|e| format!("{}: {e}", source.name))?;
         let listing = Listing::new(OnHart::next(&machine), &program.symbols);
         let mut execution = Execution::new(machine);
         for &answer in &source.answers {
@@ -236,6 +350,9 @@ impl Prepared {
             board,
             program,
             execution,
+            origin: None,
+            shown: None,
+            saved: vec![],
             listing,
         })
     }
@@ -254,6 +371,8 @@ pub struct Workspace {
     settled: (u64, Arc<Snapshot<Machine>>),
     before: Option<Arc<Snapshot<Machine>>>,
     pub isa: &'static Isa,
+    /// As in [`Prepared`].
+    saved: Vec<(u64, Event<Input>)>,
     /// The hart whose registers, code, names and calls are shown.
     hart: u8,
 
@@ -327,12 +446,16 @@ impl Workspace {
             board,
             program,
             execution,
+            origin,
+            shown,
+            saved,
             listing,
         } = prepared;
+        let origin = origin.unwrap_or_else(|| execution.clone());
         // One waiting notice is enough, however many frames it stands for.
         let (notify, changed) = async_channel::bounded(1);
         let notify_past = notify.clone();
-        let session = Session::start(execution, program.symbols.clone(), move || {
+        let session = Session::resume(execution, origin, program.symbols.clone(), move || {
             notify.try_send(()).ok();
         })
         .map_err(|e| format!("no thread for the machine: {e}"))?;
@@ -366,7 +489,8 @@ impl Workspace {
             settled: (frame.generation, frame.state.clone()),
             before: None,
             isa: frame.state.isa(),
-            hart: frame.state.hart(),
+            saved,
+            hart: shown.map_or(frame.state.hart(), |shown| shown.1),
             past,
             moment: None,
             asked: None,
@@ -395,6 +519,10 @@ impl Workspace {
             _wakeup: wakeup,
         };
         workspace.follow_pc();
+        workspace.follow_console();
+        if let Some((position, _)) = shown {
+            workspace.look_at(position);
+        }
         Ok(workspace)
     }
 
@@ -1020,10 +1148,21 @@ impl Workspace {
     pub fn has_work(&self) -> bool {
         let runs = &self.frame.runs;
         let made = |run: &Run| {
+            // What is in the file of a saved run comes back with it.
+            let events = run.recording.events();
+            // Not always in the same order: an answer is kept until it is asked for, and
+            // a reset repeats only the edits at the beginning.
+            let mut saved: Vec<_> = self.saved.iter().collect();
+            let mut is_saved = |event| {
+                let at = saved.iter().position(|saved| comes(saved, event));
+                at.map(|at| saved.remove(at)).is_some()
+            };
+            if events.iter().all(&mut is_saved) {
+                return false;
+            }
             // What comes with an example is typed again by itself.
             let mut given = self.source.answers.iter();
-            let mut events = run.recording.events().iter();
-            events.any(|(_, event)| match event {
+            events.iter().any(|(_, event)| match event {
                 Event::Input(Input::Answer(value)) => given.next() != Some(value),
                 Event::Input(_) | Event::Edit(_) => true,
             })
@@ -1212,6 +1351,22 @@ impl Workspace {
             self.scroll_memory((addr & !15).saturating_sub(32));
         }
     }
+}
+
+/// What was changed before the first step, such as the arguments of the program, which
+/// belong to its beginning.
+fn first_edits(events: &[(u64, Event<Input>)]) -> impl Iterator<Item = &Edit> {
+    let first = events.iter().take_while(|(at, _)| *at == 0);
+    first.filter_map(|(_, event)| match event {
+        Event::Edit(edit) => Some(edit),
+        Event::Input(_) => None,
+    })
+}
+
+/// Whether an event is the one of a saved run. An answer that is kept until somebody
+/// asks for it has no position yet.
+fn comes(saved: &(u64, Event<Input>), event: &(u64, Event<Input>)) -> bool {
+    saved.1 == event.1 && (saved.0 == event.0 || saved.0 == u64::MAX)
 }
 
 fn tints(symbols: &Symbols) -> HashMap<u64, Tint> {
