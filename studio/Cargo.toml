@@ -23,6 +23,10 @@ gpui = { version = "0.3", features = ["test-support"] }
 # A package of its own wherever the repository is checked out.
 [workspace]
 
+# As for the workspace, whose profile does not count here.
+[profile.release]
+codegen-units = 1
+
 [profile.dev]
 debug = 0
 
