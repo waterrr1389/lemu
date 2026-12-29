@@ -1460,6 +1460,51 @@ fn the_past_of_xv6_tells_who_let_a_process_run() {
 }
 
 #[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn what_several_harts_write_is_undone_in_the_same_order() {
+    if only_lemu("GDB cannot record what a kernel does") {
+        return;
+    }
+    const WRITES: usize = 8;
+    let server = Server::xv6_on(3);
+    let mut commands = vec!["tbreak main", "continue", "watch -l proc[0].state"];
+    for go in ["continue", "reverse-continue"] {
+        for _ in 0..WRITES {
+            commands.extend([go, "print $_thread", "monitor print step"]);
+        }
+    }
+    commands.extend(["reverse-continue", "print $pc"]);
+    let (text, errors) = Gdb::xv6(&server, &commands).finish();
+    let after = |start: &str| -> Vec<&str> {
+        let lines = text.lines().filter_map(|line| line.strip_prefix(start));
+        lines.collect()
+    };
+    let (old, new) = (after("Old value = "), after("New value = "));
+    let threads = values(&text);
+    let positions = errors.lines().filter(|line| line.starts_with("0x"));
+    let positions: Vec<u64> = positions
+        .filter_map(|line| line.split_once(" = ")?.1.parse().ok())
+        .collect();
+    assert_eq!(old.len(), 2 * WRITES, "{text}\n{errors}");
+    assert_eq!(new.len(), 2 * WRITES, "{text}\n{errors}");
+    assert_eq!(positions.len(), 2 * WRITES, "{text}\n{errors}");
+    for write in 0..WRITES {
+        let undone = 2 * WRITES - 1 - write;
+        assert_eq!(
+            (old[write], new[write]),
+            (new[undone], old[undone]),
+            "{text}"
+        );
+        assert_eq!(threads[write], threads[undone], "{text}");
+        // It stops after the step that writes, and going back before it.
+        assert_eq!(positions[write], positions[undone] + 1, "{text}\n{errors}");
+    }
+    let harts: std::collections::BTreeSet<_> = threads[..WRITES].iter().collect();
+    assert!(harts.len() > 1, "only one hart wrote: {text}");
+    assert_order(&text, &["history", "<_entry>"]);
+}
+
+#[test]
 #[ignore = "needs GDB"]
 fn monitor_quit_ends_the_machine_and_gdb_notices() {
     if only_lemu("its monitor has another way to end") {
@@ -2993,7 +3038,7 @@ impl Subject<'_> {
         };
         let first = setting("LEMU_SEED", 1);
         let rounds = setting("LEMU_ROUNDS", rounds);
-        let mut compared = 0;
+        let mut left_out = vec![];
         for seed in first..first + rounds {
             let session = self.session(&mut Random(seed << 20));
             let run = |mode: &str| -> Option<Vec<String>> {
@@ -3017,7 +3062,7 @@ impl Subject<'_> {
             };
             // Some go to where the machine waits for ever, or take GDB too long.
             let Some(of_gdb) = run("host") else {
-                println!("seed {seed}: GDB alone does not come to an end");
+                left_out.push(seed);
                 continue;
             };
             let of_lemu = run("auto");
@@ -3038,13 +3083,15 @@ impl Subject<'_> {
                 around(&of_lemu),
                 around(&of_gdb),
             );
-            compared += 1;
         }
-        println!("{compared} of {rounds} sessions compared");
-        assert!(
-            compared * 2 >= rounds,
-            "only {compared} of {rounds} compared"
+        // Nothing is known about these, so they are no success.
+        let count = left_out.len() as u64;
+        let text = format!(
+            "{count} of {rounds} sessions not compared, since GDB alone took longer than \
+             {PATIENCE:?}: seeds {left_out:?}"
         );
+        assert!(count * 10 <= rounds, "{text}");
+        println!("{text}");
     }
 }
 
@@ -3093,12 +3140,16 @@ fn random_sessions_with_harts_stop_where_gdb_says() {
         return;
     }
     let subject = Subject {
-        // Behind `kinit`, whose loops GDB alone takes too long for.
+        // Each hart comes to `trapinithart`, the first one before it lets the others go
+        // on. While they wait for that, in a loop of one line, GDB cannot go back over the
+        // line in a reasonable time: it asks for each instruction.
         start: &[
             "tbreak main",
             "continue",
-            "break procinit",
+            "break trapinithart",
             "break kexec",
+            "continue",
+            "continue",
             "continue",
         ],
         kept: 3,
