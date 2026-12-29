@@ -9,7 +9,7 @@ use crate::{
 use clap::Args;
 use lemu::{
     Execution, Machine, Observer, Program, Source,
-    riscv::{Board, Xlen, disassemble},
+    riscv::{Board, Turns, Xlen, disassemble},
 };
 use std::{
     fs::File,
@@ -122,6 +122,8 @@ fn load(options: &Options) -> Result<Loaded, String> {
         rv64: told.config().xlen == Xlen::Rv64,
         memory: None,
         disk: None,
+        harts: 1,
+        turns: Turns::default(),
     };
     let (mut program, machine) = source.machine()?;
     program.symbols = told.symbols;

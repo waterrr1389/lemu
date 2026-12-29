@@ -196,7 +196,7 @@ cargo test --release --test long_run -- --ignored --nocapture
 - ベクトル拡張には対応していません。
 - ネットワークデバイスには対応していません。
 - 複数の hart は `lemu run --harts` とライブラリの `Config::harts` だけで使えます。
-  デバッグ、トレース、保存は hart 一つに限ります。
+  `lemu run` はその実行を保存して開けますが、デバッガーは hart 一つに限ります。
 - 対応するアーキテクチャは RISC-V のみです。AArch64 への対応を予定しています。
 - Windows の `lemu run` が受け付ける入力は、ファイルまたはパイプからのものに限られ、端末からの入力には対応していません。
 

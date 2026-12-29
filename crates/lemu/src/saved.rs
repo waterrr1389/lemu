@@ -11,28 +11,34 @@
 //! ```text
 //! name  file  board  rv64 (0 or 1)  memory (0: the board's)
 //! disk (0: none, 1: its contents follow)
+//! number of harts  turns
 //! number of events, then for each:
 //!     steps since the event before, kind, and depending on the kind:
 //!     0 answer: value       1 serial: byte       2 key down: code
-//!     3 key up: code        4 interrupt: cause
-//!     5 register: number, value     6 control register: number, value
-//!     7 pc: value                   8 memory: address, bytes
-//!     9 bus error: 0
+//!     3 key up: code        4 interrupt: hart, cause
+//!     5 register: hart, number, value
+//!     6 control register: hart, number, value
+//!     7 pc: hart, value             8 memory: address, bytes
+//!     9 bus error: 0        10 turn: hart, steps
+//!     11 turns from now on: turns
 //! end  position
 //! number of inputs that had not arrived yet, then each like an event;
 //!     answers kept until a read asks for them are at 2^64 - 1
 //! digest (8 bytes, little-endian)
 //! ```
 //!
-//! Version 1 has no inputs that had not arrived, and version 2 no disk.
+//! Turns are their mean, then 0 if all are as long, or 1 and the seed.
+//!
+//! Version 1 has no inputs that had not arrived, version 2 no disk, and version 3
+//! no harts: there is one, no event names it, and nothing is said about turns.
 
 use crate::{
     Computer, Config, Edit, Event, Execution, Input, Machine, Program, Repeat,
-    riscv::{Board, Xlen},
+    riscv::{Board, Turns, Xlen},
 };
 
 const MAGIC: &[u8] = b"LEMU";
-const VERSION: u64 = 3;
+const VERSION: u64 = 4;
 /// The most RAM a machine is given. Even untouched memory costs a little.
 const MEMORY_LIMIT: u64 = 64 << 30;
 
@@ -52,6 +58,10 @@ pub struct Source {
     /// What the disk contains at the start, for a board that has a place for
     /// one.
     pub disk: Option<Vec<u8>>,
+    /// How many harts the machine has.
+    pub harts: u8,
+    /// How they take turns at the start.
+    pub turns: Turns,
 }
 
 impl Source {
@@ -67,7 +77,11 @@ impl Source {
         let program = Program::load(&self.name, &self.file)?;
         let board = Board::find(&self.board)
             .ok_or_else(|| format!("there is no board called {}", self.board))?;
-        let mut config = program.adapt(board.config());
+        let mut config = Config {
+            harts: self.harts,
+            turns: self.turns,
+            ..program.adapt(board.config())
+        };
         if self.rv64 {
             config.xlen = Xlen::Rv64;
         }
@@ -106,10 +120,8 @@ pub struct Saved {
 }
 
 impl Saved {
-    /// `execution` must have started with a new machine of `source`. Panics if
-    /// that has several harts, which the format cannot tell apart yet.
+    /// `execution` must have started with a new machine of `source`.
     pub fn new(source: Source, execution: &Execution<Machine>, position: u64) -> Self {
-        assert_eq!(execution.machine().harts(), 1, "the format has no harts");
         Self {
             source,
             events: execution.recording().events().to_vec(),
@@ -146,8 +158,7 @@ impl Saved {
     }
 
     /// The contents of a file, for [`from_bytes`](Self::from_bytes). They include
-    /// the program. Panics if an event is about the turns of several harts, which
-    /// the format does not have yet.
+    /// the program.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Writer(MAGIC.to_vec());
         out.number(VERSION);
@@ -160,6 +171,8 @@ impl Saved {
         if let Some(disk) = &self.source.disk {
             out.bytes(disk);
         }
+        out.number(self.source.harts.into());
+        out.turns(self.source.turns);
         out.events(&self.events);
         out.number(self.end);
         out.number(self.position);
@@ -176,12 +189,13 @@ impl Saved {
         let rest = bytes
             .strip_prefix(MAGIC)
             .ok_or("this is not a saved execution")?;
-        let mut from = Reader(rest);
+        let mut from = Reader { rest, version: 0 };
         let version = from.number().ok_or(DAMAGED)?;
         if version > VERSION {
             return Err(format!("format {version} is newer than this version"));
         }
-        from.saved(version).ok_or_else(|| DAMAGED.into())
+        from.version = version;
+        from.saved().ok_or_else(|| DAMAGED.into())
     }
 }
 
@@ -225,18 +239,24 @@ impl Opening {
     }
 }
 
-/// FNV-1a over what a difference in execution would soon show up in.
+/// FNV-1a over what a difference in execution would soon show up in. For a machine
+/// with one hart it is as in all versions of the format.
 fn digest(execution: &Execution<Machine>) -> u64 {
     let machine = execution.machine();
     let recording = execution.recording();
     let numbers = [
         machine.position(),
         machine.time(),
-        machine.pc(),
+        machine.pc_of(0),
         recording.printed(),
     ];
-    let registers = (0..machine.isa().registers.len() as u8).map(|r| machine.register(r));
-    let numbers = numbers.into_iter().chain(registers);
+    let registers = |hart| {
+        let all = 0..machine.isa().registers.len() as u8;
+        all.map(move |r| machine.register_of(hart, r))
+    };
+    let others = (1..machine.harts())
+        .flat_map(|hart| std::iter::once(machine.pc_of(hart)).chain(registers(hart)));
+    let numbers = numbers.into_iter().chain(registers(0)).chain(others);
     let output = recording.output_tail();
     let bytes = numbers.flat_map(|n| n.to_le_bytes());
     bytes
@@ -272,40 +292,57 @@ impl Writer {
         }
     }
 
-    fn event(&mut self, event: &Event<Input>) {
-        let (kind, first, second) = match *event {
-            Event::Input(Input::Answer(value)) => (0, value, None),
-            Event::Input(Input::BusError) => (9, 0, None),
-            Event::Input(Input::Serial(byte)) => (1, byte.into(), None),
-            Event::Input(Input::Key { code, down: true }) => (2, code.into(), None),
-            Event::Input(Input::Key { code, down: false }) => (3, code.into(), None),
-            Event::Input(Input::Interrupt { cause, .. }) => (4, cause.into(), None),
-            Event::Input(Input::Turn { .. } | Input::Turns(_)) => {
-                panic!("the format has no harts")
-            }
-            Event::Edit(Edit::Register { index, value, .. }) => (5, index.into(), Some(value)),
-            Event::Edit(Edit::Control { index, value, .. }) => (6, index.into(), Some(value)),
-            Event::Edit(Edit::Pc { value: pc, .. }) => (7, pc, None),
-            Event::Edit(Edit::Memory { addr, .. }) => (8, addr, None),
-        };
-        self.0.push(kind);
-        self.number(first);
-        if let Some(second) = second {
-            self.number(second);
+    fn turns(&mut self, turns: Turns) {
+        self.number(turns.mean.into());
+        self.number(turns.seed.is_some().into());
+        if let Some(seed) = turns.seed {
+            self.number(seed);
         }
-        if let Event::Edit(Edit::Memory { bytes, .. }) = event {
-            self.bytes(bytes);
+    }
+
+    fn event(&mut self, event: &Event<Input>) {
+        let mut put = |kind, numbers: &[u64]| {
+            self.0.push(kind);
+            numbers.iter().for_each(|&number| self.number(number));
+        };
+        match *event {
+            Event::Input(Input::Answer(value)) => put(0, &[value]),
+            Event::Input(Input::Serial(byte)) => put(1, &[byte.into()]),
+            Event::Input(Input::Key { code, down }) => {
+                put(if down { 2 } else { 3 }, &[code.into()])
+            }
+            Event::Input(Input::Interrupt { hart, cause }) => put(4, &[hart.into(), cause.into()]),
+            Event::Input(Input::BusError) => put(9, &[0]),
+            Event::Input(Input::Turn { hart, steps }) => put(10, &[hart.into(), steps]),
+            Event::Input(Input::Turns(turns)) => {
+                put(11, &[]);
+                self.turns(turns);
+            }
+            Event::Edit(Edit::Register { hart, index, value }) => {
+                put(5, &[hart.into(), index.into(), value]);
+            }
+            Event::Edit(Edit::Control { hart, index, value }) => {
+                put(6, &[hart.into(), index.into(), value]);
+            }
+            Event::Edit(Edit::Pc { hart, value }) => put(7, &[hart.into(), value]),
+            Event::Edit(Edit::Memory { addr, ref bytes }) => {
+                put(8, &[addr]);
+                self.bytes(bytes);
+            }
         }
     }
 }
 
 /// Every method gives `None` at the end of the bytes or if they make no sense.
-struct Reader<'a>(&'a [u8]);
+struct Reader<'a> {
+    rest: &'a [u8],
+    version: u64,
+}
 
 impl<'a> Reader<'a> {
     fn take(&mut self, count: u64) -> Option<&'a [u8]> {
-        let (taken, rest) = self.0.split_at_checked(usize::try_from(count).ok()?)?;
-        self.0 = rest;
+        let (taken, rest) = self.rest.split_at_checked(usize::try_from(count).ok()?)?;
+        self.rest = rest;
         Some(taken)
     }
 
@@ -348,6 +385,26 @@ impl<'a> Reader<'a> {
         Some(events)
     }
 
+    /// The hart that an event is about.
+    fn hart(&mut self) -> Option<u8> {
+        if self.version >= 4 {
+            self.small()
+        } else {
+            Some(0)
+        }
+    }
+
+    fn turns(&mut self) -> Option<Turns> {
+        Some(Turns {
+            mean: self.small()?,
+            seed: match self.number()? {
+                0 => None,
+                1 => Some(self.number()?),
+                _ => return None,
+            },
+        })
+    }
+
     fn event(&mut self) -> Option<Event<Input>> {
         let input = match self.take(1)?[0] {
             0 => Input::Answer(self.number()?),
@@ -357,27 +414,32 @@ impl<'a> Reader<'a> {
                 down: kind == 2,
             },
             4 => Input::Interrupt {
-                hart: 0,
+                hart: self.hart()?,
                 cause: self.small()?,
             },
             9 => match self.number()? {
                 0 => Input::BusError,
                 _ => return None,
             },
+            10 if self.version >= 4 => Input::Turn {
+                hart: self.small()?,
+                steps: self.number()?,
+            },
+            11 if self.version >= 4 => Input::Turns(self.turns()?),
             kind => {
                 return Some(Event::Edit(match kind {
                     5 => Edit::Register {
-                        hart: 0,
+                        hart: self.hart()?,
                         index: self.small()?,
                         value: self.number()?,
                     },
                     6 => Edit::Control {
-                        hart: 0,
+                        hart: self.hart()?,
                         index: self.small()?,
                         value: self.number()?,
                     },
                     7 => Edit::Pc {
-                        hart: 0,
+                        hart: self.hart()?,
                         value: self.number()?,
                     },
                     8 => Edit::Memory {
@@ -391,7 +453,8 @@ impl<'a> Reader<'a> {
         Some(Event::Input(input))
     }
 
-    fn saved(&mut self, version: u64) -> Option<Saved> {
+    fn saved(&mut self) -> Option<Saved> {
+        let version = self.version;
         let source = Source {
             name: self.text()?,
             file: self.bytes()?.into(),
@@ -406,6 +469,12 @@ impl<'a> Reader<'a> {
                 0 => None,
                 1 => Some(self.bytes()?.into()),
                 _ => return None,
+            },
+            harts: if version >= 4 { self.small()? } else { 1 },
+            turns: if version >= 4 {
+                self.turns()?
+            } else {
+                Turns::default()
             },
         };
         let events = self.events()?;
@@ -426,7 +495,7 @@ impl<'a> Reader<'a> {
             scheduled: scheduled.collect::<Option<_>>()?,
             digest: u64::from_le_bytes(self.take(8)?.try_into().ok()?),
         };
-        let complete = self.0.is_empty() && last <= end && position <= end;
+        let complete = self.rest.is_empty() && last <= end && position <= end;
         complete.then_some(saved)
     }
 }
@@ -454,6 +523,8 @@ mod tests {
             rv64: true,
             memory: Some(1 << 20),
             disk: None,
+            harts: 1,
+            turns: Turns::default(),
         };
         let (_, machine) = source.machine().unwrap();
         let mut run = Execution::new(machine);
@@ -517,21 +588,139 @@ mod tests {
         assert_eq!(opened.recording().output(), b"F");
     }
 
+    /// Three harts, two of which have been given the turn, changed and interrupted.
+    fn several() -> (Execution<Machine>, Saved) {
+        let source = Source {
+            harts: 3,
+            turns: Turns {
+                mean: 2,
+                seed: Some(1 << 40),
+            },
+            ..example().1.source
+        };
+        let mut run = Execution::new(source.machine().unwrap().1);
+        for answer in 0..6 {
+            assert!(run.provide(Input::Answer(20 + answer)));
+        }
+        assert!(run.send(Input::Turn { hart: 2, steps: 2 }));
+        assert!(run.send(Input::Interrupt { hart: 1, cause: 7 }));
+        run.run(4);
+        let edits = [
+            Edit::Register {
+                hart: 1,
+                index: 9,
+                value: 300,
+            },
+            Edit::Control {
+                hart: 2,
+                index: 0x340,
+                value: 5,
+            },
+            Edit::Pc {
+                hart: 0,
+                value: 0x8000_0004,
+            },
+        ];
+        for edit in edits {
+            run.edit(edit).unwrap();
+        }
+        let turns = Turns {
+            mean: 3,
+            seed: None,
+        };
+        assert!(run.send(Input::Turns(turns)));
+        run.run(6);
+        assert!(run.schedule(12, Input::Turn { hart: 1, steps: 1 }));
+        let saved = Saved::new(source, &run, 5);
+        (run, saved)
+    }
+
+    #[test]
+    fn several_harts_open_with_the_same_past() {
+        let (mut run, saved) = several();
+        let read = Saved::from_bytes(&saved.to_bytes()).unwrap();
+        assert_eq!(read, saved);
+        let (_, mut opened) = read.open(1000).unwrap();
+        assert!(opened.machine() == run.machine());
+        for position in 0..=run.position() {
+            assert!(opened.recording().at(position) == run.recording().at(position));
+        }
+        // They go on with the same turns.
+        assert_eq!(opened.run(100), run.run(100));
+        assert!(opened.machine() == run.machine());
+        assert_eq!(opened.recording().output(), run.recording().output());
+    }
+
+    #[test]
+    fn a_difference_in_any_hart_is_noticed() {
+        let (run, saved) = several();
+        for hart in 0..3 {
+            for edit in [
+                Edit::Register {
+                    hart,
+                    index: 20,
+                    value: 1,
+                },
+                Edit::Pc {
+                    hart,
+                    value: 0x8000_0010,
+                },
+            ] {
+                let mut other = run.clone();
+                other.edit(edit).unwrap();
+                assert_ne!(digest(&other), saved.digest);
+            }
+        }
+    }
+
     #[test]
     fn earlier_versions_are_still_read() {
-        let (_, saved) = example();
-        let mut bytes = saved.to_bytes();
-        bytes[MAGIC.len()] = VERSION as u8 + 1;
-        assert!(Saved::from_bytes(&bytes).unwrap_err().contains("newer"));
+        // Written by the version that had format 3. It has an interrupt, three
+        // answers, and an edit of each kind.
+        const THREE: &str = "\
+        4c454d55030373756d18b702001003a3020083a30200330573002380a200730010000562\
+        617369630180804000070004070100280100ffffffffffffffffff010105079e80808080\
+        200006c006ac0200078c80808008000880a08080080301020304030109040315cd8c6b08\
+        9e9225";
+        let bytes: Vec<u8> = (0..THREE.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&THREE[at..at + 2], 16).unwrap())
+            .collect();
+        assert_eq!(bytes[MAGIC.len()], 3);
+        let saved = Saved::from_bytes(&bytes).unwrap();
+        assert_eq!((saved.source.harts, saved.events.len()), (1, 7));
+        let control = Edit::Control {
+            hart: 0,
+            index: 0x340,
+            value: 300,
+        };
+        assert!(saved.events.contains(&(3, Event::Edit(control))));
+        let (_, opened) = saved.open(1000).unwrap();
+        assert_eq!(opened.machine().register(7), 1 << 40 | 30);
+        assert_eq!(opened.scheduled().count(), 1);
+        // It has the same content in the present format.
+        assert_eq!(Saved::from_bytes(&saved.to_bytes()).unwrap(), saved);
+
+        let mut newer = saved.to_bytes();
+        newer[MAGIC.len()] = VERSION as u8 + 1;
+        assert!(Saved::from_bytes(&newer).unwrap_err().contains("newer"));
+
         // That there is no disk is a zero after the memory, 2^20 in LEB128.
+        let mut bytes = bytes;
         let memory = bytes.windows(4).position(|at| at == [0x80, 0x80, 0x40, 0]);
         bytes.remove(memory.unwrap() + 3);
         bytes[MAGIC.len()] = 2;
         assert_eq!(Saved::from_bytes(&bytes).unwrap(), saved);
-        // That nothing was to arrive is a zero in front of the digest.
-        assert_eq!(bytes.remove(bytes.len() - 9), 0);
+        // What was to arrive is in front of the digest: one interrupt.
+        let end = bytes.len() - 8;
+        assert_eq!(bytes[end - 4..end], [1, 9, 4, 3]);
+        bytes.drain(end - 4..end);
         bytes[MAGIC.len()] = 1;
-        assert_eq!(Saved::from_bytes(&bytes).unwrap(), saved);
+        let nothing_to_come = Saved {
+            scheduled: vec![],
+            ..saved
+        };
+        assert_eq!(Saved::from_bytes(&bytes).unwrap(), nothing_to_come);
     }
 
     #[test]
@@ -572,19 +761,31 @@ mod tests {
                 code: 82,
                 down: false,
             }),
-            Event::Input(Input::Interrupt { hart: 0, cause: 11 }),
+            Event::Input(Input::Interrupt { hart: 7, cause: 11 }),
+            Event::Input(Input::Turn {
+                hart: 5,
+                steps: u64::MAX,
+            }),
+            Event::Input(Input::Turns(Turns {
+                mean: u32::MAX,
+                seed: Some(u64::MAX),
+            })),
+            Event::Input(Input::Turns(Turns {
+                mean: 1,
+                seed: None,
+            })),
             Event::Edit(Edit::Register {
-                hart: 0,
+                hart: 3,
                 index: 31,
                 value: 1 << 63,
             }),
             Event::Edit(Edit::Control {
-                hart: 0,
+                hart: 3,
                 index: 0xfff,
                 value: 0,
             }),
             Event::Edit(Edit::Pc {
-                hart: 0,
+                hart: 3,
                 value: 0x8000_0000,
             }),
             Event::Edit(Edit::Memory {
@@ -601,22 +802,27 @@ mod tests {
 
     #[test]
     fn damaged_bytes_are_refused() {
-        let bytes = example().1.to_bytes();
+        for saved in [example().1, several().1] {
+            damage(&saved.to_bytes());
+        }
+    }
+
+    fn damage(bytes: &[u8]) {
         for end in 0..bytes.len() {
             assert!(Saved::from_bytes(&bytes[..end]).is_err(), "{end} bytes");
         }
-        let longer = [&bytes[..], &[0]].concat();
+        let longer = [bytes, &[0]].concat();
         assert!(Saved::from_bytes(&longer).is_err());
         // Whatever a changed byte does, nothing panics, and nothing opens that
         // did not run as saved.
         for at in 0..bytes.len() {
-            let mut changed = bytes.clone();
+            let mut changed = bytes.to_vec();
             changed[at] ^= 0x11;
             if let Ok(saved) = Saved::from_bytes(&changed) {
                 let _ = saved.open(1000);
             }
         }
-        let mut other = Saved::from_bytes(&bytes).unwrap();
+        let mut other = Saved::from_bytes(bytes).unwrap();
         other.digest ^= 1;
         assert!(other.open(1000).is_err());
         other.source.memory = Some(u64::MAX);

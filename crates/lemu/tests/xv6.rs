@@ -18,6 +18,8 @@ fn source() -> Source {
         rv64: false,
         memory: None,
         disk: Some(read("fs.img")),
+        harts: 1,
+        turns: Turns::default(),
     }
 }
 

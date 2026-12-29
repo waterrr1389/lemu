@@ -1,6 +1,6 @@
 //! Linux behind OpenSBI, with a disk. `linux/README.md` says how to build it.
 
-use lemu::{Computer, Execution, Input, Machine, Observer, Source, Stop};
+use lemu::{Computer, Execution, Input, Machine, Observer, Source, Stop, riscv::Turns};
 
 /// Lets the shell carry out a line, or start if there is none, and gives what
 /// was printed. Without a prompt afterwards, the machine has ended.
@@ -32,6 +32,8 @@ fn boot() -> Execution<Machine> {
         rv64: false,
         memory: None,
         disk: Some(read("disk.img")),
+        harts: 1,
+        turns: Turns::default(),
     };
     Execution::new(source.machine().unwrap().1)
 }

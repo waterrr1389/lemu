@@ -3,7 +3,7 @@
 use crate::number;
 use clap::Args;
 use lemu::{
-    Computer, Config, Edit, Execution, Machine, Program, Saved, Source, Symbols,
+    Computer, Edit, Execution, Machine, Program, Saved, Source, Symbols,
     riscv::{
         Board, Exception, Turns, Xlen,
         inst::{Inst, Op, System},
@@ -235,11 +235,12 @@ pub struct Loaded {
 const SAVED_LIMIT: u64 = 100_000_000_000;
 
 pub fn load(options: &Options) -> Result<Loaded, String> {
-    load_with(options, (1, Turns::default()))
+    load_with(options, None)
 }
 
-/// As [`load`], for a machine with so many harts that take turns like this.
-pub fn load_with(options: &Options, harts: (u8, Turns)) -> Result<Loaded, String> {
+/// As [`load`], for a machine that may have several harts. A new one has so many
+/// that take turns like this.
+pub fn load_with(options: &Options, harts: Option<(u8, Turns)>) -> Result<Loaded, String> {
     let path = options.program.display();
     let file = std::fs::read(&options.program).map_err(|e| format!("{path}: {e}"))?;
     let disk = options.disk.as_ref();
@@ -265,16 +266,19 @@ fn read(
     file: Vec<u8>,
     disk: Option<Vec<u8>>,
     options: &Options,
-    (harts, turns): (u8, Turns),
+    harts: Option<(u8, Turns)>,
 ) -> Result<Loaded, String> {
     if let Ok(saved) = Saved::from_bytes(&file) {
         if options.machine.is_some()
             || options.memory.is_some()
             || options.args.is_some()
             || disk.is_some()
-            || harts > 1
+            || harts.is_some_and(|harts| harts.0 > 1)
         {
             return Err("a saved execution has its machine and arguments already".into());
+        }
+        if harts.is_none() && saved.source.harts > 1 {
+            return Err("only `lemu run` executes a machine with several harts yet".into());
         }
         let (program, run) = saved.open(SAVED_LIMIT)?;
         return Ok(Loaded {
@@ -293,6 +297,7 @@ fn read(
         None if disk.is_some() => board("virt")?,
         None => Program::load(name, &file)?.board(),
     };
+    let (harts, turns) = harts.unwrap_or((1, Turns::default()));
     let source = Source {
         name: name.into(),
         file,
@@ -300,13 +305,10 @@ fn read(
         rv64: options.rv64,
         memory: options.memory,
         disk,
-    };
-    let (program, config) = source.config()?;
-    let machine = program.machine_with(Config {
         harts,
         turns,
-        ..config
-    })?;
+    };
+    let (program, machine) = source.machine()?;
     let mut run = Execution::new(machine);
     if let Some(edit) = set_args(&program, options.args.as_deref())? {
         run.edit(edit)?;

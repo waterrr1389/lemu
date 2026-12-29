@@ -1,12 +1,11 @@
 //! Several harts in one machine.
 
 use lemu::{
-    Access, Computer, Config, Edit, Execution, Input, Location, Machine, Observer, Saved, Sought,
-    Source, Step, Stop, Trap, Wait, WrittenBy,
+    Access, Computer, Config, Edit, Execution, Input, Location, Machine, Observer, Sought, Step,
+    Stop, Trap, Wait, WrittenBy,
     history::Nearby,
     riscv::{Ebreak, RAM_BASE, Turns, Xlen},
 };
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
 const DATA: u64 = RAM_BASE + 0x1000;
 
@@ -865,25 +864,6 @@ fn an_execution_of_several_harts_can_be_built_again() {
     let events = past.events().iter().cloned();
     let again = Execution::repeat(past.first().clone(), events, run.position()).unwrap();
     assert!(again.machine() == run.machine());
-}
-
-#[test]
-fn several_harts_are_not_saved() {
-    let (run, _) = woken(2);
-    let (alone, _) = woken(1);
-    let source = Source {
-        name: String::new(),
-        file: vec![],
-        board: "basic".into(),
-        rv64: true,
-        memory: None,
-        disk: None,
-    };
-    let refused = |run| {
-        let save = || Saved::new(source.clone(), run, 0);
-        catch_unwind(AssertUnwindSafe(save)).is_err()
-    };
-    assert!(refused(&run) && !refused(&alone));
 }
 
 /// Which steps fetch, trap and write control registers, and whose they are.

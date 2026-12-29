@@ -6,7 +6,7 @@ use crate::{
 };
 use lemu::{
     Computer, Edit, Execution, Input, Location, Observer, Program, Saved, Source,
-    riscv::{csr_number, disassemble, nemu::key_code},
+    riscv::{Turns, csr_number, disassemble, nemu::key_code},
 };
 use pyo3::{
     exceptions::{PyIndexError, PyKeyError, PyValueError},
@@ -153,6 +153,8 @@ impl Machine {
             rv64,
             memory,
             disk,
+            harts: 1,
+            turns: Turns::default(),
         };
         let (program, machine) = source.machine().map_err(refuse)?;
         Ok(Self {
@@ -519,6 +521,9 @@ impl Machine {
     #[pyo3(signature = (data, limit=10_000_000_000))]
     fn open(py: Python<'_>, data: Vec<u8>, limit: u64) -> PyResult<Self> {
         let saved = Saved::from_bytes(&data).map_err(refuse)?;
+        if saved.source.harts > 1 {
+            return Err(refuse("a Machine has only one hart yet".into()));
+        }
         let (program, run) = py.detach(|| saved.open(limit)).map_err(refuse)?;
         let position = saved.position;
         let machine = Self {

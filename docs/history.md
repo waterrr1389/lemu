@@ -121,12 +121,10 @@ be about to go on with another one. So whoever reads the machine to learn what a
 step did remembers the hart from before. Only one thing can change it in between: if all
 harts sleep and an input wakes another one, `Observer::hart` tells whose step comes
 now, and `Observer::stop` is asked again at the same position, about the step of that
-one.
-Otherwise an observer is asked only once about each position.
+one. Otherwise an observer is asked only once about each position.
 
 Running, forking, replaying and searching work for any number of harts, and so do
-calls, traces, breakpoints and comparisons. Saving refuses more than one with a panic,
-since the format has no place for them.
+calls, traces, breakpoints, comparisons and saving.
 
 A position belongs to the hart that makes the step from there. A breakpoint is met
 where a hart is about to execute the instruction, not where it arrives and loses its

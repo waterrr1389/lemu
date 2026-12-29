@@ -1,6 +1,9 @@
 //! Alpine Linux from its own packages. `alpine/README.md` says how to build it.
 
-use lemu::{Computer, Execution, Input, Machine, Observer, Source, Stop, riscv::Device};
+use lemu::{
+    Computer, Execution, Input, Machine, Observer, Source, Stop,
+    riscv::{Device, Turns},
+};
 use std::process::Command;
 
 const LOGIN: &str = "localhost login: ";
@@ -41,6 +44,8 @@ fn boot(disk: Vec<u8>) -> Execution<Machine> {
         rv64: false,
         memory: None,
         disk: Some(disk),
+        harts: 1,
+        turns: Turns::default(),
     };
     Execution::new(source.machine().unwrap().1)
 }

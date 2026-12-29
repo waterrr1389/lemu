@@ -7,7 +7,7 @@ use lemu::{
     Location, Machine, Opening, Program, Recording, Saved, Scope, Search, Sought, Source, Step,
     Stop, Trap, UserProgram, Wait, WrittenBy,
     riscv::{
-        Device,
+        Device, Turns,
         device::Disk,
         disassemble, float,
         inst::{Inst, Op},
@@ -119,6 +119,8 @@ impl Session {
             rv64: false,
             memory: None,
             disk: disk.map(Into::into),
+            harts: 1,
+            turns: Turns::default(),
         };
         let (program, machine) = source.machine()?;
         Ok(Self::new(source, program, Execution::new(machine)))
@@ -127,6 +129,9 @@ impl Session {
     /// Prepares to open what [`save`](Self::save) returned.
     pub fn open_saved(bytes: &[u8]) -> Result<Reopening, String> {
         let saved = Saved::from_bytes(bytes)?;
+        if saved.source.harts > 1 {
+            return Err("this page cannot show a machine with several harts yet".into());
+        }
         Ok(Reopening {
             opening: saved.opening(LONGEST)?,
             source: saved.source,
@@ -1198,6 +1203,19 @@ mod tests {
         let opened = reopen(&session.save()).unwrap();
         assert_eq!(opened.state(), session.state());
         assert!(reopen(b"LEMU").is_err());
+    }
+
+    #[test]
+    fn a_saved_machine_with_several_harts_is_refused() {
+        let session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
+        let source = Source {
+            harts: 2,
+            ..session.source.clone()
+        };
+        let run = Execution::new(source.machine().unwrap().1);
+        let saved = Saved::new(source, &run, 0).to_bytes();
+        let refused = Session::open_saved(&saved).err().unwrap();
+        assert!(refused.contains("several harts"), "{refused}");
     }
 
     #[test]
