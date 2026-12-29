@@ -107,6 +107,35 @@ pub struct Reads {
     pub other: bool,
 }
 
+impl Reads {
+    /// Everything that is reported.
+    pub const REPORTED: Self = Self {
+        registers: u64::MAX,
+        memory: true,
+        mapping: true,
+        other: false,
+    };
+
+    /// These and others.
+    pub fn and(self, others: Self) -> Self {
+        Self {
+            registers: self.registers | others.registers,
+            memory: self.memory | others.memory,
+            mapping: self.mapping | others.mapping,
+            other: self.other | others.other,
+        }
+    }
+
+    /// Whether a step that did `done` may have changed any of these.
+    #[inline]
+    pub fn concern(&self, done: &Self) -> bool {
+        self.registers & done.registers != 0
+            || self.memory & done.memory
+            || self.mapping & done.mapping
+            || self.other
+    }
+}
+
 /// What names mean.
 pub struct Names<'a> {
     pub symbols: &'a Symbols,

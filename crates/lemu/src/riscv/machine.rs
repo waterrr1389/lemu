@@ -732,6 +732,8 @@ impl Computer for Machine {
     fn hart(&self) -> u8 {
         self.hart.id
     }
+    // Whoever stops at places asks this before every step.
+    #[inline]
     fn pc_of(&self, hart: u8) -> u64 {
         self.state(hart).pc
     }

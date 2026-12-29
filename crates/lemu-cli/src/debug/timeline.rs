@@ -1131,6 +1131,13 @@ mod tests {
     fn both_directions_stop_where_looking_at_every_position_says() {
         let mut timeline = counting();
         timeline.forward(60, &[], &quiet(), |_| {});
+        // Without a change from outside, only what the steps did is looked at.
+        for point in points(&timeline, 0) {
+            let hits = expected(&timeline, &point);
+            for from in 0..=60 {
+                check(&timeline, &point, &hits, from);
+            }
+        }
         // Between two steps, somebody changes what the points look at.
         timeline
             .edit(Edit::Register {

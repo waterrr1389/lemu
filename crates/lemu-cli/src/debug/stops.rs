@@ -90,12 +90,15 @@ pub struct Lookout<'a> {
     /// A bit for each address with a code point, by its hash.
     hashes: u64,
     followed: Vec<Followed>,
+    /// What all of them read. Most steps do nothing to that.
+    reads: Reads,
     watches: Vec<(usize, Watch)>,
     /// The position when asked last. Before that, it is one that no run reaches.
     now: u64,
     /// The hart that was about to go on from there.
     hart: u8,
-    /// What the step from there did.
+    /// What was done since the values were looked at. Before the first time, that is
+    /// everything.
     done: Reads,
     access: Option<(usize, Access)>,
     pub hit: Option<Hit>,
@@ -134,10 +137,11 @@ impl<'a> Lookout<'a> {
             edits,
             hashes: 0,
             followed: vec![],
+            reads: Reads::default(),
             watches: vec![],
             now: u64::MAX,
             hart: 0,
-            done: Reads::default(),
+            done: Reads::REPORTED,
             access: None,
             hit: None,
         };
@@ -158,6 +162,8 @@ impl<'a> Lookout<'a> {
                 Kind::Access(watch) => lookout.watches.push((index, *watch)),
             }
         }
+        let reads = lookout.followed.iter().map(|value| value.reads);
+        lookout.reads = reads.fold(Reads::default(), Reads::and);
         lookout
     }
 
@@ -228,57 +234,69 @@ impl<'a> Lookout<'a> {
         }
         self.followed = followed;
     }
-}
 
-impl<C: Computer> Observer<C> for Lookout<'_> {
-    #[inline]
-    fn stop(&mut self, computer: &C) -> bool {
-        let (position, hart) = (computer.position(), computer.hart());
-        let last = (self.now, self.hart);
-        // Two runs that continue each other ask twice here.
-        if last == (position, hart) {
-            return self.hit.is_some() && self.wanted == Wanted::First;
-        }
-        (self.now, self.hart) = (position, hart);
-        // In between, something from outside may have let another hart go on. Then
-        // there was no step, but that hart may stand at a place.
-        let last = (last.0 < position).then_some(last);
+    /// Looks at what the last step did. `last` is as for [`follow`](Self::follow).
+    fn look_at_step<C: Computer>(&mut self, computer: &C, last: Option<(u64, u8)>) {
         if let Some((index, access)) = self.access.take()
             && let Some(last) = last
         {
             self.found(index, last, Detail::Accessed(access));
         }
         if !self.followed.is_empty() {
-            self.follow(computer, last, position);
+            self.follow(computer, last, computer.position());
         }
-        let pc = computer.pc_of(hart);
-        if self.hashes & hash(pc) != 0
-            && self.counted.contains(&position)
-            && !(self.passed.0 == position && self.passed.1 >> hart & 1 != 0)
-        {
-            for (index, point) in self.points.iter().enumerate() {
-                if let Kind::Code {
-                    addr,
-                    condition,
-                    owner,
-                } = &point.kind
-                    && *addr == pc
-                    && owner
-                        .as_ref()
-                        .is_none_or(|owner| owner.is_at(View::next(computer), pc))
-                {
-                    match condition
-                        .as_ref()
-                        .map_or(Ok(1), |c| c.eval(View::next(computer)))
-                    {
-                        Ok(0) => {}
-                        Ok(_) => self.found(index, (position, hart), Detail::Reached),
-                        Err(why) => self.found(index, (position, hart), Detail::Unasked(why)),
-                    }
+    }
+
+    /// Whether the run ends here.
+    fn stops(&self) -> bool {
+        self.hit.is_some() && self.wanted == Wanted::First
+    }
+
+    /// Looks whether the hart stands at a place.
+    fn look_for_places<C: Computer>(&mut self, machine: View<C>) {
+        let (at, pc) = ((machine.position(), machine.hart()), machine.pc());
+        for (index, point) in self.points.iter().enumerate() {
+            if let Kind::Code {
+                addr,
+                condition,
+                owner,
+            } = &point.kind
+                && *addr == pc
+                && owner.as_ref().is_none_or(|owner| owner.is_at(machine, pc))
+            {
+                match condition.as_ref().map_or(Ok(1), |c| c.eval(machine)) {
+                    Ok(0) => {}
+                    Ok(_) => self.found(index, at, Detail::Reached),
+                    Err(why) => self.found(index, at, Detail::Unasked(why)),
                 }
             }
         }
-        self.hit.is_some() && self.wanted == Wanted::First
+    }
+}
+
+impl<C: Computer> Observer<C> for Lookout<'_> {
+    #[inline]
+    fn stop(&mut self, computer: &C) -> bool {
+        let (position, hart) = (computer.position(), computer.hart());
+        let last = std::mem::replace(&mut self.now, position);
+        let made = std::mem::replace(&mut self.hart, hart);
+        // Two runs that continue each other ask twice here. In between, something
+        // from outside may have let another hart go on. Then there was no step, but
+        // that hart may stand at a place.
+        if last == position && made == hart {
+            return self.stops();
+        }
+        let concerned = self.reads.concern(&self.done) || !self.edits.is_empty();
+        if self.access.is_some() || concerned {
+            self.look_at_step(computer, (last < position).then_some((last, made)));
+        }
+        if self.hashes & hash(computer.pc_of(hart)) != 0
+            && self.counted.contains(&position)
+            && !(self.passed.0 == position && self.passed.1 >> hart & 1 != 0)
+        {
+            self.look_for_places(View::new(computer, hart));
+        }
+        self.stops()
     }
     #[inline]
     fn register(&mut self, index: u8, _: u64) {

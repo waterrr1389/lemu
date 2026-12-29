@@ -116,6 +116,7 @@ impl HartState {
 
 impl Machine {
     /// The state of a hart. Panics if there is none with this number.
+    #[inline]
     pub(super) fn state(&self, hart: u8) -> &HartState {
         if hart == self.hart.id {
             return &self.hart;
