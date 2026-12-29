@@ -1,6 +1,9 @@
 //! Machines that are ready to use, by name.
 
-use super::{Config, Ebreak};
+use super::{
+    Config, Ebreak,
+    inst::{Inst, Op},
+};
 use crate::Program;
 
 /// A machine that programs are commonly built for.
@@ -66,15 +69,28 @@ impl Board {
         let end = start
             .saturating_add(putch.size as usize)
             .min(segment.data.len());
-        // LUI, with any destination, loads the upper bits of the address.
-        let (words, _) = segment.data[start..end].as_chunks();
-        words
-            .iter()
-            .find_map(|&word| match u32::from_le_bytes(word) & !0xf80 {
-                0xa000_0037 => Self::find("nemu"),
-                0x1000_0037 => Self::find("npc"),
-                _ => None,
-            })
+        let xlen = program.adapt(Config::default()).xlen;
+        let code = &segment.data[start..end];
+        let mut at = 0;
+        while at < code.len() {
+            let mut bytes = [0; 4];
+            for (byte, &there) in bytes.iter_mut().zip(&code[at..]) {
+                *byte = there;
+            }
+            let word = u32::from_le_bytes(bytes);
+            // What is no instruction has the length of one.
+            at += if word & 3 == 3 { 4 } else { 2 };
+            let inst = Inst::decode(word, xlen);
+            // LUI loads the upper bits of the address.
+            if let Some(inst) = inst.filter(|inst| inst.op == Op::Lui) {
+                match inst.imm as u32 {
+                    0xa000_0000 => return Self::find("nemu"),
+                    0x1000_0000 => return Self::find("npc"),
+                    _ => {}
+                }
+            }
+        }
+        None
     }
 
     /// AM ends file names with the architecture, which is all that tells what a
@@ -119,17 +135,25 @@ mod tests {
             size,
             kind: SymbolKind::Function,
         };
+        // As 16-bit parcels: lui a5, .. alone, after li a5, 1 in its compressed form,
+        // and after an instruction that has the bits of one in its upper half.
+        let before: [&[u16]; 3] = [&[], &[0x4785], &[0x0013, 0x07b7]];
         for (lui, board) in [
-            (0x1000_07b7u32, "npc"),
-            (0xa000_07b7, "nemu"),
-            (0x2000_07b7, "basic"),
+            ([0x07b7u16, 0x1000], "npc"),
+            ([0x07b7, 0xa000], "nemu"),
+            ([0x07b7, 0x2000], "basic"),
         ] {
             // Whatever size the file claims.
-            for size in [4, 8, u64::MAX] {
-                let mut program = Program::load("hello", &lui.to_le_bytes()).unwrap();
+            for (before, size) in before
+                .into_iter()
+                .flat_map(|before| [8, 10, u64::MAX].map(|size| (before, size)))
+            {
+                let parcels = before.iter().chain(&lui);
+                let image: Vec<u8> = parcels.flat_map(|parcel| parcel.to_le_bytes()).collect();
+                let mut program = Program::load("hello", &image).unwrap();
                 let start = program.entry;
                 let symbols = [symbol("_trm_init", start, 0), symbol("putch", start, size)];
-                let code = std::iter::once(start..start + 4).collect();
+                let code = std::iter::once(start..start + image.len() as u64).collect();
                 program.symbols = Arc::new(Symbols::new(symbols, code));
                 assert_eq!(program.board().name, board, "{size}");
             }
