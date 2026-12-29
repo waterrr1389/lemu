@@ -274,9 +274,8 @@ $1 = (struct run *) 0x87f46000
 $2 = (struct run *) 0x87f43000
 ```
 
-This `continue` takes a while, here 40 seconds, because the machine stops for GDB each
-time a page is freed, to look at the condition. Hart 2 has read `0x87f46000`, but that
-is no longer the head. Who changed it?
+This `continue` may take half a minute; [some conditions](#limits) take much longer.
+Hart 2 has read `0x87f46000`, but that is no longer the head. Who changed it?
 
 ```text
 (gdb) watch -l kmem.freelist
@@ -377,6 +376,17 @@ runs, only that of the program.
   that the process executed before it. If other processes ran for very long
   meanwhile, more than 16 million instructions, it ends in the handler of the
   interrupt instead.
+- A condition of a breakpoint is quick if LeMU can check it. `info breakpoints` says
+  `(target evals)` then, and `(host evals)` if the machine has to stop for GDB each time.
+  That matters where a place is reached very often; `next` and `finish` over such a place
+  can be slow in either case. GDB keeps a comparison with a name of an `enum` or with a
+  letter to itself, so write `(int)p->state == 2` instead of `p->state == SLEEPING`, and
+  `path[0] == 108` instead of `path[0] == 'l'`. It also keeps function calls, as in
+  `cpuid() == 1`, its own variables such as `$_thread`, and every condition of a
+  watchpoint, where `info breakpoints` does not say so. One such condition also slows
+  down the others at the same place.
+- With `set breakpoint always-inserted on`, which is not the default, use `set breakpoint
+  condition-evaluation host` as well. Otherwise GDB may miss a stop in rare cases.
 - Ctrl+C does not end a `monitor` command. `monitor stack` may look through the
   whole past.
 - No machine has a network card; see [the labs](#the-labs).
