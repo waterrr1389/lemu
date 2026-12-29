@@ -11,6 +11,7 @@ use lemu::{
         device::Disk,
         disassemble, float,
         inst::{Inst, Op},
+        instruction_len,
     },
 };
 use std::sync::Arc;
@@ -931,7 +932,7 @@ fn instruction_in(machine: &Machine, addr: u64) -> Option<(u32, usize)> {
     if !half(addr, &mut bytes[..2]) {
         return None;
     }
-    if bytes[0] & 3 != 3 {
+    if instruction_len(u16::from_le_bytes([bytes[0], bytes[1]])) == 2 {
         return Some((u32::from_le_bytes(bytes), 2));
     }
     let whole = half(addr.wrapping_add(2), &mut bytes[2..]);

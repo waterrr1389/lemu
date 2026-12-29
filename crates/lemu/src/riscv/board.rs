@@ -2,7 +2,7 @@
 
 use super::{
     Config, Ebreak,
-    inst::{Inst, Op},
+    inst::{Inst, Op, instruction_len},
 };
 use crate::Program;
 
@@ -79,7 +79,7 @@ impl Board {
             }
             let word = u32::from_le_bytes(bytes);
             // What is no instruction has the length of one.
-            at += if word & 3 == 3 { 4 } else { 2 };
+            at += usize::from(instruction_len(word as u16));
             let inst = Inst::decode(word, xlen);
             // LUI loads the upper bits of the address.
             if let Some(inst) = inst.filter(|inst| inst.op == Op::Lui) {

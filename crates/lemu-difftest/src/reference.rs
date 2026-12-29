@@ -3,6 +3,7 @@ use lemu::{
     riscv::{
         Exception, Xlen, float,
         inst::{Inst, Op},
+        instruction_len,
     },
 };
 use std::fmt;
@@ -297,13 +298,14 @@ impl Reference {
             let mut bytes = [0; 2];
             let place = self.machine.page(addr)?.addr;
             let read = self.machine.read(place, &mut bytes);
-            read.then(|| u32::from(u16::from_le_bytes(bytes)))
+            read.then(|| u16::from_le_bytes(bytes))
         };
         let low = half(pc)?;
-        if low & 3 != 3 {
-            return Some(low);
-        }
-        Some(half(pc.wrapping_add(2))? << 16 | low)
+        let high = match instruction_len(low) {
+            2 => 0,
+            _ => half(pc.wrapping_add(2))?,
+        };
+        Some(u32::from(high) << 16 | u32::from(low))
     }
 
     /// What the device gave the design.

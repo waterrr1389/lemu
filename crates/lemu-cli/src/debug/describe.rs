@@ -10,7 +10,7 @@ use lemu::{
     Access, AccessKind, Computer, DiskTransfer, Location, Machine, Scope, Step, Stop, Symbols,
     Wait,
     history::{Comparison, Difference, Via},
-    riscv::{Exception, disassemble, float},
+    riscv::{Exception, disassemble, float, instruction_len},
 };
 
 /// An address with its name, if it has one.
@@ -32,7 +32,7 @@ pub fn instruction(
     if !memory::read_code(machine, addr, &mut bytes[..2]) {
         return None;
     }
-    let len = if bytes[0] & 3 == 3 { 4 } else { 2 };
+    let len = instruction_len(u16::from_le_bytes([bytes[0], bytes[1]]));
     if len == 4 && !memory::read_code(machine, addr, &mut bytes) {
         return None;
     }

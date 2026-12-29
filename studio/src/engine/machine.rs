@@ -76,7 +76,7 @@ fn read_code(machine: &Machine, addr: u64, buf: &mut [u8]) -> bool {
 /// Length of the instruction at `addr`, if there is memory.
 pub fn instruction_len(machine: &Machine, addr: u64) -> Option<u8> {
     let mut first = [0; 2];
-    read_code(machine, addr, &mut first).then(|| if first[0] & 3 == 3 { 4 } else { 2 })
+    read_code(machine, addr, &mut first).then(|| riscv::instruction_len(u16::from_le_bytes(first)))
 }
 
 /// The instruction at `addr`. `label` names the places it leads to.

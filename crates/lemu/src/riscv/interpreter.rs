@@ -10,7 +10,7 @@ use super::{
     device::{Device, Loaded, Stored},
     float::{Flags, Format, Rounding, host},
     hart::Reservation,
-    inst::{Alu, CsrOp, Fpu, Inst, System, Test, Width},
+    inst::{Alu, CsrOp, Fpu, Inst, System, Test, Width, instruction_len},
     machine::{Ebreak, Misaligned},
     paging::Mode,
     pmp::Use,
@@ -396,10 +396,11 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         };
         let (first, place) = half(self, pc)?;
         let mut raw = u32::from(first);
-        if raw & 3 == 3 {
+        let whole = instruction_len(first) == 4;
+        if whole {
             raw |= u32::from(half(self, pc.wrapping_add(2))?.0) << 16;
         }
-        let known = raw & 3 == 3 || self.machine.compressed;
+        let known = whole || self.machine.compressed;
         let inst = known.then(|| Inst::decode(raw, self.machine.xlen));
         let inst = inst.flatten().ok_or(trap(2, raw.into()))?;
         let decoded = Decoded { inst, raw };

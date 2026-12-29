@@ -699,6 +699,12 @@ fn candidates(opcode: u32) -> &'static [u8] {
     &index[(opcode & OPCODE) as usize]
 }
 
+/// Bytes that an instruction takes, from its first two. This is known also where
+/// there is no such instruction.
+pub const fn instruction_len(low: u16) -> u8 {
+    if low & 3 == 3 { 4 } else { 2 }
+}
+
 impl Inst {
     /// Takes the place of an instruction where there is none.
     pub(super) const NONE: Self = Self {
@@ -714,7 +720,7 @@ impl Inst {
     /// Decodes the instruction in the low bits of `inst`. `None` if there is no
     /// such instruction, which executes as an illegal one.
     pub fn decode(inst: u32, xlen: Xlen) -> Option<Self> {
-        if inst & 3 != 3 {
+        if instruction_len(inst as u16) == 2 {
             let full = super::compressed::expand(inst as u16, xlen)?;
             return Some(Self {
                 len: 2,

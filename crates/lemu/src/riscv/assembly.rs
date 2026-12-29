@@ -4,7 +4,7 @@ use super::{
     Xlen,
     csr::csr_name,
     float,
-    inst::{Alu, CsrOp, Format, Fpu, Inst, Op, Sources, System, Test, Width},
+    inst::{Alu, CsrOp, Format, Fpu, Inst, Op, Sources, System, Test, Width, instruction_len},
 };
 
 /// ABI names of the registers, by number.
@@ -63,7 +63,7 @@ pub fn disassemble(raw: u32, pc: u64, xlen: Xlen, name: impl FnOnce(u64) -> Opti
     }
     let (mnemonic, operands) = match raw {
         _ if raw & 0xffff == 0 => ("unimp", String::new()),
-        _ if raw & 3 != 3 => (".half", format!("{:#06x}", raw & 0xffff)),
+        _ if instruction_len(raw as u16) == 2 => (".half", format!("{:#06x}", raw & 0xffff)),
         _ => (".word", format!("{raw:#010x}")),
     };
     Asm {

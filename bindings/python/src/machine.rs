@@ -6,7 +6,7 @@ use crate::{
 };
 use lemu::{
     Computer, Edit, Execution, Input, Location, Observer, Program, Saved, Source,
-    riscv::{Turns, csr_number, disassemble, nemu::key_code},
+    riscv::{Turns, csr_number, disassemble, instruction_len, nemu::key_code},
 };
 use pyo3::{
     exceptions::{PyIndexError, PyKeyError, PyValueError},
@@ -487,10 +487,9 @@ impl Machine {
         let mut found = vec![];
         while found.len() < count {
             let mut bytes = [0; 4];
-            let mut size = 2;
             let mut read = half(addr, &mut bytes[..2]);
-            if read && bytes[0] & 3 == 3 {
-                size = 4;
+            let size = instruction_len(u16::from_le_bytes([bytes[0], bytes[1]]));
+            if read && size == 4 {
                 read = half(addr.wrapping_add(2), &mut bytes[2..]);
             }
             if !read {
