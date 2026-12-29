@@ -331,6 +331,65 @@ fn a_call_that_took_long_is_still_one_step_back() {
     );
 }
 
+/// Listens to interrupts, whose handler only counts them.
+const INTERRUPTED: [u32; 12] = [
+    0x0000_0297, // 00: auipc t0, 0
+    0x0282_8293, // 04: addi t0, t0, 0x28
+    0x3052_9073, // 08: csrw mtvec, t0
+    0xfff0_0293, // 0c: li t0, -1
+    0x3042_a073, // 10: csrs mie, t0
+    0x3004_6073, // 14: csrsi mstatus, 8
+    0x0000_0013, // 18: nop
+    0x0000_0013, // 1c: nop
+    0x0000_0013, // 20: nop
+    0x0000_006f, // 24: j 0x24
+    0x0015_0513, // 28: handler: addi a0, a0, 1
+    0x3020_0073, // 2c: mret
+];
+
+/// As a step forward goes over it, and a step back in GDB.
+#[test]
+fn a_step_back_over_calls_goes_over_an_interrupt_too() {
+    let path = file("interrupted.bin");
+    let image = INTERRUPTED.iter().flat_map(|word| word.to_le_bytes());
+    std::fs::write(&path, image.collect::<Vec<_>>()).unwrap();
+    // Two interrupts come one after the other, at 0x1c.
+    let (text, _) = debug(
+        &path,
+        "step 7\ninterrupt 7\ninterrupt 3\nmark before\nnext\nprint a0\nprint step\n\
+         back-next\nprint step\nback-next\nprint step\n\
+         goto 13\nback-next 2\nprint step\n\
+         goto 13\nback\nback\nprint step\nback-next\nprint step\nback-next\nprint step\n\
+         goto 12\nback-out\nprint step\n",
+    );
+    assert_order(
+        &text,
+        &[
+            "> next\n0x80000020",
+            "> print a0\n0x2",
+            "> print step\n0xe = 14",
+            // The instruction before, with both handlers behind it.
+            "> back-next\n0x8000001c",
+            "> print step\n0xd = 13",
+            "> back-next\n0x80000018",
+            "> print step\n0x6 = 6",
+            "> back-next 2\n0x80000014",
+            "> print step\n0x5 = 5",
+            // `back` goes into the handler, and from its first instruction the
+            // place that it interrupted is one step away.
+            "> back\n0x8000002c",
+            "> back\n0x80000028",
+            "> print step\n0xb = 11",
+            "> back-next\n0x8000001c",
+            "> print step\n0xa = 10",
+            "> back-next\n0x80000018",
+            "> print step\n0x6 = 6",
+            "> back-out\n0x8000001c",
+            "> print step\n0xa = 10",
+        ],
+    );
+}
+
 #[test]
 fn options_that_the_debugger_would_ignore_are_refused() {
     let output = Command::new(env!("CARGO_BIN_EXE_lemu"))

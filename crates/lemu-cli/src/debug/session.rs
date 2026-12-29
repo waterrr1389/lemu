@@ -500,18 +500,33 @@ impl Subject {
     }
 
     /// Steps back over a call or out of one, to where its thread was then.
+    ///
+    /// Over the handler of an interrupt, that is the same place in the program: the
+    /// interrupt came between two instructions. So this goes on to the one before, or
+    /// stays there if that cannot be told.
     pub fn go_back(&mut self, out: bool, interrupted: &AtomicBool) -> Result<(), String> {
-        let to = self.step_back(out, interrupted)?;
-        self.timeline.go_to(to)?;
-        // At the start, nobody may have been there but another hart.
-        if to > self.timeline.recording().start() {
-            self.timeline.look_at(self.timeline.machine().hart());
+        let mut step = self.step_back(out, interrupted)?;
+        loop {
+            let (to, over) = step;
+            self.timeline.go_to(to)?;
+            // At the start, nobody may have been there but another hart.
+            if to > self.timeline.recording().start() {
+                self.timeline.look_at(self.timeline.machine().hart());
+            }
+            let trap = || self.step_at(to)?.step.trap;
+            if !over || !trap().is_some_and(|trap| trap.interrupt) {
+                return Ok(());
+            }
+            step = match self.step_back(out, interrupted) {
+                Ok(step) => step,
+                Err(_) => return Ok(()),
+            };
         }
-        Ok(())
     }
 
-    /// The position a step back over or out of a call leads to.
-    fn step_back(&self, out: bool, interrupted: &AtomicBool) -> Result<u64, String> {
+    /// The position a step back over or out of a call leads to, and whether it goes
+    /// over one.
+    fn step_back(&self, out: bool, interrupted: &AtomicBool) -> Result<(u64, bool), String> {
         const INTERRUPTED: &str = "interrupted";
         let (position, hart) = (self.timeline.position(), self.timeline.hart());
         let trace = self
@@ -526,7 +541,7 @@ impl Subject {
             matches!(flow, Flow::Return | Flow::TrapReturn)
         });
         if !out && !returned {
-            return Ok(last.unwrap_or(start));
+            return Ok((last.unwrap_or(start), false));
         }
         // What was entered before the window looks like the function that it
         // returned to.
@@ -537,7 +552,7 @@ impl Subject {
                 trace.step_over_of(hart, position, false)
             };
             if to > trace.begin() || trace.begin() == start {
-                return Ok(to);
+                return Ok((to, !out));
             }
         }
         // The call was made before the window. The frame that begins with it is
@@ -550,7 +565,8 @@ impl Subject {
             frames(last.unwrap_or(start))?.get(here.len()).copied()
         };
         let call = entered.and_then(|frame| frame.call);
-        call.ok_or_else(|| "nothing here called this function".into())
+        let to = call.ok_or("nothing here called this function")?;
+        Ok((to, !out))
     }
 
     /// Where the value in a location came from: every place it was copied from,
