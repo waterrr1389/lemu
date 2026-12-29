@@ -938,7 +938,7 @@ impl Observer<Machine> for Guard<'_> {
         }
         self.late = self.deadline.is_some_and(|end| machine.time() > end);
         if !self.late {
-            self.samples.see(now.0, machine.pc_of(now.1));
+            self.samples.see(now.0, machine.pc_of(now.1), now.1);
         }
         self.late
     }

@@ -113,11 +113,7 @@ impl Studio {
                 (true, false) => ", makes the next step",
                 (false, false) => "",
             };
-            let on = OnHart::new(state, hart);
-            let place = stands
-                .then(|| on.scope(&w.symbols).function_at(on.pc()))
-                .flatten();
-            let place = place.map_or(String::new(), |function| format!(" in {}", function.name));
+            let place = place_of(w, hart).map_or(String::new(), |name| format!(" in {name}"));
             let hint = tip(
                 format!("Hart {hart}{place}{does}"),
                 actions::shortcut(Action::NextHart),
@@ -313,6 +309,13 @@ impl Studio {
                 .truncate(),
         )
     }
+}
+
+/// The function that a hart is in, while the machine is slow enough to tell.
+pub fn place_of<'a>(w: &'a View, hart: u8) -> Option<&'a str> {
+    let on = w.is_readable().then(|| OnHart::new(w.state(), hart))?;
+    let function = on.scope(&w.symbols).function_at(on.pc())?;
+    Some(&function.name)
 }
 
 /// Where the harts stand that are not looked at, as far as that is in the same code:

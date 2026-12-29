@@ -166,6 +166,14 @@ impl Turns {
         (0..self.turns.len()).map(|index| self.turn(index))
     }
 
+    /// Those of [`iter`](Self::iter) that have steps between two positions.
+    pub fn between(&self, from: u64, to: u64) -> impl Iterator<Item = (u64, u64, u8)> {
+        let first = self.turns.partition_point(|turn| turn.0 <= from);
+        let last = self.turns.partition_point(|turn| turn.0 < to);
+        let turns = (first.saturating_sub(1)..last).map(|index| self.turn(index));
+        turns.filter(move |turn| turn.1 > from)
+    }
+
     fn turn(&self, index: usize) -> (u64, u64, u8) {
         let (start, hart) = self.turns[index];
         let end = self.turns.get(index + 1).map_or(self.end, |next| next.0);
@@ -214,6 +222,10 @@ mod tests {
                 assert_eq!(turns.next(hart, position), next.map(|step| step.0));
                 assert_eq!(turns.last(hart, position), last.last().map(|step| step.0));
             }
+        }
+        for (from, to) in (8..20).flat_map(|from| (from..20).map(move |to| (from, to))) {
+            let met = expected.iter().filter(|turn| turn.0 < to && turn.1 > from);
+            assert!(turns.between(from, to).eq(met.copied()), "{from} to {to}");
         }
         assert_eq!(Turns::default().next(0, 0), None);
     }

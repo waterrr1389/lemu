@@ -2,8 +2,8 @@
 //! where it is now, coloured by the function it was in; what came from outside
 //! is marked on it. Folded away, this is one line at the lower edge of the
 //! window for the present run. Opened, it is the history: every run with its
-//! branches below it, the calls of the present run laid out by depth as far as
-//! they have been surveyed, and what there is to say about the present run.
+//! branches below it, a band for each hart of the present run that shows its turns,
+//! the calls of one hart laid out by depth as far as they have been surveyed, and what there is to say about the present run.
 //! The history can also have a window of its own; the main window keeps the
 //! line meanwhile.
 
@@ -31,6 +31,8 @@ const BAR: f32 = 14.;
 /// Height of a call, and what it has at most where there is room for more.
 const CALL: f32 = 14.;
 const LANE: f32 = 22.;
+/// Height of the band of a hart.
+const BAND: f32 = 14.;
 /// Height of the line of time while the history is folded away.
 const CLOSED: f32 = 28.;
 /// Room that calls get at least, where there are any.
@@ -90,7 +92,9 @@ struct Rows {
     /// The first run in sight, in the order of the tree, and how many are.
     first: usize,
     shown: usize,
-    /// Room for calls below the runs, and the height of each of them.
+    /// How many harts have a band below the runs. A single one has none.
+    bands: u8,
+    /// Room for calls below that, and the height of each of them.
     calls: f32,
     lane: f32,
     /// The height that the history has at least, for what it says beside time.
@@ -105,11 +109,28 @@ impl Rows {
     fn height(&self) -> f32 {
         match self.open() {
             true => {
-                let filled = self.ruler + self.row * self.shown as f32 + 6. + self.calls;
+                let filled = self.calls_top() + 6. + self.calls;
                 filled.max(self.least)
             }
             false => CLOSED,
         }
+    }
+
+    /// Where the bands of the harts begin, and the calls below them.
+    fn bands_top(&self) -> f32 {
+        self.ruler + self.row * self.shown as f32
+    }
+
+    fn calls_top(&self) -> f32 {
+        self.bands_top() + BAND * f32::from(self.bands)
+    }
+
+    /// The hart whose band is at a height.
+    fn hart_at(&self, y: f32) -> Option<u8> {
+        let band = ((y - self.bands_top()) / BAND).floor();
+        (0. ..f32::from(self.bands))
+            .contains(&band)
+            .then_some(band as u8)
     }
 
     /// Where a flag for a position stands.
@@ -161,6 +182,8 @@ fn ending(run: &Run) -> Option<(Tone, String)> {
 /// All the paint closure needs, detached from the view.
 struct Scene {
     runs: Vec<Run>,
+    /// The present run, which need not be in sight.
+    run: Run,
     present: RunId,
     /// Present position, which the recording may lag behind.
     now: u64,
@@ -193,6 +216,7 @@ impl Studio {
             row: CLOSED,
             first: 0,
             shown: 1,
+            bands: 0,
             calls: 0.,
             lane: CALL,
             least: 0.,
@@ -226,16 +250,28 @@ impl Studio {
         let room = wanted - RULER - 6.;
         let deepest = w.any_survey().map_or(0, |survey| survey.trace.max_depth());
         let least = if deepest > 0 { CALLS } else { 0. };
-        let shown = (((room - least) / ROW) as usize).clamp(1, order.len());
+        // Which hart did what comes before what it called, but not before what
+        // the run is.
+        let harts = w.state().harts();
+        let bands = match harts > 1 && room >= ROW + BAND * f32::from(harts) {
+            true => harts,
+            false => 0,
+        };
+        let banded = BAND * f32::from(bands);
+        let shown = (((room - least - banded) / ROW) as usize).clamp(1, order.len());
         let lanes = (deepest + 1) as f32;
         let calls = match deepest {
             // Programs without calls get no empty room for them.
             0 => 0.,
+            _ if bands > 0 && room - ROW * shown as f32 - banded < CALLS => {
+                let left = room - ROW * shown as f32 - banded;
+                if left < CALL { 0. } else { left }
+            }
             // The deepest call is as much as anybody can want to see. Where
             // there is more room, calls are higher and easier to read.
             _ => {
                 let most = (lanes * if fits { CALL } else { LANE }).max(CALLS);
-                (room - ROW * shown as f32).clamp(CALLS, most)
+                (room - ROW * shown as f32 - banded).clamp(CALLS, most)
             }
         };
         let lane = (calls / lanes).clamp(CALL, LANE);
@@ -253,6 +289,7 @@ impl Studio {
             row: ROW,
             first,
             shown,
+            bands,
             calls,
             lane,
             // How runs differ takes the height that was asked for. One run
@@ -313,10 +350,10 @@ impl Studio {
         let row = (y.max(0.) / rows.row) as usize;
         let under = order.iter().skip(rows.first).take(rows.shown).nth(row);
         let other = rows.open() && under.is_some_and(|(run, _)| run.id != w.frame.run);
-        let press = if other {
-            "make this run the present"
-        } else {
-            "go there"
+        let press = match rows.hart_at(y + rows.ruler) {
+            Some(hart) if hart != w.hart() => "go there and look at this hart",
+            _ if other => "make this run the present",
+            _ => "go there",
         };
         let words: &[(&str, &'static str)] = match rows.open() && y < 0. {
             true => &[
@@ -374,6 +411,9 @@ impl Studio {
                 if let Some(call) = self.call_under(w, time, at, position) {
                     return Some((x, y, position, call));
                 }
+                if let Some(hart) = rows.hart_at(y) {
+                    return Some((x, y, position, turn_at(w, hart, position)));
+                }
                 // Between two samples, nobody knows without looking.
                 let points = w.run().samples.points();
                 let known = points.binary_search_by_key(&position, |point| point.0);
@@ -397,6 +437,7 @@ impl Studio {
             survey: w.any_survey().cloned(),
             rows,
             hover,
+            run: w.run().clone(),
             range: match self.time_drag {
                 Some((at, Drag::Range { from, to })) if at == time => Some((from, to)),
                 _ => None,
@@ -485,8 +526,15 @@ impl Studio {
         for (run, depth) in &shown {
             names = names.child(self.run_name(w, run, *depth, rows, cx));
         }
+        for hart in 0..rows.bands {
+            names = names.child(self.hart_name(w, hart, cx));
+        }
         if rows.calls >= CALL {
-            let calls = text("Calls", FAINT).text_size(px(11.5));
+            let whose = match w.has_harts() {
+                true => format!("Calls of hart {}", w.hart()),
+                false => "Calls".into(),
+            };
+            let calls = text(whose, FAINT).text_size(px(11.5));
             names = names.child(row().h(px(rows.lane)).pl(px(26.)).child(calls));
         }
         // More runs than rows: the wheel moves through them.
@@ -671,6 +719,32 @@ impl Studio {
             )
     }
 
+    /// The name of a hart beside its band, with the function that it is in.
+    fn hart_name(&self, w: &View, hart: u8, cx: &mut Context<Self>) -> Stateful<Div> {
+        let on = hart == w.hart();
+        let place = code::place_of(w, hart).map(str::to_owned);
+        row()
+            .id(("band", usize::from(hart)))
+            .debug_selector(move || format!("band-{hart}"))
+            .h(px(BAND))
+            .flex_shrink_0()
+            .pl(px(26.))
+            .pr_2()
+            .gap(px(6.))
+            .cursor_pointer()
+            .text_size(px(10.5))
+            .line_height(px(BAND))
+            .hover(|s| s.bg(rgb(HOVER)))
+            .child(text(format!("Hart {hart}"), if on { TEXT } else { MUTED }).flex_shrink_0())
+            .children(place.map(|place| text(place, FAINT).min_w_0().truncate()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(w) = &mut this.workspace {
+                    w.look_at_hart(hart);
+                }
+                cx.notify();
+            }))
+    }
+
     /// Where time is, and what leads elsewhere in it.
     fn time_tail(&self, w: &View, time: Time, cx: &mut Context<Self>) -> Div {
         // In the main window, a button folds or opens the history, or brings
@@ -822,7 +896,7 @@ impl Studio {
         let trace = &w.any_survey()?.trace;
         let rows = self.rows(time);
         let origin = w.timeline_bounds[time as usize].get().origin;
-        let top = f32::from(origin.y) + rows.ruler + rows.row * rows.shown as f32;
+        let top = f32::from(origin.y) + rows.calls_top();
         let y = f32::from(at.y) - top;
         if !(0. ..rows.calls).contains(&y) || !(trace.begin()..trace.end()).contains(&position) {
             return None;
@@ -912,6 +986,9 @@ impl Studio {
                 w.leave_run(Command::Switch(id));
                 return;
             }
+        }
+        if let Some(hart) = rows.hart_at(y + rows.ruler) {
+            w.look_at_hart(hart);
         }
         w.leave_mark();
         self.time_drag = Some((time, Drag::Playhead));
@@ -1039,6 +1116,27 @@ fn outermost(trace: &Trace<Machine>, hart: u8, view: Viewport) -> usize {
     through.saturating_sub(1)
 }
 
+/// What a hart did at a position, as far as that is known without a search.
+fn turn_at(w: &View, hart: u8, position: u64) -> String {
+    let survey = w.any_survey().filter(|survey| {
+        let trace = &survey.trace;
+        (trace.begin()..trace.end()).contains(&position)
+    });
+    let Some(survey) = survey else {
+        return format!("hart {hart}");
+    };
+    let stack = survey.trace.call_stack_of(hart, position);
+    let name = stack.last().map(|call| {
+        let known = w.names.function(survey.life, hart, call);
+        known.unwrap_or_else(|| survey.trace.function_name(call.func))
+    });
+    let place = name.map_or(String::new(), |name| format!(" in {name}"));
+    match survey.turns.next(hart, position) == Some(position) {
+        true => format!("hart {hart}{place}"),
+        false => format!("hart {hart} waits{place}"),
+    }
+}
+
 /// Drawing in coordinates relative to a corner.
 struct Pen<'a> {
     window: &'a mut Window,
@@ -1155,9 +1253,9 @@ impl Scene {
             for (i, run) in self.runs.iter().enumerate() {
                 self.paint_run(run, rows.ruler + i as f32 * rows.row, &mut pen, width);
             }
-            let top = rows.ruler + self.runs.len() as f32 * rows.row;
+            self.paint_bands(&mut pen, width);
             if let Some(survey) = &self.survey {
-                self.paint_calls(survey, top, &mut pen, width);
+                self.paint_calls(survey, rows.calls_top(), &mut pen, width);
             }
         });
         self.paint_playhead(&mut pen, width, height);
@@ -1243,7 +1341,7 @@ impl Scene {
         let shared = fork.filter(|&fork| fork > from);
         let mut names = vec![];
         // One bar for as long as samples stay in one function.
-        let mut i = points.partition_point(|(at, _)| (*at as f64) < self.view.start);
+        let mut i = points.partition_point(|(at, ..)| (*at as f64) < self.view.start);
         i = i.saturating_sub(1);
         while i < points.len() && (points[i].0 as f64) < self.view.end() {
             let function = |pc| self.symbols.function_at(pc).map(|f| f.addr);
@@ -1335,6 +1433,54 @@ impl Scene {
         };
         if let Some(tone) = tone {
             pen.fill(end, top - 2., 2., BAR + 4., rgb(tone));
+        }
+    }
+
+    /// The turns of each hart: all of them where the steps were surveyed, and
+    /// elsewhere those that a sample met.
+    fn paint_bands(&self, pen: &mut Pen, width: f32) {
+        if self.rows.bands == 0 {
+            return;
+        }
+        let run = &self.run;
+        let bands = usize::from(self.rows.bands);
+        let top = |hart: u8| self.rows.bands_top() + BAND * f32::from(hart) + 2.;
+        let tone = |hart: u8| if hart == self.hart { ACCENT } else { MUTED };
+        let x = |at: u64| self.view.x(at as f64, width).clamp(-1., width + RIGHT);
+        let (from, to) = (x(run.recording.start()), x(self.end(run)));
+        for hart in 0..self.rows.bands {
+            pen.fill(from, top(hart) + BAND / 2. - 3., to - from, 1., rgb(LINE));
+        }
+        let known = self.survey.as_ref().map(|survey| &survey.trace);
+        let known = known.map_or(0..0, |trace| trace.begin()..trace.end());
+        // At most one mark for each pixel.
+        let mut drawn = vec![f32::MIN; bands];
+        let (first, last) = (
+            self.view.start.max(0.) as u64,
+            self.view.end().ceil() as u64,
+        );
+        let points = run.samples.points();
+        let begin = points.partition_point(|point| point.0 < first);
+        for &(at, _, hart) in points[begin..].iter().take_while(|point| point.0 <= last) {
+            let drawn = &mut drawn[usize::from(hart)];
+            if !known.contains(&at) && x(at) >= *drawn + 1. {
+                pen.fill(x(at), top(hart), 1., BAND - 4., shade(tone(hart), 0x90));
+                *drawn = x(at);
+            }
+        }
+        let mut drawn = vec![f32::MIN; bands];
+        let turns = self
+            .survey
+            .iter()
+            .flat_map(|survey| survey.turns.between(first, last));
+        for (start, end, hart) in turns {
+            let drawn = &mut drawn[usize::from(hart)];
+            let to = x(end).max(x(start) + 1.);
+            let from = x(start).max(*drawn);
+            if to > from {
+                pen.fill(from, top(hart), to - from, BAND - 4., rgb(tone(hart)));
+                *drawn = to;
+            }
         }
     }
 

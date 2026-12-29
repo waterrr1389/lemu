@@ -3,33 +3,34 @@
 /// Samples kept at most.
 const MOST: usize = 4096;
 
-/// Program counters by position, ascending. Every step of a short run is among
+/// Positions, ascending, each with the program counter of the hart that goes on there,
+/// and that hart. Every step of a short run is among
 /// them. The longer the run, the fewer of its steps.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Samples {
-    points: Vec<(u64, u64)>,
+    points: Vec<(u64, u64, u8)>,
     /// Steps between two of them, on average.
     spacing: u64,
     next: u64,
 }
 
 impl Samples {
-    pub fn points(&self) -> &[(u64, u64)] {
+    pub fn points(&self) -> &[(u64, u64, u8)] {
         &self.points
     }
 
-    /// To be called before every step with the machine's position and program
-    /// counter.
+    /// To be called before every step with the machine's position, and the program
+    /// counter and number of the hart that makes it.
     #[inline]
-    pub fn see(&mut self, position: u64, pc: u64) {
+    pub fn see(&mut self, position: u64, pc: u64, hart: u8) {
         if position >= self.next {
-            self.take(position, pc);
+            self.take(position, pc, hart);
         }
     }
 
     #[cold]
-    fn take(&mut self, position: u64, pc: u64) {
-        self.points.push((position, pc));
+    fn take(&mut self, position: u64, pc: u64, hart: u8) {
+        self.points.push((position, pc, hart));
         if self.points.len() > MOST {
             let mut index = 0;
             self.points.retain(|_| {
@@ -52,7 +53,7 @@ impl Samples {
 
     /// Those before a position, for a branch from there.
     pub fn until(&self, position: u64) -> Self {
-        let kept = self.points.partition_point(|(at, _)| *at < position);
+        let kept = self.points.partition_point(|(at, ..)| *at < position);
         Self {
             points: self.points[..kept].to_vec(),
             spacing: self.spacing,
@@ -69,13 +70,13 @@ mod tests {
     fn a_short_run_is_kept_completely_and_a_long_one_evenly() {
         let mut samples = Samples::default();
         for position in 0..4000 {
-            samples.see(position, position * 4);
+            samples.see(position, position * 4, 0);
         }
         assert_eq!(samples.points().len(), 4000);
 
         let end = 10_000_000;
         for position in 4000..end {
-            samples.see(position, position * 4);
+            samples.see(position, position * 4, 0);
         }
         let points = samples.points();
         assert!(
@@ -96,7 +97,7 @@ mod tests {
         for length in [64, 256, 1000, 4096] {
             let mut samples = Samples::default();
             for position in 0..3_000_000 {
-                samples.see(position, u64::from(position % length < length / 4));
+                samples.see(position, u64::from(position % length < length / 4), 0);
             }
             let points = samples.points();
             let there = points.iter().filter(|p| p.1 == 1).count() as f64;

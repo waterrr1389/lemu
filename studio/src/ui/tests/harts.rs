@@ -405,3 +405,77 @@ fn code_is_shown_of_a_hart_that_stops_again_without_a_step(cx: &mut TestAppConte
         assert!(w.listing.find(w.on_hart().pc()).is_some());
     });
 }
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn a_press_on_the_band_of_a_hart_goes_there_and_looks_at_it(cx: &mut TestAppContext) {
+    let mut rig = three(cx, 10_000);
+    rig.act(Action::ToggleTimeline);
+    rig.until(|w| w.survey().is_some());
+    let places = |rig: &mut Rig| {
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        window.run_until_parked();
+        let mut band = |name| window.debug_bounds(name);
+        let bands = [band("band-0"), band("band-1"), band("band-2")];
+        (
+            window.debug_bounds("timeline").unwrap(),
+            bands.map(Option::unwrap),
+        )
+    };
+    let (plot, bands) = places(&mut rig);
+    for hart in [2, 1, 0] {
+        let y = bands[usize::from(hart)].center().y;
+        let at = |share: f32| point(plot.left() + plot.size.width * share, y);
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        let held = MouseButton::Left;
+        window.simulate_mouse_down(at(0.5), held, Modifiers::default());
+        rig.until(|w| w.is_past() && !w.is_asking());
+        let shown = |studio: &mut Studio| {
+            let w = studio.workspace();
+            (w.hart(), w.state().position())
+        };
+        let (looked_at, position) = rig.with(|studio, _| shown(studio));
+        assert_eq!(looked_at, hart);
+        assert!((4500..5500).contains(&position), "{position}");
+        // A drag over the bands of others stays with this one.
+        let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+        let other = point(at(0.25).x, bands[usize::from((hart + 1) % 3)].center().y);
+        window.simulate_mouse_move(other, held, Modifiers::default());
+        window.simulate_mouse_up(other, held, Modifiers::default());
+        rig.until(|w| !w.is_asking());
+        let (looked_at, position) = rig.with(|studio, _| shown(studio));
+        assert_eq!(looked_at, hart);
+        assert!((2000..3000).contains(&position), "{position}");
+    }
+    // The name of a band chooses its hart and stays at the position.
+    click(&mut rig, "band-1");
+    rig.with(|studio, _| assert_eq!(studio.workspace().hart(), 1));
+}
+
+#[gpui::test]
+fn the_history_leaves_room_for_the_bands_of_its_harts(cx: &mut TestAppContext) {
+    let height = |rig: &mut Rig| {
+        rig.act(Action::ToggleTimeline);
+        rig.until(|w| w.survey().is_some());
+        rig.with(|studio, _| studio.timeline_height(timeline::Time::Main))
+    };
+    let mut rig = three(cx, 1000);
+    assert_eq!(height(&mut rig), 112.);
+    rig.with(|studio, _| {
+        let w = studio.workspace.as_ref().unwrap().view();
+        // Hart 2 sleeps, and the others count.
+        let harts: Vec<_> = w
+            .run()
+            .samples
+            .points()
+            .iter()
+            .map(|point| point.2)
+            .collect();
+        let mut machine = w.run().recording.at(0).unwrap();
+        let steps = (0..harts.len()).map(|_| Step::take(&mut machine).unwrap().hart);
+        assert!(harts.iter().copied().eq(steps));
+    });
+}
