@@ -370,6 +370,26 @@ fn a_run_of_several_harts_is_saved() {
 }
 
 #[test]
+fn a_damaged_saved_run_is_not_taken_for_a_program() {
+    let program = program("damaged.bin", &HARTS, 0);
+    let saved = program.with_extension("lemu");
+    let options = ["--harts", "3", "--save", saved.to_str().unwrap()];
+    run(&program, &options, "");
+    let whole = std::fs::read(&saved).unwrap();
+    let mut newer = whole.clone();
+    newer[4] = 0x7f;
+    for (bytes, why) in [(&whole[..whole.len() - 1], "damaged"), (&newer, "newer")] {
+        std::fs::write(&saved, bytes).unwrap();
+        let output = run(&saved, &[], "");
+        assert!(
+            text(&output.stderr).contains(why),
+            "{}",
+            text(&output.stderr)
+        );
+    }
+}
+
+#[test]
 #[cfg_attr(debug_assertions, ignore = "takes minutes without optimization")]
 fn xv6_boots_on_three_harts() {
     let xv6 = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/programs/xv6");

@@ -183,6 +183,12 @@ impl Saved {
         out.0
     }
 
+    /// Whether a file is a saved execution, perhaps a damaged one or in a newer
+    /// format.
+    pub fn is_saved(file: &[u8]) -> bool {
+        file.starts_with(MAGIC)
+    }
+
     /// Reads what [`to_bytes`](Self::to_bytes) wrote. The bytes may come from
     /// anybody.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {

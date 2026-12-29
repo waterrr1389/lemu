@@ -268,7 +268,8 @@ fn read(
     options: &Options,
     harts: Option<(u8, Turns)>,
 ) -> Result<Loaded, String> {
-    if let Ok(saved) = Saved::from_bytes(&file) {
+    if Saved::is_saved(&file) {
+        let saved = Saved::from_bytes(&file)?;
         if options.machine.is_some()
             || options.memory.is_some()
             || options.args.is_some()
