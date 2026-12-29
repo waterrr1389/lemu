@@ -86,9 +86,26 @@ seconds, the other two about ten minutes each.
 Passing is no proof, here or on QEMU. QEMU runs the harts at the same time and
 finds a mistake in locking at least as often in one run, and `make grade` uses it,
 so run the tests there too. What LeMU adds is that you can choose the order and
-repeat it. A mistake shows here only if the harts change at the wrong moment. If
-the tests pass but you doubt your code, let the harts change more often, and in
-other orders:
+repeat it.
+
+So save each run while you look for a mistake. That costs no time:
+
+```sh
+lemu run --harts 4 --save run.lemu --disk fs.img kernel/kernel
+```
+
+Type your commands, and end the machine with Ctrl+C. `run.lemu` then holds
+everything that happened, what you typed included, in a few megabytes. The next
+run with this name replaces it, so if something went wrong, rename the file first,
+say to `lost.lemu`. `lemu run lost.lemu` goes through the same run again, with the
+same mistake at the same step, and xv6 goes on from there. Opening it takes about as
+long as the run did without the pauses in which nothing happened, so eight minutes
+for a whole `kalloctest`, and tells how long is left. Use the same version of LeMU;
+another one may refuse the file. `lemu debug` and `lemu gdb` do not open a run of
+several harts yet.
+
+A mistake shows here only if the harts change at the wrong moment. If the tests
+pass but you doubt your code, let the harts change more often, and in other orders:
 
 ```sh
 lemu run --harts 4 --turns 100 --seed 1 --disk fs.img --input input.txt kernel/kernel
@@ -96,8 +113,8 @@ lemu run --harts 4 --turns 100 --seed 1 --disk fs.img --input input.txt kernel/k
 
 `--turns` is how many steps a hart makes on average before the next one goes on,
 300 if you do not say. Try 100 and 30, each with several seeds. The same seed
-with the same input file gives the same run again, so what went wrong once can
-be repeated. What you type yourself arrives at another moment each time.
+with the same input file gives the same run again. What you type yourself arrives
+at another moment each time, and then only a saved run brings it back.
 
 Two mistakes can stay hidden, because a hart sees at once what another one has
 stored: a missing memory barrier, which shows only if the compiler has moved
