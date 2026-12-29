@@ -78,6 +78,24 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> State
         .child(label.into())
 }
 
+/// A small button for one of some numbers.
+pub fn choice(id: impl Into<ElementId>, number: u8, on: bool) -> Stateful<Div> {
+    row()
+        .id(id)
+        .h(px(18.))
+        .min_w(px(20.))
+        .px_1()
+        .flex_shrink_0()
+        .justify_center()
+        .rounded_sm()
+        .cursor_pointer()
+        .text_size(px(11.5))
+        .text_color(rgb(if on { TEXT } else { MUTED }))
+        .when(on, |s| s.bg(rgb(ACCENT_BG)))
+        .when(!on, |s| s.hover(|s| s.bg(rgb(HOVER))))
+        .child(number.to_string())
+}
+
 /// An icon button; `enabled` false keeps its place but not its behaviour.
 pub fn tool(id: &'static str, name: &'static str, enabled: bool) -> Stateful<Div> {
     row()

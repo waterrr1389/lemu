@@ -72,16 +72,40 @@ impl Studio {
     }
 
     /// What the machine is doing, in words.
-    fn status_words(&self, w: &View) -> (Tone, String) {
+    pub(super) fn status_words(&self, w: &View) -> (Tone, String) {
+        // Whoever stops the machine stays next.
+        let next = w.frame.state.hart();
         match &w.frame.status {
+            Status::Paused(Cause::Breakpoint) if w.has_harts() => {
+                (CHANGED, format!("Hart {next} at a breakpoint"))
+            }
+            Status::Paused(Cause::Watched(access, hart)) if w.has_harts() => (
+                CHANGED,
+                format!(
+                    "Hart {hart}: {} = {}",
+                    w.label(access.addr),
+                    w.readable(access.value)
+                ),
+            ),
+            Status::Waiting { wait, .. } if w.has_harts() => (
+                INPUT,
+                match wait {
+                    Wait::Answer { .. } => format!("Hart {next} waits for a number"),
+                    Wait::Interrupt => "All harts asleep until an interrupt".into(),
+                },
+            ),
+            Status::Fault { .. } if w.has_harts() => (ERROR, format!("Hart {next} cannot go on")),
             Status::Running => (OK, "Running".into()),
             Status::Paused(Cause::Start) => (MUTED, "Ready to start".into()),
             Status::Paused(Cause::Asked) => (MUTED, "Paused".into()),
             Status::Paused(Cause::Breakpoint) => (CHANGED, "At a breakpoint".into()),
-            Status::Paused(Cause::Watched(access)) => (
+            Status::Paused(Cause::Watched(access, _)) => (
                 CHANGED,
                 format!("{} = {}", w.label(access.addr), w.readable(access.value)),
             ),
+            Status::Paused(Cause::Idle(hart)) => {
+                (MUTED, format!("Hart {hart} sleeps or gets no turn"))
+            }
             Status::Waiting { wait, .. } => (
                 INPUT,
                 match wait {
@@ -123,7 +147,11 @@ impl Studio {
             (Some(opening), _) => left.child(text(opening.clone(), ACCENT).px_1().truncate()),
             (None, None) => left.child(name("LeMU Studio".into())),
             (None, Some(w)) => {
-                let machine = format!("{} {}", w.isa.name, w.board.name);
+                let harts = match w.source.harts {
+                    1 => String::new(),
+                    harts => format!(", {harts} harts"),
+                };
+                let machine = format!("{} {}{harts}", w.isa.name, w.board.name);
                 left.child(name(w.source.name.clone().into()))
                     .child(self.menu_button(Menu::Machine, machine, window, cx))
             }
@@ -399,7 +427,27 @@ impl Studio {
                             })),
                     );
                 }
-                list.child(note("Another machine starts the program again."))
+                let mut harts = row()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .child(text("Harts", MUTED).pr_1());
+                for number in workspace::HARTS {
+                    let on = w.source.harts == number;
+                    harts = harts.child(
+                        choice(("harts", usize::from(number)), number, on)
+                            .debug_selector(move || format!("harts-{number}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = &this.workspace {
+                                    let (mut source, board) = (w.source.clone(), w.board);
+                                    source.harts = number;
+                                    this.open_source(source, Some(board), cx);
+                                }
+                            })),
+                    );
+                }
+                list.child(harts)
+                    .child(note("Another machine starts the program again."))
                     .child(div().my_1().h(px(1.)).bg(rgb(LINE)))
                     .child(self.machine(&w.view()))
             }
@@ -621,6 +669,10 @@ impl Studio {
             0 => "User mode",
             1 => "Supervisor mode",
             _ => "Machine mode",
+        };
+        let mode = match w.has_harts() {
+            true => format!("Hart {}, {}", w.hart(), mode.to_lowercase()),
+            false => mode.to_owned(),
         };
         bar.child(
             left.flex_1()

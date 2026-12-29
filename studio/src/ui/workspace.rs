@@ -3,6 +3,7 @@
 use super::{screen::ScreenView, text_input::TextInput, viewport::Viewport, *};
 use lemu::{Computer, Input, Isa, Saved, Snapshot, Symbols, history::Event, riscv::Board};
 use lemu_studio::engine::{
+    harts::Move,
     listing::Listing,
     machine::{OnHart, has_console, takes_disk},
     past::{Answer, Moment, Past, Question, Survey, is_edited, writes},
@@ -13,6 +14,9 @@ use std::{
     collections::{BTreeSet, HashMap},
     time::{Duration, Instant},
 };
+
+/// How many harts a machine can have.
+pub const HARTS: std::ops::RangeInclusive<u8> = 1..=8;
 
 /// Where a program and what goes with it come from.
 #[derive(Clone)]
@@ -26,6 +30,8 @@ pub struct Source {
     pub about: Option<&'static str>,
     /// Files with further names.
     pub names: Vec<NameFile>,
+    /// How many harts the machine has.
+    pub harts: u8,
 }
 
 /// Everything that takes time to prepare, done before it is shown.
@@ -45,12 +51,16 @@ pub struct Files {
     pub opened: Vec<PathBuf>,
     /// Files with further names, and whether they run in processes.
     pub names: Vec<(PathBuf, bool)>,
+    /// How many harts the machine gets, if somebody said so.
+    pub harts: Option<u8>,
 }
 
 impl From<Vec<PathBuf>> for Files {
     fn from(opened: Vec<PathBuf>) -> Self {
-        let names = vec![];
-        Self { opened, names }
+        Self {
+            opened,
+            ..Self::default()
+        }
     }
 }
 
@@ -63,6 +73,14 @@ impl Files {
             let user = match arg.to_str() {
                 Some("--symbols") => false,
                 Some("--user-symbols") => true,
+                Some("--harts") => {
+                    let number = args.next();
+                    let number = number.as_ref().and_then(|number| number.to_str());
+                    let harts = number.and_then(|number| number.parse().ok());
+                    let harts = harts.filter(|harts| HARTS.contains(harts));
+                    files.harts = Some(harts.ok_or("--harts takes a number from 1 to 8")?);
+                    continue;
+                }
                 Some(option) if option.starts_with("--") => {
                     return Err(format!("There is no option {option}"));
                 }
@@ -76,6 +94,9 @@ impl Files {
         }
         if files.opened.is_empty() && !files.names.is_empty() {
             return Err("Names belong to a program, which is missing".into());
+        }
+        if files.opened.is_empty() && files.harts.is_some() {
+            return Err("--harts is about a machine for a program, which is missing".into());
         }
         Ok(files)
     }
@@ -91,10 +112,12 @@ impl Files {
                 .into_iter()
                 .map(|(path, user)| (absolute(path), user))
                 .collect(),
+            harts: self.harts,
         }
     }
 
-    /// As one line of text: each file with a letter for what it is.
+    /// As one line of text: each file with a letter for what it is, and the number
+    /// of harts.
     pub fn to_line(&self) -> Option<String> {
         let opened = self.opened.iter().map(|path| ('o', path));
         let names = self.names.iter();
@@ -105,6 +128,7 @@ impl Files {
             let path = path.to_str().filter(|path| !path.contains(['\t', '\n']))?;
             fields.push(format!("{kind}{path}"));
         }
+        fields.extend(self.harts.map(|harts| format!("h{harts}")));
         Some(fields.join("\t"))
     }
 
@@ -113,8 +137,13 @@ impl Files {
         for field in line.split('\t') {
             let mut letters = field.chars();
             let kind = letters.next()?;
-            let path = PathBuf::from(letters.as_str());
+            let rest = letters.as_str();
+            let path = PathBuf::from(rest);
             match kind {
+                'h' => {
+                    let harts = rest.parse().ok();
+                    files.harts = Some(harts.filter(|harts| HARTS.contains(harts))?);
+                }
                 'o' => files.opened.push(path),
                 'k' | 'u' => files.names.push((path, kind == 'u')),
                 _ => return None,
@@ -129,7 +158,9 @@ impl Files {
         let names: Vec<_> = names.map(|name| name.to_string_lossy()).collect();
         let folder = self.opened.first().and_then(|path| path.parent());
         let folder = folder.map_or(String::new(), |folder| folder.display().to_string());
-        (names.join(" and "), folder)
+        let harts = self.harts.filter(|&harts| harts > 1);
+        let harts = harts.map_or(String::new(), |harts| format!(" with {harts} harts"));
+        (names.join(" and ") + &harts, folder)
     }
 
     pub fn read(&self) -> Result<Source, String> {
@@ -164,6 +195,7 @@ impl Files {
             answers: vec![],
             about: None,
             names: names.collect::<Result<_, _>>()?,
+            harts: self.harts.unwrap_or(1),
         })
     }
 }
@@ -180,6 +212,7 @@ impl Prepared {
             .or_else(|| source.disk.as_ref().and_then(|_| with_disk()))
             .unwrap_or_else(|| program.board());
         let mut config = program.adapt(board.config());
+        config.harts = source.harts;
         if let Some(disk) = &source.disk
             && !config.insert_disk(disk)
         {
@@ -221,6 +254,8 @@ pub struct Workspace {
     settled: (u64, Arc<Snapshot<Machine>>),
     before: Option<Arc<Snapshot<Machine>>>,
     pub isa: &'static Isa,
+    /// The hart whose registers, code, names and calls are shown.
+    hart: u8,
 
     past: Past,
     /// The past state being looked at. Without one, the present is shown.
@@ -331,6 +366,7 @@ impl Workspace {
             settled: (frame.generation, frame.state.clone()),
             before: None,
             isa: frame.state.isa(),
+            hart: frame.state.hart(),
             past,
             moment: None,
             asked: None,
@@ -411,7 +447,102 @@ impl Workspace {
 
     /// The state, as the hart sees it that is looked at.
     pub fn on_hart(&self) -> OnHart<'_> {
-        OnHart::next(self.state())
+        OnHart::new(self.state(), self.hart)
+    }
+
+    /// The hart that is looked at. It need not make the next step.
+    pub fn hart(&self) -> u8 {
+        self.hart
+    }
+
+    /// Whether the hart that is looked at makes the next step.
+    pub fn is_next(&self) -> bool {
+        self.state().hart() == self.hart
+    }
+
+    pub fn has_harts(&self) -> bool {
+        self.state().harts() > 1
+    }
+
+    /// Looks at a hart where it is now. A selected register becomes the one of
+    /// that hart.
+    pub fn look_at_hart(&mut self, hart: u8) {
+        self.turn_to(hart);
+        self.follow_pc();
+    }
+
+    /// Selects a location. A register is shown with the others of its hart.
+    pub fn choose(&mut self, location: Location) {
+        if let Location::Register { hart, .. } | Location::Control { hart, .. } = location
+            && hart != self.hart
+        {
+            self.look_at_hart(hart);
+        }
+        self.selection = Some(location);
+        self.line_is_newer = false;
+    }
+
+    fn turn_to(&mut self, hart: u8) {
+        self.hart = hart;
+        if let Some(
+            Location::Register { hart: selected, .. } | Location::Control { hart: selected, .. },
+        ) = &mut self.selection
+        {
+            *selected = hart;
+        }
+    }
+
+    /// Moves the hart that is looked at, while the others take their turns. In
+    /// the past this follows the record, and at its end it goes on in the present.
+    pub fn move_on(&mut self, how: Move) {
+        let (hart, from) = (self.hart, self.wanted());
+        if !self.is_past() && from >= self.state().position() {
+            return self.send(match how {
+                Move::Step if !self.has_harts() => Command::Step(1),
+                _ => Command::Move(hart, how),
+            });
+        }
+        if how == Move::Step
+            && let Some(step) = self.own_step(from, false)
+        {
+            return self.look_at(step + 1);
+        }
+        let otherwise = Otherwise::Go(Command::Move(hart, how));
+        self.ask(Question::Move(hart, how, from), otherwise);
+    }
+
+    /// Goes back to where the hart that is looked at was before it moved here.
+    pub fn move_back(&mut self, how: Move) {
+        let (hart, from) = (self.hart, self.recorded());
+        if how == Move::Step
+            && let Some(step) = self.own_step(from, true)
+        {
+            return self.look_at(step);
+        }
+        let otherwise = Otherwise::Say(match how {
+            Move::Step => format!("Hart {hart} made no step in the two million before this."),
+            Move::Over | Move::Out => CALLED_LONG_AGO.into(),
+        });
+        self.ask(Question::MoveBack(hart, how, from), otherwise);
+    }
+
+    /// The next step of the hart that is looked at, or the last one before `from`,
+    /// if that is known without a search.
+    fn own_step(&self, from: u64, back: bool) -> Option<u64> {
+        if !self.has_harts() {
+            return if back {
+                from.checked_sub(1)
+            } else {
+                Some(from)
+            };
+        }
+        let run = self.run();
+        let survey = self.survey.as_ref();
+        let survey = survey.filter(|survey| survey.covers(run.life, &run.recording, from))?;
+        match back {
+            true => survey.turns.last(self.hart, from),
+            false => survey.turns.next(self.hart, from),
+        }
     }
 
     pub fn moment(&self) -> Option<&Moment> {
@@ -704,9 +835,13 @@ impl Workspace {
                     && moment.state.position() >= self.frame.state.position() =>
             {
                 self.back_to_now();
+                if let Some(hart) = moment.hart.filter(|&hart| hart != self.hart) {
+                    self.look_at_hart(hart);
+                }
                 (true, None)
             }
             (Answer::Moment(moment), _) => {
+                self.turn_to(moment.hart.unwrap_or(self.hart));
                 self.show_moment(*moment);
                 if !self.shows_all {
                     let position = self.state().position();
@@ -760,7 +895,13 @@ impl Workspace {
         // A machine that slept has not moved when it is paused, but nobody
         // followed it there.
         let behind = frame.generation != self.frame.generation || !self.is_readable();
+        // What a movement ended with is what somebody wants to see, unless they
+        // look at the past.
+        let ended = frame.ended_with.0 != self.frame.ended_with.0;
+        let hart = (ended && !self.is_past()).then_some(frame.ended_with.1);
+        let behind = behind || hart.is_some_and(|hart| hart != self.hart);
         self.frame = frame;
+        self.turn_to(hart.unwrap_or(self.hart));
         if self.frame.status != Status::Running && self.settled.0 != self.frame.generation {
             let new = (self.frame.generation, self.frame.state.clone());
             let (_, old) = std::mem::replace(&mut self.settled, new);

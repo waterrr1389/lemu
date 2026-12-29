@@ -5,15 +5,20 @@
 //! those of callers, their states have to be made first, in the background.
 
 use super::*;
-use lemu::{Scope, Symbol, Symbols, history::Recording, riscv::float};
+use lemu::{
+    Scope, Symbol, Symbols,
+    history::{Frame, Recording},
+    riscv::float,
+};
 use std::{
     cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
     ops::Deref,
 };
 
-/// A life of a run, a position in it, and an address.
-type Place = (u64, u64, u64);
+/// A life of a run, a position in it, the hart if it is not the one that goes on
+/// there, and an address.
+type Place = (u64, u64, Option<u8>, u64);
 
 /// Places that are named at a time, so that the first ones appear soon.
 const BATCH: usize = 32;
@@ -77,13 +82,14 @@ impl Names {
         }
     }
 
-    /// What `addr` was called at a position of the run with this `life`. Until
-    /// that is found out, only the names that hold everywhere are known.
-    pub fn label(&self, life: u64, position: u64, addr: u64) -> Option<String> {
+    /// What `addr` was called at a position of the run with this `life`, by a hart
+    /// or by the one that goes on there. Until that is found out, only the names
+    /// that hold everywhere are known.
+    pub fn label(&self, life: u64, position: u64, hart: Option<u8>, addr: u64) -> Option<String> {
         if self.symbols.programs().is_empty() {
             return self.symbols.label(addr);
         }
-        let place = (life, position, addr);
+        let place = (life, position, hart, addr);
         if let Some(name) = self.known.borrow().get(&place) {
             return name.clone();
         }
@@ -91,9 +97,9 @@ impl Names {
         self.symbols.label(addr)
     }
 
-    /// The function at `addr`, without an offset into it.
-    pub fn function(&self, life: u64, position: u64, addr: u64) -> Option<String> {
-        let label = self.label(life, position, addr)?;
+    /// The function that a hart called, without an offset into it.
+    pub fn function(&self, life: u64, hart: u8, call: &Frame) -> Option<String> {
+        let label = self.label(life, call.entered(), Some(hart), call.func)?;
         let name = label.split('+').next().unwrap_or_default();
         Some(name.to_owned())
     }
@@ -116,19 +122,20 @@ fn find_names(
     recordings: &HashMap<u64, Recording<Machine>>,
     places: BTreeSet<Place>,
 ) -> Vec<(Place, Option<String>)> {
-    let mut by_state: BTreeMap<(u64, u64), Vec<u64>> = BTreeMap::new();
-    for (life, position, addr) in places {
-        by_state.entry((life, position)).or_default().push(addr);
+    let mut by_state: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for (life, position, hart, addr) in places {
+        let addrs = by_state.entry((life, position)).or_default();
+        addrs.push((hart, addr));
     }
     let mut found = vec![];
     for ((life, position), addrs) in by_state {
         let state = recordings.get(&life).and_then(|r| r.at(position));
-        let scope = state
-            .as_ref()
-            .map(|state| OnHart::next(state).scope(symbols));
-        for addr in addrs {
-            let name = scope.as_ref().and_then(|scope| scope.label(addr));
-            found.push(((life, position, addr), name));
+        for (hart, addr) in addrs {
+            let name = state.as_ref().and_then(|state| {
+                let hart = hart.unwrap_or(state.hart());
+                OnHart::new(state, hart).scope(symbols).label(addr)
+            });
+            found.push(((life, position, hart, addr), name));
         }
     }
     found
@@ -238,12 +245,13 @@ impl<'a> View<'a> {
         name.unwrap_or_else(|| format!("0x{}", self.address(addr)))
     }
 
-    /// The name that an address had at another position of the present run.
+    /// The name that an address had at another position of the present run, for the
+    /// hart that goes on there.
     pub fn label_at(&self, position: u64, addr: u64) -> String {
-        if position == self.state().position() {
+        if position == self.state().position() && self.is_next() {
             return self.label(addr);
         }
-        let name = self.names.label(self.run().life, position, addr);
+        let name = self.names.label(self.run().life, position, None, addr);
         self.or_address(name, addr)
     }
 
@@ -266,9 +274,14 @@ impl<'a> View<'a> {
 
     /// The same at another position of some run.
     pub fn shown_at(&self, life: u64, position: u64, location: Location, value: u64) -> String {
+        let hart = match location {
+            Location::Register { hart, .. } | Location::Control { hart, .. } => Some(hart),
+            Location::Memory { .. } => None,
+        };
+        let label = |value| self.names.label(life, position, hart, value);
         match self.is_float(location) {
             true => float::text(value),
-            false => readable(value, |value| self.names.label(life, position, value)),
+            false => readable(value, label),
         }
     }
 
@@ -291,13 +304,24 @@ impl<'a> View<'a> {
         }
     }
 
+    /// What belongs to another hart than the one looked at says to which.
     pub fn name(&self, location: Location) -> String {
+        let of = |hart: u8, name: String| match hart == self.hart() {
+            true => name,
+            false => format!("hart {hart} {name}"),
+        };
         match location {
-            Location::Register { index, .. } => self.isa.registers[usize::from(index)].into(),
-            Location::Control { index: number, .. } => {
+            Location::Register { hart, index } => {
+                of(hart, self.isa.registers[usize::from(index)].into())
+            }
+            Location::Control {
+                hart,
+                index: number,
+            } => {
                 let controls = self.state().controls();
                 let found = controls.into_iter().find(|(n, _)| *n == number);
-                found.map_or(format!("control {number:#x}"), |(_, name)| name)
+                let name = found.map_or(format!("control {number:#x}"), |(_, name)| name);
+                of(hart, name)
             }
             Location::Memory { addr, .. } => match self.scope.label(self.seen_at(addr)) {
                 Some(name) => name,
@@ -348,6 +372,9 @@ impl<'a> View<'a> {
                     index: *number,
                 });
                 format!("{name} = {}", self.readable(*value))
+            }
+            Change::Edit(Edit::Pc { hart, value: pc }) if *hart != self.hart() => {
+                format!("hart {hart} continued at {}", self.label(*pc))
             }
             Change::Edit(Edit::Pc { value: pc, .. }) => {
                 format!("continued at {}", self.label(*pc))

@@ -4,6 +4,7 @@
 pub mod console;
 mod demo;
 pub mod examples;
+pub mod harts;
 pub mod keys;
 pub mod listing;
 pub mod machine;

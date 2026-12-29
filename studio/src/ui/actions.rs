@@ -15,8 +15,10 @@ pub enum Action {
     Step,
     StepOver,
     StepOut,
+    StepAny,
     RunToCursor,
     StepBack,
+    StepAnyBack,
     OverBack,
     OutBack,
     RunBack,
@@ -44,6 +46,8 @@ pub enum Action {
     SendInterrupt,
     GoTo,
     ShowPc,
+    NextHart,
+    PreviousHart,
     ClearSelection,
     CursorUp,
     CursorDown,
@@ -101,6 +105,7 @@ table! {
         Step "Step" ["right", "f11", "l"];
         StepOver "Step over a call" ["shift-right", "f10"];
         StepOut "Step out of the function" ["shift-down", "shift-f11"];
+        StepAny "Step whichever hart is next" ["ctrl-right"];
         RunToCursor "Run to the selected line" ["r", "ctrl-f10"];
         Reset "Reset the machine" ["cmd-r"];
         ChooseSpeed "Change the speed" ["s"];
@@ -109,6 +114,7 @@ table! {
         StepBack "Step back" ["left", "h"];
         OverBack "Step back over a call" ["shift-left"];
         OutBack "Back to before this function" ["shift-up"];
+        StepAnyBack "Step back whichever hart it was" ["ctrl-left"];
         RunBack "Run back to a breakpoint" ["shift-space", "shift-f5"];
         LastWrite "Last write of the selected value" ["enter", "["];
         NextWrite "Next write of the selected value" ["]"];
@@ -140,6 +146,8 @@ table! {
         PageDown "Select a line a page below" ["pagedown"];
         Copy "Copy the selected line or value" ["cmd-c"];
         ShowPc "Show the next instruction" ["."];
+        NextHart "Look at the next hart" ["tab"];
+        PreviousHart "Look at the previous hart" ["shift-tab"];
         GoTo "Go to a symbol or address" ["g", "/"];
         Change "Change the selected value" ["e"];
         SetPc "Continue from the selected line" [];
@@ -223,6 +231,7 @@ pub fn pretty(key: &str) -> String {
         "up" => "↑".into(),
         "down" => "↓".into(),
         "escape" => "Esc".into(),
+        "tab" => "Tab".into(),
         "enter" => "Enter".into(),
         "space" => "Space".into(),
         "home" => "Home".into(),

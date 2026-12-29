@@ -40,6 +40,7 @@ use lemu::{
 };
 use lemu_studio::engine::examples::EXAMPLES;
 use lemu_studio::engine::{
+    harts::Move,
     keys::{machine_key, terminal_bytes},
     listing::Listing,
     machine::{Line, OnHart, board_with, has_keyboard, line},
@@ -513,6 +514,7 @@ impl Studio {
             answers: (example.answers)(),
             about: Some(example.about),
             names: vec![],
+            harts: 1,
         };
         self.open_source(source, Board::find(example.board), cx);
     }
@@ -587,8 +589,9 @@ impl Studio {
         let past = w.is_past();
         let ended = !past && matches!(w.frame.status, Status::Halted(_));
         match action {
-            Run | Step | StepOver | StepOut | RunToCursor => !ended,
-            StepBack | ToStart => w.wanted() > w.run().recording.start(),
+            StepAny | StepAnyBack | NextHart | PreviousHart if !w.has_harts() => false,
+            Run | Step | StepOver | StepOut | StepAny | RunToCursor => !ended,
+            StepBack | StepAnyBack | ToStart => w.wanted() > w.run().recording.start(),
             OverBack | OutBack => w.wanted() > w.run().recording.start(),
             RunBack => w.wanted() > 0 && !w.frame.stops.is_empty(),
             LastWrite | NextWrite => w.selection.is_some(),
@@ -696,17 +699,11 @@ impl Studio {
             } else {
                 Command::Run
             }),
-            Step if past || w.wanted() < w.state().position() => w.look_at(w.wanted() + 1),
-            Step => w.send(Command::Step(1)),
-            StepOver | StepOut if past => {
-                let question = match action {
-                    StepOver => Question::Over(w.wanted()),
-                    _ => Question::Out(w.wanted()),
-                };
-                w.ask(question, Otherwise::Say(LOST.into()));
-            }
-            StepOver => w.send(Command::StepOver),
-            StepOut => w.send(Command::StepOut),
+            Step => w.move_on(Move::Step),
+            StepOver => w.move_on(Move::Over),
+            StepOut => w.move_on(Move::Out),
+            StepAny if past || w.wanted() < w.state().position() => w.look_at(w.wanted() + 1),
+            StepAny => w.send(Command::Step(1)),
             RunToCursor if past => {
                 let target = w.target();
                 w.ask(
@@ -715,7 +712,8 @@ impl Studio {
                 );
             }
             RunToCursor => w.send(Command::RunTo(w.target())),
-            StepBack => w.look_at(w.recorded().saturating_sub(1)),
+            StepBack => w.move_back(Move::Step),
+            StepAnyBack => w.look_at(w.recorded().saturating_sub(1)),
             ToStart => w.look_at(w.run().recording.start()),
             BackToNow => w.back_to_now(),
             JumpBack | JumpForward => w.jump(action == JumpBack),
@@ -743,14 +741,8 @@ impl Studio {
                     w.go_to_write(location, w.wanted(), true);
                 }
             }
-            OverBack => {
-                let question = Question::OverBack(w.recorded());
-                w.ask(question, Otherwise::Say(CALLED_LONG_AGO.into()));
-            }
-            OutBack => {
-                let question = Question::OutBack(w.recorded());
-                w.ask(question, Otherwise::Say(CALLED_LONG_AGO.into()));
-            }
+            OverBack => w.move_back(Move::Over),
+            OutBack => w.move_back(Move::Out),
             Branch => w.branch(w.wanted(), None, false),
             NextRun | PreviousRun => w.switch_run(action == NextRun),
             RenameRun => {
@@ -818,6 +810,11 @@ impl Studio {
                     input: TextInput::selected("11".into()),
                     problem: None,
                 });
+            }
+            NextHart | PreviousHart => {
+                let harts = w.state().harts();
+                let by = if action == NextHart { 1 } else { harts - 1 };
+                w.look_at_hart((w.hart() + by) % harts);
             }
             ShowPc => {
                 self.layout.restore();
@@ -895,11 +892,16 @@ impl Studio {
         use Action::*;
         let w = self.workspace.as_ref()?;
         Some(match action {
-            Run | Step | StepOver | StepOut | RunToCursor => {
+            StepAny | StepAnyBack | NextHart | PreviousHart if !w.has_harts() => {
+                "This machine has one hart. The menu of the machine offers more."
+            }
+            Run | Step | StepOver | StepOut | StepAny | RunToCursor => {
                 "The program has ended. Reset the machine to run it again."
             }
             RunBack if w.frame.stops.is_empty() => "Set a breakpoint or a watch to run back to.",
-            RunBack | StepBack | OverBack | OutBack | ToStart => "Nothing before this is recorded.",
+            RunBack | StepBack | StepAnyBack | OverBack | OutBack | ToStart => {
+                "Nothing before this is recorded."
+            }
             BackToNow => "This is now.",
             Reset => "The machine has not run yet.",
             Branch => "Nothing has happened yet that a branch could differ from.",
@@ -986,8 +988,7 @@ impl Studio {
         self.field = None;
         self.typing = Typing::Commands;
         if let Some(w) = &mut self.workspace {
-            w.selection = Some(location);
-            w.line_is_newer = false;
+            w.choose(location);
             if let Location::Memory { addr, .. } = location {
                 w.reveal_memory(addr);
                 self.show(Panel::Memory, cx);

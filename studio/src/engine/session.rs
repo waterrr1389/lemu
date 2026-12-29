@@ -6,6 +6,7 @@
 
 use super::{
     console::Console,
+    harts::{Move, Mover, PATIENCE},
     machine::{OnHart, elapsed, has_disk, ticks},
     pace::{Pace, Speed},
     samples::Samples,
@@ -13,7 +14,7 @@ use super::{
 };
 use lemu::{
     Access, Computer, Input, Machine, Observer, Snapshot, Stop, Symbols, Trap, Wait,
-    history::{Edit, Event, Execution, Lookout, Recording, Stepper},
+    history::{Edit, Event, Execution, Lookout, Recording},
 };
 use std::{
     collections::BTreeSet,
@@ -44,9 +45,10 @@ pub enum Command {
     /// stop.
     RunTo(Stops),
     Pause,
+    /// Makes steps of whichever harts are next.
     Step(u64),
-    StepOver,
-    StepOut,
+    /// Moves this hart, while the others take their turns.
+    Move(u8, Move),
     /// Starts the program again, as it was opened.
     Reset,
     Speed(Speed),
@@ -111,8 +113,10 @@ pub enum Cause {
     /// Somebody asked for it.
     Asked,
     Breakpoint,
-    /// This access was made to a watched address.
-    Watched(Access),
+    /// This access was made to a watched address, by this hart.
+    Watched(Access, u8),
+    /// This hart was to go on, and made no step for long.
+    Idle(u8),
 }
 
 /// A run as others see it.
@@ -147,6 +151,9 @@ pub struct Frame {
     /// Every run, parents before their branches.
     pub runs: Arc<Vec<Run>>,
     pub status: Status,
+    /// The hart that a movement ended with: the one that caused it to end, or
+    /// that was moved. The number counts such movements.
+    pub ended_with: (u64, u8),
     pub state: Arc<Snapshot<Machine>>,
     /// Counts what changed the machine: runs, inputs, edits and others that
     /// took its place. Frames with the same number show the same state.
@@ -227,6 +234,7 @@ impl Session {
             run: 0,
             runs: Arc::new(vec![life.run.clone()]),
             status: life.run.status.clone(),
+            ended_with: (0, state.hart()),
             state: Arc::new(Snapshot::of(&mut state)),
             generation: 0,
             console: Console::default(),
@@ -235,6 +243,7 @@ impl Session {
             stops: Stops::default(),
             refusal: None,
         };
+        let frame_ended = frame.ended_with;
         let shared = Arc::new(Shared {
             frame: Mutex::new(Arc::new(frame)),
             changed: Box::new(changed),
@@ -250,11 +259,12 @@ impl Session {
             born: 0,
             inbox,
             shared: shared.clone(),
+            ended_with: frame_ended,
             stops: Stops::default(),
             target: Stops::default(),
             goal: None,
             lookout: None,
-            stepper: None,
+            mover: None,
             slice: 100_000,
             generation: 0,
             refusal: None,
@@ -292,7 +302,9 @@ enum Goal {
     /// One of the places in [`Worker::target`].
     Target,
     Position(u64),
-    /// The end of the step or function that the stepper follows.
+    /// The end of the step that the mover follows.
+    Step,
+    /// The end of the call that it follows.
     Call,
 }
 
@@ -403,8 +415,10 @@ struct Worker {
     goal: Option<Goal>,
     /// Looks for a reason to stop during one run, however many slices it has.
     lookout: Option<Lookout>,
-    /// Looks for the end of a call, if that is the goal.
-    stepper: Option<Stepper>,
+    /// Looks for the end of a move, if that is the goal.
+    mover: Option<Mover>,
+    /// As in [`Frame`].
+    ended_with: (u64, u8),
     /// Steps that take about [`SLICE`].
     slice: u64,
     generation: u64,
@@ -436,7 +450,12 @@ impl Worker {
             let mut wait = None;
             if self.goal.is_some() && *self.status() == Status::Running {
                 let (time, position) = (elapsed(self.machine()), self.machine().position());
-                match self.pace.allowance(Instant::now(), time, position) {
+                let allowance = match self.goal {
+                    // One step is asked for, and the turns of others come before it.
+                    Some(Goal::Step) => Ok(u64::MAX),
+                    _ => self.pace.allowance(Instant::now(), time, position),
+                };
+                match allowance {
                     Ok(steps) => self.advance(steps),
                     Err(ahead) => wait = Some(ahead),
                 }
@@ -482,13 +501,13 @@ impl Worker {
                 let end = self.machine().position().saturating_add(steps);
                 self.go(Goal::Position(end));
             }
-            Command::StepOver => {
-                self.go(Goal::Call);
-                self.stepper = Some(Stepper::over(self.machine(), &self.symbols));
-            }
-            Command::StepOut => {
-                self.go(Goal::Call);
-                self.stepper = Some(Stepper::out(self.machine(), &self.symbols));
+            Command::Move(hart, how) => {
+                self.go(match how {
+                    Move::Step => Goal::Step,
+                    Move::Over | Move::Out => Goal::Call,
+                });
+                let mover = Mover::new(hart, how, self.symbols.clone());
+                self.mover = Some(mover.with_patience(PATIENCE));
             }
             Command::Pause => self.pause(),
             Command::Reset => {
@@ -608,7 +627,7 @@ impl Worker {
             return self.refuse("The program has ended. Reset the machine to run it again.");
         }
         self.goal = Some(goal);
-        self.stepper = None;
+        self.mover = None;
         self.life().run.status = Status::Running;
         self.look_out();
         self.keep_pace(self.pace.speed());
@@ -740,17 +759,20 @@ impl Worker {
         }
         let began = Instant::now();
         let deadline = self.pace.deadline(began).map(ticks);
+        let deadline = deadline.filter(|_| goal != Goal::Step);
         let life = &mut self.lives[self.present];
         let mut guard = Guard {
             lookout: self.lookout.as_mut(),
-            stepper: self.stepper.as_mut(),
+            mover: self.mover.as_mut(),
+            now: None,
+            made: None,
             samples: &mut life.samples,
             deadline,
             late: false,
             arrived: false,
         };
         let stop = life.execution.run_with(limit, &mut guard);
-        let (late, arrived) = (guard.late, guard.arrived);
+        let (late, arrived, made) = (guard.late, guard.arrived, guard.made);
         let took = began.elapsed();
         let steps = life.execution.position() - from;
         let output = life.execution.take_output();
@@ -772,7 +794,7 @@ impl Worker {
                 self.look_out();
                 Status::Running
             }
-            Stop::Met => Status::Paused(self.cause()),
+            Stop::Met => Status::Paused(self.cause(made)),
             Stop::Halted(code) => Status::Halted(code),
             Stop::Fault(trap) => Status::Fault {
                 reason: trap.to_string(),
@@ -782,7 +804,7 @@ impl Worker {
             Stop::Waiting(wait) => Status::Waiting {
                 wait,
                 // A step ends where it cannot be completed.
-                resumes: !matches!(goal, Goal::Position(_)),
+                resumes: !matches!(goal, Goal::Position(_) | Goal::Step),
             },
         };
         if !matches!(
@@ -791,9 +813,29 @@ impl Worker {
         ) {
             self.goal = None;
         }
+        if let Some(hart) = self.concerned(&status, goal) {
+            self.ended_with = (self.ended_with.0 + 1, hart);
+        }
         let running = status == Status::Running;
         self.life().run.status = status;
         self.show(!running);
+    }
+
+    /// The hart that a movement ended with, if it was about one.
+    fn concerned(&self, status: &Status, goal: Goal) -> Option<u8> {
+        let next = self.machine().hart();
+        match status {
+            Status::Paused(Cause::Watched(_, hart)) => Some(*hart),
+            Status::Paused(Cause::Breakpoint) => Some(next),
+            Status::Paused(Cause::Asked) => match goal {
+                Goal::Target => Some(next),
+                Goal::Step | Goal::Call => self.mover.as_ref().map(Mover::arrived_on),
+                Goal::Forever | Goal::Position(_) => None,
+            },
+            Status::Waiting { wait, .. } => (*wait != Wait::Interrupt).then_some(next),
+            Status::Halted(_) | Status::Fault { .. } => Some(next),
+            Status::Running | Status::Paused(Cause::Idle(_) | Cause::Start) => None,
+        }
     }
 
     /// Whether the lookout stopped at a place in a program that does not run
@@ -810,12 +852,15 @@ impl Worker {
     }
 
     /// What the lookout stopped for.
-    fn cause(&self) -> Cause {
+    fn cause(&self, made: Option<u8>) -> Cause {
         let hit = self.lookout.as_ref().and_then(Lookout::hit);
         match hit.and_then(|hit| hit.access) {
-            Some(access) => Cause::Watched(access),
+            Some(access) => Cause::Watched(access, made.unwrap_or(self.machine().hart())),
             None if self.is_at(&self.stops) => Cause::Breakpoint,
-            None => Cause::Asked,
+            None => match &self.mover {
+                Some(mover) if mover.has_given_up() => Cause::Idle(mover.hart()),
+                _ => Cause::Asked,
+            },
         }
     }
 
@@ -845,6 +890,7 @@ impl Worker {
             run: life.run.id,
             runs: Arc::new(self.lives.iter().map(|l| l.run.clone()).collect()),
             status: life.run.status.clone(),
+            ended_with: self.ended_with,
             state,
             generation: self.generation,
             console: life.console.clone(),
@@ -863,12 +909,16 @@ impl Worker {
 /// notes where the machine is.
 struct Guard<'a> {
     lookout: Option<&'a mut Lookout>,
-    stepper: Option<&'a mut Stepper>,
+    mover: Option<&'a mut Mover>,
+    /// The position when asked last, and the hart that was about to go on.
+    now: Option<(u64, u8)>,
+    /// The hart that made the last step.
+    made: Option<u8>,
     samples: &'a mut Samples,
     /// In ticks of the machine's clock, because it is compared at every step.
     deadline: Option<u64>,
     late: bool,
-    /// Whether the stepper reached its end.
+    /// Whether the mover reached its end.
     arrived: bool,
 }
 
@@ -876,30 +926,41 @@ impl Observer<Machine> for Guard<'_> {
     #[inline]
     fn stop(&mut self, machine: &Machine) -> bool {
         // Both have to hear about every step.
-        self.arrived = self.stepper.as_mut().is_some_and(|s| s.stop(machine));
+        self.arrived = self.mover.as_mut().is_some_and(|m| m.stop(machine));
+        let now = (machine.position(), machine.hart());
+        let last = self.now.replace(now);
+        if let Some((_, hart)) = last.filter(|last| last.0 < now.0) {
+            self.made = Some(hart);
+        }
         let hit = self.lookout.as_mut().is_some_and(|l| l.stop(machine));
         if self.arrived || hit {
             return true;
         }
         self.late = self.deadline.is_some_and(|end| machine.time() > end);
         if !self.late {
-            let pc = machine.pc_of(machine.hart());
-            self.samples.see(machine.position(), pc);
+            self.samples.see(now.0, machine.pc_of(now.1));
         }
         self.late
     }
 
+    fn hart(&mut self, hart: u8, pc: u64) {
+        self.now = self.now.map(|(position, _)| (position, hart));
+        if let Some(mover) = &mut self.mover {
+            Observer::<Machine>::hart(*mover, hart, pc);
+        }
+    }
+
     #[inline]
     fn fetch(&mut self, pc: u64, raw: u32, len: u8) {
-        if let Some(stepper) = &mut self.stepper {
-            Observer::<Machine>::fetch(*stepper, pc, raw, len);
+        if let Some(mover) = &mut self.mover {
+            Observer::<Machine>::fetch(*mover, pc, raw, len);
         }
     }
 
     #[inline]
     fn trap(&mut self, trap: Trap, to: u64) {
-        if let Some(stepper) = &mut self.stepper {
-            Observer::<Machine>::trap(*stepper, trap, to);
+        if let Some(mover) = &mut self.mover {
+            Observer::<Machine>::trap(*mover, trap, to);
         }
     }
 

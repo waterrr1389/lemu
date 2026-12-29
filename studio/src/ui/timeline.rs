@@ -169,6 +169,8 @@ struct Scene {
     tints: Rc<HashMap<u64, Tint>>,
     symbols: Arc<lemu::Symbols>,
     names: Rc<Names>,
+    /// The hart whose calls are shown.
+    hart: u8,
     /// Calls that are laid out.
     survey: Option<Arc<Survey>>,
     rows: Rows,
@@ -387,6 +389,7 @@ impl Studio {
             tints: w.tints.clone(),
             symbols: w.symbols.clone(),
             names: w.names.clone(),
+            hart: w.hart(),
             writes: match (w.any_survey(), w.selection) {
                 (Some(survey), Some(location)) => survey.trace.writes(location),
                 _ => vec![],
@@ -824,11 +827,11 @@ impl Studio {
         if !(0. ..rows.calls).contains(&y) || !(trace.begin()..trace.end()).contains(&position) {
             return None;
         }
-        let depth = outermost(trace, w.view) + (y / rows.lane) as usize;
-        let stack = trace.call_stack(position);
+        let depth = outermost(trace, w.hart(), w.view) + (y / rows.lane) as usize;
+        let stack = trace.call_stack_of(w.hart(), position);
         let frame = stack.get(depth)?;
         let steps = count(frame.end - frame.start);
-        let name = w.names.function(w.run().life, frame.entered(), frame.func);
+        let name = w.names.function(w.run().life, w.hart(), frame);
         let name = name.unwrap_or_else(|| trace.function_name(frame.func));
         Some(format!("{name}, {steps} steps"))
     }
@@ -1023,14 +1026,14 @@ impl Studio {
 
 /// The first depth worth showing. Calls that fill nearly the whole view say
 /// little about it.
-fn outermost(trace: &Trace<Machine>, view: Viewport) -> usize {
+fn outermost(trace: &Trace<Machine>, hart: u8, view: Viewport) -> usize {
     let clip = |at: f64| (at.max(0.) as u64).clamp(trace.begin(), trace.end());
     let (from, to) = (clip(view.start), clip(view.end()));
     let fills = |frame: &&Frame| {
         let shared = frame.end.min(to).saturating_sub(frame.start.max(from));
         shared * 20 >= (to - from) * 19
     };
-    let around = trace.call_stack(from + (to - from) / 2);
+    let around = trace.call_stack_of(hart, from + (to - from) / 2);
     let through = around.iter().take_while(fills).count();
     // The innermost of them stays, to tell what all this is a part of.
     through.saturating_sub(1)
@@ -1337,7 +1340,7 @@ impl Scene {
 
     fn paint_calls(&self, survey: &Survey, top: f32, pen: &mut Pen, width: f32) {
         let trace = &survey.trace;
-        let first = outermost(trace, self.view);
+        let first = outermost(trace, self.hart, self.view);
         let lane = self.rows.lane;
         let lanes = (self.rows.calls / lane) as usize;
         // Higher calls have room for larger names.
@@ -1354,7 +1357,7 @@ impl Scene {
         for depth in 0..lanes {
             let y = top + depth as f32 * lane;
             let mut drawn = f32::MIN;
-            for frame in trace.frames(0, first + depth) {
+            for frame in trace.frames(self.hart, first + depth) {
                 if frame.end <= view.0 {
                     continue;
                 }
@@ -1377,9 +1380,7 @@ impl Scene {
                 let room = to.min(width) - from.max(0.) - 8.;
                 if room > 30. {
                     let style = label(tint.text(), size, room);
-                    let known = self
-                        .names
-                        .function(survey.life, frame.entered(), frame.func);
+                    let known = self.names.function(survey.life, self.hart, &frame);
                     let name = known.unwrap_or_else(|| trace.function_name(frame.func));
                     pen.text(&name, from.max(0.) + 4., y, lane - 1., style);
                 }

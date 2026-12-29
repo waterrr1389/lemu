@@ -69,8 +69,9 @@ impl Studio {
                 let next = w.is_readable().then(|| w.line_at(w.on_hart().pc()));
                 let target = next.flatten().and_then(|line| line.asm.target);
                 let rows = w.listing.rows().get(range).unwrap_or_default();
+                let others = others(w);
                 rows.iter()
-                    .map(|&row| this.code_row(w, row, encoded, target, cx))
+                    .map(|&row| this.code_row(w, row, encoded, (target, &others), cx))
                     .collect::<Vec<_>>()
             }),
         )
@@ -88,6 +89,7 @@ impl Studio {
                 // As high as the tabs beside it.
                 header("Code")
                     .h(px(workbench::TABS))
+                    .children(self.harts(w, cx))
                     .children(function.map(|f| mono(f.name.clone(), FAINT).truncate())),
             )
             .child(column().relative().flex_1().child(list).child(scrollbar(
@@ -97,12 +99,56 @@ impl Studio {
             )))
     }
 
+    /// A button for each hart, if there are several.
+    fn harts(&self, w: &View, cx: &mut Context<Self>) -> Option<Div> {
+        let state = w.state();
+        let mut buttons = row().flex_shrink_0().gap(px(2.));
+        for hart in 0..state.harts() {
+            // At full speed the turns would only flicker.
+            let stands = w.is_readable();
+            let next = stands && state.hart() == hart;
+            let asleep = stands && state.is_asleep(hart);
+            let does = match (next, asleep) {
+                (_, true) => ", asleep",
+                (true, false) => ", makes the next step",
+                (false, false) => "",
+            };
+            let on = OnHart::new(state, hart);
+            let place = stands
+                .then(|| on.scope(&w.symbols).function_at(on.pc()))
+                .flatten();
+            let place = place.map_or(String::new(), |function| format!(" in {}", function.name));
+            let hint = tip(
+                format!("Hart {hart}{place}{does}"),
+                actions::shortcut(Action::NextHart),
+            );
+            buttons = buttons.child(
+                choice(("hart", usize::from(hart)), hart, hart == w.hart())
+                    .debug_selector(move || format!("hart-{hart}"))
+                    .relative()
+                    .when(asleep, |s| s.text_color(rgb(FAINT)))
+                    .when(next, |s| {
+                        let line = div().absolute().bottom_0().left_1().right_1().h(px(2.));
+                        s.child(line.rounded_full().bg(rgb(ACCENT)))
+                    })
+                    .tooltip(hint)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(w) = &mut this.workspace {
+                            w.look_at_hart(hart);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        w.has_harts().then_some(buttons)
+    }
+
     fn code_row(
         &self,
         w: &View,
         row: Row,
         encoded: bool,
-        target: Option<u64>,
+        (target, others): (Option<u64>, &[(u64, u8)]),
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let addr = row.addr;
@@ -122,7 +168,8 @@ impl Studio {
         };
         let next = w.is_readable() && w.on_hart().pc() == addr;
         let past = w.is_past();
-        let faulted = next && !past && matches!(w.frame.status, Status::Fault { .. });
+        let faulted =
+            next && !past && w.is_next() && matches!(w.frame.status, Status::Fault { .. });
         let selected = w.cursor == Some(addr);
         let marked = next || selected;
         let stops = w.frame.stops.stops_at(addr, w.on_hart(), &w.symbols);
@@ -140,12 +187,24 @@ impl Studio {
             true => dot.bg(rgb(ERROR)),
             false => dot.group_hover("margin", |s| s.bg(shade(ERROR, 0x60))),
         });
+        let mut here = others
+            .iter()
+            .filter(|(pc, _)| *pc == addr)
+            .map(|(_, hart)| hart);
+        let other = here.next().map(|hart| match here.next() {
+            Some(_) => format!("{hart}+"),
+            None => hart.to_string(),
+        });
         let mark = slot().text_size(px(9.)).map(|mark| {
-            match (next, target == Some(addr)) {
-                (true, _) => mark.text_color(rgb(tone)).child("▶"),
+            match (next, other, target == Some(addr)) {
+                (true, ..) => mark.text_color(rgb(tone)).child("▶"),
+                (false, Some(other), _) => mark
+                    .text_color(rgb(ACCENT))
+                    .child(other.clone())
+                    .debug_selector(move || format!("at-{other}")),
                 // Where the next instruction goes if it jumps.
-                (false, true) => mark.text_color(rgb(MUTED)).child("▷"),
-                (false, false) => mark,
+                (false, None, true) => mark.text_color(rgb(MUTED)).child("▷"),
+                (false, None, false) => mark,
             }
         });
         let margin = widgets::row()
@@ -244,7 +303,7 @@ impl Studio {
 
     /// What the next instruction did when it was executed, known in the past.
     fn effect(&self, w: &View) -> Option<Div> {
-        let step = w.moment()?.next.as_ref()?;
+        let step = w.moment()?.next.as_ref().filter(|_| w.is_next())?;
         let label = describe(w, step)?;
         Some(
             text(label, CHANGED)
@@ -254,6 +313,18 @@ impl Studio {
                 .truncate(),
         )
     }
+}
+
+/// Where the harts stand that are not looked at, as far as that is in the same code:
+/// processes have other code at the same addresses.
+fn others(w: &View) -> Vec<(u64, u8)> {
+    if !w.is_readable() {
+        return vec![];
+    }
+    let harts = (0..w.state().harts()).filter(|&hart| hart != w.hart());
+    let harts = harts.map(|hart| OnHart::new(w.state(), hart));
+    let same = |on: &OnHart| on.translate(on.pc()) == w.on_hart().translate(on.pc());
+    harts.filter(same).map(|on| (on.pc(), on.hart())).collect()
 }
 
 /// The most telling thing that a step did.

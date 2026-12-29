@@ -173,6 +173,7 @@ cd studio
 cargo run --release --locked                      # choose an example, such as xv6
 cargo run --release --locked -- path/to/prog.elf
 cargo run --release --locked -- kernel fs.img      # an operating system and its disk
+cargo run --release --locked -- --harts 4 kernel fs.img
 cargo run --release --locked -- linux.elf disk.img --symbols vmlinux --user-symbols init
 ```
 
@@ -195,7 +196,7 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 - 不支持向量扩展。
 - 不支持网络设备。
-- 多个 hart 仅可用于命令行和库中。Studio、Python 和网页只支持一个 hart。
+- 多个 hart 仅可用于命令行、库和 Studio 中，Studio 尚不能打开已保存的运行。Python 和网页只支持一个 hart。
 - 仅支持 RISC-V。计划支持 AArch64。
 - 在 Windows 上，`lemu run` 仅接受来自文件或管道的输入，不支持终端输入。
 

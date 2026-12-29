@@ -26,6 +26,7 @@ fn rig<'a>(cx: &'a mut TestAppContext, board: &str, steps: u64) -> Rig<'a> {
         answers: vec![],
         about: None,
         names: vec![],
+        harts: 1,
     };
     let mut rig = open(cx, source, board);
     if steps > 0 {
@@ -391,6 +392,7 @@ fn a_sleeping_machine_is_found_where_it_is_paused(cx: &mut TestAppContext) {
         answers: vec![],
         about: None,
         names: vec![],
+        harts: 1,
     };
     let mut rig = open(cx, source, breakout.board);
     // So slow that it stands still after the head start that every machine has.
@@ -558,6 +560,14 @@ fn arguments_name_a_program_and_further_names() {
     assert!(read(&["a.elf", "--symbols"]).is_err());
     assert!(read(&["--symbols", "k"]).is_err());
     assert!(read(&[]).unwrap().opened.is_empty());
+    assert_eq!(files.harts, None);
+    let files = read(&["--harts", "4", "a.elf"]).unwrap();
+    assert_eq!((files.opened.len(), files.harts), (1, Some(4)));
+    for wrong in ["0", "9", "-1", "x"] {
+        assert!(read(&["a.elf", "--harts", wrong]).is_err());
+    }
+    assert!(read(&["a.elf", "--harts"]).is_err());
+    assert!(read(&["--harts", "4"]).is_err());
 }
 
 #[gpui::test]
@@ -584,6 +594,7 @@ fn a_file_that_cannot_be_opened_is_told_until_another_is(cx: &mut TestAppContext
             answers: vec![],
             about: None,
             names: vec![],
+            harts: 1,
         };
         studio.open_source(source, None, cx);
         assert_eq!(studio.failed, None);
@@ -608,6 +619,7 @@ fn nameless(name: &str) -> (Source, NameFile) {
         answers: vec![],
         about: None,
         names: vec![],
+        harts: 1,
     };
     let names = NameFile {
         name: name.into(),
@@ -1011,6 +1023,7 @@ fn what_helps_after_a_fault_stays_in_a_narrow_window(cx: &mut TestAppContext) {
         answers: vec![],
         about: None,
         names: vec![],
+        harts: 1,
     };
     let mut rig = open(cx, source, "basic");
     rig.with(|studio, _| studio.workspace().send(Command::Run));
@@ -1148,6 +1161,7 @@ fn a_bar_stands_beside_code_that_is_longer_than_its_room(cx: &mut TestAppContext
         answers: vec![],
         about: None,
         names: vec![],
+        harts: 1,
     };
     let mut rig = open(cx, source, "nemu");
     let scrolled = |rig: &mut Rig| {
@@ -1193,6 +1207,7 @@ fn files_are_kept_as_a_line_of_text() {
     let files = Files {
         opened: vec!["/a/kernel.elf".into(), "/a/disk with space.img".into()],
         names: vec![("/a/k.elf".into(), false), ("/a/sh".into(), true)],
+        harts: None,
     };
     let line = files.to_line().unwrap();
     assert!(Files::from_line(&line) == Some(files));
@@ -1278,6 +1293,7 @@ fn long_program<'a>(cx: &'a mut TestAppContext) -> Rig<'a> {
         answers: vec![],
         about: None,
         names: vec![],
+        harts: 1,
     };
     open(cx, source, "nemu")
 }
@@ -1430,6 +1446,7 @@ fn what_comes_with_an_example_is_no_work_but_what_is_added_is(cx: &mut TestAppCo
         answers: (example.answers)(),
         about: None,
         names: vec![],
+        harts: 1,
     };
     let mut rig = open(cx, source, example.board);
     rig.act(Action::Run);
@@ -1892,3 +1909,6 @@ fn the_status_bar_says_what_the_mouse_does_where_it_is(cx: &mut TestAppContext) 
     assert!(says(&mut rig, other).contains(&"make this run the present"));
     assert!(says(&mut rig, present).contains(&"go there"));
 }
+
+#[deny(clippy::disallowed_methods)]
+mod harts;

@@ -217,6 +217,7 @@ cd studio
 cargo run --release --locked                      # choose an example, such as xv6
 cargo run --release --locked -- path/to/prog.elf
 cargo run --release --locked -- kernel fs.img      # an operating system and its disk
+cargo run --release --locked -- --harts 4 kernel fs.img
 cargo run --release --locked -- linux.elf disk.img --symbols vmlinux --user-symbols init
 ```
 
@@ -242,8 +243,8 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 - No vector extension.
 - No network device.
-- Several harts only on the command line and in the library. Studio, Python and the web
-  page know one hart.
+- Several harts only on the command line, in the library and in Studio, which does not open
+  saved runs yet. Python and the web page know one hart.
 - RISC-V only. AArch64 is planned.
 - On Windows, `lemu run` takes input from a file or a pipe, not from the terminal.
 

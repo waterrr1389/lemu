@@ -180,8 +180,8 @@ fn a_store_to_a_watched_address_stops_after_it() {
         ..Breakpoints::default()
     };
     rig.send([Command::Stops(stops.into()), Command::Run]);
-    let frame = rig.until(|f| matches!(f.status, Status::Paused(Cause::Watched(_))));
-    let Status::Paused(Cause::Watched(access)) = frame.status else {
+    let frame = rig.until(|f| matches!(f.status, Status::Paused(Cause::Watched(..))));
+    let Status::Paused(Cause::Watched(access, _)) = frame.status else {
         unreachable!()
     };
     assert_eq!((access.addr, access.value), (0x8000_1004, 7));
@@ -559,13 +559,13 @@ const CALL: [u32; 7] = [
 #[test]
 fn calls_are_stepped_over_and_out_of() {
     let rig = rig(basic(), &CALL);
-    rig.send([Command::StepOver]);
+    rig.send([Command::Move(0, Move::Over)]);
     let over = rig.until(|f| f.state.position() > 0 && f.status == Status::Paused(Cause::Asked));
     assert_eq!((over.state.pc(), over.state.register(6)), (RAM_BASE + 4, 0));
 
     rig.send([Command::Reset, Command::Step(3)]);
     rig.until(|f| f.state.position() == 3);
-    rig.send([Command::StepOut]);
+    rig.send([Command::Move(0, Move::Out)]);
     rig.until(|f| f.state.pc() == RAM_BASE + 4 && f.status == Status::Paused(Cause::Asked));
 
     // What stops a run stops this, too.
@@ -576,7 +576,7 @@ fn calls_are_stepped_over_and_out_of() {
     rig.send([
         Command::Reset,
         Command::Stops(inside.into()),
-        Command::StepOver,
+        Command::Move(0, Move::Over),
     ]);
     let hit = rig.status(Status::Paused(Cause::Breakpoint));
     assert_eq!(hit.state.pc(), RAM_BASE + 24);
@@ -660,7 +660,7 @@ fn stops_and_steps_survive_what_arrives_between_slices() {
                 .into(),
             )
         };
-        rig.send([stops(), Command::StepOver]);
+        rig.send([stops(), Command::Move(0, Move::Over)]);
         let ended = |f: &Frame| f.state.position() > 0 && f.status != Status::Running;
         while !ended(&rig.session.frame()) {
             rig.send([
@@ -694,4 +694,117 @@ fn input_reaches_a_machine_that_is_ahead_of_the_clock() {
     }
     rig.send([Command::Send(Input::Serial(b'a'))]);
     rig.until(|f| f.state.position() > stands);
+}
+
+#[deny(clippy::disallowed_methods)]
+mod several_harts {
+    use super::*;
+
+    /// Hart 0 counts in t1, hart 1 counts in memory, and hart 2 sleeps for good.
+    const THREE: [u32; 11] = [
+        0xf140_2573, // csrr a0, mhartid
+        0x0005_0c63, // beqz a0, .+24
+        0xfff5_0513, // addi a0, a0, -1
+        0x0005_1c63, // bnez a0, .+24
+        0x0000_0297, // auipc t0, 0
+        0x1062_a023, // sw t1, 256(t0)
+        0xff9f_f06f, // j .-8, not reached by hart 0
+        0x0013_0313, // addi t1, t1, 1
+        0xffdf_f06f, // j .-4
+        0x1050_0073, // wfi
+        0xffdf_f06f, // j .-4
+    ];
+
+    fn three() -> Rig {
+        rig(
+            Config {
+                harts: 3,
+                ..basic()
+            },
+            &THREE,
+        )
+    }
+
+    #[test]
+    fn a_hart_is_moved_and_the_others_take_their_turns() {
+        let rig = three();
+        let before = rig.session.frame().ended_with.0;
+        rig.send([Command::Move(1, Move::Step)]);
+        let frame = rig.until(|f| f.ended_with.0 > before);
+        assert_eq!(frame.status, Status::Paused(Cause::Asked));
+        assert_eq!(frame.ended_with.1, 1);
+        // Hart 0 had its turn before, and hart 1 has made its first step.
+        assert!(frame.state.position() > 1);
+        assert_eq!(frame.state.pc_of(1), RAM_BASE + 4);
+        rig.send([Command::Move(0, Move::Step)]);
+        let next = rig.until(|f| f.ended_with.0 > frame.ended_with.0);
+        assert_eq!(next.ended_with.1, 0);
+        assert!(next.state.position() > frame.state.position() + 1);
+    }
+
+    #[test]
+    fn a_hart_that_sleeps_is_given_up() {
+        let rig = three();
+        rig.send([Command::Speed(Speed::Unlimited), Command::Step(3000)]);
+        let frame = rig.until(|f| f.state.position() == 3000 && f.state.is_asleep(2));
+        rig.send([Command::Move(2, Move::Step)]);
+        let given_up = rig.status(Status::Paused(Cause::Idle(2)));
+        assert_eq!(given_up.state.position(), 3000 + PATIENCE);
+        // Whoever asked still looks at that hart.
+        assert_eq!(given_up.ended_with, frame.ended_with);
+    }
+
+    #[test]
+    fn a_stop_names_the_hart_that_caused_it() {
+        let rig = three();
+        let stored = RAM_BASE + 16;
+        let mut count = rig.session.frame().ended_with.0;
+        for (code, hart) in [(stored, 1), (RAM_BASE + 28, 0), (RAM_BASE + 36, 2)] {
+            let places = Breakpoints {
+                code: [code].into(),
+                ..Breakpoints::default()
+            };
+            rig.send([Command::Reset, Command::Stops(places.into()), Command::Run]);
+            let frame = rig.until(|f| f.ended_with.0 > count);
+            assert_eq!(frame.status, Status::Paused(Cause::Breakpoint));
+            assert_eq!(frame.ended_with.1, hart);
+            assert_eq!(frame.state.pc_of(hart), code);
+            count = frame.ended_with.0;
+        }
+        // A turn may end right after the store that is watched.
+        let watch = Watch {
+            addr: stored + 256,
+            size: 4,
+            accesses: Accesses::Writes,
+        };
+        let places = Breakpoints {
+            watches: vec![watch],
+            ..Breakpoints::default()
+        };
+        rig.send([Command::Reset, Command::Stops(places.into())]);
+        let mut others = 0;
+        for _ in 0..200 {
+            rig.send([Command::Run]);
+            let frame = rig.until(|f| f.ended_with.0 > count);
+            assert!(matches!(frame.status, Status::Paused(Cause::Watched(..))));
+            assert_eq!(frame.ended_with.1, 1);
+            others += u32::from(frame.state.hart() != 1);
+            count = frame.ended_with.0;
+        }
+        assert!(others > 0, "the last step of a turn was never the store");
+    }
+
+    #[test]
+    fn a_step_does_not_wait_for_the_turns_of_others() {
+        let rig = three();
+        let before = rig.session.frame().ended_with.0;
+        // The first turn has some 300 steps, which would take half a minute.
+        rig.send([
+            Command::Speed(Speed::Steps(10.)),
+            Command::Move(1, Move::Step),
+        ]);
+        let asked = Instant::now();
+        rig.until(|f| f.ended_with.0 > before);
+        assert!(asked.elapsed() < Duration::from_secs(5));
+    }
 }

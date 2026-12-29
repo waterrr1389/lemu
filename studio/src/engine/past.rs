@@ -5,10 +5,16 @@
 //! latest question only: whoever drags through time is interested in where they
 //! are now. In between it surveys the steps around the place looked at.
 
-use super::{console::Console, machine::OnHart, session::Change, stops::Stops};
+use super::{
+    console::Console,
+    harts::{Move, Mover, Turns},
+    machine::OnHart,
+    session::Change,
+    stops::Stops,
+};
 use lemu::{
     Access, AccessKind, Computer, Location, Machine, Observer, Snapshot, Step, Symbols, Trap,
-    history::{Edit, Event, Hit, Progress, Recording, Stepper, Trace, WrittenBy},
+    history::{Edit, Event, Hit, Progress, Recording, Trace, WrittenBy},
 };
 use std::{
     ops::Range,
@@ -26,15 +32,12 @@ pub enum Question {
     /// What writes to a location next, after the step from a position: a step
     /// or an edit.
     NextWrite(Location, u64),
-    /// Where the function goes on after the step from a position, with
-    /// everything that the step calls passed over.
-    Over(u64),
-    /// Where the function has returned to.
-    Out(u64),
-    /// The step of the same function before a position.
-    OverBack(u64),
-    /// The step that called the function.
-    OutBack(u64),
+    /// Where a move of a hart from a position ends. That is the end of the record
+    /// if a call goes on there, and nothing if the hart makes no step before it.
+    Move(u8, Move, u64),
+    /// Where a hart was before it moved to a position: before its last step, at
+    /// the step of the same function before, or at the one that called it.
+    MoveBack(u8, Move, u64),
     /// The last reason to stop before a position.
     LastHit(Stops, u64),
     /// The first reason to stop after a position.
@@ -43,6 +46,8 @@ pub enum Question {
 
 /// A past state, and what is known about it.
 pub struct Moment {
+    /// The hart that the question led to, if it was about more than a position.
+    pub hart: Option<u8>,
     pub state: Snapshot<Machine>,
     /// What had been printed by then.
     pub console: Console,
@@ -116,6 +121,7 @@ pub struct Survey {
     /// The [life](super::session::Run::life) that the steps belong to.
     pub life: u64,
     pub trace: Trace<Machine>,
+    pub turns: Turns,
     /// Events of the recording when this was made. One at the end may add to
     /// the last position.
     events: usize,
@@ -321,10 +327,15 @@ impl Shared {
         let recording = order.recording.with_progress(progress);
         let steps = stretch(&recording, order.position);
         let trace = Trace::new(&recording, steps, self.symbols());
-        let survey = trace.map(|trace| Survey {
-            life: order.life,
-            trace,
-            events: recording.events().len(),
+        let survey = trace.map(|trace| {
+            let positions = trace.begin()..trace.end();
+            let states = positions.filter_map(|position| trace.state(position));
+            Survey {
+                life: order.life,
+                turns: Turns::new(trace.begin(), states.map(|state| state.hart())),
+                trace,
+                events: recording.events().len(),
+            }
         });
 
         let mut desk = self.desk.lock().expect("no panics inside");
@@ -350,31 +361,70 @@ fn stretch(recording: &Recording<Machine>, position: u64) -> Range<u64> {
     from..end.min(from + SURVEYED)
 }
 
+/// Which hart an answer is about.
+enum About {
+    /// Whichever is looked at.
+    Any,
+    /// The one that makes the step from there.
+    Next,
+    This(u8),
+}
+
 fn answer(recording: &Recording<Machine>, question: &Question, symbols: &Arc<Symbols>) -> Answer {
+    let mut about = About::Next;
     let position = match question {
-        Question::At(position) => Some(*position),
-        Question::LastWrite(location, position) => last_write(recording, *location, *position),
+        Question::At(position) => {
+            about = About::Any;
+            Some(*position)
+        }
+        Question::LastWrite(location, position) => {
+            let found = last_write(recording, *location, *position);
+            about = written(recording, *location, found);
+            found
+        }
         Question::WriteBeforeEdit(location, position) => {
             // Without the edits, only the step that led here comes later than
             // the position before.
             let before = position.checked_sub(1).filter(|&p| p >= recording.start());
-            before.and_then(|before| {
+            let found = before.and_then(|before| {
                 let step = moment(recording, before)?.next?;
                 if writes(&step, *location, recording.first()) {
                     return Some(before);
                 }
                 last_write(recording, *location, before)
+            });
+            about = written(recording, *location, found);
+            found
+        }
+        Question::NextWrite(location, position) => {
+            let found = next_write(recording, *location, *position);
+            about = written(recording, *location, found);
+            found
+        }
+        Question::Move(hart, how, position) => {
+            let end = move_on(
+                recording,
+                *position,
+                Mover::new(*hart, *how, symbols.clone()),
+            );
+            end.map(|(position, hart)| {
+                about = About::This(hart);
+                position
             })
         }
-        Question::NextWrite(location, position) => next_write(recording, *location, *position),
-        Question::Over(position) => leave(recording, *position, |m| Stepper::over(m, symbols)),
-        Question::Out(position) => leave(recording, *position, |m| Stepper::out(m, symbols)),
-        Question::OverBack(position) => back(recording, *position, symbols, |t| {
-            t.step_over(*position, false)
-        }),
-        Question::OutBack(position) => back(recording, *position, symbols, |t| {
-            t.step_out(*position, false)
-        }),
+        Question::MoveBack(hart, how, position) => {
+            let first = (*how == Move::Step).then_some(TURNS);
+            let found = back(recording, *position, symbols, first, |trace| match how {
+                Move::Step => trace.rfind(*position, |step| step.hart == *hart),
+                Move::Over => Some(trace.step_over_of(*hart, *position, false)),
+                Move::Out => Some(trace.step_out_of(*hart, *position, false)),
+            });
+            // Nothing before belongs to its function, so this is not about who begins.
+            if found == Some(recording.start()) {
+                about = About::This(*hart);
+            }
+            found
+        }
         Question::LastHit(stops, position) => own_hit(recording, stops, symbols, |last| {
             recording.last_hit(last.unwrap_or(*position), &stops.places)
         }),
@@ -383,7 +433,14 @@ fn answer(recording: &Recording<Machine>, question: &Question, symbols: &Arc<Sym
         }),
     };
     let moment = position.and_then(|position| moment(recording, position));
-    moment.map_or(Answer::Nothing, |moment| Answer::Moment(Box::new(moment)))
+    moment.map_or(Answer::Nothing, |mut moment| {
+        moment.hart = match about {
+            About::Any => None,
+            About::Next => Some(moment.state.hart()),
+            About::This(hart) => Some(hart),
+        };
+        Answer::Moment(Box::new(moment))
+    })
 }
 
 /// Asks for the hit after the last one until one counts in its process.
@@ -416,6 +473,18 @@ fn last_write(recording: &Recording<Machine>, location: Location, position: u64)
     }
 }
 
+/// Which hart a write that was found is about: the one that has the register, or
+/// that stored to memory. An edit is made by none.
+fn written(recording: &Recording<Machine>, location: Location, found: Option<u64>) -> About {
+    match location {
+        Location::Register { hart, .. } | Location::Control { hart, .. } => About::This(hart),
+        Location::Memory { .. } => {
+            let edited = found.is_some_and(|found| is_edited(recording, location, found));
+            if edited { About::Any } else { About::Next }
+        }
+    }
+}
+
 /// Whether somebody set a location at a position.
 pub fn is_edited(recording: &Recording<Machine>, location: Location, position: u64) -> bool {
     let events = recording.events();
@@ -425,39 +494,38 @@ pub fn is_edited(recording: &Recording<Machine>, location: Location, position: u
         .any(|(_, event)| matches!(event, Event::Edit(edit) if location.changed_by(edit, recording.first())))
 }
 
-/// Where a stepper that starts at `position` stops. The end of the recording if
-/// that is still to come.
-fn leave(
-    recording: &Recording<Machine>,
-    position: u64,
-    stepper: impl FnOnce(&Machine) -> Stepper,
-) -> Option<u64> {
-    let mut stepper = stepper(&recording.at(position)?);
-    let there = recording.replay(position, recording.end(), &mut stepper)?;
-    Some(there.position())
+/// Where a move from `position` ends, and on which hart.
+fn move_on(recording: &Recording<Machine>, position: u64, mut mover: Mover) -> Option<(u64, u8)> {
+    let there = recording.replay(position, recording.end(), &mut mover)?;
+    let there = there.position();
+    mover.reaches(there).then_some((there, mover.arrived_on()))
 }
 
 /// Longest stretches that are searched for the beginning of a call. A trace
 /// takes some 100 bytes for each step.
 const STRETCHES: [u64; 3] = [1 << 17, 1 << 19, 1 << 21];
+/// The first stretch that is searched for a step of a hart. It has many turns.
+const TURNS: u64 = 1 << 13;
 
-/// Asks a trace of what happened before `position` for an earlier one.
+/// Asks a trace of what happened before `position` for an earlier one, beginning
+/// with a `first` stretch where that is likely to be enough.
 fn back(
     recording: &Recording<Machine>,
     position: u64,
     symbols: &Arc<Symbols>,
-    ask: impl Fn(&Trace<Machine>) -> u64,
+    first: Option<u64>,
+    ask: impl Fn(&Trace<Machine>) -> Option<u64>,
 ) -> Option<u64> {
     let start = recording.start();
-    for stretch in STRETCHES {
+    for stretch in first.into_iter().chain(STRETCHES) {
         let from = position.saturating_sub(stretch).max(start);
         // The step from here tells which function this is in.
         let to = recording.end().min(position + 1);
         let trace = Trace::new(recording, from..to, symbols.clone())?;
         let found = ask(&trace);
         // A trace gives its own beginning if it does not reach far enough.
-        if found > from || from == start {
-            return Some(found);
+        if found.is_some_and(|found| found > from) || from == start {
+            return found;
         }
     }
     None
@@ -616,6 +684,7 @@ fn moment(recording: &Recording<Machine>, position: u64) -> Option<Moment> {
     let kept = recording.output_at(position)?;
     let dropped = recording.printed() - recording.output().len() as u64;
     Some(Moment {
+        hart: None,
         state: machine.snapshot(),
         console: Console::resume(kept, dropped + kept.len() as u64),
         last: (position > start && !edited).then_some(around.last),
@@ -852,14 +921,14 @@ mod tests {
         let past = past();
         let call = 2 + 2 * 1000 + 1;
         let at = |question| ask(&past, &run, question).state.position();
-        assert_eq!(at(Question::Over(0)), call);
-        assert_eq!(at(Question::Over(3)), 4);
-        assert_eq!(at(Question::Out(3)), call);
-        assert_eq!(at(Question::OverBack(2 * call)), call);
-        assert_eq!(at(Question::OverBack(call)), 0);
-        assert_eq!(at(Question::OutBack(call + 500)), call);
+        assert_eq!(at(Question::Move(0, Move::Over, 0)), call);
+        assert_eq!(at(Question::Move(0, Move::Over, 3)), 4);
+        assert_eq!(at(Question::Move(0, Move::Out, 3)), call);
+        assert_eq!(at(Question::MoveBack(0, Move::Over, 2 * call)), call);
+        assert_eq!(at(Question::MoveBack(0, Move::Over, call)), 0);
+        assert_eq!(at(Question::MoveBack(0, Move::Out, call + 500)), call);
         // It never leaves the outermost function.
-        assert_eq!(at(Question::Out(2 * call)), 5000);
+        assert_eq!(at(Question::Move(0, Move::Out, 2 * call)), 5000);
     }
 
     #[test]
@@ -943,73 +1012,162 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_steps_around_a_place_are_those_of_the_harts_that_made_them() {
-        // Each hart counts in t1 by its own number and one, in a loop of its own.
-        let code = [
-            0xf140_2573_u32, // csrr a0, mhartid
-            0x0015_0513,     // addi a0, a0, 1
-            0x00a3_0333,     // add t1, t1, a0
-            0xffdf_f06f,     // j -4
-        ];
-        let bytes: Vec<u8> = code.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let program = Program::flat("test", &bytes, BASE).unwrap();
-        // Turns of three steps, so that they end at every place in the loop.
-        let turns = lemu::riscv::Turns {
-            mean: 3,
-            seed: None,
-        };
-        let config = lemu::Config {
-            harts: 2,
-            turns,
-            ..Default::default()
-        };
-        let mut run = Execution::new(program.machine_with(config).unwrap());
-        run.run(60);
-        let recording = run.recording();
-        let mut machine = recording.at(0).unwrap();
-        let steps: Vec<Step> = (0..60).map(|_| Step::take(&mut machine).unwrap()).collect();
-        assert!(steps.iter().any(|step| step.hart == 1));
-        for position in 0..=60 {
-            let moment = moment(recording, position).unwrap();
-            let at = position as usize;
-            let last = at.checked_sub(1).map(|before| steps[before].clone());
-            assert_eq!(moment.last, last, "before {position}");
-            assert_eq!(moment.next, steps.get(at).cloned(), "after {position}");
-        }
-    }
+    #[deny(clippy::disallowed_methods)]
+    mod several_harts {
+        use super::*;
 
-    #[test]
-    fn the_step_of_a_hart_that_is_woken_is_its_own() {
-        // Each hart lets its software interrupts wake it, sleeps, and counts.
-        let code = [
-            0x0080_0293_u32, // li t0, 8
-            0x3042_9073,     // csrw mie, t0
-            0x1050_0073,     // wfi
-            0x0013_0313,     // addi t1, t1, 1
-            0xffdf_f06f,     // j .-4
+        /// Harts that count in t1 for themselves, and in a1 in a function that they
+        /// call each time.
+        const CALLERS: [u32; 6] = [
+            0xf140_2573, // csrr a0, mhartid
+            0x0013_0313, // addi t1, t1, 1
+            0x0080_00ef, // jal ra, .+8
+            0xff9f_f06f, // j .-8
+            0x0015_8593, // addi a1, a1, 1
+            0x0000_8067, // ret
         ];
-        let bytes: Vec<u8> = code.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let program = Program::flat("test", &bytes, BASE).unwrap();
-        for hart in 0..3 {
+        const CALL: u64 = BASE + 8;
+        const RETURN: u64 = BASE + 20;
+
+        /// So many steps of three harts, whose turns end everywhere in the loop, and
+        /// what each of them did.
+        fn three_harts(steps: u64) -> (Execution<Machine>, Vec<Step>) {
+            let bytes: Vec<u8> = CALLERS.iter().flat_map(|i| i.to_le_bytes()).collect();
+            let program = Program::flat("test", &bytes, BASE).unwrap();
             let config = lemu::Config {
                 harts: 3,
+                turns: lemu::riscv::Turns {
+                    mean: 4,
+                    seed: Some(1),
+                },
                 ..Default::default()
             };
             let mut run = Execution::new(program.machine_with(config).unwrap());
-            run.run(1000);
-            assert!((0..3).all(|hart| run.machine().is_asleep(hart)));
-            let asleep = run.position();
-            assert!(run.send(Input::Interrupt { hart, cause: 3 }));
-            run.run(10);
-            for position in [asleep, asleep + 1] {
+            run.run(steps);
+            let mut machine = run.recording().at(0).unwrap();
+            let done = (0..steps).map(|_| Step::take(&mut machine).unwrap());
+            (run, done.collect())
+        }
+
+        #[test]
+        fn the_steps_around_a_place_are_those_of_the_harts_that_made_them() {
+            let (run, steps) = three_harts(60);
+            assert!((0..3).all(|hart| steps.iter().any(|step| step.hart == hart)));
+            for position in 0..=60 {
                 let moment = moment(run.recording(), position).unwrap();
-                let step = match position == asleep {
-                    true => moment.next.unwrap(),
-                    false => moment.last.unwrap(),
+                let at = position as usize;
+                let last = at.checked_sub(1).map(|before| steps[before].clone());
+                assert_eq!(moment.last, last, "before {position}");
+                assert_eq!(moment.next, steps.get(at).cloned(), "after {position}");
+            }
+        }
+
+        #[test]
+        fn one_hart_is_moved_while_the_others_take_their_turns() {
+            let (run, steps) = three_harts(200);
+            let symbols = Arc::default();
+            let asked = |question| match answer(run.recording(), &question, &symbols) {
+                Answer::Moment(moment) => Some((moment.state.position(), moment.hart.unwrap())),
+                Answer::Nothing => None,
+            };
+            for (hart, position) in (0..3).flat_map(|hart| (0..=200).map(move |p| (hart, p))) {
+                let what = format!("hart {hart} from {position}");
+                // The same, from a look at every step.
+                let own = |from: u64| {
+                    let numbered = (0..).zip(&steps).skip(from as usize);
+                    numbered.filter(|(_, step)| step.hart == hart)
                 };
-                let counted = (step.hart, step.pc, step.next);
-                assert_eq!(counted, (hart, BASE + 12, BASE + 16), "at {position}");
+                let next = own(position).next();
+                let after = |step: Option<(u64, &Step)>| step.map(|(at, _)| (at + 1, hart));
+                assert_eq!(
+                    asked(Question::Move(hart, Move::Step, position)),
+                    after(next),
+                    "{what}"
+                );
+
+                let returned = |from| own(from).find(|(_, step)| step.pc == RETURN);
+                let over = match next {
+                    Some((at, step)) if step.pc == CALL => after(returned(at)),
+                    next => after(next),
+                };
+                // A call that goes on is shown where the record ends.
+                let end = next.map(|_| 200);
+                let found = asked(Question::Move(hart, Move::Over, position));
+                assert_eq!(
+                    found.map(|found| found.0),
+                    over.map(|o| o.0).or(end),
+                    "{what}"
+                );
+                // Which hart a call that goes on will return on is not known yet.
+                assert_eq!(found, over.or(end.map(|end| (end, hart))), "{what}");
+                let inside = next.is_some_and(|(_, step)| step.pc > BASE + 12);
+                let out = after(returned(position)).filter(|_| inside);
+                let found = asked(Question::Move(hart, Move::Out, position));
+                assert_eq!(found, out.or(end.map(|end| (end, hart))), "{what}");
+
+                let before = || own(0).take_while(|(at, _)| *at < position);
+                let back = before().last().map(|(at, _)| (at, hart));
+                assert_eq!(
+                    asked(Question::MoveBack(hart, Move::Step, position)),
+                    back,
+                    "{what}"
+                );
+                let call = before().filter(|(_, step)| step.pc == CALL).last();
+                let over_back = match before().last() {
+                    Some((_, step)) if step.pc == RETURN => call.map(|(at, _)| (at, hart)),
+                    _ => back,
+                };
+                if position > 0 {
+                    // The start, if there is no such step.
+                    let found = asked(Question::MoveBack(hart, Move::Over, position));
+                    assert_eq!(found, over_back.or(Some((0, hart))), "{what}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_survey_knows_whose_turn_it_was() {
+            let (run, steps) = three_harts(300);
+            let past = past();
+            past.0.order(0, run.recording(), 300);
+            past.1.recv_timeout(Duration::from_secs(120)).unwrap();
+            let survey = past.0.survey().unwrap();
+            let turns = Turns::new(0, steps.iter().map(|step| step.hart));
+            assert_eq!(survey.turns, turns);
+        }
+
+        #[test]
+        fn the_step_of_a_hart_that_is_woken_is_its_own() {
+            // Each hart lets its software interrupts wake it, sleeps, and counts.
+            let code = [
+                0x0080_0293_u32, // li t0, 8
+                0x3042_9073,     // csrw mie, t0
+                0x1050_0073,     // wfi
+                0x0013_0313,     // addi t1, t1, 1
+                0xffdf_f06f,     // j .-4
+            ];
+            let bytes: Vec<u8> = code.iter().flat_map(|i| i.to_le_bytes()).collect();
+            let program = Program::flat("test", &bytes, BASE).unwrap();
+            for hart in 0..3 {
+                let config = lemu::Config {
+                    harts: 3,
+                    ..Default::default()
+                };
+                let mut run = Execution::new(program.machine_with(config).unwrap());
+                run.run(1000);
+                assert!((0..3).all(|hart| run.machine().is_asleep(hart)));
+                let asleep = run.position();
+                assert!(run.send(Input::Interrupt { hart, cause: 3 }));
+                run.run(10);
+                for position in [asleep, asleep + 1] {
+                    let moment = moment(run.recording(), position).unwrap();
+                    let step = match position == asleep {
+                        true => moment.next.unwrap(),
+                        false => moment.last.unwrap(),
+                    };
+                    let counted = (step.hart, step.pc, step.next);
+                    assert_eq!(counted, (hart, BASE + 12, BASE + 16), "at {position}");
+                }
             }
         }
     }

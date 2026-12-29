@@ -101,7 +101,7 @@ impl Studio {
             && let Some(done) = &done
         {
             if let Some((raw, _)) = done.inst {
-                let label = |to| w.names.label(life, step, to);
+                let label = |to| w.names.label(life, step, None, to);
                 let asm = riscv::disassemble(raw, done.pc, w.state().xlen(), label);
                 let code = format!("{} {}", asm.mnemonic, asm.operands);
                 lines = lines.child(mono(code, MUTED).text_size(px(11.5)).truncate());
@@ -153,8 +153,7 @@ impl Studio {
                                 cx.listener(move |this, _, _, cx| {
                                     if let Some(w) = &mut this.workspace {
                                         w.leave_mark();
-                                        w.selection = Some(location);
-                                        w.line_is_newer = false;
+                                        w.choose(location);
                                         w.go_to_write(location, position, false);
                                     }
                                     cx.notify();
@@ -169,8 +168,7 @@ impl Studio {
                             cx.listener(move |this, _, _, cx| {
                                 if let Some(w) = &mut this.workspace {
                                     w.leave_mark();
-                                    w.selection = Some(location);
-                                    w.line_is_newer = false;
+                                    w.choose(location);
                                     w.go_to_write(location, position, false);
                                 }
                                 cx.notify();
@@ -226,8 +224,7 @@ impl Studio {
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(w) = &mut this.workspace {
                     w.leave_mark();
-                    w.selection = Some(location);
-                    w.line_is_newer = false;
+                    w.choose(location);
                     w.look_at(position);
                 }
                 cx.notify();
@@ -254,13 +251,13 @@ impl Studio {
             }));
         };
         let trace = &survey.trace;
-        let stack = trace.call_stack(w.state().position());
+        let stack = trace.call_stack_of(w.hart(), w.state().position());
         if stack.is_empty() {
             return panel.child(nothing("No function has been called yet."));
         }
         let shown = stack.iter().rev().take(CALLS).enumerate();
         let rows = shown.map(|(i, frame)| {
-            let known = w.names.function(w.run().life, frame.entered(), frame.func);
+            let known = w.names.function(w.run().life, w.hart(), frame);
             let name = known.unwrap_or_else(|| trace.function_name(frame.func));
             let call = frame.call.filter(|&call| call >= trace.begin());
             row()
