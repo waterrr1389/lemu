@@ -403,3 +403,36 @@ fn xv6_boots_on_three_harts() {
         assert!(printed.contains(expected), "{printed}");
     }
 }
+
+/// A run of some steps opens again however many they were.
+#[cfg(unix)]
+#[test]
+fn a_very_long_saved_run_opens_until_ctrl_c_ends_that() {
+    let program = program("endless.bin", &[0x0000_006f], 0); // j .
+    let path = program.with_extension("lemu");
+    let options = ["--limit", "100", "--save", path.to_str().unwrap()];
+    assert_eq!(run(&program, &options, "").status.code(), Some(124));
+    // As if it had run for as long as a big test of an operating system.
+    let mut saved = lemu::Saved::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
+    saved.end = 200_000_000_000;
+    std::fs::write(&path, saved.to_bytes()).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lemu"))
+        .arg("run")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(child.try_wait().unwrap().is_none(), "it was refused");
+    let interrupt = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status();
+    assert!(interrupt.unwrap().success());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(130));
+    let message = text(&output.stderr);
+    assert!(message.contains("interrupted while repeating"), "{message}");
+    assert!(message.contains("of 200,000,000,000"), "{message}");
+}

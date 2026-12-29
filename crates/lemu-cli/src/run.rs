@@ -112,7 +112,7 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
         return Err("--debug works only for a machine with one hart yet".into());
     }
     let harts = (!options.debug).then_some(harts);
-    let mut loaded = load::load_with(&options.load, harts)?;
+    let mut loaded = load::load_with(&options.load, harts, None)?;
     let run = &mut loaded.run;
     let start = run.position();
     let ended = follow(run, &options.console, |_| Ok(()))?;

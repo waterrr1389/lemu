@@ -205,6 +205,30 @@ fn a_request_can_be_taken_back_while_it_runs() {
 }
 
 #[test]
+fn a_long_opening_can_be_taken_back() {
+    let mut client = Client::new();
+    client.load("serve-long.bin", &LOOP);
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("serve-long.lemu");
+    client.call("run", json!({"steps": 100}));
+    client.call("save", json!({"path": path}));
+    let mut saved = lemu::Saved::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
+    saved.end = 200_000_000_000;
+    std::fs::write(&path, saved.to_bytes()).unwrap();
+
+    let request = json!({"id": "long", "method": "load", "params": {"path": path}});
+    client.send(&request.to_string());
+    client.send(
+        r#"{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "long"}}"#,
+    );
+    client.send(r#"{"id": "next", "method": "machines"}"#);
+    // The one that was taken back has no answer, and its machine does not exist.
+    let answer = client.receive();
+    assert_eq!(answer["id"], "next", "{answer}");
+    let machines = answer["result"]["machines"].as_array().unwrap();
+    assert_eq!(machines.len(), 1);
+}
+
+#[test]
 fn taking_back_what_has_been_answered_concerns_no_later_request() {
     let mut client = Client::new();
     let help = r#"{"id": "one", "method": "help"}"#;

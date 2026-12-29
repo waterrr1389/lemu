@@ -429,7 +429,7 @@ fn load_program(server: &mut Server, arguments: &Arguments) -> Outcome {
         None => server.session.free_name("main"),
     };
     let board = arguments.text("machine")?.map(load::board).transpose()?;
-    let loaded = load::load(&load::Options {
+    let options = load::Options {
         program: PathBuf::from(arguments.text("path")?.unwrap_or_default()),
         machine: board,
         memory: arguments.text("memory")?.map(number::size).transpose()?,
@@ -438,7 +438,8 @@ fn load_program(server: &mut Server, arguments: &Arguments) -> Outcome {
         user_symbols: vec![],
         rv64: arguments.flag("rv64")?,
         args: arguments.text("args")?.map(Into::into),
-    })?;
+    };
+    let loaded = load::load_with(&options, None, Some(&server.interrupted))?;
     let subject = Subject::new(&name, loaded)?;
     let mut result = present::here(&subject);
     result.insert("board".into(), subject.source.board.clone().into());

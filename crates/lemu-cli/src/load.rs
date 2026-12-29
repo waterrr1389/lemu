@@ -1,15 +1,27 @@
 //! From files and options to a machine that is ready to run.
 
-use crate::number;
+use crate::{
+    exit,
+    number::{self, grouped},
+    terminal,
+};
 use clap::Args;
 use lemu::{
-    Computer, Edit, Execution, Machine, Program, Saved, Source, Symbols,
+    Computer, Edit, Execution, Machine, Opening, Program, Saved, Source, Symbols,
     riscv::{
         Board, Exception, Turns, Xlen,
         inst::{Inst, Op, System},
     },
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    io::{self, IsTerminal},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
 
 #[derive(Args)]
 #[group(skip)]
@@ -231,16 +243,74 @@ pub struct Loaded {
     pub position: u64,
 }
 
-/// The most steps of a saved execution that are repeated: minutes.
-const SAVED_LIMIT: u64 = 100_000_000_000;
+/// Repeats a saved execution, which takes as long as it did the first time. A file
+/// may come from anybody and ask for hours, so this tells how far it is, and Ctrl+C
+/// ends the process. With `interrupted`, it ends with an error instead when that
+/// becomes true.
+fn open(
+    saved: &Saved,
+    interrupted: Option<&AtomicBool>,
+) -> Result<(Program, Execution<Machine>), String> {
+    let mut opening = saved.opening(u64::MAX)?;
+    let pressed = interrupted.is_none().then(terminal::interruption);
+    let interrupted = interrupted.or(pressed.as_deref()).expect("one of them");
+    let on_terminal = io::stderr().is_terminal();
+    let (started, mut shown) = (Instant::now(), None);
+    let done = |opening: &Opening| saved.end - opening.left();
+    // Some tenths of a second.
+    const PART: u64 = 20_000_000;
+    let mut ended = Ok(false);
+    while ended == Ok(false) && !interrupted.load(Relaxed) {
+        ended = opening.run(PART);
+        let elapsed = started.elapsed();
+        if on_terminal && ended == Ok(false) && elapsed.as_secs() > shown.unwrap_or(0) {
+            shown = Some(elapsed.as_secs());
+            let line = progress(done(&opening), saved.end, elapsed);
+            eprint!("\r{line}\x1b[K");
+        }
+    }
+    if shown.is_some() {
+        eprint!("\r\x1b[K");
+    }
+    if ended? {
+        return opening.finish();
+    }
+    let (at, end) = (grouped(done(&opening)), grouped(saved.end));
+    let message = format!("interrupted while repeating the saved run, at step {at} of {end}");
+    if pressed.is_some() {
+        eprintln!("lemu: {message}");
+        std::process::exit(exit::INTERRUPTED.into());
+    }
+    Err(message)
+}
+
+/// How far a repetition is, and how long it will take if it goes on like this. It has
+/// to fit into one line of a terminal, or it could not be written over.
+fn progress(done: u64, end: u64, elapsed: Duration) -> String {
+    let left = elapsed.as_secs_f64() * (end - done) as f64 / done.max(1) as f64;
+    let left = left.ceil() as u64;
+    let time = match (left / 3600, left / 60 % 60, left % 60) {
+        (0, 0, seconds) => format!("{seconds} s"),
+        (0, minutes, seconds) => format!("{minutes} min {seconds} s"),
+        (hours, minutes, _) => format!("{hours} h {minutes} min"),
+    };
+    let percent = (u128::from(done) * 100 / u128::from(end.max(1))) as u64;
+    let end = grouped(end);
+    format!("lemu: repeating {end} steps: {percent} %, {time} left")
+}
 
 pub fn load(options: &Options) -> Result<Loaded, String> {
-    load_with(options, None)
+    load_with(options, None, None)
 }
 
 /// As [`load`], for a machine that may have several harts. A new one has so many
-/// that take turns like this.
-pub fn load_with(options: &Options, harts: Option<(u8, Turns)>) -> Result<Loaded, String> {
+/// that take turns like this. A long opening is given up when `interrupted` becomes
+/// true; without that, Ctrl+C ends the process.
+pub fn load_with(
+    options: &Options,
+    harts: Option<(u8, Turns)>,
+    interrupted: Option<&AtomicBool>,
+) -> Result<Loaded, String> {
     let path = options.program.display();
     let file = std::fs::read(&options.program).map_err(|e| format!("{path}: {e}"))?;
     let disk = options.disk.as_ref();
@@ -252,6 +322,7 @@ pub fn load_with(options: &Options, harts: Option<(u8, Turns)>) -> Result<Loaded
         disk.transpose()?,
         options,
         harts,
+        interrupted,
     )
     .map_err(|e| format!("{path}: {e}"))?;
     let files = options.symbols.iter().map(|file| (file, false));
@@ -267,6 +338,7 @@ fn read(
     disk: Option<Vec<u8>>,
     options: &Options,
     harts: Option<(u8, Turns)>,
+    interrupted: Option<&AtomicBool>,
 ) -> Result<Loaded, String> {
     if Saved::is_saved(&file) {
         let saved = Saved::from_bytes(&file)?;
@@ -281,7 +353,7 @@ fn read(
         if harts.is_none() && saved.source.harts > 1 {
             return Err("only `lemu run` executes a machine with several harts yet".into());
         }
-        let (program, run) = saved.open(SAVED_LIMIT)?;
+        let (program, run) = open(&saved, interrupted)?;
         return Ok(Loaded {
             source: saved.source,
             program,
@@ -320,4 +392,22 @@ fn read(
         position: run.position(),
         run,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_tells_the_time_that_is_left() {
+        let after = |done, seconds| progress(done, 1_000_000, Duration::from_secs(seconds));
+        assert_eq!(
+            after(250_000, 10),
+            "lemu: repeating 1,000,000 steps: 25 %, 30 s left"
+        );
+        assert!(after(500_000, 100).ends_with(", 1 min 40 s left"));
+        assert!(after(1000, 10).ends_with(", 2 h 46 min left"));
+        let longest = progress(1, u64::MAX / 1000, Duration::from_millis(1));
+        assert!(longest.len() < 80, "{longest}");
+    }
 }
