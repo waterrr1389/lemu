@@ -790,7 +790,6 @@ impl Server {
             return None;
         }
         self.settle();
-        self.interrupted.store(false, Relaxed);
         if std::mem::take(&mut self.looking) {
             // Any other signal would keep GDB from comparing.
             return Some(self.stopped(signal::TRAP, ""));
@@ -808,6 +807,7 @@ impl Server {
             return Some(self.stopped(signal::TRAP, &causes));
         }
         // Without a signal, GDB stops whatever it meant to do.
+        self.interrupted.store(false, Relaxed);
         Some(self.stopped(signal::NONE, ""))
     }
 
@@ -977,8 +977,12 @@ impl Server {
     }
 
     fn report(&mut self, reason: &Reason, send: Send) -> Vec<u8> {
-        // A step may end by itself before anybody looks at the request.
-        let interrupted = self.interrupted.swap(false, Relaxed);
+        // A step may end by itself before anybody looks at the request. GDB may go past
+        // a stop of another kind without a word, so the request stays then.
+        let interrupted = match reason {
+            Reason::Limit | Reason::Interrupted => self.interrupted.swap(false, Relaxed),
+            _ => false,
+        };
         self.hart = self.debugger.subject().timeline.hart();
         self.settle();
         let machine = self.debugger.subject().machine();

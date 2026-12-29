@@ -394,6 +394,34 @@ fn an_interrupt_ends_a_wait() {
     assert!(stop.starts_with("T00"), "{stop}");
 }
 
+/// GDB may be between two movements of one command when its user interrupts it.
+#[test]
+fn an_interrupt_between_two_movements_ends_the_second() {
+    let server = Server::start(&program_of("between.bin", &COUNTER));
+    let mut client = Client::plainly(&server);
+    client.ask("qSupported:swbreak+");
+    assert_eq!(client.ask("Z0,80000008,4"), "OK");
+    client.go("vCont;c");
+    for packet in ["vCont;s", "bs", "vCont;c", "bc"] {
+        client.write("\u{3}");
+        client.ask("m80000000,4");
+        let (mut stop, _) = client.go(packet);
+        // A place is told first. GDB may step over it without a word.
+        if stop.starts_with("T05swbreak") {
+            stop = client.go("vCont;s").0;
+        }
+        assert!(stop.starts_with("T02"), "{packet}: {stop}");
+        // Only that one.
+        let (stop, _) = client.go("vCont;c");
+        assert!(stop.starts_with("T05"), "{packet}: {stop}");
+        // Its user has seen the stop, and what comes after is another command.
+        client.write("\u{3}");
+        client.ask("qfThreadInfo");
+        let (stop, _) = client.go("vCont;s");
+        assert!(stop.starts_with("T05"), "{packet}: {stop}");
+    }
+}
+
 #[test]
 fn a_step_back_undoes_one_and_ends_at_the_start() {
     let mut server = Server::start(&program("back.bin"));
@@ -467,9 +495,12 @@ fn an_interrupt_of_a_stopped_machine_is_none() {
     server.enter("7\n");
     let mut client = Client::plainly(&server);
     client.write("\u{3}");
+    // So GDB says that it has shown the stop.
+    client.ask("qfThreadInfo");
     let (stop, _) = client.go("vCont;s");
     assert!(stop.starts_with("T05"), "{stop}");
     client.write("\u{3}");
+    client.ask("qfThreadInfo");
     assert_eq!(client.ask("Z0,80000008,4"), "OK");
     let (stop, _) = client.go("vCont;c");
     assert!(stop.starts_with("T05"), "{stop}");
@@ -848,6 +879,8 @@ fn gdb_learns_watched_values_where_it_arrives() {
             assert_eq!(client.ask(watch), "OK");
         }
         client.monitor("goto start").unwrap();
+        // It may go past the next stops without a word, so this has to wait.
+        client.write("\u{3}");
         let expected: &[_] = if several {
             &["T05watch:80001000;watch:80001004;20:00000080;"]
         } else {
@@ -863,6 +896,8 @@ fn gdb_learns_watched_values_where_it_arrives() {
             let (stop, _) = client.go("vCont;s");
             assert!(stop.starts_with("T0520:00000080;"), "{stop}");
         }
+        let (stop, _) = client.go("vCont;c");
+        assert!(stop.starts_with("T0220:00000080;"), "{stop}");
         let (stop, _) = client.go("vCont;c");
         assert!(stop.starts_with("T05watch:80001000;20:08000080;"), "{stop}");
         assert_eq!(client.ask("D"), "OK");

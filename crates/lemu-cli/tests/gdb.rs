@@ -2795,6 +2795,43 @@ fn conditions_that_do_not_hold_change_no_step() {
     }
 }
 
+/// GDB goes back over a line instruction by instruction, and is asked for a condition
+/// that it cannot translate at every hit. Either takes for ever here.
+#[test]
+#[ignore = "needs GDB"]
+fn what_gdb_does_in_many_movements_can_be_interrupted() {
+    if only_lemu("GDB records too slowly for a long run") {
+        return;
+    }
+    for command in ["reverse-step", "continue"] {
+        let server = Server::ledger();
+        let gdb = Gdb::start(
+            &server,
+            Path::new(LEDGER),
+            &[
+                "break main",
+                "continue",
+                "set variable endless = 1",
+                "continue",
+                "delete",
+                "break 56 if $_streq(savings.owner, \"nobody\")",
+                "echo searching\\n",
+                command,
+                "print idle > 0",
+            ],
+        );
+        server.output.wait_for("550\n");
+        thread::sleep(Duration::from_secs(1));
+        gdb.interrupt();
+        gdb.output.wait_for("\nsearching\n");
+        thread::sleep(Duration::from_secs(1));
+        gdb.interrupt();
+        let (text, _) = gdb.finish();
+        let expected = ["SIGINT", "searching", "SIGINT", "+print idle > 0", "= 1"];
+        assert_order(&text, &expected);
+    }
+}
+
 /// A breakpoint of GDB's own can be hit where it does not count, for another call of the
 /// same function. GDB then says the condition of the user's again, although its own is
 /// still there.

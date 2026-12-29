@@ -393,6 +393,10 @@ pub fn release(run: &mut Execution<Machine>) {
 /// Lets a long search be given up when `interrupted` becomes true.
 fn cancellable<T>(interrupted: &AtomicBool, search: impl FnOnce(Arc<Progress>) -> T) -> T {
     let progress = Arc::new(Progress::default());
+    // A short search may be over before the watcher looks.
+    if interrupted.load(Relaxed) {
+        progress.cancel();
+    }
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let watcher = scope.spawn(|| {

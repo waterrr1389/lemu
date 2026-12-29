@@ -23,7 +23,8 @@ pub enum Arrival {
 
 /// Passes on what GDB sends until the connection ends. The request to interrupt
 /// a running machine becomes a flag, which is seen while a packet is still being
-/// answered. The end of the connection interrupts, too: nobody waits any more.
+/// answered, and stays until that is reported or GDB shows a stop. The end of the
+/// connection interrupts, too: nobody waits any more.
 pub fn listen(input: impl Read, arrivals: &Sender<Arrival>, interrupted: &AtomicBool) {
     // The machine is stopped where the connection is noticed to be gone.
     let _ = pass_on(input, arrivals, interrupted);
@@ -57,8 +58,13 @@ fn pass_on(
                     return Ok(());
                 };
                 let intact = unhex(&[high, low]).is_some_and(|sum| sum == [checksum(&data)]);
-                // What came before was for a machine that had stopped already.
-                interrupted.store(false, Relaxed);
+                // GDB asks this at every stop that its user sees (`normal_stop` in its
+                // infrun.c). What came before was for a machine that has stopped.
+                // Until then GDB may be between two movements of one command, and the
+                // next one has to end.
+                if data == b"qfThreadInfo" {
+                    interrupted.store(false, Relaxed);
+                }
                 arrivals.send(Arrival::Packet(data, intact)).map_err(gone)?;
             }
             // Acknowledgements, and whatever is no packet.
