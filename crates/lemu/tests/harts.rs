@@ -2,7 +2,7 @@
 
 use lemu::{
     Access, Computer, Config, Edit, Execution, Input, Location, Machine, Observer, Saved, Sought,
-    Source, Step, Stop, Trap, Wait, WrittenBy, compare, compare_machines,
+    Source, Step, Stop, Trap, Wait, WrittenBy,
     history::Nearby,
     riscv::{Ebreak, RAM_BASE, Turns, Xlen},
 };
@@ -868,7 +868,7 @@ fn an_execution_of_several_harts_can_be_built_again() {
 }
 
 #[test]
-fn what_knows_only_one_hart_refuses_several() {
+fn several_harts_are_not_saved() {
     let (run, _) = woken(2);
     let (alone, _) = woken(1);
     let source = Source {
@@ -879,23 +879,11 @@ fn what_knows_only_one_hart_refuses_several() {
         memory: None,
         disk: None,
     };
-    type Use<'a> = &'a dyn Fn(&Execution<Machine>);
-    let uses: [(&str, Use); 3] = [
-        ("compare", &|run| {
-            compare(run.recording(), run.recording());
-        }),
-        ("compare_machines", &|run| {
-            compare_machines(run.machine(), run.machine());
-        }),
-        ("Saved::new", &|run| {
-            Saved::new(source.clone(), run, 0);
-        }),
-    ];
-    for (name, wants_one) in uses {
-        let refused = |run| catch_unwind(AssertUnwindSafe(|| wants_one(run))).is_err();
-        assert!(refused(&run), "{name}");
-        assert!(!refused(&alone), "{name}");
-    }
+    let refused = |run| {
+        let save = || Saved::new(source.clone(), run, 0);
+        catch_unwind(AssertUnwindSafe(save)).is_err()
+    };
+    assert!(refused(&run) && !refused(&alone));
 }
 
 /// Which steps fetch, trap and write control registers, and whose they are.

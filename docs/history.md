@@ -125,8 +125,8 @@ one.
 Otherwise an observer is asked only once about each position.
 
 Running, forking, replaying and searching work for any number of harts, and so do
-calls, traces and breakpoints. Comparisons and saved executions refuse more than one
-with a panic, since they would mix up the harts.
+calls, traces, breakpoints and comparisons. Saving refuses more than one with a panic,
+since the format has no place for them.
 
 A position belongs to the hart that makes the step from there. A breakpoint is met
 where a hart is about to execute the instruction, not where it arrives and loses its

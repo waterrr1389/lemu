@@ -1,8 +1,9 @@
 //! What the past says about several harts that call functions.
 
 use lemu::{
-    Breakpoints, Computer, Config, Edit, Execution, Frame, Input, Location, Machine, Recording,
-    Stepper, Stop, Symbol, SymbolKind, Symbols, Trace, Via,
+    Breakpoints, Computer, Config, Edit, Execution, Frame, HartDifference, Input, Location,
+    Machine, Recording, Stepper, Stop, Symbol, SymbolKind, Symbols, Trace, Via, compare,
+    compare_machines,
     riscv::{Ebreak, RAM_BASE, Turns, Xlen},
 };
 use std::sync::Arc;
@@ -20,6 +21,7 @@ const MIE: u16 = 0x304;
 const MTVEC: u16 = 0x305;
 const MEPC: u16 = 0x341;
 const MSTATUS: u16 = 0x300;
+const MINSTRET: u16 = 0xb02;
 
 /// Every load from here waits for an answer.
 const PORT: u64 = 0x1000_0000;
@@ -1051,4 +1053,72 @@ fn steps_in_a_trace_lead_to_the_closest_step_of_the_thread() {
             }
         }
     }
+}
+
+#[test]
+fn runs_part_where_another_hart_does_the_same() {
+    // Both harts do the same at the same place.
+    const SPINNING: &[u32] = &[0x0000_006f]; // j .
+    let mut a = Execution::new(machine(2, Turns::default(), SPINNING));
+    assert!(a.schedule(0, Input::Turn { hart: 0, steps: 50 }));
+    assert_eq!(a.run(3), Stop::Limit);
+    let mut b = a.clone();
+    assert!(b.send(Input::Turn { hart: 1, steps: 2 }));
+    for run in [&mut a, &mut b] {
+        assert_eq!(run.run(5), Stop::Limit);
+    }
+    let found = compare(a.recording(), b.recording()).unwrap();
+    assert_eq!(found.shared, Some(3));
+    assert_eq!((found.diverged, found.split), (Some(3), Some(2)));
+    // Only the instructions that each hart has executed differ.
+    assert!(found.end.memory.is_empty());
+    let executed = |hart: u8, a, b| HartDifference {
+        hart,
+        controls: vec![(MINSTRET, a, b)],
+        ..HartDifference::default()
+    };
+    assert_eq!(found.end.harts, [executed(0, 8, 6), executed(1, 0, 2)]);
+}
+
+#[test]
+fn machines_that_differ_in_a_parked_hart_differ_in_that_one() {
+    let a = machine(3, Turns::default(), NESTED);
+    let parked = 2;
+    assert_ne!(a.hart(), parked);
+    let differ = |b: &Machine| {
+        let found = compare_machines(&a, b);
+        assert!(!found.equal && found.memory.is_empty());
+        found.harts
+    };
+    let nothing = HartDifference {
+        hart: parked,
+        ..HartDifference::default()
+    };
+    let mut b = a.clone();
+    b.set_register_of(parked, A1, 7);
+    let registers = vec![(A1, 0, 7)];
+    let expected = HartDifference {
+        registers,
+        ..nothing.clone()
+    };
+    assert_eq!(differ(&b), [expected]);
+    let mut b = a.clone();
+    b.set_pc_of(parked, RAM_BASE + 8);
+    let pc = Some((RAM_BASE, RAM_BASE + 8));
+    let expected = HartDifference {
+        pc,
+        ..nothing.clone()
+    };
+    assert_eq!(differ(&b), [expected]);
+    let mut b = a.clone();
+    assert!(b.set_control_of(parked, MEPC, 8));
+    let controls = vec![(MEPC, 0, 8)];
+    let expected = HartDifference {
+        controls,
+        ..nothing
+    };
+    assert_eq!(differ(&b), [expected]);
+    // Those that both have are compared.
+    let fewer = compare_machines(&a, &machine(2, Turns::default(), NESTED));
+    assert!(!fewer.equal && fewer.harts.is_empty());
 }

@@ -842,12 +842,12 @@ fn a_copy_has_the_low_bytes_of_its_original() {
 
 #[test]
 fn compare_finds_what_a_look_at_every_step_finds() {
-    for_samples_with(1, 120, |random, sample| {
+    for_random_samples(120, |random, sample| {
         let recording = sample.run.recording();
         let start = random.below(recording.end() + 1);
         let mut fork = sample.run.fork_at(start).unwrap();
         if random.chance(2) {
-            let _ = fork.edit(random_edit(random, 1));
+            let _ = fork.edit(random_edit(random, sample.direct.harts()));
         } else {
             let answer = Input::Answer(random.below(100));
             assert!(fork.replace_answer(answer));
@@ -868,13 +868,26 @@ fn compare_finds_what_a_look_at_every_step_finds() {
             step
         };
         let differs = |&position: &u64| effect(&a, position) != effect(&b, position);
-        let pc = |trace: &Trace<Machine>, position| trace.state(position).unwrap().pc();
+        let pc = |trace: &Trace<Machine>, position| {
+            let state = trace.state(position).unwrap();
+            (state.hart(), state.pc())
+        };
         let split = (0..=end).find(|&p| pc(&a, p) != pc(&b, p));
         let diverged = (0..end).find(differs);
         assert_eq!(found.diverged, diverged);
         assert!(diverged.is_none_or(|at| at >= shared));
         assert_eq!(found.split, split.and_then(|p| p.checked_sub(1)));
         assert_eq!(found.end.equal, sample.run.machine() == fork.machine());
+        let (x, y) = (sample.run.machine(), fork.machine());
+        for hart in 0..x.harts() {
+            let mut listed = found.end.harts.iter().filter(|h| h.hart == hart);
+            let listed = listed.next().cloned().unwrap_or_default();
+            let pcs = (x.pc_of(hart), y.pc_of(hart));
+            assert_eq!(listed.pc, (pcs.0 != pcs.1).then_some(pcs));
+            let values = |r| (r, x.register_of(hart, r), y.register_of(hart, r));
+            let differ = (0..32).map(values).filter(|(_, x, y)| x != y);
+            assert!(listed.registers.into_iter().eq(differ));
+        }
         assert_eq!(
             found.output,
             recording.output() != fork.recording().output()

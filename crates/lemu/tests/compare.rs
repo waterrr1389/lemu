@@ -2,8 +2,8 @@
 #![allow(clippy::single_range_in_vec_init)]
 
 use lemu::{
-    Computer, Config, Edit, Execution, Input, Machine, Program, Stop, compare, compare_machines,
-    riscv::Ebreak,
+    Computer, Config, Edit, Execution, HartDifference, Input, Machine, Program, Stop, compare,
+    compare_machines, riscv::Ebreak,
 };
 
 const DATA: u64 = 0x8000_1000;
@@ -57,7 +57,7 @@ fn the_divergence_of_runs_of_different_length_is_found() {
         let found = compare(x.recording(), y.recording()).unwrap();
         assert_eq!(found.shared, Some(2));
         assert_eq!((found.diverged, found.split), (Some(2), Some(4)));
-        assert_eq!(found.end.registers, [a1]);
+        assert_eq!(found.end.harts[0].registers, [a1]);
         assert!(found.end.memory.is_empty() && found.output && !found.end.equal);
     }
     let same = compare(a.recording(), a.recording()).unwrap();
@@ -84,7 +84,7 @@ fn an_edit_counts_before_it_has_an_effect() {
     );
     // Whole words, and the two are next to each other.
     assert_eq!(found.end.memory, [DATA + 0x100..DATA + 0x108]);
-    assert!(found.end.registers.is_empty() && found.end.pc.is_none());
+    assert!(found.end.harts.is_empty());
 }
 
 #[test]
@@ -171,8 +171,12 @@ fn machines_with_other_memory_are_compared_too() {
     a.set_register(3, 9);
     assert!(a.set_control(0x340, 4));
     let found = compare_machines(&a, &b);
-    assert_eq!(found.registers, [(3, 9, 0)]);
-    assert_eq!(found.controls, [(0x340, 4, 0)]);
+    let hart = HartDifference {
+        registers: vec![(3, 9, 0)],
+        controls: vec![(0x340, 4, 0)],
+        ..HartDifference::default()
+    };
+    assert_eq!(found.harts, [hart]);
     assert_eq!(found.memory.first(), Some(&(0x8000_0010..0x8000_0014)));
     assert_eq!(found.memory.last(), Some(&(0x8000_1000..0x8800_0000)));
 }

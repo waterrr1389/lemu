@@ -12,40 +12,59 @@ const CHUNK: u64 = 1 << 16;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Difference {
     /// The machines are equal in everything, also in what is not listed here,
-    /// such as devices and inputs that were not read yet.
+    /// such as devices, inputs that were not read yet, the number of harts and
+    /// whose turn it is.
     pub equal: bool,
     /// The positions, if they differ.
     pub position: Option<(u64, u64)>,
+    /// The harts that are not in the same state, ascending. One that only one of
+    /// the machines has is left out.
+    pub harts: Vec<HartDifference>,
+    /// Addresses of the words with different contents, in ascending ranges.
+    pub memory: Vec<Range<u64>>,
+}
+
+/// What differs in one hart of two machines.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HartDifference {
+    /// Which hart.
+    pub hart: u8,
     /// The program counters, if they differ.
     pub pc: Option<(u64, u64)>,
     /// Numbers of registers with different values, and both values.
     pub registers: Vec<(u8, u64, u64)>,
     /// The same for control registers.
     pub controls: Vec<(u16, u64, u64)>,
-    /// Addresses of the words with different contents, in ascending ranges.
-    pub memory: Vec<Range<u64>>,
 }
 
 /// Compares two machines as they are now. Memory that they share is skipped, so
-/// comparing forks is fast. Panics if one of them has several harts, for which
-/// this does not work yet.
+/// comparing forks is fast.
 pub fn compare_machines<C: Computer>(a: &C, b: &C) -> Difference {
-    for computer in [a, b] {
-        super::assert_one_hart(computer, "a comparison");
-    }
     if a == b {
         return Difference {
             equal: true,
             ..Difference::default()
         };
     }
-    let pair = |x: u64, y: u64| (x != y).then_some((x, y));
-    let registers = a.isa().registers.len().min(b.isa().registers.len()) as u8;
-    let controls = a.controls().into_iter();
-    let hart = 0;
+    let harts = 0..a.harts().min(b.harts());
     Difference {
         equal: false,
         position: pair(a.position(), b.position()),
+        harts: harts.filter_map(|hart| in_hart(a, b, hart)).collect(),
+        memory: differing_words(a, b),
+    }
+}
+
+fn pair(x: u64, y: u64) -> Option<(u64, u64)> {
+    (x != y).then_some((x, y))
+}
+
+/// What differs in a hart that both have. `None` if nothing does.
+fn in_hart<C: Computer>(a: &C, b: &C, hart: u8) -> Option<HartDifference> {
+    let registers = a.isa().registers.len().min(b.isa().registers.len()) as u8;
+    let controls = a.controls().into_iter();
+    let found = HartDifference {
+        hart,
         pc: pair(a.pc_of(hart), b.pc_of(hart)),
         registers: (0..registers)
             .map(|r| (r, a.register_of(hart, r), b.register_of(hart, r)))
@@ -55,8 +74,9 @@ pub fn compare_machines<C: Computer>(a: &C, b: &C) -> Difference {
             .filter_map(|(c, _)| Some((c, a.control_of(hart, c)?, b.control_of(hart, c)?)))
             .filter(|(_, x, y)| x != y)
             .collect(),
-        memory: differing_words(a, b),
-    }
+    };
+    let any = found.pc.is_some() || !found.registers.is_empty() || !found.controls.is_empty();
+    any.then_some(found)
 }
 
 fn differing_words<C: Computer>(a: &C, b: &C) -> Vec<Range<u64>> {
@@ -98,10 +118,10 @@ pub struct Comparison {
     /// from the first position that both have.
     pub shared: Option<u64>,
     /// The first step that did something else: it executed another instruction
-    /// or left another value.
+    /// or left another value, or another hart made it.
     pub diverged: Option<u64>,
     /// The last step that both executed on the same path: they continue at
-    /// different addresses.
+    /// different addresses, or with different harts.
     pub split: Option<u64>,
     /// Whether they printed different things.
     pub output: bool,
@@ -114,12 +134,8 @@ pub struct Comparison {
 ///
 /// Where they are the same follows from their events. After that both are
 /// executed again side by side until their paths part, which takes as long as
-/// that does. Panics if one of the machines has several harts, for which this does
-/// not work yet.
+/// that does.
 pub fn compare<C: Computer>(a: &Recording<C>, b: &Recording<C>) -> Option<Comparison> {
-    for recording in [a, b] {
-        super::assert_one_hart(recording.first(), "a comparison");
-    }
     let start = a.start().max(b.start());
     let end = a.end().min(b.end());
     if start > end {

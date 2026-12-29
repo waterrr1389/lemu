@@ -73,9 +73,9 @@ pub use computer::{
     Computer, Derivation, Explanation, Flow, Isa, Location, Page, Screen, Snapshot, Stop, Wait,
 };
 pub use history::{
-    Accesses, Breakpoints, CallSearch, Comparison, Difference, Edit, Event, Execution, Frame, Hit,
-    Hop, Lookout, Progress, Recording, Repeat, Search, Sought, Stepper, Trace, Via, Watch,
-    WrittenBy, compare, compare_machines,
+    Accesses, Breakpoints, CallSearch, Comparison, Difference, Edit, Event, Execution, Frame,
+    HartDifference, Hit, Hop, Lookout, Progress, Recording, Repeat, Search, Sought, Stepper, Trace,
+    Via, Watch, WrittenBy, compare, compare_machines,
 };
 pub use observe::{Access, AccessKind, DiskTransfer, Observer, Step, Trap};
 pub use program::{Program, Segment};

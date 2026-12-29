@@ -106,10 +106,7 @@ pub fn names_a_place(line: &str) -> bool {
 /// Whether what GDB has read of the machine `before` may be wrong now.
 pub fn differs(before: &Machine, now: &Machine) -> bool {
     let difference = compare_machines(before, now);
-    difference.pc.is_some()
-        || !difference.registers.is_empty()
-        || !difference.controls.is_empty()
-        || !difference.memory.is_empty()
+    !difference.harts.is_empty() || !difference.memory.is_empty()
 }
 
 /// Text for the user of GDB: as many packets of output as it needs, and the

@@ -214,25 +214,24 @@ fn difference(end: &Difference, a: &Subject, b: &Subject) -> Value {
     if let Some((x, y)) = end.position {
         out.insert("position".into(), json!([x, y]));
     }
-    if let Some((x, y)) = end.pc {
-        out.insert("pc".into(), json!([hex(x), hex(y)]));
-    }
-    for (index, x, y) in &end.registers {
-        let name = machine.isa().registers[usize::from(*index)];
-        let held = |value| describe::held(*index, value, machine);
-        out.insert(name.into(), json!([held(*x), held(*y)]));
-    }
-    for (index, x, y) in &end.controls {
-        let name = describe::location(
-            Location::Control {
-                hart: machine.hart(),
+    for differs in &end.harts {
+        let of = describe::of_hart(differs.hart, machine);
+        if let Some((x, y)) = differs.pc {
+            out.insert(format!("{of}pc"), json!([hex(x), hex(y)]));
+        }
+        for (index, x, y) in &differs.registers {
+            let name = machine.isa().registers[usize::from(*index)];
+            let held = |value| describe::held(*index, value, machine);
+            out.insert(format!("{of}{name}"), json!([held(*x), held(*y)]));
+        }
+        for (index, x, y) in &differs.controls {
+            let control = Location::Control {
+                hart: differs.hart,
                 index: *index,
-            },
-            None,
-            machine,
-            &symbols,
-        );
-        out.insert(name, json!([hex(*x), hex(*y)]));
+            };
+            let name = describe::location(control, None, machine, &symbols);
+            out.insert(format!("{of}{name}"), json!([hex(*x), hex(*y)]));
+        }
     }
     let ranges = end.memory.iter().take(MOST).map(|range| {
         // These are physical addresses.

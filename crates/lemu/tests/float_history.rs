@@ -145,7 +145,7 @@ fn another_number_in_the_past_leads_to_another_future() {
         assert_eq!(run.machine().registers()[A0 as usize], 4);
         assert_eq!(run.machine().control(0x003), Some(0), "10 / 2.5 is exact");
         let found = compare(before.recording(), run.recording()).unwrap();
-        let registers: Vec<_> = found.end.registers.iter().map(|r| r.0).collect();
+        let registers: Vec<_> = found.end.harts[0].registers.iter().map(|r| r.0).collect();
         assert_eq!(registers, [A0 as u8, FA0 + 1, FA0 + 2, FA0 + 3]);
     }
 }

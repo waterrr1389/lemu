@@ -281,26 +281,25 @@ pub fn comparison(result: &Comparison, (a, b): (&Subject, &Subject)) -> String {
     if let Some((x, y)) = end.position {
         say(format!("  position: {}, {}", grouped(x), grouped(y)));
     }
-    if let Some((x, y)) = end.pc {
-        let (x, y) = (place(x, symbols), place(y, &b.scope()));
-        say(format!("  pc: {x}, {y}"));
-    }
-    for (index, x, y) in &end.registers {
-        let name = machine.isa().registers[usize::from(*index)];
-        let (x, y) = (held(*index, *x, machine), held(*index, *y, machine));
-        say(format!("  {name}: {x}, {y}"));
-    }
-    for (index, x, y) in &end.controls {
-        let name = location(
-            Location::Control {
-                hart: machine.hart(),
+    for differs in &end.harts {
+        let of = of_hart(differs.hart, machine);
+        if let Some((x, y)) = differs.pc {
+            let (x, y) = (place(x, symbols), place(y, &b.scope()));
+            say(format!("  {of}pc: {x}, {y}"));
+        }
+        for (index, x, y) in &differs.registers {
+            let name = machine.isa().registers[usize::from(*index)];
+            let (x, y) = (held(*index, *x, machine), held(*index, *y, machine));
+            say(format!("  {of}{name}: {x}, {y}"));
+        }
+        for (index, x, y) in &differs.controls {
+            let control = Location::Control {
+                hart: differs.hart,
                 index: *index,
-            },
-            None,
-            machine,
-            symbols,
-        );
-        say(format!("  {name}: {}", pair((*x, *y))));
+            };
+            let name = location(control, None, machine, symbols);
+            say(format!("  {of}{name}: {}", pair((*x, *y))));
+        }
     }
     for range in end.memory.iter().take(MOST) {
         let size = range.end - range.start;
@@ -315,6 +314,15 @@ pub fn comparison(result: &Comparison, (a, b): (&Subject, &Subject)) -> String {
         say(format!("  and {left} more ranges of memory"));
     }
     text
+}
+
+/// What goes before the name of a register to tell whose it is, if there are
+/// several harts.
+pub fn of_hart(hart: u8, machine: &Machine) -> String {
+    match machine.harts() {
+        1 => String::new(),
+        _ => format!("hart {hart} "),
+    }
 }
 
 /// A place in memory, with a name if the program uses the same address for it.
