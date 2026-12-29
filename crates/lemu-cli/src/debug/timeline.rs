@@ -2172,6 +2172,47 @@ mod tests {
     }
 
     #[test]
+    fn a_hart_that_goes_on_alone_keeps_its_turn_while_it_waits_for_a_lock() {
+        let image = [
+            0x8000_15b7_u32, // lui a1, 0x80001
+            0x0010_0513,     // li a0, 1
+            0x08a5_a62f,     // again: amoswap.w a2, a0, (a1)
+            0xffdf_f06f,     // j again
+        ];
+        let image: Vec<u8> = image.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let program = Program::load("waiting", &image).unwrap();
+        let machine = program.machine_with(Config {
+            harts: 2,
+            ..Config::default()
+        });
+        let mut timeline = Timeline::new(Execution::new(machine.unwrap()));
+        timeline.forward(20, &[], &quiet(), |_| {});
+        timeline.look_at(1);
+        let before = (timeline.position(), others(&timeline, 1));
+
+        // It is asked in between whether to go on, until it has waited for long.
+        struct Parts(u32);
+        impl Live for Parts {
+            fn exchange(&mut self, _: &mut Execution<Machine>) {
+                self.0 += 1;
+                // Each new turn would come here, too, and there would be no end of them.
+                assert!(self.0 <= 3, "the turn ended");
+            }
+            fn go_on(&mut self, _: &mut Execution<Machine>, _: bool) -> bool {
+                self.0 < 3
+            }
+            fn part(&self) -> (u64, Option<Due>) {
+                (1000, None)
+            }
+        }
+        timeline.go_on(Who::Alone, None, &[], &quiet(), Parts(0));
+        assert!(timeline.position() >= before.0 + 1000);
+        assert_eq!(others(&timeline, 1), before.1);
+        // One turn, however often it asked for the lock.
+        assert!(timeline.recording().events().len() <= 3);
+    }
+
+    #[test]
     fn a_turn_kept_at_the_end_is_given_back_when_all_go_on_from_the_past() {
         let turns = Turns {
             mean: 5,

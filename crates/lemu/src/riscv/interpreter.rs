@@ -1003,6 +1003,11 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
             Some(place) => {
                 self.put(place, size, new);
                 self.report(spot.phys, addr, new, size, AccessKind::Store);
+                // Somebody has the lock that this asks for, and cannot give it back
+                // while the turn lasts.
+                if f == Alu::Second && new == old {
+                    self.machine.wait_for_others();
+                }
             }
             // The outside has agreed to the whole access with its answer.
             None => self.write_device(spot.phys, addr, size, new)?,

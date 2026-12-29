@@ -239,6 +239,174 @@ fn an_input_gives_the_turn_to_a_hart() {
     assert!(!alone.send(Input::Turns(equal(4))));
 }
 
+const SWAP: u32 = 0x08b4_262f; // amoswap.w a2, a1, (s0)
+const BACK: u32 = 0xffdf_f06f; // j to the instruction before
+
+#[test]
+fn a_hart_that_finds_a_lock_taken_gives_its_turn_away() {
+    // The value that is there already, compared as wide as it is stored.
+    let taken = 0xffff_ffff_0000_0001;
+    let mut m = machine(config(3, equal(100)), &[SWAP, BACK]);
+    for hart in 0..3 {
+        m.set_register_of(hart, A1, taken);
+    }
+    // The first one gets the lock, and tries again.
+    assert_eq!(order(&mut m, 9), [0, 0, 0, 1, 2, 0, 0, 1, 1]);
+
+    // A turn that was given ends as well, but not one without an end.
+    assert!(m.send(Input::Turn { hart: 2, steps: 50 }));
+    assert_eq!(order(&mut m, 4), [2, 2, 0, 0]);
+    assert!(m.send(Input::Turn {
+        hart: 1,
+        steps: u64::MAX
+    }));
+    assert_eq!(order(&mut m, 200), [1; 200]);
+
+    // If the others sleep, it goes on itself.
+    let mut m = machine(config(2, equal(100)), &[SWAP, BACK, WFI]);
+    m.set_pc_of(1, RAM_BASE + 8);
+    steps(&mut m, 1, 1);
+    assert_eq!(order(&mut m, 20), [0; 20]);
+}
+
+/// A program that does little but ask for locks. Its registers are `s0` for the
+/// locks, `s2` for the interrupts of all harts, and `a0` to `a3`.
+fn locks(random: &mut impl FnMut(u64) -> u64, rv64: bool) -> Vec<u32> {
+    const LENGTH: u64 = 32;
+    let mut code = vec![];
+    for at in 0..LENGTH {
+        let value = |random: &mut dyn FnMut(u64) -> u64| [0, 10, 11, 12, 13][random(5) as usize];
+        let (rd, rs) = (value(&mut *random), value(&mut *random));
+        let place = 8 * random(3) as u32;
+        code.push(match random(20) {
+            // amoswap.w or .d rd, rs, (s0)
+            0..=8 => {
+                let wide = u32::from(rv64 && random(2) == 0);
+                0x0800_202f | rs << 20 | 8 << 15 | wide << 12 | rd << 7
+            }
+            9..=11 => (random(3) as u32) << 20 | rs << 15 | rd << 7 | 0x13, // addi
+            12 => place << 20 | 8 << 15 | 2 << 12 | rd << 7 | 0x03,         // lw
+            13 | 14 => rs << 20 | 8 << 15 | 2 << 12 | place << 7 | 0x23,    // sw
+            // sw to an interrupt of some hart
+            15 => rs << 20 | 18 << 15 | 2 << 12 | (4 * random(8) as u32) << 7 | 0x23,
+            16 if random(4) == 0 => WFI,
+            // bne to anywhere in the program, or jal
+            kind => {
+                let to = (4 * random(LENGTH) as i32 - 4 * at as i32) as u32;
+                if kind < 19 {
+                    let low = (to >> 1 & 15) << 8 | (to >> 11 & 1) << 7;
+                    let high = (to >> 12 & 1) << 31 | (to >> 5 & 63) << 25;
+                    high | rs << 20 | rd << 15 | 1 << 12 | low | 0x63
+                } else {
+                    let high = (to >> 20 & 1) << 31 | (to >> 1 & 0x3ff) << 21;
+                    high | (to >> 11 & 1) << 20 | (to >> 12 & 0xff) << 12 | 0x6f
+                }
+            }
+        });
+    }
+    code.push(0xf81f_f06f); // j to the first one
+    code
+}
+
+#[test]
+fn turns_that_end_at_locks_are_the_same_however_a_machine_is_run() {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = move |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) % n
+    };
+    let (mut given, mut slept, mut trapped) = (0, 0, 0);
+    for round in 0..if cfg!(debug_assertions) { 100 } else { 2000 } {
+        let harts = 1 + random(8) as u8;
+        let rv64 = random(3) != 0;
+        let turns = Turns {
+            mean: 1 + random(40) as u32,
+            seed: (random(4) != 0).then_some(round),
+        };
+        let mut config = config(harts, turns);
+        config.xlen = if rv64 { Xlen::Rv64 } else { Xlen::Rv32 };
+        let mut start = machine(config, &locks(&mut random, rv64));
+        for hart in 0..harts {
+            start.set_register_of(hart, 18, MSIP);
+            assert!(start.set_control_of(hart, MIE, SOFTWARE));
+            // Some take the interrupts, the first one of each hart, and begin again.
+            if random(2) == 0 {
+                assert!(start.set_control_of(hart, MTVEC, RAM_BASE));
+                assert!(start.set_control_of(hart, MSTATUS, 1 << 3));
+            }
+            for register in 10..14 {
+                start.set_register_of(hart, register, random(3));
+            }
+        }
+        let limit = 400;
+        let mut whole = start.clone();
+        let stop = whole.run(limit);
+        slept += u32::from(stop != Stop::Limit);
+
+        // Each step by a copy, which remembers nothing.
+        let mut single = start.clone();
+        let mut states = vec![single.clone()];
+        while single.position() < whole.position() {
+            single = single.clone();
+            let next = single.hart();
+            let step = Step::take(&mut single).unwrap();
+            assert_eq!(step.hart, next, "round {round}");
+            let failed = matches!(step.inst, Some((raw, _)) if raw & 0xf800_007f == 0x0800_002f)
+                && matches!(&step.accesses[..], [old, new] if old.value == new.value);
+            given += u32::from(failed && single.hart() != next);
+            trapped += u32::from(step.trap.is_some());
+            states.push(single.clone());
+        }
+        assert!(single == whole, "round {round}: single steps");
+
+        let mut parts = start.clone();
+        while parts.position() < whole.position() {
+            parts.run((1 + random(30)).min(limit - parts.position()));
+            let same = &states[parts.position() as usize];
+            assert!(parts == *same, "round {round}: at {}", parts.position());
+        }
+
+        let mut observed = start.clone();
+        let mut heard = Heard::default();
+        assert_eq!(observed.run_with(limit, &mut heard), stop);
+        assert!(observed == whole, "round {round}: observed");
+
+        // With turns given from outside, and repeated from any position.
+        let mut run = Execution::new(start);
+        for _ in 0..random(6) {
+            let steps = [1, 7, 100, u64::MAX][random(4) as usize];
+            let turn = Input::Turn {
+                hart: random(harts.into()) as u8,
+                steps,
+            };
+            assert_eq!(run.schedule(random(limit), turn), harts > 1);
+        }
+        let mut live = vec![];
+        while run.position() < limit && run.run(1) == Stop::Limit {
+            live.push(run.machine().clone());
+        }
+        let mut nearby = Nearby::default();
+        for _ in 0..if live.is_empty() { 0 } else { 8 } {
+            let machine = &live[random(live.len() as u64) as usize];
+            let position = machine.position();
+            let past = run.recording();
+            // A turn that arrives there is part of the past, but `live` is from before.
+            if past.events().iter().any(|event| event.0 == position) {
+                continue;
+            }
+            assert!(
+                past.at(position).unwrap() == *machine,
+                "round {round}: replay"
+            );
+            assert!(nearby.at(past, position).unwrap() == *machine);
+        }
+    }
+    let told = format!("{given} {slept} {trapped}");
+    assert!(given > 2000 / 20 && slept > 0 && trapped > 0, "{told}");
+}
+
 #[test]
 fn a_hart_that_sleeps_gets_no_turns_until_something_wakes_it() {
     let mut m = machine(config(3, equal(2)), &[WFI, STAY]);

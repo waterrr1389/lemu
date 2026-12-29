@@ -140,7 +140,8 @@ pub enum Input {
     Turn {
         /// Which hart.
         hart: u8,
-        /// How many steps it makes, unless it sleeps before.
+        /// How many steps it makes, unless it sleeps or finds a lock taken before,
+        /// as [`Turns`] tells. With `u64::MAX` it has the turn until it sleeps.
         steps: u64,
     },
     /// Lets the harts take turns in another way from now on, beginning with a

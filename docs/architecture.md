@@ -32,7 +32,9 @@ together. Inputs and edits happen at a position, before the step that follows it
 **Harts take turns, and the order is state.** `Computer::hart` tells which one
 makes the next step. How long its turn lasts and who comes next follow from the
 state of the machine, random lengths included, and an `Input` can give the turn to
-a hart. So a run is repeated exactly, whatever the interleaving. This is settled at
+a hart. One that finds a lock taken, with `amoswap`, gives its turn away, since no
+other can release the lock before. That too follows from the state, so a run is
+repeated exactly, whatever the interleaving. This is settled at
 every position: `Machine::settle` runs after each change from outside, and doing it
 twice changes nothing.
 

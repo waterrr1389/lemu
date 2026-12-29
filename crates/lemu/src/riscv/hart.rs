@@ -16,7 +16,8 @@ use crate::Computer;
 pub(super) const HARTS: u8 = 8;
 
 /// How the harts of a machine take turns. A turn also ends when its hart
-/// sleeps, and then the next one that is awake goes on.
+/// sleeps, or when an `amoswap` finds the value that it stores: somebody has the
+/// lock. Then the next one that is awake goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Turns {
     /// Steps of a turn, on average. At least 1.
@@ -234,6 +235,16 @@ impl Machine {
         self.hart.asleep = false;
         self.turn_end = self.steps.saturating_add(steps);
         self.reconsider_interrupts();
+    }
+
+    /// Ends the turn with the present step. One without an end goes on: it is the
+    /// only hart, or was told to go on alone.
+    #[inline]
+    pub(super) fn wait_for_others(&mut self) {
+        if self.turn_end != u64::MAX {
+            self.turn_end = self.steps;
+            self.reconsider_interrupts();
+        }
     }
 
     /// An [`Input::Turn`](super::Input::Turn). False if there is no such hart, or
