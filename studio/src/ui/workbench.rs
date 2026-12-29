@@ -80,25 +80,101 @@ struct DraggedTab(Panel);
 /// The history on its way out of the window.
 pub(super) struct DraggedHistory;
 
-/// What follows the pointer meanwhile.
-pub(super) struct Ghost(pub &'static str);
+/// What follows the pointer meanwhile. It stays whole in the window: the
+/// window cannot draw beyond itself, so where the pointer leaves it, it waits
+/// at the edge and says what letting go out there does.
+pub(super) struct Ghost {
+    title: &'static str,
+    /// Where the pointer took hold of what is dragged, from its corner.
+    grab: Point<Pixels>,
+    /// The window that it comes from, and that the pointer belongs to until it is
+    /// let go. gpui draws this in every window that it draws meanwhile.
+    from: AnyWindowHandle,
+}
+
+impl Ghost {
+    pub(super) fn new(title: &'static str, grab: Point<Pixels>, window: &Window) -> Self {
+        let from = window.window_handle();
+        Self { title, grab, from }
+    }
+}
+
+/// What the ghost says outside the window.
+const OUT: &str = "a window of its own";
+const GHOST_TEXT: Pixels = px(12.5);
+const GHOST_HEIGHT: Pixels = px(24.);
+/// Room inside the ghost beside the text, with the border, and between texts.
+const GHOST_SIDES: Pixels = px(18.);
+const GHOST_GAP: Pixels = px(6.);
 
 impl Render for Ghost {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        row()
-            .h(px(24.))
-            .px_2()
-            .rounded_md()
-            .bg(rgb(RAISED))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .shadow_md()
-            .font_family(SANS)
-            .text_size(px(12.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(TEXT))
-            .child(self.0)
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if window.window_handle() != self.from {
+            return div();
+        }
+        let at = window.mouse_position();
+        let room = frame::content_bounds(window);
+        let out = !room.contains(&at);
+        let width = |text: &'static str, weight: FontWeight| {
+            let font = Font {
+                weight,
+                ..font(SANS)
+            };
+            let run = TextRun {
+                len: text.len(),
+                font,
+                color: rgb(TEXT).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line = window
+                .text_system()
+                .shape_line(text.into(), GHOST_TEXT, &[run], None);
+            line.width
+        };
+        let mut wide = width(self.title, FontWeight::MEDIUM) + GHOST_SIDES;
+        if out {
+            wide += GHOST_GAP + width(OUT, FontWeight::NORMAL);
+        }
+        // gpui draws it where the pointer took hold of it; this keeps it whole.
+        let wanted = at - self.grab;
+        let shift = place(wanted, size(wide, GHOST_HEIGHT), room) - wanted;
+        div().relative().left(shift.x).top(shift.y).child(
+            row()
+                .debug_selector(|| "ghost".into())
+                .h(GHOST_HEIGHT)
+                .px_2()
+                .gap(GHOST_GAP)
+                .rounded_md()
+                .bg(rgb(RAISED))
+                .border_1()
+                .border_color(rgb(if out { ACCENT } else { BORDER }))
+                .shadow_md()
+                .font_family(SANS)
+                .text_size(GHOST_TEXT)
+                .text_color(rgb(TEXT))
+                .whitespace_nowrap()
+                .child(div().font_weight(FontWeight::MEDIUM).child(self.title))
+                .when(out, |s| {
+                    s.child(
+                        div()
+                            .debug_selector(|| "ghost-out".into())
+                            .text_color(rgb(ACCENT))
+                            .child(OUT),
+                    )
+                }),
+        )
     }
+}
+
+/// Where a box of `size` that would be at `wanted` is whole in `room`, a
+/// little away from its edges.
+fn place(wanted: Point<Pixels>, size: Size<Pixels>, room: Bounds<Pixels>) -> Point<Pixels> {
+    const AWAY: Pixels = px(4.);
+    let x = wanted.x.min(room.right() - AWAY - size.width);
+    let y = wanted.y.min(room.bottom() - AWAY - size.height);
+    point(x.max(room.left() + AWAY), y.max(room.top() + AWAY))
 }
 
 impl Studio {
@@ -522,14 +598,14 @@ impl Studio {
                 s.on_hover(cx.listener(|this, inside: &bool, _, cx| {
                     this.point_at(Pointing::Tab, *inside, cx);
                 }))
-                .on_drag(DraggedTab(panel), move |tab, _, _, cx| {
+                .on_drag(DraggedTab(panel), move |tab, grab, window, cx| {
                     let panel = tab.0;
                     let begin = |this: &mut Studio, cx: &mut Context<Studio>| {
                         this.tab_drag = Some(panel);
                         cx.notify();
                     };
                     studio.update(cx, begin).ok();
-                    cx.new(|_| Ghost(panel.title()))
+                    cx.new(|_| Ghost::new(panel.title(), grab, window))
                 })
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     this.show_panel(panel, cx);
@@ -809,4 +885,30 @@ pub(super) fn follow_drag(cx: &mut Context<Studio>) -> impl IntoElement + use<> 
         });
     };
     canvas(|_, _, _| (), listen).absolute()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::place;
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn a_ghost_is_kept_whole_in_the_window() {
+        let room = Bounds::new(point(px(20.), px(20.)), size(px(400.), px(300.)));
+        let ghost = size(px(100.), px(24.));
+        // Where it fits, it stays where it would be.
+        assert_eq!(
+            place(point(px(50.), px(60.)), ghost, room),
+            point(px(50.), px(60.))
+        );
+        // Beyond an edge, it waits at it, four pixels in.
+        assert_eq!(
+            place(point(px(-40.), px(60.)), ghost, room),
+            point(px(24.), px(60.))
+        );
+        assert_eq!(
+            place(point(px(380.), px(310.)), ghost, room),
+            point(px(316.), px(292.))
+        );
+    }
 }

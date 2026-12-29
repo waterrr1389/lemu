@@ -926,6 +926,68 @@ fn a_dragged_tab_joins_a_group_or_leaves_the_window(cx: &mut TestAppContext) {
     not(debug_assertions),
     ignore = "GPUI knows places only with debug assertions"
 )]
+fn a_dragged_tab_shows_only_in_the_window_it_comes_from(cx: &mut TestAppContext) {
+    let rig = rig(cx, "nemu", 10);
+    let float = |studio: &mut Studio, window: &mut Window, cx: &mut Context<Studio>| {
+        let at = point(px(40.), px(40.));
+        studio.float(float::Away::Panel(Panel::Control), at, window, cx);
+    };
+    rig.window.update(rig.cx, float).unwrap();
+    rig.cx.run_until_parked();
+    let main = rig.window.window_id();
+    let other = rig.cx.windows().into_iter().find(|w| w.window_id() != main);
+    let mut other = gpui::VisualTestContext::from_window(other.unwrap(), rig.cx);
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    let (held, none) = (MouseButton::Left, Modifiers::default());
+    let from = window.debug_bounds("tab-Memory").unwrap().center();
+    window.simulate_mouse_down(from, held, none);
+    window.simulate_mouse_move(from + point(px(20.), px(0.)), held, none);
+    window.run_until_parked();
+    assert!(window.debug_bounds("ghost").is_some());
+    assert!(other.debug_bounds("ghost").is_none());
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn a_dragged_tab_stays_whole_in_the_window_and_says_what_letting_go_does(cx: &mut TestAppContext) {
+    let rig = rig(cx, "nemu", 10);
+    let size = rig
+        .window
+        .update(rig.cx, |_, window, _| window.viewport_size())
+        .unwrap();
+    let mut window = gpui::VisualTestContext::from_window(rig.window.into(), rig.cx);
+    window.run_until_parked();
+    let (held, none) = (MouseButton::Left, Modifiers::default());
+    let area = Bounds::new(Point::default(), size);
+    let from = window.debug_bounds("tab-Memory").unwrap().center();
+    window.simulate_mouse_down(from, held, none);
+    window.simulate_mouse_move(from + point(px(20.), px(0.)), held, none);
+    window.run_until_parked();
+    let inside = window.debug_bounds("ghost").unwrap();
+    assert!(window.debug_bounds("ghost-out").is_none());
+    // Past the left and the lower edge, it waits whole in the corner.
+    window.simulate_mouse_move(point(px(-50.), area.bottom() + px(30.)), held, none);
+    window.run_until_parked();
+    let out = window.debug_bounds("ghost").unwrap();
+    assert!(window.debug_bounds("ghost-out").is_some());
+    assert!(out.left() >= area.left() && out.bottom() <= area.bottom());
+    assert!(out.size.width > inside.size.width);
+    // And past the right edge, all of it is still in the window.
+    window.simulate_mouse_move(point(area.right() + px(80.), px(200.)), held, none);
+    window.run_until_parked();
+    let out = window.debug_bounds("ghost").unwrap();
+    assert!(out.right() <= area.right(), "{out:?} in {area:?}");
+    window.simulate_mouse_up(point(area.right() + px(80.), px(200.)), held, none);
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
 fn what_drives_the_machine_stays_where_it_is(cx: &mut TestAppContext) {
     let mut rig = rig(cx, "nemu", 10);
     let place = |rig: &mut Rig| {

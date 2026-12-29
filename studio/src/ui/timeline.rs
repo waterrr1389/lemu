@@ -598,13 +598,13 @@ impl Studio {
                     .on_hover(cx.listener(|this, inside: &bool, _, cx| {
                         this.point_at(workbench::Pointing::HistoryTitle, *inside, cx);
                     }))
-                    .on_drag(DraggedHistory, move |_, _, _, cx| {
+                    .on_drag(DraggedHistory, move |_, grab, window, cx| {
                         let begin = |this: &mut Studio, cx: &mut Context<Studio>| {
                             this.history_drag = true;
                             cx.notify();
                         };
                         studio.update(cx, begin).ok();
-                        cx.new(|_| Ghost("History"))
+                        cx.new(|_| Ghost::new("History", grab, window))
                     })
             })
             .on_mouse_down(
