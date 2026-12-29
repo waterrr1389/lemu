@@ -373,6 +373,10 @@ runs, only that of the program.
 - Steps back are quick, but GDB makes them one instruction at a time.
   `reverse-next` over a line that runs a loop of thousands of turns takes
   seconds. A breakpoint before the loop and `reverse-continue` is much faster.
+  In a loop that only waits, as harts do in `main` until `started` is set, a step back
+  does not come to an end. Ctrl+C stops it. To get out of the loop, go back to a place
+  before it on the same hart, whose thread `info threads` marks with `*`. For thread 2
+  that is `tbreak main thread 2`, then `reverse-continue`.
 - A step back skips an interrupt that came in between, and ends at the instruction
   that the process executed before it. If other processes ran for very long
   meanwhile, more than 16 million instructions, it ends in the handler of the
