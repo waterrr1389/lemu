@@ -403,7 +403,8 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
         if at + usize::from(inst.len) <= PAGE
             && let Some(&Translation { page, .. }) = find(&self.tables.fetch, tag, pc)
         {
-            self.tables.code(page as usize).decoded[at / 2] = decoded;
+            let ram = &mut self.machine.ram;
+            self.tables.insert(page as usize, at / 2, decoded, ram);
         }
         self.observer.fetch(pc, raw, inst.len);
         self.report_updates();
@@ -472,7 +473,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
             };
             let (table, page) = match usage {
                 Use::Fetch => {
-                    let page = tables.code_page(page, ram, caches);
+                    let page = tables.code_page(page, caches);
                     (&mut tables.fetch, page)
                 }
                 Use::Load => (&mut tables.load, page),

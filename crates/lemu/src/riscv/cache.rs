@@ -151,6 +151,8 @@ pub(super) struct Decoded {
 /// The decoded instructions of a page of RAM.
 pub(super) struct Code {
     pub page: usize,
+    /// How many there are.
+    count: u32,
     pub decoded: [Decoded; PAGE / 2],
 }
 
@@ -162,6 +164,7 @@ impl Code {
         };
         Box::new(Self {
             page,
+            count: 0,
             decoded: [empty; PAGE / 2],
         })
     }
@@ -228,7 +231,7 @@ impl Tables {
     }
 
     /// The page of decoded instructions for a page of RAM.
-    pub fn code_page(&mut self, page: usize, ram: &mut Ram, caches: &mut Caches) -> usize {
+    pub fn code_page(&mut self, page: usize, caches: &mut Caches) -> usize {
         if self.decoded[page] == 0 {
             if self.code.len() == CODE_PAGES {
                 self.leave();
@@ -240,10 +243,20 @@ impl Tables {
             }
             self.code.push(Code::new(page));
             self.decoded[page] = self.code.len() as u32;
+        }
+        self.decoded[page] as usize - 1
+    }
+
+    /// Remembers an instruction. From the first one on the page is guarded.
+    pub fn insert(&mut self, index: usize, at: usize, decoded: Decoded, ram: &mut Ram) {
+        let code = self.code(index);
+        let page = code.page;
+        code.count += u32::from(code.decoded[at].inst.len == 0);
+        code.decoded[at] = decoded;
+        if self.roles[page] & CODE == 0 {
             self.roles[page] |= CODE;
             self.guard(page, ram);
         }
-        self.decoded[page] as usize - 1
     }
 
     /// Notes that translations depend on the page table at `place`.
@@ -280,16 +293,21 @@ impl Tables {
         }
     }
 
-    /// Forgets the instructions that these bytes are part of.
+    /// Forgets the instructions that these bytes are part of. A page without any
+    /// is no longer one of code: memory of ended programs is often used for data.
     pub fn forget_code(&mut self, place: usize, len: usize) {
         for page in place / PAGE..=(place + len - 1) / PAGE {
-            if self.decoded[page] != 0 {
+            if self.roles[page] & CODE != 0 {
                 // An instruction may begin two bytes before the first of them.
                 let first = place.max(page * PAGE) % PAGE;
                 let last = (place + len - 1).min(page * PAGE + PAGE - 1) % PAGE;
                 let code = self.code(self.decoded[page] as usize - 1);
                 for slot in &mut code.decoded[first.saturating_sub(2) / 2..=last / 2] {
+                    code.count -= u32::from(slot.inst.len != 0);
                     slot.inst.len = 0;
+                }
+                if code.count == 0 {
+                    self.roles[page] &= !CODE;
                 }
             }
         }
@@ -350,4 +368,36 @@ pub(super) fn remember(
 /// The entry in which a translation of this address would be.
 pub(super) fn slot(table: &mut [Translation; TRANSLATIONS], virt: u64) -> &mut Translation {
     &mut table[(virt / PAGE as u64) as usize % TRANSLATIONS]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Otherwise each store to it would take the long way for ever.
+    #[test]
+    fn a_page_is_guarded_while_it_has_instructions() {
+        let mut ram = Ram::new([(0, 4 * PAGE as u64)]);
+        let mut caches = Caches::default();
+        let mut tables = Tables::new(ram.pages());
+        assert!(!ram.write(PAGE, &[1; PAGE]));
+        let index = tables.code_page(1, &mut caches);
+        let nop = Decoded {
+            inst: Inst::decode(0x13, crate::riscv::Xlen::Rv64).unwrap(),
+            raw: 0x13,
+        };
+        for _ in 0..2 {
+            for at in [0, 2, 2, PAGE / 2 - 2] {
+                tables.insert(index, at, nop, &mut ram);
+            }
+            // One of them is still there.
+            assert!(ram.write(PAGE, &[0; PAGE - 4]));
+            tables.changed(PAGE, PAGE - 4, &mut ram, &mut caches);
+            assert_eq!(ram.free_place(1), NOT_OWN);
+
+            assert!(ram.write(PAGE, &[0; PAGE]));
+            tables.changed(PAGE, PAGE, &mut ram, &mut caches);
+            assert_ne!(ram.free_place(1), NOT_OWN);
+        }
+    }
 }

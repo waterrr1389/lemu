@@ -443,6 +443,96 @@ fn code_can_be_replaced_where_the_program_has_stored_before() {
     assert_eq!(m.register(15), 17);
 }
 
+/// A page holds code, then data, then other code, as when an operating system
+/// uses the memory of an ended program again.
+#[test]
+fn a_page_can_change_between_code_and_data_at_any_time() {
+    const FILL: u64 = RAM_BASE;
+    const PUT: u64 = RAM_BASE + 0x20;
+    const STOP: u64 = RAM_BASE + 0x40;
+    const PAGES: u64 = RAM_BASE + 0x2000;
+    let config = Config {
+        compressed: true,
+        ram: vec![(RAM_BASE, 0x5000)],
+        ..rv64()
+    };
+    let mut program = [NOP; 17];
+    program[..4].copy_from_slice(&[
+        0x00b5_3023, // sd a1, 0(a0)
+        0x0085_0513, // addi a0, a0, 8
+        0xfec5_1ce3, // bne a0, a2, to the store
+        0x0000_006f, // j .
+    ]);
+    program[8..11].copy_from_slice(&[
+        0x00b5_2023, // sw a1, 0(a0)
+        0x00c5_2223, // sw a2, 4(a0)
+        0x0000_006f, // j .
+    ]);
+    program[16] = 0x0000_006f; // j .
+    let mut warm = machine(config, &program);
+    assert!(warm.set_control(0x305, STOP)); // mtvec
+    // The caches of this one are lost at every step.
+    let mut cold = warm.clone();
+
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut random = move |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) % n
+    };
+    let mut functions = vec![PAGES];
+    let (mut ran, mut refused) = (0, 0);
+    for round in 0..600 {
+        let page = PAGES + 0x1000 * random(2);
+        // One of the last, which may have been overwritten since.
+        let known = functions[functions.len() - 1 - random(functions.len().min(3) as u64) as usize];
+        let (pc, steps, registers) = match random(8) {
+            // All of a page becomes data, or a part of it, from one end or in the
+            // middle.
+            0 => (FILL, 1536, [page, random(3), page + 0x1000]),
+            1 => {
+                let from = page + 8 * random(500);
+                let words = 1 + random((page + 0x1000 - from) / 8);
+                (FILL, 3 * words, [from, 0, from + 8 * words])
+            }
+            // A function that adds a number, perhaps in both pages.
+            2..=4 => {
+                let addr = match random(4) {
+                    0 => PAGES + 0xff8 + 2 * random(4),
+                    _ => page + 2 * random(0x7fc),
+                };
+                functions.push(addr);
+                let add = random(2000) << 20 | 0x0007_8793; // addi a5, a5, ..
+                (PUT, 2, [addr, add, 0x8067]) // ret
+            }
+            _ => (known, 3, [0, 0, 0]),
+        };
+        for machine in [&mut warm, &mut cold] {
+            machine.set_pc(pc);
+            machine.set_register(1, STOP);
+            for (index, value) in (10..).zip(registers) {
+                machine.set_register(index, value);
+            }
+        }
+        let sum = warm.register(15);
+        warm.run(steps);
+        if pc == known {
+            *if warm.register(15) != sum {
+                &mut ran
+            } else {
+                &mut refused
+            } += 1;
+        }
+        for _ in 0..steps {
+            cold = cold.clone();
+            cold.run(1);
+        }
+        assert!(warm == cold, "round {round}: {pc:#x} {registers:x?}");
+    }
+    assert!(ran > 50 && refused > 50, "{ran} {refused}");
+}
+
 #[test]
 fn a_machine_answers_for_its_harts_only() {
     let mut machine = Machine::new(Config::default()).unwrap();
