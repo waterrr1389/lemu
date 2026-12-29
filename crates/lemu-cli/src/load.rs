@@ -5,7 +5,7 @@ use clap::Args;
 use lemu::{
     Computer, Config, Edit, Execution, Machine, Program, Saved, Source, Symbols,
     riscv::{
-        Board, Exception, Xlen,
+        Board, Exception, Turns, Xlen,
         inst::{Inst, Op, System},
     },
 };
@@ -41,6 +41,44 @@ pub struct Options {
     /// The string that an AM program receives as its arguments
     #[arg(long, value_name = "TEXT")]
     pub args: Option<String>,
+}
+
+/// How many harts a machine has, and how they take turns.
+#[derive(Args)]
+#[group(skip)]
+pub struct Harts {
+    /// How many harts the machine has, from 1 to 8. They take turns of random
+    /// lengths
+    #[arg(long, value_name = "COUNT", default_value_t = 1, hide_default_value = true,
+        value_parser = clap::value_parser!(u8).range(1..=8))]
+    harts: u8,
+    /// Steps of a turn on average, instead of 300. Shorter turns show mistakes of
+    /// programs whose harts depend on each other more often, and run slower
+    #[arg(long, value_name = "STEPS", value_parser = clap::value_parser!(u32).range(1..))]
+    turns: Option<u32>,
+    /// Another order of the harts for each number. The same one gives the same run,
+    /// as long as the input is the same and arrives at the same time, as from a file
+    #[arg(long, value_name = "NUMBER")]
+    seed: Option<u64>,
+}
+
+impl Harts {
+    /// The number of harts and their turns, if the options fit together.
+    pub fn get(&self) -> Result<(u8, Turns), String> {
+        Ok((self.harts, turns(self.harts, self.turns, self.seed)?))
+    }
+}
+
+/// Turns with this mean and seed, or the usual ones. One hart takes none.
+pub fn turns(harts: u8, mean: Option<u32>, seed: Option<u64>) -> Result<Turns, String> {
+    if harts < 2 && (mean.is_some() || seed.is_some()) {
+        return Err("--turns and --seed need --harts with at least 2 harts".into());
+    }
+    let usual = Turns::default();
+    Ok(Turns {
+        mean: mean.unwrap_or(usual.mean),
+        seed: seed.or(usual.seed),
+    })
 }
 
 /// An ELF file that names addresses, and what to add to them.
@@ -197,11 +235,11 @@ pub struct Loaded {
 const SAVED_LIMIT: u64 = 100_000_000_000;
 
 pub fn load(options: &Options) -> Result<Loaded, String> {
-    load_with(options, 1)
+    load_with(options, (1, Turns::default()))
 }
 
-/// As [`load`], for a machine with so many harts.
-pub fn load_with(options: &Options, harts: u8) -> Result<Loaded, String> {
+/// As [`load`], for a machine with so many harts that take turns like this.
+pub fn load_with(options: &Options, harts: (u8, Turns)) -> Result<Loaded, String> {
     let path = options.program.display();
     let file = std::fs::read(&options.program).map_err(|e| format!("{path}: {e}"))?;
     let disk = options.disk.as_ref();
@@ -227,7 +265,7 @@ fn read(
     file: Vec<u8>,
     disk: Option<Vec<u8>>,
     options: &Options,
-    harts: u8,
+    (harts, turns): (u8, Turns),
 ) -> Result<Loaded, String> {
     if let Ok(saved) = Saved::from_bytes(&file) {
         if options.machine.is_some()
@@ -264,7 +302,11 @@ fn read(
         disk,
     };
     let (program, config) = source.config()?;
-    let machine = program.machine_with(Config { harts, ..config })?;
+    let machine = program.machine_with(Config {
+        harts,
+        turns,
+        ..config
+    })?;
     let mut run = Execution::new(machine);
     if let Some(edit) = set_args(&program, options.args.as_deref())? {
         run.edit(edit)?;

@@ -31,10 +31,14 @@ pub struct Turns {
 }
 
 impl Default for Turns {
-    /// Random turns of 1000 steps on average, always the same ones.
+    /// Random turns of 300 steps on average, always the same ones.
+    ///
+    /// A mistake that needs a switch in a short piece of a program shows the more
+    /// often the shorter turns are, but each switch takes time of the host. At this
+    /// length they cost a few percent more than very long turns.
     fn default() -> Self {
         Self {
-            mean: 1000,
+            mean: 300,
             seed: Some(0),
         }
     }

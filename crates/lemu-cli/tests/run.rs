@@ -323,11 +323,35 @@ fn several_harts_share_a_machine() {
         &["--harts", "9"],
         &["--harts", "2", "--save", "harts.lemu"],
         &["--harts", "2", "--debug"],
+        &["--turns", "30"],
+        &["--harts", "1", "--seed", "7"],
     ] {
         let output = run(&program, refused, "");
         assert_ne!(output.status.code(), Some(0), "{refused:?}");
         assert!(text(&output.stderr).contains("hart"), "{refused:?}");
     }
+}
+
+#[test]
+fn turns_and_their_seed_can_be_chosen() {
+    let program = program("turns.bin", &HARTS, 0);
+    // How long hart 0 waits for the others depends on the order.
+    let steps = |options: &[&str]| {
+        let output = run(&program, &[&["--harts", "3", "-v"], options].concat(), "");
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+        let report = text(&output.stderr);
+        let (_, rest) = report.split_once("after ").unwrap();
+        rest.split_once(" steps").unwrap().0.to_string()
+    };
+    let usual = steps(&[]);
+    assert_eq!(usual, steps(&["--turns", "300", "--seed", "0"]));
+    assert_ne!(usual, steps(&["--turns", "30"]));
+    assert_ne!(usual, steps(&["--seed", "1"]));
+    assert_eq!(steps(&["--seed", "1"]), steps(&["--seed", "1"]));
+
+    let output = run(&program, &["--harts", "2", "--turns", "0"], "");
+    assert_ne!(output.status.code(), Some(0));
+    assert!(text(&output.stderr).contains("--turns"));
 }
 
 #[test]
