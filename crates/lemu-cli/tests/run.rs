@@ -321,7 +321,6 @@ fn several_harts_share_a_machine() {
     for refused in [
         &["--harts", "0"][..],
         &["--harts", "9"],
-        &["--harts", "2", "--debug"],
         &["--turns", "30"],
         &["--harts", "1", "--seed", "7"],
     ] {
@@ -364,9 +363,10 @@ fn a_run_of_several_harts_is_saved() {
     // Opening executes it again and compares the end.
     let output = run(&saved, &[], "");
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
-    let output = run(&saved, &["--debug"], "");
-    assert_ne!(output.status.code(), Some(0));
-    assert!(text(&output.stderr).contains("several harts"));
+    // The debugger takes it over with all its harts.
+    let output = run(&saved, &["--debug"], "harts\n");
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(text(&output.stdout).contains("\n  2  0x"));
 }
 
 #[test]

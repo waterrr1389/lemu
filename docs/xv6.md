@@ -101,8 +101,7 @@ say to `lost.lemu`. `lemu run lost.lemu` goes through the same run again, with t
 same mistake at the same step, and xv6 goes on from there. Opening it takes about as
 long as the run did without the pauses in which nothing happened, so eight minutes
 for a whole `kalloctest`, and tells how long is left. Use the same version of LeMU;
-another one may refuse the file. `lemu debug` and `lemu gdb` do not open a run of
-several harts yet.
+another one may refuse the file. `lemu debug` opens it too, `lemu gdb` not yet.
 
 A mistake shows here only if the harts change at the wrong moment. If the tests
 pass but you doubt your code, let the harts change more often, and in other orders:

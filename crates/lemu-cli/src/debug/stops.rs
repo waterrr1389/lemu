@@ -25,10 +25,11 @@ pub enum Kind {
         condition: Option<Expr>,
         owner: Option<Owner>,
     },
-    /// Before a step at which a condition begins to hold.
-    When(Expr),
-    /// After a step that changed a value.
-    Change(Expr),
+    /// Before a step at which a condition begins to hold. Its registers are those
+    /// of `hart`, whichever makes the step.
+    When { hart: u8, condition: Expr },
+    /// After a step that changed a value, which `hart` sees.
+    Change { hart: u8, value: Expr },
     /// After a step that accessed memory.
     Access(Watch),
 }
@@ -39,6 +40,9 @@ pub enum Kind {
 pub struct Hit {
     pub id: u32,
     pub step: u64,
+    /// The hart that caused it: for [`Kind::Code`] the one about to make the step,
+    /// otherwise the one that made the last.
+    pub hart: u8,
     pub detail: Detail,
 }
 
@@ -65,6 +69,7 @@ enum Wanted {
 /// A value that is followed, and when to look at it again.
 struct Followed {
     point: usize,
+    hart: u8,
     expr: Expr,
     reads: Reads,
     value: Option<u64>,
@@ -77,14 +82,19 @@ pub struct Lookout<'a> {
     wanted: Wanted,
     /// Reaching a place counts at these positions.
     counted: Range<u64>,
+    /// A position at which it does not for some harts, a bit for each: they were
+    /// there already.
+    passed: (u64, u8),
     /// Positions of edits: what they change was not changed by a step.
     edits: Vec<u64>,
     /// A bit for each address with a code point, by its hash.
     hashes: u64,
     followed: Vec<Followed>,
     watches: Vec<(usize, Watch)>,
-    /// The position when asked last.
-    now: Option<u64>,
+    /// The position when asked last. Before that, it is one that no run reaches.
+    now: u64,
+    /// The hart that was about to go on from there.
+    hart: u8,
     /// What the step from there did.
     done: Reads,
     access: Option<(usize, Access)>,
@@ -109,16 +119,24 @@ pub fn matches(watch: &Watch, access: &Access) -> bool {
 }
 
 impl<'a> Lookout<'a> {
-    fn new(points: &'a [Point], wanted: Wanted, counted: Range<u64>, edits: Vec<u64>) -> Self {
+    fn new(
+        points: &'a [Point],
+        wanted: Wanted,
+        counted: Range<u64>,
+        passed: (u64, u8),
+        edits: Vec<u64>,
+    ) -> Self {
         let mut lookout = Self {
             points,
             wanted,
             counted,
+            passed,
             edits,
             hashes: 0,
             followed: vec![],
             watches: vec![],
-            now: None,
+            now: u64::MAX,
+            hart: 0,
             done: Reads::default(),
             access: None,
             hit: None,
@@ -126,8 +144,13 @@ impl<'a> Lookout<'a> {
         for (index, point) in points.iter().enumerate() {
             match &point.kind {
                 Kind::Code { addr, .. } => lookout.hashes |= hash(*addr),
-                Kind::When(expr) | Kind::Change(expr) => lookout.followed.push(Followed {
+                Kind::When {
+                    hart,
+                    condition: expr,
+                }
+                | Kind::Change { hart, value: expr } => lookout.followed.push(Followed {
                     point: index,
+                    hart: *hart,
                     expr: expr.clone(),
                     reads: expr.reads(),
                     value: None,
@@ -138,18 +161,21 @@ impl<'a> Lookout<'a> {
         lookout
     }
 
-    /// Stops a run at the first hit after `position`, where it starts.
-    pub fn first(points: &'a [Point], position: u64, edits: Vec<u64>) -> Self {
-        Self::new(points, Wanted::First, position + 1..u64::MAX, edits)
+    /// Stops a run at the first hit after `position`, where it starts. The harts
+    /// in `passed`, a bit for each, may stand at a place there and go on from it;
+    /// another one that is about to go on from there has not been told about.
+    pub fn first(points: &'a [Point], position: u64, passed: u8, edits: Vec<u64>) -> Self {
+        let counted = position..u64::MAX;
+        Self::new(points, Wanted::First, counted, (position, passed), edits)
     }
 
     /// Finds the last hit before `before` in a stretch of the past that ends
     /// there or earlier.
     pub fn last(points: &'a [Point], before: u64, edits: Vec<u64>) -> Self {
-        Self::new(points, Wanted::Last, 0..before, edits)
+        Self::new(points, Wanted::Last, 0..before, (0, 0), edits)
     }
 
-    fn found(&mut self, index: usize, step: u64, detail: Detail) {
+    fn found(&mut self, index: usize, (step, hart): (u64, u8), detail: Detail) {
         // Several at one place: running stops at the first of them, and looking
         // back meets the later step first.
         let newer = self.hit.as_ref().is_none_or(|hit| match self.wanted {
@@ -160,13 +186,15 @@ impl<'a> Lookout<'a> {
             self.hit = Some(Hit {
                 id: self.points[index].id,
                 step,
+                hart,
                 detail,
             });
         }
     }
 
-    /// Looks at the values that the last step may have changed.
-    fn follow<C: Computer>(&mut self, computer: &C, last: Option<u64>, position: u64) {
+    /// Looks at the values that the last step may have changed. That is `None` where
+    /// this begins to listen, otherwise its position and hart.
+    fn follow<C: Computer>(&mut self, computer: &C, last: Option<(u64, u8)>, position: u64) {
         let done = std::mem::take(&mut self.done);
         let edited = self.edits.binary_search(&position).is_ok();
         let mut followed = std::mem::take(&mut self.followed);
@@ -177,20 +205,21 @@ impl<'a> Lookout<'a> {
                 || reads.other
                 || reads.memory && done.memory
                 || reads.mapping && done.mapping
-                || reads.registers & done.registers != 0;
+                || reads.registers & done.registers != 0
+                    && last.is_some_and(|last| last.1 == value.hart);
             if !concerned {
                 continue;
             }
-            let new = value.expr.eval(View::next(computer)).ok();
+            let new = value.expr.eval(View::new(computer, value.hart)).ok();
             let old = std::mem::replace(&mut value.value, new);
             let Some(last) = last.filter(|_| old != new) else {
                 continue;
             };
             match self.points[value.point].kind {
-                Kind::When(_) => {
+                Kind::When { .. } => {
                     let holds = |value: Option<u64>| value.is_some_and(|value| value != 0);
                     if holds(new) && !holds(old) && self.counted.contains(&position) {
-                        self.found(value.point, position, Detail::Reached);
+                        self.found(value.point, (position, last.1), Detail::Reached);
                     }
                 }
                 _ if !edited => self.found(value.point, last, Detail::Changed(old, new)),
@@ -204,12 +233,16 @@ impl<'a> Lookout<'a> {
 impl<C: Computer> Observer<C> for Lookout<'_> {
     #[inline]
     fn stop(&mut self, computer: &C) -> bool {
-        let position = computer.position();
-        let last = self.now.replace(position);
+        let (position, hart) = (computer.position(), computer.hart());
+        let last = (self.now, self.hart);
         // Two runs that continue each other ask twice here.
-        if last == Some(position) {
+        if last == (position, hart) {
             return self.hit.is_some() && self.wanted == Wanted::First;
         }
+        (self.now, self.hart) = (position, hart);
+        // In between, something from outside may have let another hart go on. Then
+        // there was no step, but that hart may stand at a place.
+        let last = (last.0 < position).then_some(last);
         if let Some((index, access)) = self.access.take()
             && let Some(last) = last
         {
@@ -218,8 +251,11 @@ impl<C: Computer> Observer<C> for Lookout<'_> {
         if !self.followed.is_empty() {
             self.follow(computer, last, position);
         }
-        let pc = computer.pc_of(computer.hart());
-        if self.hashes & hash(pc) != 0 && self.counted.contains(&position) {
+        let pc = computer.pc_of(hart);
+        if self.hashes & hash(pc) != 0
+            && self.counted.contains(&position)
+            && !(self.passed.0 == position && self.passed.1 >> hart & 1 != 0)
+        {
             for (index, point) in self.points.iter().enumerate() {
                 if let Kind::Code {
                     addr,
@@ -236,8 +272,8 @@ impl<C: Computer> Observer<C> for Lookout<'_> {
                         .map_or(Ok(1), |c| c.eval(View::next(computer)))
                     {
                         Ok(0) => {}
-                        Ok(_) => self.found(index, position, Detail::Reached),
-                        Err(why) => self.found(index, position, Detail::Unasked(why)),
+                        Ok(_) => self.found(index, (position, hart), Detail::Reached),
+                        Err(why) => self.found(index, (position, hart), Detail::Unasked(why)),
                     }
                 }
             }

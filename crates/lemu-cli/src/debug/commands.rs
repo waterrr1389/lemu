@@ -2,11 +2,12 @@
 
 use super::{
     Attached, Debugger, above, describe,
-    expr::{self, Owner},
+    expr::{self, Expr, Owner},
     memory,
     session::unattended,
     stops::{Kind, Point},
-    timeline::Reason,
+    timeline::{Reason, Timeline},
+    view::View,
 };
 use crate::{load::SymbolFile, number, picture};
 use lemu::{
@@ -167,6 +168,18 @@ const GROUPS: &[(&str, &[Command])] = &[
                 floats,
             ),
             command(&["csrs"], "", "the control registers", controls),
+            command(
+                &["harts", "threads"],
+                "",
+                "where each hart is, and which one steps next",
+                harts,
+            ),
+            command(
+                &["hart", "thread"],
+                "N",
+                "look at another hart, and step that one",
+                hart,
+            ),
             command(
                 &["print", "p"],
                 "EXPRESSION",
@@ -349,6 +362,12 @@ Numbers have as many bits as a register. Where registers have 32, those from
 u64[...], floating point registers and `step` have 64, and so has what is
 computed from them.
 
+If a machine has several harts, one of them is looked at: registers, addresses
+and `stack` are its own, and `step 5` or `back 5` are five steps of it while the
+others take their turns. A position counts the steps of all. A stop goes over to
+the hart that caused it. A `watch` or `when` keeps the hart it was made with; any
+hart stops at a `break`.
+
 Going back never loses anything. A change in the past begins another future,
 and the machine as it was is kept under a name of its own; see `machines`.";
 
@@ -461,21 +480,30 @@ fn needed<'a>(text: &'a str, what: &str) -> Result<&'a str, String> {
 impl Debugger {
     /// Moves on with the terminal attached, and shows where that led.
     fn forward(&mut self, limit: u64, points: &[Point]) -> String {
-        let subject = &mut self.session.subjects[self.current];
-        let mut attached = Attached::new(subject.timeline.execution());
-        let reason = subject
-            .timeline
-            .forward(limit, points, &self.interrupted, |run| {
-                attached.exchange(run)
-            });
-        attached.close();
-        self.arrived(&reason, points)
+        let interrupted = Arc::clone(&self.interrupted);
+        self.moved(points, |timeline| {
+            attached(timeline, |timeline, terminal| {
+                timeline.forward(limit, points, &interrupted, |run| terminal.exchange(run))
+            })
+        })
     }
 
     fn backward(&mut self, limit: u64, points: &[Point]) -> String {
-        let subject = &mut self.session.subjects[self.current];
-        let reason = subject.timeline.back(limit, points, &self.interrupted);
-        self.arrived(&reason, points)
+        let interrupted = Arc::clone(&self.interrupted);
+        self.moved(points, |timeline| {
+            timeline.back(limit, points, &interrupted)
+        })
+    }
+
+    /// Moves, and shows where that led.
+    fn moved(
+        &mut self,
+        points: &[Point],
+        movement: impl FnOnce(&mut Timeline) -> Reason,
+    ) -> String {
+        let before = self.subject().timeline.hart();
+        let reason = movement(&mut self.subject_mut().timeline);
+        self.arrived(&reason, points, before)
     }
 
     fn step_calls(
@@ -484,36 +512,59 @@ impl Debugger {
         stepper: fn(&Machine, &Arc<Symbols>) -> Stepper,
     ) -> Result<String, String> {
         let points = self.points.clone();
+        let before = self.subject().timeline.hart();
         let mut reason = Reason::Limit;
         for _ in 0..times {
             let subject = &mut self.session.subjects[self.current];
-            let mut attached = Attached::new(subject.timeline.execution());
-            let stepper = stepper(subject.machine().computer(), &subject.program.symbols);
+            let mut terminal = Attached::new(subject.timeline.execution());
+            let symbols = Arc::clone(&subject.program.symbols);
+            let stepper = |machine: &Machine| stepper(machine, &symbols);
             let timeline = &mut subject.timeline;
             reason = timeline.step(stepper, &points, &self.interrupted, |run| {
-                attached.exchange(run);
+                terminal.exchange(run);
             });
-            attached.close();
+            terminal.close();
             if reason != Reason::Limit {
                 break;
             }
         }
-        Ok(self.arrived(&reason, &points))
+        Ok(self.arrived(&reason, &points, before))
     }
 
     /// False at the start.
     fn step_back(&mut self, out: bool) -> Result<bool, String> {
         let subject = &mut self.session.subjects[self.current];
         let before = subject.timeline.position();
-        let to = subject.step_back(out, &self.interrupted)?;
-        subject.timeline.go_to(to)?;
-        Ok(to < before)
+        subject.go_back(out, &self.interrupted)?;
+        Ok(subject.timeline.position() < before)
     }
 
-    fn arrived(&self, reason: &Reason, points: &[Point]) -> String {
-        let explanation = self.subject().explain(reason, points);
-        let line = if explanation.is_empty() { "" } else { "\n" };
-        format!("{explanation}{line}{}", self.here())
+    /// Goes back over calls or out of them, until `count` times or the start.
+    fn steps_back(&mut self, out: bool, count: u64) -> Result<String, String> {
+        let before = self.subject().timeline.hart();
+        for _ in 0..count {
+            if !self.step_back(out)? {
+                break;
+            }
+        }
+        Ok(self.arrived(&Reason::Limit, &[], before))
+    }
+
+    /// Says why a movement ended and where. `before` is the hart that was looked at
+    /// when it began.
+    fn arrived(&self, reason: &Reason, points: &[Point], before: u8) -> String {
+        let mut text = self.subject().explain(reason, points);
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        let hart = self.subject().timeline.hart();
+        if hart != before {
+            let _ = writeln!(
+                text,
+                "Looking at hart {hart} now, no longer at hart {before}."
+            );
+        }
+        text + &self.here()
     }
 
     fn add_point(&mut self, text: &str, kind: Kind) -> String {
@@ -551,8 +602,12 @@ impl Debugger {
                     self.describe_place(*addr, owner.as_ref())
                 )
             }
-            Kind::When(_) => format!("when {}", point.text),
-            Kind::Change(_) => format!("watch {}", point.text),
+            Kind::When { hart, condition } => {
+                format!("when {}{}", point.text, self.whose(*hart, condition))
+            }
+            Kind::Change { hart, value } => {
+                format!("watch {}{}", point.text, self.whose(*hart, value))
+            }
             Kind::Access(watch) => {
                 let reads = if watch.accesses == Accesses::Reads {
                     "reads"
@@ -565,6 +620,15 @@ impl Debugger {
                 )
             }
         }
+    }
+
+    /// Whose registers a stop is about, if there are several harts and it matters.
+    fn whose(&self, hart: u8, expression: &Expr) -> String {
+        let reads = expression.reads();
+        if self.subject().machine().harts() == 1 || reads.registers == 0 && !reads.other {
+            return String::new();
+        }
+        format!(", on hart {hart}")
     }
 
     /// Tells about the machine that a change in the past has left behind.
@@ -585,16 +649,42 @@ impl Debugger {
     }
 }
 
+/// Lets a machine run with the terminal attached.
+fn attached(
+    timeline: &mut Timeline,
+    movement: impl FnOnce(&mut Timeline, &mut Attached) -> Reason,
+) -> Reason {
+    let mut terminal = Attached::new(timeline.execution());
+    let reason = movement(timeline, &mut terminal);
+    terminal.close();
+    reason
+}
+
 fn step(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     let steps = count(text, 1)?;
-    let before = debugger.subject().timeline.position();
+    let interrupted = Arc::clone(&debugger.interrupted);
     // The effects of a few steps are more useful than where they led.
-    let line = debugger.forward(steps, &[]);
-    let done = debugger.subject().timeline.position() - before;
-    if (1..=10).contains(&steps) && done > 0 {
-        return Ok(trace(debugger, &done.to_string())? + &line);
-    }
-    Ok(line)
+    let few = (1..=10).contains(&steps);
+    let mut done = vec![];
+    let run = |timeline: &mut Timeline, terminal: &mut Attached| {
+        if !few {
+            return timeline.steps(steps, &interrupted, |run| terminal.exchange(run));
+        }
+        // One by one, to know which they were among those of other harts.
+        for _ in 0..steps {
+            let reason = timeline.steps(1, &interrupted, |run| terminal.exchange(run));
+            if reason != Reason::Limit {
+                return reason;
+            }
+            done.push(timeline.position() - 1);
+        }
+        Reason::Limit
+    };
+    let line = debugger.moved(&[], |timeline| attached(timeline, run));
+    let subject = debugger.subject();
+    let effects = done.into_iter().filter_map(|step| subject.step_at(step));
+    let effects = effects.map(|done| describe::step(&done, subject.symbols()) + "\n");
+    Ok(effects.collect::<String>() + &line)
 }
 
 fn cont(debugger: &mut Debugger, text: &str) -> Result<String, String> {
@@ -612,17 +702,11 @@ fn out(debugger: &mut Debugger, _: &str) -> Result<String, String> {
 }
 
 fn back_next(debugger: &mut Debugger, text: &str) -> Result<String, String> {
-    for _ in 0..count(text, 1)? {
-        if !debugger.step_back(false)? {
-            break;
-        }
-    }
-    Ok(debugger.here())
+    debugger.steps_back(false, count(text, 1)?)
 }
 
 fn back_out(debugger: &mut Debugger, _: &str) -> Result<String, String> {
-    debugger.step_back(true)?;
-    Ok(debugger.here())
+    debugger.steps_back(true, 1)
 }
 
 fn until(debugger: &mut Debugger, text: &str) -> Result<String, String> {
@@ -641,7 +725,8 @@ fn until(debugger: &mut Debugger, text: &str) -> Result<String, String> {
 
 fn back(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     let steps = count(text, 1)?;
-    Ok(debugger.backward(steps, &[]))
+    let interrupted = Arc::clone(&debugger.interrupted);
+    Ok(debugger.moved(&[], |timeline| timeline.steps_back(steps, &interrupted)))
 }
 
 fn reverse(debugger: &mut Debugger, text: &str) -> Result<String, String> {
@@ -653,31 +738,38 @@ fn reverse(debugger: &mut Debugger, text: &str) -> Result<String, String> {
 fn goto(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     let text = needed(text, "a position")?;
     let timeline = &debugger.subject().timeline;
-    let position = match (text, debugger.marks.get(text)) {
-        ("start", _) => timeline.recording().start(),
-        ("end", _) => timeline.end(),
-        (_, Some(&position)) => position,
-        _ => number::count(text).map_err(|_| {
-            format!("`{text}` is no position; give a step count, `start`, `end`, or a mark")
-        })?,
+    let before = timeline.hart();
+    let (position, hart) = match (text, debugger.marks.get(text)) {
+        ("start", _) => (timeline.recording().start(), Some(before)),
+        ("end", _) => (timeline.end(), Some(before)),
+        (_, Some(&(position, hart))) => (position, Some(hart)),
+        _ => {
+            let position = number::count(text).map_err(|_| {
+                format!("`{text}` is no position; give a step count, `start`, `end`, or a mark")
+            })?;
+            (position, None)
+        }
     };
-    debugger.session.subjects[debugger.current]
-        .timeline
-        .go_to(position)?;
-    Ok(debugger.here())
+    let timeline = &mut debugger.subject_mut().timeline;
+    timeline.go_to(position)?;
+    // The number of a step means that one, whichever hart makes it.
+    let hart = hart.unwrap_or(timeline.machine().hart());
+    timeline.look_at(hart);
+    Ok(debugger.arrived(&Reason::Limit, &[], before))
 }
 
 fn mark(debugger: &mut Debugger, name: &str) -> Result<String, String> {
-    let position = debugger.subject().timeline.position();
+    let timeline = &debugger.subject().timeline;
+    let place = (timeline.position(), timeline.hart());
     if name.is_empty() {
         let marks = debugger.marks.iter();
-        let lines = marks.map(|(name, at)| format!("{name}: {}\n", describe::steps(*at)));
+        let lines = marks.map(|(name, at)| format!("{name}: {}\n", describe::steps(at.0)));
         return Ok(lines.collect());
     }
     if name.starts_with(|c: char| c.is_ascii_digit()) || ["start", "end"].contains(&name) {
         return Err("a mark needs a name that is not a number, `start` or `end`".into());
     }
-    debugger.marks.insert(name.into(), position);
+    debugger.marks.insert(name.into(), place);
     Ok(format!("`goto {name}` comes back here."))
 }
 
@@ -763,7 +855,7 @@ fn registers(debugger: &mut Debugger, name: &str) -> Result<String, String> {
     let cells = cells.filter(|(_, i)| !isa.is_float(*i));
     let cells = cells.map(|(name, i)| ((*name).into(), machine.register(i)));
     let text = columns(&cells.collect::<Vec<_>>(), machine.bits() as usize / 4);
-    Ok(text + "pc   " + &debugger.here())
+    Ok(text + "pc   " + &debugger.next_line())
 }
 
 fn floats(debugger: &mut Debugger, _: &str) -> Result<String, String> {
@@ -794,6 +886,35 @@ fn controls(debugger: &mut Debugger, _: &str) -> Result<String, String> {
         .filter(|(_, value)| *value != 0)
         .collect();
     Ok(columns(&cells, machine.bits() as usize / 4) + "All others are zero.")
+}
+
+fn harts(debugger: &mut Debugger, _: &str) -> Result<String, String> {
+    let subject = debugger.subject();
+    let (looked_at, computer) = (subject.machine().hart(), subject.machine().computer());
+    let mut text = String::new();
+    for hart in 0..computer.harts() {
+        let machine = View::new(computer, hart);
+        let marker = if hart == looked_at { '*' } else { ' ' };
+        let line = describe::line(machine, machine.pc(), &machine.scope(subject.symbols()));
+        let next = if hart == computer.hart() {
+            "  (steps next)"
+        } else {
+            ""
+        };
+        let _ = writeln!(text, "{marker} {hart}  {line}{next}");
+    }
+    Ok(text)
+}
+
+fn hart(debugger: &mut Debugger, text: &str) -> Result<String, String> {
+    let harts = debugger.subject().machine().harts();
+    let hart = text.parse().ok().filter(|hart| *hart < harts);
+    let hart = hart.ok_or_else(|| match harts {
+        1 => "this machine has only hart 0".into(),
+        _ => format!("give the number of a hart, from 0 to {}", harts - 1),
+    })?;
+    debugger.subject_mut().timeline.look_at(hart);
+    Ok(debugger.here())
 }
 
 fn print(debugger: &mut Debugger, text: &str) -> Result<String, String> {
@@ -943,6 +1064,8 @@ fn last(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     let location = subject.location(needed(text, "a register or a place in memory")?)?;
     let writer = subject.last_write(location, &debugger.interrupted);
     let writer = writer.ok_or("interrupted")?;
+    let hart = writer.done.as_ref().map(|done| done.step.hart);
+    let hart = hart.unwrap_or(subject.timeline.hart());
     let (position, line) = match writer.write {
         WrittenBy::Initial | WrittenBy::Earlier => {
             return Ok(format!(
@@ -954,14 +1077,15 @@ fn last(debugger: &mut Debugger, text: &str) -> Result<String, String> {
             let done = writer.done.ok_or("the step is not in the recording")?;
             let (machine, step) = (done.machine(), &done.step);
             let symbols = machine.scope(subject.symbols());
-            let line = describe::line(machine, step.pc, &symbols);
+            let line =
+                describe::of_hart(step.hart, machine) + &describe::line(machine, step.pc, &symbols);
             (
                 position,
                 format!("{line}\n{}", describe::effects(step, machine, &symbols)),
             )
         }
     };
-    debugger.marks.insert("last".into(), position);
+    debugger.marks.insert("last".into(), (position, hart));
     let position = number::grouped(position);
     Ok(format!("At {position}: {line}\n`goto last` goes there."))
 }
@@ -1111,6 +1235,7 @@ fn info(debugger: &mut Debugger, what: &str) -> Result<String, String> {
         "b" | "w" | "break" | "breakpoints" | "watchpoints" => stops(debugger, ""),
         "csr" | "csrs" => controls(debugger, ""),
         "s" | "machines" => machines(debugger, ""),
+        "harts" | "threads" => harts(debugger, ""),
         "functions" | "symbols" => symbols(debugger, ""),
         _ => Err("there are `info` r, float, b, csr, functions and machines".into()),
     }

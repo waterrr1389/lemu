@@ -608,6 +608,7 @@ impl Server {
             let hit = Hit {
                 id: point.id,
                 step: timeline.position(),
+                hart: timeline.hart(),
                 detail: Detail::Reached,
             };
             return self.report(&Reason::Hit(hit), send);
@@ -643,7 +644,9 @@ impl Server {
             Reason::Hit(hit) => self.stopped(signal::TRAP, &self.cause(hit)),
             Reason::Start => self.stopped(signal::TRAP, "replaylog:begin;"),
             Reason::Limit if !interrupted => self.stopped(signal::TRAP, ""),
-            Reason::Limit | Reason::Interrupted => self.stopped(signal::INTERRUPT, ""),
+            Reason::Limit | Reason::Interrupted | Reason::Idle { .. } => {
+                self.stopped(signal::INTERRUPT, "")
+            }
             Reason::Stopped(stop) => {
                 let text = describe::stop(stop, self.machine());
                 send(&console_output(&text));

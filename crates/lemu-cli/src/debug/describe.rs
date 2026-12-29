@@ -149,7 +149,8 @@ pub fn step(done: &Done, symbols: &Symbols) -> String {
     });
     let place = place(step.pc, &symbols);
     let effects = effects(step, machine, &symbols);
-    let line = format!("{position:>8}  {place:<34} {asm:<28} {effects}");
+    let hart = of_hart(machine.hart(), machine);
+    let line = format!("{position:>8}  {hart}{place:<34} {asm:<28} {effects}");
     line.trim_end().into()
 }
 

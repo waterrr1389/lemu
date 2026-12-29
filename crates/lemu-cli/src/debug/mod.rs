@@ -39,10 +39,13 @@ use stops::Point;
 #[derive(Args)]
 #[command(after_help = format!("{}\nExamples:
   lemu debug hello-riscv32-nemu.elf
-  lemu debug prog.elf -x 'break main' -x continue -x 'print a0'", load::boards()))]
+  lemu debug prog.elf -x 'break main' -x continue -x 'print a0'
+  lemu debug kernel.elf --harts 3 -x harts", load::boards()))]
 pub struct Options {
     #[command(flatten)]
     load: load::Options,
+    #[command(flatten)]
+    harts: load::Harts,
     /// A command to execute first; may be given several times
     #[arg(short = 'x', long = "command", value_name = "COMMAND")]
     commands: Vec<String>,
@@ -52,7 +55,11 @@ pub struct Options {
 }
 
 pub fn run(options: &Options) -> Result<ExitCode, String> {
-    let mut debugger = Debugger::new(load::load(&options.load)?)?;
+    let mut debugger = Debugger::new(load::load_with(
+        &options.load,
+        Some(options.harts.get()?),
+        None,
+    )?)?;
     println!("{}", debugger.greeting());
     for command in &options.commands {
         println!("> {command}");
@@ -79,8 +86,8 @@ pub struct Debugger {
     pub current: usize,
     points: Vec<Point>,
     next_point: u32,
-    /// Named positions.
-    marks: BTreeMap<String, u64>,
+    /// Named positions, and the hart that was looked at there.
+    marks: BTreeMap<String, (u64, u8)>,
     interrupted: Arc<AtomicBool>,
     /// Whether a command failed, for scripts.
     failed: bool,
@@ -179,10 +186,16 @@ impl Debugger {
         )
     }
 
-    /// The instruction at the present position.
-    fn here(&self) -> String {
+    /// The instruction that the hart that is looked at executes next.
+    fn next_line(&self) -> String {
         let machine = self.subject().machine();
         describe::line(machine, machine.pc(), &self.subject().scope())
+    }
+
+    /// The same with the hart, if there are several.
+    fn here(&self) -> String {
+        let machine = self.subject().machine();
+        describe::of_hart(machine.hart(), machine) + &self.next_line()
     }
 
     fn prompt(&self) -> String {
@@ -194,7 +207,9 @@ impl Debugger {
         } else {
             position
         };
-        format!("({} at {position}) ", subject.name)
+        let machine = subject.machine();
+        let hart = describe::of_hart(machine.hart(), machine);
+        format!("({} {hart}at {position}) ", subject.name)
     }
 
     /// Executes one command and prints its result. False if it was the last.

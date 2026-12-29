@@ -40,8 +40,7 @@ pub struct Options {
     /// Open the debugger at the end, with everything that happened
     #[arg(short, long)]
     debug: bool,
-    /// Save the whole run, for `lemu debug` or somebody else. Only `lemu run` opens
-    /// one with several harts yet
+    /// Save the whole run, for `lemu debug` or somebody else
     #[arg(long, value_name = "FILE")]
     save: Option<PathBuf>,
     /// Report how the run ended and how fast it was
@@ -108,11 +107,7 @@ const PAUSE: u32 = 100;
 const KEY_HELD: Duration = Duration::from_millis(80);
 
 pub fn run(options: &Options) -> Result<ExitCode, String> {
-    let harts = options.harts.get()?;
-    if harts.0 > 1 && options.debug {
-        return Err("--debug works only for a machine with one hart yet".into());
-    }
-    let harts = (!options.debug).then_some(harts);
+    let harts = Some(options.harts.get()?);
     let mut loaded = load::load_with(&options.load, harts, None)?;
     let run = &mut loaded.run;
     let start = run.position();

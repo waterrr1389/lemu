@@ -15,7 +15,7 @@ use crate::{
     load, number, picture,
 };
 use lemu::{
-    Computer, Input, Location,
+    Computer, Input, Location, Machine,
     history::Stepper,
     riscv::nemu::{KEYS, key_code},
 };
@@ -512,6 +512,12 @@ fn stopped(reason: &Reason, limit: u64, machine: View) -> String {
         Reason::Limit => format!("after {}", describe::steps(limit)),
         Reason::Start => "at the start of the recording".into(),
         Reason::Interrupted => "interrupted".into(),
+        Reason::Idle { hart, steps } => {
+            format!(
+                "hart {hart} has not made a step in {}",
+                describe::steps(*steps)
+            )
+        }
         Reason::Stopped(stop) => {
             let hint = match stop {
                 Stop::Waiting(Wait::Answer { .. }) => "; `change` with `answers` sends one",
@@ -545,8 +551,7 @@ fn step(server: &mut Server, arguments: &Arguments) -> Outcome {
         ("over" | "out", _) => {
             for _ in 0..steps {
                 if back {
-                    let to = subject.step_back(calls == "out", &interrupted)?;
-                    subject.timeline.go_to(to)?;
+                    subject.go_back(calls == "out", &interrupted)?;
                     continue;
                 }
                 let new = if calls == "out" {
@@ -554,7 +559,8 @@ fn step(server: &mut Server, arguments: &Arguments) -> Outcome {
                 } else {
                     Stepper::over
                 };
-                let stepper = new(subject.machine().computer(), &subject.program.symbols);
+                let symbols = Arc::clone(&subject.program.symbols);
+                let stepper = |machine: &Machine| new(machine, &symbols);
                 let timeline = &mut subject.timeline;
                 reason = timeline.step(stepper, &[], &interrupted, |run| {
                     printed.extend(run.take_output());

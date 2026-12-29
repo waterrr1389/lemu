@@ -653,3 +653,189 @@ fn every_future_is_seen_from_above() {
     );
     assert_order(&text, &["main.2  ─", "* main ", "└"]);
 }
+
+/// Each hart, whose number is in `a0`, calls a function that adds one to a counter
+/// of all, and then goes round for ever.
+const HARTS: [u32; 7] = [
+    0x8000_13b7, // lui t2, 0x80001
+    0x0010_0e13, // li t3, 1
+    0x00c0_00ef, // jal 1f
+    0x0010_0093, // li ra, 1
+    0x0000_006f, // 2: j 2b
+    0x01c3_a02f, // 1: amoadd.w zero, t3, (t2)
+    0x0000_8067, // ret
+];
+
+fn harts(name: &str) -> PathBuf {
+    let path = file(name);
+    let image = HARTS.iter().flat_map(|word| word.to_le_bytes());
+    std::fs::write(&path, image.collect::<Vec<_>>()).unwrap();
+    path
+}
+
+const THREE_HARTS: [&str; 4] = ["--harts", "3", "--turns", "2"];
+
+#[test]
+fn one_of_several_harts_is_looked_at_and_stepped() {
+    let path = harts("harts.bin");
+    let (text, output) = debug_with(
+        &THREE_HARTS,
+        &path,
+        "hart 1\nstep 2\nprint t3\nharts\n\
+         mark now\nhart 0\nstack\nback-out\ngoto now\nhart 2\nstep 1\nback\nhart 1\nback 2\n\
+         print t3\nstep 3\nnext\nback-next\nstep\nstack\nout\nback\nback-out\n",
+    );
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert_order(
+        &text,
+        &[
+            "> hart 1\nhart 1 0x80000000",
+            "hart 1 0x80000000",
+            "t2 = 0x80001000",
+            "hart 1 0x80000004",
+            "t3 = 0x1",
+            "\nhart 1 0x80000008",
+            "> print t3\n0x1 = 1",
+            "> harts\n  0  0x",
+            "\n* 1  0x80000008",
+            "\n  2  0x",
+            // Hart 0 has come further, and does not make the next step.
+            "> stack\n#0",
+            "0x80000018",
+            "#1",
+            "0x80000008",
+            "> back-out\nhart 0 0x80000008",
+            "> goto now",
+            "\nhart 1 0x80000008",
+            "> step 1\n",
+            "hart 2 0x80000008",
+            "ra = 0x8000000c",
+            "> back\nhart 2 0x80000008",
+            // It had made one more step meanwhile.
+            "> hart 1\nhart 1 0x80000014",
+            "> back 2\nhart 1 0x80000004",
+            "> print t3\n0x0 = 0",
+            "> step 3",
+            "\nhart 1 0x80000018",
+            "> next\nhart 1 0x8000000c",
+            "> back-next\nhart 1 0x80000008",
+            "> step",
+            "\nhart 1 0x80000014",
+            "> stack\n#0",
+            "#1",
+            "0x80000008",
+            "> out\nhart 1 0x8000000c",
+            "> back\nhart 1 0x80000018",
+            "> back-out\nhart 1 0x80000008",
+        ],
+    );
+}
+
+/// Compared with the list of all steps.
+#[test]
+fn a_step_back_over_a_call_is_one_of_the_same_hart() {
+    let path = harts("harts-back.bin");
+    let mut returned = 0;
+    for seed in ["1", "2", "3", "4"] {
+        let options = [&THREE_HARTS[..], &["--seed", seed]].concat();
+        let (text, _) = debug_with(&options, &path, "continue 40\ntrace 40\n");
+        let steps: Vec<(u8, u64)> = text
+            .lines()
+            .filter_map(|line| {
+                let mut words = line.split_whitespace();
+                words.next()?.parse::<u64>().ok()?;
+                let hart = words.nth(1)?.parse().ok()?;
+                let pc = words.next()?.strip_prefix("0x")?;
+                Some((hart, u64::from_str_radix(pc, 16).ok()?))
+            })
+            .collect();
+        assert_eq!(steps.len(), 40, "{text}");
+        let mut commands = String::from("continue 40\n");
+        let mut expected = vec![];
+        for position in 1..=40 {
+            for hart in 0..3 {
+                let mut own = steps[..position].iter().rev().filter(|step| step.0 == hart);
+                let Some(&(_, last)) = own.next() else {
+                    continue;
+                };
+                returned += usize::from(
+                    last == 0x8000_0018 && steps.get(position).is_some_and(|next| next.0 != hart),
+                );
+                let to = if last == 0x8000_0018 {
+                    0x8000_0008
+                } else {
+                    last
+                };
+                commands += &format!("goto {position}\nhart {hart}\nback-next\n");
+                expected.push(format!("> back-next\nhart {hart} {to:#010x} "));
+            }
+        }
+        let (text, output) = debug_with(&options, &path, &commands);
+        assert_eq!(output.status.code(), Some(0), "{text}");
+        let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+        assert_order(&text, &expected);
+    }
+    // Where another hart steps next, too.
+    assert!(returned > 2, "{returned}");
+}
+
+#[test]
+fn a_stop_goes_over_to_the_hart_that_caused_it() {
+    let path = harts("harts-stops.bin");
+    let (text, output) = debug_with(
+        &THREE_HARTS,
+        &path,
+        "hart 2\nwatch ra\nwatch u32[0x80001000]\nhart 0\nstops\ndelete 2\n\
+         continue\nmark here\nhart 0\ncontinue\ngoto here\nreverse\n\
+         delete\nbreak 0x80000018 if a0 == 1\ncontinue\nlast t3\ngoto last\n\
+         hart 3\n",
+    );
+    assert_order(
+        &text,
+        &[
+            "1: watch ra, on hart 2\n2: watch u32[0x80001000]\n",
+            // Of all the harts that call, this one.
+            "> continue\nStopped at 1: ra went from 0x0 to 0x8000000c in step",
+            "Looking at hart 2 now, no longer at hart 0.\nhart 2 0x80000014",
+            "> hart 0\nhart 0 ",
+            "> continue\nStopped at 1: ra went from 0x8000000c to 0x1",
+            "hart 2 0x80000010",
+            "> goto here\nhart 2 0x80000014",
+            "> reverse\nStopped at 1: ra went from 0x0 to 0x8000000c",
+            "\nhart 2 0x80000008",
+            "Stopped at 3: 0x80000018 if a0 == 1\nLooking at hart 1 now",
+            "At 7: hart 1 0x80000004",
+            "> goto last\nhart 1 0x80000004",
+            "from 0 to 2",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn a_run_of_several_harts_is_saved_and_opened_by_the_debugger() {
+    let path = harts("harts-kept.bin");
+    let saved = file("harts-kept.lemu");
+    let commands = format!("hart 1\nstep 4\nharts\nsave {}\n", saved.display());
+    let (text, _) = debug_with(&THREE_HARTS, &path, &commands);
+    let harts = |text: &str| -> Vec<String> {
+        let (_, list) = text.split_once("> harts\n").unwrap();
+        list.lines().take(3).map(|line| line[2..].into()).collect()
+    };
+    let (again, output) = debug(&saved, "harts\nback\n");
+    assert_eq!(output.status.code(), Some(0), "{again}");
+    assert_eq!(harts(&text), harts(&again));
+
+    let (_, output) = debug_with(&["--harts", "2"], &saved, "");
+    assert_ne!(output.status.code(), Some(0));
+}
+
+#[test]
+fn one_hart_is_not_talked_about() {
+    let path = program("alone.bin");
+    let (text, _) = debug(&path, "answer 1\nstep\nwatch a0\nstops\nstack\nback\n");
+    assert!(!text.contains("hart"), "{text}");
+    let (text, output) = debug(&path, "harts\nhart 1\n");
+    assert_order(&text, &["* 0  0x80000000", "only hart 0"]);
+    assert_eq!(output.status.code(), Some(1));
+}

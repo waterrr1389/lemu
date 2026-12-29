@@ -21,7 +21,10 @@ use lemu::{
 use std::{
     path::Path,
     rc::Rc,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 
 /// A machine under a name, with the program it runs.
@@ -83,6 +86,7 @@ impl Subject {
     pub fn new(name: &str, loaded: Loaded) -> Result<Self, String> {
         let mut timeline = Timeline::new(loaded.run);
         timeline.go_to(loaded.position)?;
+        timeline.look_at(timeline.machine().hart());
         Ok(Self {
             name: name.into(),
             source: Arc::new(loaded.source),
@@ -93,7 +97,7 @@ impl Subject {
     }
 
     pub fn machine(&self) -> View<'_> {
-        View::next(self.timeline.machine())
+        View::new(self.timeline.machine(), self.timeline.hart())
     }
 
     pub fn symbols(&self) -> &Symbols {
@@ -201,7 +205,10 @@ impl Subject {
     pub fn when_point(&self, text: &str) -> Result<Kind, String> {
         let expression = self.placed(text, self.condition(text, None)?)?;
         match expression.unplaced(self.machine()) {
-            None => Ok(Kind::When(expression)),
+            None => Ok(Kind::When {
+                hart: self.timeline.hart(),
+                condition: expression,
+            }),
             Some(addr) => Err(format!(
                 "`{text}` needs memory at {addr:#x}, which is not there now; \
                  set this stop where it is"
@@ -221,7 +228,10 @@ impl Subject {
     pub fn change_point(&self, text: &str) -> Result<Kind, String> {
         let expression = self.parse(text)?;
         if expression.reads() != Reads::default() {
-            return self.placed(text, expression).map(Kind::Change);
+            return Ok(Kind::Change {
+                hart: self.timeline.hart(),
+                value: self.placed(text, expression)?,
+            });
         }
         // The address of an object never changes. Its value is meant.
         let addr = expression.eval(self.machine())?;
@@ -427,16 +437,27 @@ impl Subject {
         })
     }
 
-    /// The open calls at a position, outermost first. `None` if interrupted.
+    /// The open calls of the hart that is looked at, as they are at a position,
+    /// outermost first. `None` if interrupted.
     fn frames(&self, position: u64, interrupted: &AtomicBool) -> Option<Vec<Frame>> {
+        let hart = self.timeline.hart();
         let trace = self.trace(position, WINDOW, interrupted)?;
-        let frames = trace.call_stack(position);
+        let frames = trace.call_stack_of(hart, position);
         if !frames[0].partial || trace.begin() == self.timeline.recording().start() {
             return Some(frames);
         }
         // Someone was called before the window. This looks at the whole past.
         self.timeline.ask(interrupted, |recording| {
-            recording.call_stack(position, &self.program.symbols)
+            let mut search = recording.calls_at(position, &self.program.symbols).of(hart);
+            loop {
+                let stack = search.run(1 << 24);
+                if interrupted.load(Relaxed) {
+                    return None;
+                }
+                if stack.is_some() {
+                    return stack;
+                }
+            }
         })
     }
 
@@ -449,7 +470,10 @@ impl Subject {
             // Each in the address space that it ran in, and on the hart that made
             // the call: the thread may have gone on on another one since.
             let machine = self.timeline.at(position)?;
-            let machine = View::next(&machine);
+            let machine = match calls.is_empty() {
+                true => View::new(&machine, self.timeline.hart()),
+                false => View::next(&machine),
+            };
             let scope = machine.scope(self.symbols());
             // It was entered at another function if that one ended in a jump to
             // this one, or if a new process began there and returned. A name that
@@ -475,31 +499,42 @@ impl Subject {
         Some(calls)
     }
 
+    /// Steps back over a call or out of one, to where its thread was then.
+    pub fn go_back(&mut self, out: bool, interrupted: &AtomicBool) -> Result<(), String> {
+        let to = self.step_back(out, interrupted)?;
+        self.timeline.go_to(to)?;
+        // At the start, nobody may have been there but another hart.
+        if to > self.timeline.recording().start() {
+            self.timeline.look_at(self.timeline.machine().hart());
+        }
+        Ok(())
+    }
+
     /// The position a step back over or out of a call leads to.
-    pub fn step_back(&self, out: bool, interrupted: &AtomicBool) -> Result<u64, String> {
+    fn step_back(&self, out: bool, interrupted: &AtomicBool) -> Result<u64, String> {
         const INTERRUPTED: &str = "interrupted";
-        let position = self.timeline.position();
+        let (position, hart) = (self.timeline.position(), self.timeline.hart());
         let trace = self
             .trace(position, WINDOW, interrupted)
             .ok_or(INTERRUPTED)?;
         let start = self.timeline.recording().start();
-        let returned = position
-            .checked_sub(1)
-            .and_then(|before| trace.step(before));
+        let last = self.timeline.own_step(1, interrupted);
+        let last = last.map_err(|()| INTERRUPTED)?;
+        let returned = last.and_then(|last| trace.step(last).or(Some(self.step_at(last)?.step)));
         let returned = returned.and_then(|step| step.inst).is_some_and(|(raw, _)| {
             let flow = self.machine().flow(raw);
             matches!(flow, Flow::Return | Flow::TrapReturn)
         });
         if !out && !returned {
-            return Ok(position.saturating_sub(1).max(start));
+            return Ok(last.unwrap_or(start));
         }
         // What was entered before the window looks like the function that it
         // returned to.
-        if trace.begin() == start || trace.frame_at(position).0 > 0 {
+        if trace.begin() == start || trace.frame_of(hart, position).0 > 0 {
             let to = if out {
-                trace.step_out(position, false)
+                trace.step_out_of(hart, position, false)
             } else {
-                trace.step_over(position, false)
+                trace.step_over_of(hart, position, false)
             };
             if to > trace.begin() || trace.begin() == start {
                 return Ok(to);
@@ -512,7 +547,7 @@ impl Subject {
         let entered = if out {
             here.last().copied()
         } else {
-            frames(position - 1)?.get(here.len()).copied()
+            frames(last.unwrap_or(start))?.get(here.len()).copied()
         };
         let call = entered.and_then(|frame| frame.call);
         call.ok_or_else(|| "nothing here called this function".into())
@@ -620,6 +655,11 @@ impl Subject {
             Reason::Limit => String::new(),
             Reason::Start => "This is the start of the recording.".into(),
             Reason::Interrupted => "Interrupted.".into(),
+            Reason::Idle { hart, steps } => format!(
+                "Hart {hart} has not made a step in the last {}. It sleeps or gets no turn; \
+                 the same command again waits on.",
+                describe::steps(*steps)
+            ),
             Reason::Stopped(stop) => {
                 let text = describe::stop(stop, self.machine());
                 let mut letters = text.chars();
@@ -635,7 +675,10 @@ impl Subject {
                 let point = points.iter().find(|point| point.id == hit.id);
                 let text = point.map_or("", |point| &point.text);
                 let register = match point.map(|point| &point.kind) {
-                    Some(Kind::Change(Expr::Register(register))) => Some(*register),
+                    Some(Kind::Change {
+                        value: Expr::Register(register),
+                        ..
+                    }) => Some(*register),
                     _ => None,
                 };
                 let show = |value: Option<u64>| match (value, register) {

@@ -1,19 +1,19 @@
-//! One machine with its past, and the position somebody looks at.
+//! One machine with its past, and the position and hart somebody looks at.
 
 use super::{
     memory,
-    stops::{Hit, Lookout, Point},
+    stops::{Detail, Hit, Lookout, Point},
     view::View,
 };
 use crate::run::Due;
 use lemu::{
     Access, Computer, Edit, Event, Execution, Flow, Input, Machine, Observer, Progress, Recording,
-    Step, Stop, Trap,
+    Step, Stop, Trap, Wait,
     history::{Nearby, Stepper},
     riscv::Exception,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ops::Range,
     sync::{
         Arc,
@@ -25,6 +25,11 @@ use std::{
 /// Steps between two looks at the outside world while a machine runs live.
 const SLICE: u64 = 1_000_000;
 
+/// Steps of the other harts after which one that makes none is given up. That is a
+/// second of the machine's clock: a timer that it waits for may ring later, so whoever
+/// is told has to be able to wait on.
+const PATIENCE: u64 = 100_000_000;
+
 #[derive(Clone)]
 pub struct Timeline {
     run: Execution<Machine>,
@@ -33,6 +38,11 @@ pub struct Timeline {
     past: Option<Box<Machine>>,
     /// Makes looking around here cheap.
     nearby: RefCell<Nearby<Machine>>,
+    /// The hart that is looked at, which need not make the next step.
+    hart: u8,
+    /// Where a movement ended at a place, and the hart that stood there.
+    reached: Option<(u64, u8)>,
+    patience: u64,
 }
 
 /// How a machine that runs live is connected with the outside, between parts of
@@ -68,6 +78,71 @@ enum Goal {
     /// The end of a step over or out.
     Step(Box<Stepper>),
     Leave(Leaving),
+    Own(Own),
+}
+
+/// Ends once a hart has made some steps, however many others make in between.
+struct Own {
+    hart: u8,
+    /// How many steps are left.
+    left: u64,
+    /// Whether to go on after them until the hart is about to make another.
+    before_next: bool,
+    /// The position after its last step, or where this began.
+    since: Option<u64>,
+    patience: u64,
+    given_up: bool,
+}
+
+impl Own {
+    /// `made` is the hart that made a step since the last question.
+    fn arrived(&mut self, machine: &Machine, made: Option<u8>) -> bool {
+        let position = machine.position();
+        if made == Some(self.hart) {
+            self.left = self.left.saturating_sub(1);
+            self.since = Some(position);
+        }
+        let since = *self.since.get_or_insert(position);
+        if self.left == 0 && (!self.before_next || machine.hart() == self.hart) {
+            return true;
+        }
+        self.given_up = position - since >= self.patience;
+        self.given_up
+    }
+}
+
+/// Counts the steps of a hart, and stops after the one with the number `wanted`,
+/// from 0 on.
+struct Count {
+    hart: u8,
+    wanted: Option<u64>,
+    first: Option<u64>,
+    /// The position when asked last, and the hart that was about to go on.
+    now: Option<(u64, u8)>,
+    made: u64,
+}
+
+impl Count {
+    fn new(hart: u8, wanted: Option<u64>) -> Self {
+        Self {
+            hart,
+            wanted,
+            first: None,
+            now: None,
+            made: 0,
+        }
+    }
+}
+
+impl Observer<Machine> for Count {
+    fn stop(&mut self, machine: &Machine) -> bool {
+        let position = machine.position();
+        self.first.get_or_insert(position);
+        let last = self.now.replace((position, machine.hart()));
+        let made = last.is_some_and(|last| last.0 < position && last.1 == self.hart);
+        self.made += u64::from(made);
+        made && self.wanted == Some(self.made - 1)
+    }
 }
 
 /// Ends once an instruction has led out of a range of addresses. The handler of
@@ -175,6 +250,10 @@ struct Listener<'a> {
     lookout: Lookout<'a>,
     goal: Goal,
     arrived: bool,
+    /// The position when asked last, and the hart that was about to go on.
+    now: Option<(u64, u8)>,
+    /// The hart that made the last step.
+    made: Option<u8>,
     due: Option<Due>,
     /// Whether there is a goal or a time, so that runs with only points ask
     /// once before each step.
@@ -183,10 +262,15 @@ struct Listener<'a> {
 
 impl Listener<'_> {
     fn arrived_or_due(&mut self, machine: &Machine) -> bool {
+        let position = machine.position();
+        let last = self.now.replace((position, machine.hart()));
+        let made = last.filter(|last| last.0 < position).map(|last| last.1);
+        self.made = made.or(self.made);
         self.arrived |= match &mut self.goal {
             Goal::Nothing => false,
             Goal::Step(stepper) => stepper.stop(machine),
             Goal::Leave(leaving) => leaving.arrived(machine),
+            Goal::Own(own) => own.arrived(machine, made),
         };
         self.arrived || self.due.is_some_and(|due| due.has_passed(machine))
     }
@@ -202,6 +286,11 @@ impl Observer<Machine> for Listener<'_> {
     fn stop(&mut self, machine: &Machine) -> bool {
         let more = self.more && self.arrived_or_due(machine);
         self.lookout.stop(machine) || more
+    }
+    fn hart(&mut self, hart: u8, pc: u64) {
+        if let Goal::Step(stepper) = &mut self.goal {
+            Observer::<Machine>::hart(&mut **stepper, hart, pc);
+        }
     }
     #[inline]
     fn fetch(&mut self, pc: u64, raw: u32, len: u8) {
@@ -224,7 +313,7 @@ impl Observer<Machine> for Listener<'_> {
     #[inline]
     fn trap(&mut self, trap: Trap, to: u64) {
         match &mut self.goal {
-            Goal::Nothing => {}
+            Goal::Nothing | Goal::Own(_) => {}
             Goal::Step(stepper) => Observer::<Machine>::trap(&mut **stepper, trap, to),
             Goal::Leave(leaving) => leaving.interrupt = trap.interrupt,
         }
@@ -240,6 +329,12 @@ pub enum Reason {
     Limit,
     /// The machine cannot go on by itself.
     Stopped(Stop<Exception>),
+    /// The hart that was to make a step has made none for so many steps of the
+    /// machine.
+    Idle {
+        hart: u8,
+        steps: u64,
+    },
     /// Going back reached the first position.
     Start,
     Interrupted,
@@ -268,9 +363,12 @@ fn cancellable<T>(interrupted: &AtomicBool, search: impl FnOnce(Arc<Progress>) -
 impl Timeline {
     pub fn new(run: Execution<Machine>) -> Self {
         Self {
+            hart: run.machine().hart(),
             run,
             past: None,
             nearby: RefCell::default(),
+            reached: None,
+            patience: PATIENCE,
         }
     }
 
@@ -281,6 +379,18 @@ impl Timeline {
 
     pub fn position(&self) -> u64 {
         self.machine().position()
+    }
+
+    /// The hart that is looked at. A movement that ends at what a hart did, or is
+    /// about to do, goes over to that one.
+    pub fn hart(&self) -> u8 {
+        self.hart
+    }
+
+    /// Looks at another hart. Panics if there is none with this number.
+    pub fn look_at(&mut self, hart: u8) {
+        assert!(hart < self.machine().harts(), "there is no hart {hart}");
+        self.hart = hart;
     }
 
     /// The last position that has been executed.
@@ -346,16 +456,50 @@ impl Timeline {
         self.follow(limit, points, Goal::Nothing, interrupted, Exchange(live))
     }
 
-    /// The same, but also ends where a stepper does.
+    /// The same, but also ends where a stepper does. It is made when the hart that
+    /// is looked at is about to make a step, and so follows the thread there.
     pub fn step(
         &mut self,
-        stepper: Stepper,
+        stepper: impl FnOnce(&Machine) -> Stepper,
         points: &[Point],
+        interrupted: &AtomicBool,
+        mut live: impl FnMut(&mut Execution<Machine>),
+    ) -> Reason {
+        if self.machine().hart() != self.hart {
+            let goal = self.own(0, true);
+            let reason = self.follow(u64::MAX, points, goal, interrupted, Exchange(&mut live));
+            if reason != Reason::Limit {
+                return reason;
+            }
+        }
+        let goal = Goal::Step(Box::new(stepper(self.machine())));
+        self.follow(u64::MAX, points, goal, interrupted, Exchange(live))
+    }
+
+    /// Runs forward until the hart that is looked at has made some steps, while the
+    /// others take their turns.
+    pub fn steps(
+        &mut self,
+        count: u64,
         interrupted: &AtomicBool,
         live: impl FnMut(&mut Execution<Machine>),
     ) -> Reason {
-        let (goal, live) = (Goal::Step(Box::new(stepper)), Exchange(live));
-        self.follow(u64::MAX, points, goal, interrupted, live)
+        if self.machine().harts() == 1 {
+            return self.forward(count, &[], interrupted, live);
+        }
+        let goal = self.own(count, false);
+        self.follow(u64::MAX, &[], goal, interrupted, Exchange(live))
+    }
+
+    fn own(&self, left: u64, before_next: bool) -> Goal {
+        Goal::Own(Own {
+            hart: self.hart,
+            left,
+            before_next,
+            since: None,
+            patience: self.patience,
+            given_up: false,
+        })
     }
 
     /// Runs forward to the first point, connected with the outside by `live`.
@@ -379,30 +523,69 @@ impl Timeline {
         points: &[Point],
         goal: Goal,
         interrupted: &AtomicBool,
+        live: impl Live,
+    ) -> Reason {
+        let start = self.position();
+        let reached = self.reached.filter(|reached| reached.0 == start);
+        let passed = 1 << self.hart | reached.map_or(0, |reached| 1 << reached.1);
+        let mut listener = Listener {
+            lookout: Lookout::first(points, start, passed, self.edits()),
+            goal,
+            arrived: false,
+            now: None,
+            made: None,
+            due: None,
+            more: false,
+        };
+        let mut reason = self.follow_with(&mut listener, limit, points, interrupted, live);
+        match (&listener.goal, &reason) {
+            // The thread may have come to another hart.
+            (Goal::Step(_), Reason::Limit) => self.hart = listener.made.unwrap_or(self.hart),
+            (Goal::Own(own), Reason::Limit) if own.given_up => {
+                let (hart, steps) = (own.hart, own.patience);
+                reason = Reason::Idle { hart, steps };
+            }
+            (_, Reason::Stopped(Stop::Halted(_) | Stop::Fault(_)))
+            | (_, Reason::Stopped(Stop::Waiting(Wait::Answer { .. }))) => {
+                self.hart = self.machine().hart();
+            }
+            _ => self.look_at_cause(&reason),
+        }
+        reason
+    }
+
+    /// Goes over to the hart that caused a hit, if that is why a movement ended.
+    fn look_at_cause(&mut self, reason: &Reason) {
+        if let Reason::Hit(hit) = reason {
+            self.hart = hit.hart;
+            let is_place = matches!(hit.detail, Detail::Reached | Detail::Unasked(_));
+            self.reached = is_place.then_some((hit.step, hit.hart));
+        }
+    }
+
+    fn follow_with(
+        &mut self,
+        listener: &mut Listener,
+        limit: u64,
+        points: &[Point],
+        interrupted: &AtomicBool,
         mut live: impl Live,
     ) -> Reason {
         let start = self.position();
         let target = start.saturating_add(limit);
-        let mut listener = Listener {
-            lookout: Lookout::first(points, start, self.edits()),
-            goal,
-            arrived: false,
-            due: None,
-            more: false,
-        };
         listener.set_due(None);
         if self.is_past() {
             let to = target.min(self.end());
             let machine = cancellable(interrupted, |progress| {
                 let recording = self.recording().with_progress(progress);
                 let mut nearby = self.nearby.borrow_mut();
-                nearby.replay(&recording, start, to, &mut listener)
+                nearby.replay(&recording, start, to, listener)
             });
             let Some(machine) = machine else {
                 return Reason::Interrupted;
             };
             self.past = (machine.position() < self.end()).then(|| machine.into());
-            if let Some(hit) = listener.lookout.hit {
+            if let Some(hit) = listener.lookout.hit.take() {
                 return Reason::Hit(hit);
             }
             if listener.arrived || self.position() == target {
@@ -417,10 +600,10 @@ impl Timeline {
             let stop = match due {
                 None if plain => self.run.run(steps),
                 Some(due) if plain => self.run.run_until(steps, |machine| due.has_passed(machine)),
-                _ => self.run.run_with(steps, &mut listener),
+                _ => self.run.run_with(steps, listener),
             };
             live.exchange(&mut self.run);
-            if let Some(hit) = listener.lookout.hit {
+            if let Some(hit) = listener.lookout.hit.take() {
                 return Reason::Hit(hit);
             }
             if listener.arrived {
@@ -458,11 +641,60 @@ impl Timeline {
         };
         let to = hit.as_ref().map_or(target, |hit| hit.step);
         self.go_to(to).expect("the position is in the recording");
-        match hit {
+        let reason = match hit {
             Some(hit) => Reason::Hit(hit),
             None if limit > here - first => Reason::Start,
             None => Reason::Limit,
+        };
+        self.look_at_cause(&reason);
+        reason
+    }
+
+    /// Goes back before the last steps of the hart that is looked at, and of
+    /// others in between.
+    pub fn steps_back(&mut self, count: u64, interrupted: &AtomicBool) -> Reason {
+        if self.machine().harts() == 1 || count == 0 {
+            return self.back(count, &[], interrupted);
         }
+        match self.own_step(count, interrupted) {
+            Err(()) => Reason::Interrupted,
+            Ok(found) => {
+                let to = found.unwrap_or(self.recording().start());
+                self.go_to(to).expect("the position is in the recording");
+                found.map_or(Reason::Start, |_| Reason::Limit)
+            }
+        }
+    }
+
+    /// The position of a step that the hart that is looked at made before this
+    /// position: of the last one, the one before, and so on for a `count` of 1, 2.
+    /// `None` if it has not made so many. An error means that this was interrupted.
+    pub fn own_step(&self, count: u64, interrupted: &AtomicBool) -> Result<Option<u64>, ()> {
+        let (start, here) = (self.recording().start(), self.position());
+        if self.machine().harts() == 1 {
+            let step = here.checked_sub(count);
+            return Ok(step.filter(|step| *step >= start));
+        }
+        let left = Cell::new(count);
+        // Where a stretch begins, and the number of the step in it.
+        let found = |counted: Count| {
+            let index = counted.made.checked_sub(left.get());
+            left.set(left.get().saturating_sub(counted.made));
+            counted.first.zip(index)
+        };
+        let count = || Count::new(self.hart, None);
+        let Some((first, index)) = self.backwards(start..here, interrupted, count, found)? else {
+            return Ok(None);
+        };
+        cancellable(interrupted, |progress| {
+            let recording = self.recording().with_progress(progress);
+            let mut nearby = self.nearby.borrow_mut();
+            let mut count = Count::new(self.hart, Some(index));
+            let after = nearby
+                .replay(&recording, first, here, &mut count)
+                .ok_or(())?;
+            Ok(Some(after.position() - 1))
+        })
     }
 
     /// The last hit in a range. An error means that the search was interrupted.
@@ -600,7 +832,11 @@ impl Timeline {
     /// the inputs that follow here, until it gets others.
     pub fn fork(&self) -> Self {
         let run = self.run.fork_at(self.position());
-        Self::new(run.expect("the position is in the recording"))
+        Self {
+            hart: self.hart,
+            reached: self.reached,
+            ..Self::new(run.expect("the position is in the recording"))
+        }
     }
 
     /// Changes the machine here. In the past that begins another future, and
@@ -678,13 +914,21 @@ fn refused(input: &Input, harts: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::{super::expr, super::stops::Kind, *};
-    use lemu::{Accesses, Config, Program, Step, Symbols, Watch, riscv::Xlen};
+    use lemu::{
+        Accesses, Config, Program, Step, Symbols, Watch,
+        riscv::{Turns, Xlen},
+    };
 
     const BASE: u64 = 0x8000_0000;
 
     /// Counts in a0 for ever, stores the count, and every fourth time also a
     /// half of it.
     fn counting() -> Timeline {
+        counting_on(1, Turns::default())
+    }
+
+    /// The same on several harts, which store to the same places.
+    fn counting_on(harts: u8, turns: Turns) -> Timeline {
         let image = [
             0x8000_15b7_u32, // lui a1, 0x80001
             0x0015_0513,     // loop: addi a0, a0, 1
@@ -696,7 +940,13 @@ mod tests {
         ];
         let image: Vec<u8> = image.iter().flat_map(|word| word.to_le_bytes()).collect();
         let program = Program::load("counting", &image).unwrap();
-        let machine = program.machine_with(Config::default()).unwrap();
+        let machine = program
+            .machine_with(Config {
+                harts,
+                turns,
+                ..Config::default()
+            })
+            .unwrap();
         Timeline::new(Execution::new(machine))
     }
 
@@ -713,8 +963,9 @@ mod tests {
     }
 
     /// Where each kind of point stops in a run, found by looking at every
-    /// position: the step, and where running forward stops for it.
-    fn expected(timeline: &Timeline, point: &Point) -> Vec<(u64, u64)> {
+    /// position: the step, where running forward stops for it, and the hart that
+    /// caused it.
+    fn expected(timeline: &Timeline, point: &Point) -> Vec<(u64, u64, u8)> {
         let recording = timeline.recording();
         let edits = timeline.edits();
         let all: Vec<Machine> = (recording.start()..=recording.end())
@@ -729,19 +980,22 @@ mod tests {
                     addr, condition, ..
                 } => {
                     let holds = |c: &expr::Expr| c.eval(View::next(machine)).unwrap() != 0;
-                    machine.pc_of(0) == *addr && condition.as_ref().is_none_or(holds)
+                    machine.pc_of(machine.hart()) == *addr && condition.as_ref().is_none_or(holds)
                 }
-                Kind::When(condition) => {
+                Kind::When { hart, condition } => {
                     let holds =
-                        |machine: &Machine| condition.eval(View::next(machine)).unwrap() != 0;
+                        |machine: &Machine| condition.eval(View::new(machine, *hart)).unwrap() != 0;
                     holds(machine) && before.is_some_and(|before| !holds(before))
                 }
-                Kind::Change(value) => {
+                Kind::Change { hart, value } => {
                     let differs = |before: &Machine| {
-                        value.eval(View::next(before)) != value.eval(View::next(machine))
+                        value.eval(View::new(before, *hart))
+                            != value.eval(View::new(machine, *hart))
                     };
-                    if before.is_some_and(differs) && !edits.contains(&position) {
-                        found.push((position - 1, position));
+                    if let Some(before) = before.filter(|before| differs(before))
+                        && !edits.contains(&position)
+                    {
+                        found.push((position - 1, position, before.hart()));
                     }
                     false
                 }
@@ -752,50 +1006,84 @@ mod tests {
                     };
                     let step = Step::take(&mut machine.clone()).unwrap();
                     if step.accesses.iter().any(concerns) && at + 1 < all.len() {
-                        found.push((position, position + 1));
+                        found.push((position, position + 1, machine.hart()));
                     }
                     false
                 }
             };
             if hit {
-                found.push((position, position));
+                let hart = match &point.kind {
+                    Kind::When { .. } => before.expect("it began to hold").hart(),
+                    _ => machine.hart(),
+                };
+                found.push((position, position, hart));
             }
         }
         found
     }
 
-    fn check(timeline: &Timeline, point: &Point, hits: &[(u64, u64)], from: u64) {
-        let points = std::slice::from_ref(point);
-        let mut looking = timeline.clone();
-        looking.go_to(from).unwrap();
-        let length = timeline.end() - from;
-        let reason = looking.forward(length, points, &quiet(), |_| {});
-        match hits.iter().find(|hit| hit.1 > from) {
-            Some(&(step, stop)) => {
-                assert!(
-                    matches!(&reason, Reason::Hit(hit) if hit.step == step),
-                    "{point:?} from {from}: {reason:?}, not {step}"
-                );
-                assert_eq!(looking.position(), stop, "{point:?} from {from}");
-            }
-            None => assert_eq!(reason, Reason::Limit, "{point:?} from {from}"),
-        }
-
-        looking.go_to(from).unwrap();
-        let reason = looking.back(u64::MAX, points, &quiet());
-        match hits.iter().rfind(|hit| hit.0 < from) {
-            Some(&(step, _)) => {
-                assert!(
-                    matches!(&reason, Reason::Hit(hit) if hit.step == step),
-                    "{point:?} back from {from}: {reason:?}, not {step}"
-                );
-                assert_eq!(looking.position(), step, "{point:?} back from {from}");
-            }
-            None => assert_eq!(reason, Reason::Start, "{point:?} back from {from}"),
+    /// Goes from a position to the closest hits, whichever hart is looked at.
+    fn check(timeline: &Timeline, point: &Point, hits: &[(u64, u64, u8)], from: u64) {
+        for hart in 0..timeline.machine().harts() {
+            check_from(timeline, point, hits, (from, hart));
         }
     }
 
-    fn points(timeline: &Timeline) -> Vec<Point> {
+    fn check_from(
+        timeline: &Timeline,
+        point: &Point,
+        hits: &[(u64, u64, u8)],
+        (from, hart): (u64, u8),
+    ) {
+        let what = format!("{point:?} from {from}, looking at hart {hart}");
+        let points = std::slice::from_ref(point);
+        let mut looking = timeline.clone();
+        looking.reached = None;
+        looking.go_to(from).unwrap();
+        looking.look_at(hart);
+        let length = timeline.end() - from;
+        let reason = looking.forward(length, points, &quiet(), |_| {});
+        // Another hart than this one that stands at a place has not been seen.
+        let unseen = |hit: &(u64, u64, u8)| {
+            matches!(point.kind, Kind::Code { .. }) && hit.1 == from && hit.2 != hart
+        };
+        match hits.iter().find(|hit| hit.1 > from || unseen(hit)) {
+            Some(&(step, stop, by)) => {
+                assert!(
+                    matches!(&reason, Reason::Hit(hit) if (hit.step, hit.hart) == (step, by)),
+                    "{what}: {reason:?}, not {step} by {by}"
+                );
+                assert_eq!((looking.position(), looking.hart()), (stop, by), "{what}");
+            }
+            None => {
+                assert_eq!(reason, Reason::Limit, "{what}");
+                assert_eq!(looking.hart(), hart, "{what}");
+            }
+        }
+
+        looking.go_to(from).unwrap();
+        looking.look_at(hart);
+        let reason = looking.back(u64::MAX, points, &quiet());
+        match hits.iter().rfind(|hit| hit.0 < from) {
+            Some(&(step, _, by)) => {
+                assert!(
+                    matches!(&reason, Reason::Hit(hit) if (hit.step, hit.hart) == (step, by)),
+                    "back, {what}: {reason:?}, not {step} by {by}"
+                );
+                assert_eq!(
+                    (looking.position(), looking.hart()),
+                    (step, by),
+                    "back, {what}"
+                );
+            }
+            None => {
+                assert_eq!(reason, Reason::Start, "back, {what}");
+                assert_eq!(looking.hart(), hart, "back, {what}");
+            }
+        }
+    }
+
+    fn points(timeline: &Timeline, hart: u8) -> Vec<Point> {
         let symbols = Symbols::default();
         let names = expr::Names::new(View::next(timeline.machine()), &symbols);
         let parse = |text| expr::parse(text, &names).unwrap();
@@ -817,9 +1105,18 @@ mod tests {
                 condition: Some(parse("a0 % 5 == 2")),
                 owner: None,
             },
-            Kind::When(parse("a0 & 4 != 0")),
-            Kind::Change(parse("u16[0x80001004]")),
-            Kind::Change(parse("a2 == 0")),
+            Kind::When {
+                hart,
+                condition: parse("a0 & 4 != 0"),
+            },
+            Kind::Change {
+                hart,
+                value: parse("u16[0x80001004]"),
+            },
+            Kind::Change {
+                hart,
+                value: parse("a2 == 0"),
+            },
             access(0x8000_1005, 1),
             access(0x8000_1002, 4),
         ];
@@ -846,7 +1143,7 @@ mod tests {
         let addr = 0x8000_1004;
         timeline.edit(Edit::Memory { addr, bytes }).unwrap();
         timeline.forward(60, &[], &quiet(), |_| {});
-        for point in points(&timeline) {
+        for point in points(&timeline, 0) {
             let hits = expected(&timeline, &point);
             assert!(!hits.is_empty(), "{point:?}");
             for from in 0..=120 {
@@ -881,7 +1178,13 @@ mod tests {
         let names = expr::Names::new(View::next(timeline.machine()), &symbols);
         let parse = |text| expr::parse(text, &names).unwrap();
         // It begins to hold by the edit.
-        let begins = point(1, Kind::When(parse("a0 >= 1000000")));
+        let begins = point(
+            1,
+            Kind::When {
+                hart: 0,
+                condition: parse("a0 >= 1000000"),
+            },
+        );
         // The program was about to be there when the edit led it away.
         let place = Kind::Code {
             addr: left,
@@ -940,7 +1243,16 @@ mod tests {
         let value = expr::parse("u8[0x80200000]", &names).unwrap();
         let mapped = expr::parse("u8[0x80200000] == 2", &names).unwrap();
         drop(names);
-        for kind in [Kind::When(mapped), Kind::Change(value.clone())] {
+        for kind in [
+            Kind::When {
+                hart: 0,
+                condition: mapped,
+            },
+            Kind::Change {
+                hart: 0,
+                value: value.clone(),
+            },
+        ] {
             let point = point(1, kind);
             let hits = expected(&timeline, &point);
             assert!(hits.len() >= 7, "{point:?}: {hits:?}");
@@ -951,7 +1263,10 @@ mod tests {
         // What was meant when asked is one place, which never changes.
         let place = point(
             1,
-            Kind::Change(value.placed(View::next(timeline.machine()))),
+            Kind::Change {
+                hart: 0,
+                value: value.placed(View::next(timeline.machine())),
+            },
         );
         assert!(expected(&timeline, &place).is_empty());
         check(&timeline, &place, &[], 0);
@@ -968,7 +1283,16 @@ mod tests {
         // It begins to hold once, long ago.
         let rare = expr::parse("a0 >= 1000", &names).unwrap();
         drop(names);
-        for kind in [Kind::When(rare.clone()), Kind::Change(rare)] {
+        for kind in [
+            Kind::When {
+                hart: 0,
+                condition: rare.clone(),
+            },
+            Kind::Change {
+                hart: 0,
+                value: rare,
+            },
+        ] {
             let points = [point(1, kind)];
             timeline.go_to(timeline.end()).unwrap();
             let reason = timeline.back(u64::MAX, &points, &quiet());
@@ -1214,5 +1538,233 @@ mod tests {
         let reason = timeline.go_on(Some(0..0), &points, &quiet(), Alone);
         assert!(matches!(reason, Reason::Hit(_)), "{reason:?}");
         assert_eq!(timeline.machine().pc_of(0), HANDLER);
+    }
+
+    fn short_turns() -> [Turns; 3] {
+        let turns = |mean, seed| Turns { mean, seed };
+        [turns(1, None), turns(2, Some(1)), turns(9, Some(2))]
+    }
+
+    #[test]
+    fn points_of_a_hart_stop_among_the_steps_of_others() {
+        for turns in short_turns() {
+            let mut timeline = counting_on(3, turns);
+            timeline.forward(60, &[], &quiet(), |_| {});
+            let value = 1000;
+            let (hart, index) = (1, 10);
+            timeline
+                .edit(Edit::Register { hart, index, value })
+                .unwrap();
+            timeline
+                .send(vec![Input::Turn { hart: 2, steps: 5 }])
+                .unwrap();
+            timeline.forward(60, &[], &quiet(), |_| {});
+            for point in points(&timeline, 1) {
+                let hits = expected(&timeline, &point);
+                assert!(!hits.is_empty(), "{point:?}");
+                for from in 0..=120 {
+                    check(&timeline, &point, &hits, from);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn going_on_leaves_the_place_that_was_reached_whichever_hart_is_looked_at() {
+        let mut timeline = counting_on(
+            2,
+            Turns {
+                mean: 3,
+                seed: None,
+            },
+        );
+        let place = Kind::Code {
+            addr: BASE + 4,
+            condition: None,
+            owner: None,
+        };
+        let points = [point(1, place)];
+        let mut last = None;
+        for _ in 0..20 {
+            let reason = timeline.forward(1000, &points, &quiet(), |_| {});
+            assert!(matches!(reason, Reason::Hit(_)), "{reason:?}");
+            assert!(Some(timeline.position()) > last);
+            last = Some(timeline.position());
+            timeline.look_at(1 - timeline.hart());
+        }
+    }
+
+    #[test]
+    fn steps_of_a_hart_are_counted_among_those_of_others() {
+        for turns in short_turns() {
+            let mut timeline = counting_on(3, turns);
+            timeline.forward(200, &[], &quiet(), |_| {});
+            timeline
+                .send(vec![Input::Turn { hart: 1, steps: 3 }])
+                .unwrap();
+            timeline.forward(200, &[], &quiet(), |_| {});
+            let made: Vec<u8> = (0..400)
+                .map(|position| timeline.at(position).unwrap().hart())
+                .collect();
+            for (from, hart) in (150..250).flat_map(|from| (0..3).map(move |hart| (from, hart))) {
+                let own = |position: &usize| made[*position] == hart;
+                for count in [1, 2, 7] {
+                    let what = format!("{count} of hart {hart} from {from}");
+                    let mut looking = timeline.clone();
+                    looking.go_to(from as u64).unwrap();
+                    looking.look_at(hart);
+                    let reason = looking.steps(count as u64, &quiet(), |_| {});
+                    let last = (from..400).filter(own).nth(count - 1).unwrap();
+                    assert_eq!(reason, Reason::Limit, "{what}");
+                    let there = (looking.position(), looking.hart());
+                    assert_eq!(there, (last as u64 + 1, hart), "{what}");
+
+                    looking.go_to(from as u64).unwrap();
+                    let reason = looking.steps_back(count as u64, &quiet());
+                    let first = (0..from).rev().filter(own).nth(count - 1).unwrap();
+                    assert_eq!(reason, Reason::Limit, "back, {what}");
+                    let there = (looking.position(), looking.hart());
+                    assert_eq!(there, (first as u64, hart), "back, {what}");
+                }
+            }
+            timeline.go_to(30).unwrap();
+            assert_eq!(timeline.steps_back(31, &quiet()), Reason::Start);
+            assert_eq!(timeline.position(), 0);
+        }
+    }
+
+    #[test]
+    fn a_hart_that_sleeps_does_not_keep_a_step_waiting_for_ever() {
+        // Hart 1 waits for an interrupt that nobody enables; the others count.
+        let mut timeline = counting_on(2, Turns::default());
+        let bytes = 0x1050_0073_u32.to_le_bytes().into(); // wfi
+        timeline
+            .edit(Edit::Memory {
+                addr: BASE + 0x100,
+                bytes,
+            })
+            .unwrap();
+        timeline
+            .edit(Edit::Pc {
+                hart: 1,
+                value: BASE + 0x100,
+            })
+            .unwrap();
+        timeline.look_at(1);
+        timeline.patience = 2000;
+        assert_eq!(timeline.steps(1, &quiet(), |_| {}), Reason::Limit);
+        let from = timeline.position();
+        let idle = Reason::Idle {
+            hart: 1,
+            steps: 2000,
+        };
+        assert_eq!(timeline.steps(1, &quiet(), |_| {}), idle);
+        assert_eq!((timeline.position(), timeline.hart()), (from + 2000, 1));
+        // The same in what has been recorded, and for a step over a call.
+        timeline.go_to(from).unwrap();
+        assert_eq!(timeline.steps(1, &quiet(), |_| {}), idle);
+        let symbols = Arc::default();
+        let over = |machine: &Machine| Stepper::over(machine, &symbols);
+        assert_eq!(timeline.step(over, &[], &quiet(), |_| {}), idle);
+        assert_eq!(timeline.hart(), 1);
+        // Its only step was the one that put it to sleep.
+        assert_eq!(timeline.steps_back(1, &quiet()), Reason::Limit);
+        assert_eq!(timeline.position(), from - 1);
+        assert_eq!(timeline.steps_back(1, &quiet()), Reason::Start);
+    }
+
+    #[test]
+    fn a_hart_that_an_input_wakes_stops_at_the_place_where_it_slept() {
+        for woken in [0, 1] {
+            let mut timeline = counting_on(
+                2,
+                Turns {
+                    mean: 3,
+                    seed: None,
+                },
+            );
+            // wfi, and then the place.
+            let bytes = [0x73, 0, 0x50, 0x10, 0x13, 0, 0, 0].into();
+            let addr = BASE + 0x100;
+            timeline.edit(Edit::Memory { addr, bytes }).unwrap();
+            for hart in [0, 1] {
+                let index = 0x304; // mie
+                timeline
+                    .edit(Edit::Control {
+                        hart,
+                        index,
+                        value: 8,
+                    })
+                    .unwrap();
+                timeline.edit(Edit::Pc { hart, value: addr }).unwrap();
+            }
+            let place = Kind::Code {
+                addr: addr + 4,
+                condition: None,
+                owner: None,
+            };
+            let points = [point(1, place)];
+            // The one that sleeps last is told about, since nobody else goes on.
+            let reason = timeline.forward(100, &points, &quiet(), |_| {});
+            let Reason::Hit(hit) = reason else {
+                panic!("{reason:?}")
+            };
+            assert_eq!((hit.step, hit.hart), (2, 1));
+            let waiting = Reason::Stopped(Stop::Waiting(Wait::Interrupt));
+            assert_eq!(timeline.forward(100, &points, &quiet(), |_| {}), waiting);
+            // Who sleeps did not cause anything.
+            timeline.look_at(1 - woken);
+            assert_eq!(timeline.forward(100, &points, &quiet(), |_| {}), waiting);
+            assert_eq!(timeline.hart(), 1 - woken);
+
+            timeline.reached = None;
+            timeline
+                .send(vec![Input::Interrupt {
+                    hart: woken,
+                    cause: 3,
+                }])
+                .unwrap();
+            let reason = timeline.forward(1, &points, &quiet(), |_| {});
+            assert!(
+                matches!(&reason, Reason::Hit(hit) if (hit.step, hit.hart) == (2, woken)),
+                "{woken}: {reason:?}"
+            );
+            assert_eq!((timeline.position(), timeline.hart()), (2, woken));
+            // If the other one is stepped, this one's way into a fault is not its.
+            if woken == 0 {
+                let symbols = Arc::default();
+                let over = |machine: &Machine| Stepper::over(machine, &symbols);
+                let mut asleep = Timeline::new(timeline.run.fork_at(2).unwrap());
+                let interrupt = Input::Interrupt { hart: 0, cause: 3 };
+                asleep.send(vec![interrupt]).unwrap();
+                asleep.look_at(1);
+                let reason = asleep.step(over, &[], &quiet(), |_| {});
+                assert!(
+                    matches!(reason, Reason::Stopped(Stop::Fault(_))),
+                    "{reason:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_over_is_about_the_hart_that_is_looked_at() {
+        let symbols = Arc::default();
+        for turns in short_turns() {
+            let mut timeline = counting_on(3, turns);
+            timeline.forward(300, &[], &quiet(), |_| {});
+            for (from, hart) in (0..200).flat_map(|from| (0..3).map(move |hart| (from, hart))) {
+                let mut looking = timeline.clone();
+                looking.go_to(from).unwrap();
+                looking.look_at(hart);
+                let mut same = looking.clone();
+                assert_eq!(same.steps(1, &quiet(), |_| {}), Reason::Limit);
+                let over = |machine: &Machine| Stepper::over(machine, &symbols);
+                let reason = looking.step(over, &[], &quiet(), |_| {});
+                assert_eq!(reason, Reason::Limit);
+                let there = (looking.position(), looking.hart());
+                assert_eq!(there, (same.position(), hart), "from {from}");
+            }
+        }
     }
 }
