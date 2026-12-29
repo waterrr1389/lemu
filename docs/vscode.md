@@ -115,8 +115,9 @@ C/C++ has no Pause while a command after `-exec` runs. For a long way back, use
 ## Several harts
 
 With `--harts 3`, each hart is a thread in the call stack, with its own functions
-and variables. Native Debug names them `hart 0` to `hart 2`; C/C++ numbers them
-from 1, so `[1]` is hart 0. When one stops, all stop.
+and variables. Native Debug names them `hart 0` to `hart 2`, and says `asleep`
+where one waits in `wfi`; C/C++ numbers them from 1, so `[1]` is hart 0. When one
+stops, all stop.
 
 With C/C++, a step moves the hart that is chosen in the call stack while the others
 run on; commands after `-exec` need `-exec thread 2` to choose one, here hart 1.

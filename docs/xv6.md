@@ -75,10 +75,11 @@ and save the run:
 lemu run --harts 3 --save run.lemu --disk fs.img kernel/kernel
 ```
 
-This matters most in `cow`, where harts share the counts of who uses a page.
-`usertests` takes two to four times the work of a run with one hart. Passing is no
-proof; `make grade` on QEMU is what counts. But if a test fails, end the machine with
-Ctrl+C, and you can [go back through that run](#example-two-harts-and-one-list).
+This matters most in `cow`, where harts share the counts of who uses a page. `usertests`
+takes about a third more work than with one hart, and two and a half times as much in
+`pgtbl` and `fs`, where harts without work do not sleep. Passing is no proof;
+`make grade` on QEMU is what counts. But if a test fails, end the machine with Ctrl+C,
+and you can [go back through that run](#example-two-harts-and-one-list).
 
 `make grade` starts QEMU itself, on the same port as here. End `lemu gdb` first,
 or it says that QEMU appears to be running already. It also begins with
@@ -128,10 +129,11 @@ pass but you doubt your code, let the harts change more often, and in other orde
 lemu run --harts 4 --turns 100 --seed 1 --disk fs.img --input input.txt kernel/kernel
 ```
 
-`--turns` is how many steps a hart makes on average before the next one goes on,
-300 if you do not say. Try 100 and 30, each with several seeds. The same seed
-with the same input file gives the same run again. What you type yourself arrives
-at another moment each time, and then only a saved run brings it back.
+`--turns` is how many steps a hart makes on average before the next one goes on, 300
+if you do not say. A hart that finds a lock taken ends its turn there. Try 100 and 30,
+each with several seeds. The same seed with the same input file gives the same run
+again. What you type yourself arrives at another moment each time, and then only a
+saved run brings it back.
 
 Two mistakes can stay hidden, because a hart sees at once what another one has
 stored: a missing memory barrier, which shows only if the compiler has moved
@@ -256,42 +258,56 @@ lemu gdb lost.lemu --port $(make -s print-gdbport)
 
 Start GDB in another terminal, as above. It is at the end of the run. `kfree` reads the
 head of the list and replaces it one line later. Did another hart come in between? GDB
-can ask that at the second line, and go back to the last time it was so:
+can ask that at the second line. Going back, GDB would find the last time, which may be
+a consequence of an earlier one. So go to the start, and forward to the first:
 
 ```text
-(gdb) break kalloc.c:60 if kmem.freelist != r->next
 (gdb) reverse-continue
-Thread 4 hit Breakpoint 1, kfree (pa=0x87f43000) at kernel/kalloc.c:60
+Reached end of recorded history; stopping.
+(gdb) break kalloc.c:60 if kmem.freelist != r->next
+(gdb) continue
+Thread 3 hit Breakpoint 1, kfree (pa=0x87f44000) at kernel/kalloc.c:60
 60        kmem.freelist = r;
 (gdb) print r->next
 $1 = (struct run *) 0x87f46000
 (gdb) print kmem.freelist
-$2 = (struct run *) 0x87f19000
+$2 = (struct run *) 0x87f43000
 ```
 
-Hart 3 has read `0x87f46000`, but that is no longer the head. Who changed it?
+This `continue` takes a while, here 40 seconds, because the machine stops for GDB each
+time a page is freed, to look at the condition. Hart 2 has read `0x87f46000`, but that
+is no longer the head. Who changed it?
 
 ```text
 (gdb) watch -l kmem.freelist
 (gdb) reverse-continue
-Thread 1 hit Hardware watchpoint 2: -location kmem.freelist
+Thread 4 hit Hardware watchpoint 2: -location kmem.freelist
 
-Old value = (struct run *) 0x87f19000
+Old value = (struct run *) 0x87f43000
 New value = (struct run *) 0x87f46000
-0x0000000080000116 in kalloc () at kernel/kalloc.c:74
-74          kmem.freelist = r->next;
+kfree (pa=0x87f43000) at kernel/kalloc.c:60
+60        kmem.freelist = r;
 (gdb) info threads
   Id   Target Id         Frame
-* 1    Thread 1 (hart 0) 0x0000000080000116 in kalloc () at kernel/kalloc.c:74
-  2    Thread 2 (hart 1) 0x0000000080005f12 in acquire (...) at kernel/spinlock.c:64
-  3    Thread 3 (hart 2) 0x0000000080001288 in scheduler () at kernel/proc.c:452
-  4    Thread 4 (hart 3) kfree (pa=0x87f43000) at kernel/kalloc.c:60
+  1    Thread 1 (hart 0) scheduler () at kernel/proc.c:453
+  2    Thread 2 (hart 1) 0x0000000080005eac in holding (...) at kernel/spinlock.c:479
+  3    Thread 3 (hart 2) kfree (pa=0x87f44000) at kernel/kalloc.c:60
+* 4    Thread 4 (hart 3) kfree (pa=0x87f43000) at kernel/kalloc.c:60
 ```
 
-Hart 0 was just taking `0x87f46000` for itself. Going back, GDB shows the later value as
-the old one. Then hart 3 puts it on the list again behind its own page, and the next to
-ask for a page gets one that is in use. Hart 0 does hold the lock, but that helps only if
-hart 3 asks for it, too.
+Going back, GDB shows the later value as the old one. Hart 3 was freeing a page at the
+same moment. When hart 2 goes on, it puts its own page before `0x87f46000`, and
+`0x87f43000` is on no list any more: it is lost. If the hart in between takes a page
+instead, that page comes back to the list while it is in use, and the panic is near.
+
+`kalloc` reads the head and replaces it, too, and loses a page that is freed in between.
+If a test says `losing pages` and `kfree` was never disturbed, ask there, at the
+instruction that stores the new head. `disassemble kalloc` shows it, and which register
+holds `r`. Here it is:
+
+```text
+(gdb) break *0x80000116 if kmem.freelist != $s1
+```
 
 The same question works for other mistakes in locking: stop where a hart writes what it
 has worked out, on the condition that what it had read is no longer true.
