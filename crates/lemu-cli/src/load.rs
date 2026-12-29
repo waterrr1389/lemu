@@ -352,9 +352,7 @@ fn read(
             return Err("a saved execution has its machine and arguments already".into());
         }
         if harts.is_none() && saved.source.harts > 1 {
-            return Err(
-                "only `lemu run` and `lemu debug` take a machine with several harts yet".into(),
-            );
+            return Err("`lemu gdb` cannot open a machine with several harts yet".into());
         }
         let (program, run) = open(&saved, interrupted)?;
         return Ok(Loaded {

@@ -17,6 +17,17 @@ const PROGRAM: [u32; 7] = [
     0x0001_2503, // 14: lw a0, 0(sp)
     0x0010_0073, // 18: ebreak
 ];
+/// Each hart, whose number is in `a0`, calls a function that adds one to a counter
+/// of all, and then goes round for ever.
+const HARTS: [u32; 7] = [
+    0x8000_13b7, // 00: lui t2, 0x80001
+    0x0010_0e13, // 04: li t3, 1
+    0x00c0_00ef, // 08: jal 14
+    0x0010_0093, // 0c: li ra, 1
+    0x0000_006f, // 10: j 10
+    0x01c3_a02f, // 14: amoadd.w zero, t3, (t2)
+    0x0000_8067, // 18: ret
+];
 /// Runs for ever.
 const LOOP: [u32; 1] = [0x0000_006f];
 
@@ -78,10 +89,15 @@ impl Client {
     }
 
     fn load(&mut self, name: &str, program: &[u32]) -> Value {
+        self.load_with(name, program, json!({}))
+    }
+
+    fn load_with(&mut self, name: &str, program: &[u32], mut options: Value) -> Value {
         let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
         let image = program.iter().flat_map(|word| word.to_le_bytes());
         std::fs::write(&path, image.collect::<Vec<_>>()).unwrap();
-        self.call("load", json!({"path": path}))
+        options["path"] = json!(path);
+        self.call("load", options)
     }
 }
 
@@ -163,7 +179,7 @@ fn mistakes_say_what_would_be_right() {
         (
             "run",
             json!({"stop": "break main"}),
-            "it has: machine, stops",
+            "it has: machine, hart, stops",
         ),
         (
             "run",
@@ -175,6 +191,14 @@ fn mistakes_say_what_would_be_right() {
         ("memory", json!({"address": 4}), "no memory at 0x4"),
         ("registers", json!({"machine": "x"}), "there are main"),
         ("goto", json!({"position": 5}), "there are 0 to 0"),
+        ("registers", json!({"hart": 1}), "no hart 1; main has 1"),
+        ("load", json!({"path": "x", "harts": 9}), "from 1 to 8"),
+        ("load", json!({"path": "x", "seed": 9}), "at least 2"),
+        (
+            "load",
+            json!({"path": "x", "harts": 2, "turns": 0}),
+            "from 1 on",
+        ),
         ("change", json!({}), "nothing to change"),
         ("change", json!({"press": "A"}), "no keyboard"),
         ("screen", json!({}), "`nemu` has one"),
@@ -305,4 +329,103 @@ fn it_is_a_server_of_the_model_context_protocol() {
     let text = done["content"][0]["text"].as_str().unwrap();
     let data: Value = serde_json::from_str(text).unwrap();
     assert_eq!(data["steps"][0]["registers"]["t0"], "0x10000000");
+}
+
+#[test]
+fn one_of_several_harts_is_asked_about_and_stepped() {
+    let mut client = Client::new();
+    let turns = json!({"harts": 3, "turns": 2, "seed": 1});
+    let loaded = client.load_with("serve-harts.bin", &HARTS, turns);
+    assert_eq!(loaded["hart"], 0);
+
+    // Three steps of hart 2, among which others made some.
+    let stepped = client.call("step", json!({"hart": 2, "steps": 3}));
+    let steps = stepped["steps"].as_array().unwrap();
+    let places: Vec<_> = steps
+        .iter()
+        .inspect(|step| assert_eq!(step["hart"], 2))
+        .map(|step| step["pc"].as_str().unwrap())
+        .collect();
+    assert_eq!(places, ["0x80000000", "0x80000004", "0x80000008"]);
+    assert_eq!(
+        (&stepped["hart"], &stepped["pc"]),
+        (&json!(2), &json!("0x80000014"))
+    );
+    assert!(stepped["position"].as_u64() > Some(3), "{stepped}");
+    let there = stepped["position"].clone();
+
+    let registers = client.call("registers", json!({}));
+    assert_eq!(
+        (&registers["hart"], &registers["registers"]["a0"]),
+        (&json!(2), &json!("0x2"))
+    );
+    let calls = client.call("stack", json!({}));
+    assert_eq!(calls["calls"][0]["pc"], "0x80000014");
+    assert_eq!(calls["calls"][1]["pc"], "0x80000008");
+    let value = client.call("evaluate", json!({"hart": 1, "expressions": "a0"}));
+    assert_eq!(value["a0"], "0x1 = 1");
+    let machines = client.call("machines", json!({}));
+    let harts = machines["machines"][0]["harts"].as_array().unwrap();
+    assert_eq!(harts.len(), 3);
+    assert_eq!(
+        (&harts[2]["hart"], &harts[2]["pc"]),
+        (&json!(2), &json!("0x80000014"))
+    );
+    let next = harts.iter().filter(|hart| hart["steps_next"] == true);
+    assert_eq!(next.count(), 1);
+
+    // Out of the function, and back over the call.
+    let out = client.call("step", json!({"hart": 2, "calls": "out"}));
+    assert_eq!(
+        (&out["hart"], &out["pc"]),
+        (&json!(2), &json!("0x8000000c"))
+    );
+    let steps = out["steps"].as_array().unwrap();
+    assert!(steps.iter().all(|step| step["hart"] == 2), "{out}");
+    let back = client.call("step", json!({"calls": "over", "back": true}));
+    assert_eq!(
+        (&back["hart"], &back["pc"]),
+        (&json!(2), &json!("0x80000008"))
+    );
+    let back = client.call("step", json!({"back": true, "steps": 2}));
+    assert_eq!(
+        (&back["hart"], &back["pc"]),
+        (&json!(2), &json!("0x80000000"))
+    );
+
+    // The number of a step means the hart that makes it, unless one is named.
+    let step = client.call("goto", json!({"position": 0}));
+    assert_eq!(step["hart"], 0);
+    let step = client.call("goto", json!({"position": there, "hart": 2}));
+    assert_eq!(
+        (&step["hart"], &step["pc"]),
+        (&json!(2), &json!("0x80000014"))
+    );
+
+    // A stop leads to the hart that caused it.
+    client.call("goto", json!({"position": "start", "hart": 0}));
+    let stops = json!(["break 0x80000018 if a0 == 1"]);
+    let hit = client.call("run", json!({"stops": stops}));
+    assert_eq!(
+        (&hit["hart"], &hit["pc"]),
+        (&json!(1), &json!("0x80000018"))
+    );
+    client.call("goto", json!({"position": "start"}));
+    let hit = client.call("run", json!({"hart": 2, "stops": ["watch ra"]}));
+    assert_eq!((&hit["hart"], &hit["step"]["hart"]), (&json!(2), &json!(2)));
+
+    client.call("fork", json!({"name": "other"}));
+    client.call("change", json!({"hart": 1, "set": {"s0": 7}}));
+    let result = client.call("compare", json!({"with": "main"}));
+    assert_eq!(result["at_the_ends"]["hart 1 s0"], json!(["0x7", "0x0"]));
+
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("serve-harts.lemu");
+    client.call("save", json!({"path": path}));
+    let opened = client.call("load", json!({"path": path, "name": "opened"}));
+    let machines = client.call("machines", json!({}));
+    assert_eq!(
+        machines["machines"][1]["harts"],
+        machines["machines"][2]["harts"]
+    );
+    assert_eq!(opened["position"], hit["position"]);
 }

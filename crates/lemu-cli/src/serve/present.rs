@@ -4,6 +4,7 @@
 use crate::debug::{
     describe,
     session::{Done, Subject, Writer},
+    view::View,
 };
 use lemu::{
     Access, AccessKind, Computer, Location, Machine, Scope, WrittenBy,
@@ -47,10 +48,32 @@ pub fn here(subject: &Subject) -> Map<String, Value> {
     if subject.timeline.is_past() {
         here.insert("end".into(), subject.timeline.end().into());
     }
+    of_hart(&mut here, machine);
     here.extend(place(machine.pc(), &subject.scope()));
     let next = describe::instruction(machine, machine.pc(), &subject.scope());
     here.insert("next".into(), next.map(|instruction| instruction.2).into());
     here
+}
+
+/// Says which hart it is, if there are several.
+fn of_hart(to: &mut Map<String, Value>, machine: View) {
+    if machine.harts() > 1 {
+        to.insert("hart".into(), machine.hart().into());
+    }
+}
+
+/// Where each hart of a machine is.
+pub fn harts(subject: &Subject) -> Value {
+    let computer = subject.machine().computer();
+    let harts = (0..computer.harts()).map(|hart| {
+        let machine = View::new(computer, hart);
+        let mut here = Map::new();
+        of_hart(&mut here, machine);
+        here.extend(place(machine.pc(), &machine.scope(subject.symbols())));
+        here.insert("steps_next".into(), (hart == computer.hart()).into());
+        Value::Object(here)
+    });
+    harts.collect::<Vec<_>>().into()
 }
 
 fn place(pc: u64, symbols: &Scope<Machine>) -> Map<String, Value> {
@@ -107,6 +130,7 @@ pub fn step(subject: &Subject, done: &Done) -> Value {
     let symbols = machine.scope(subject.symbols());
     let mut result = Map::new();
     result.insert("position".into(), done.position.into());
+    of_hart(&mut result, machine);
     result.extend(place(step.pc, &symbols));
     if let Some((raw, _)) = step.inst {
         let label = |to| symbols.label(to);

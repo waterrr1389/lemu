@@ -491,6 +491,24 @@ impl Timeline {
         self.follow(u64::MAX, &[], goal, interrupted, Exchange(live))
     }
 
+    /// The same one by one, for few steps, with the position of each that was made.
+    pub fn each_step(
+        &mut self,
+        count: u64,
+        interrupted: &AtomicBool,
+        mut live: impl FnMut(&mut Execution<Machine>),
+    ) -> (Reason, Vec<u64>) {
+        let mut made = vec![];
+        for _ in 0..count {
+            let reason = self.steps(1, interrupted, &mut live);
+            if reason != Reason::Limit {
+                return (reason, made);
+            }
+            made.push(self.position() - 1);
+        }
+        (Reason::Limit, made)
+    }
+
     fn own(&self, left: u64, before_next: bool) -> Goal {
         Goal::Own(Own {
             hart: self.hart,

@@ -7,17 +7,21 @@ use super::{
 use crate::{
     debug::{
         describe,
-        session::{Session, Subject},
+        session::{Done, Session, Subject},
         stops::Detail,
         timeline::Reason,
         view::View,
     },
     load, number, picture,
+    run::Run,
 };
 use lemu::{
     Computer, Input, Location, Machine,
     history::Stepper,
-    riscv::nemu::{KEYS, key_code},
+    riscv::{
+        Turns,
+        nemu::{KEYS, key_code},
+    },
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -83,6 +87,14 @@ fn machine() -> Value {
     })
 }
 
+fn hart() -> Value {
+    json!({
+        "type": "integer",
+        "description": "Of several harts, the one whose registers and addresses are meant; \
+                        without it, the one used last or that caused the last stop",
+    })
+}
+
 fn location() -> Value {
     json!({
         "type": "string",
@@ -113,6 +125,18 @@ pub const TOOLS: &[Tool] = &[
                 },
                 "rv64": {"type": "boolean", "description": "Run a flat image as a 64-bit program"},
                 "args": {"type": "string", "description": "The arguments of an AM program"},
+                "harts": {
+                    "type": "integer",
+                    "description": "How many harts take turns on the memory, from 1 to 8; 1 if left out",
+                },
+                "turns": {
+                    "type": "integer",
+                    "description": "Steps of a turn on average; shorter ones show races more often",
+                },
+                "seed": {
+                    "type": "integer",
+                    "description": "Another order of the harts for each number; the same one repeats a run",
+                },
             })
         },
         required: &["path"],
@@ -126,6 +150,7 @@ pub const TOOLS: &[Tool] = &[
         parameters: || {
             json!({
                 "machine": machine(),
+                "hart": hart(),
                 "stops": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -147,10 +172,12 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "step",
-        about: "Execute a few instructions and tell what each did.",
+        about: "Execute a few instructions and tell what each did. Of several harts, one is \
+                stepped while the others take their turns.",
         parameters: || {
             json!({
                 "machine": machine(),
+                "hart": hart(),
                 "steps": {"type": "integer", "description": "1 if left out"},
                 "calls": {
                     "type": "string",
@@ -171,6 +198,7 @@ pub const TOOLS: &[Tool] = &[
         parameters: || {
             json!({
                 "machine": machine(),
+                "hart": hart(),
                 "position": {"type": ["integer", "string"], "description": "A step count, `start` or `end`"},
             })
         },
@@ -181,7 +209,7 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "registers",
         about: "All registers, and the control registers that are not zero.",
-        parameters: || json!({"machine": machine()}),
+        parameters: || json!({"machine": machine(), "hart": hart()}),
         required: &[],
         looks: true,
         run: registers,
@@ -192,6 +220,7 @@ pub const TOOLS: &[Tool] = &[
         parameters: || {
             json!({
                 "machine": machine(),
+                "hart": hart(),
                 "expressions": {"type": "array", "items": {"type": "string"}},
             })
         },
@@ -205,6 +234,7 @@ pub const TOOLS: &[Tool] = &[
         parameters: || {
             json!({
                 "machine": machine(),
+                "hart": hart(),
                 "address": {"type": ["string", "integer"], "description": "An expression, such as `sp`"},
                 "size": {"type": ["integer", "string"], "description": "In bytes; 64 if left out"},
                 "as": {"type": "string", "enum": ["words", "bytes", "text"]},
@@ -220,6 +250,7 @@ pub const TOOLS: &[Tool] = &[
         parameters: || {
             json!({
                 "machine": machine(),
+                "hart": hart(),
                 "at": {"type": ["string", "integer"], "description": "Where to begin, such as `main`; the pc if left out"},
                 "count": {"type": "integer", "description": "16 if left out"},
             })
@@ -255,6 +286,7 @@ pub const TOOLS: &[Tool] = &[
         parameters: || {
             json!({
                 "machine": machine(),
+                "hart": hart(),
                 "containing": {"type": "string", "description": "Part of the name"},
             })
         },
@@ -265,7 +297,7 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "stack",
         about: "The open calls, innermost first, with the position each call was made at.",
-        parameters: || json!({"machine": machine()}),
+        parameters: || json!({"machine": machine(), "hart": hart()}),
         required: &[],
         looks: true,
         run: stack,
@@ -286,7 +318,7 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "last_write",
         about: "The step that wrote a register or memory last, before the present position.",
-        parameters: || json!({"machine": machine(), "location": location()}),
+        parameters: || json!({"machine": machine(), "hart": hart(), "location": location()}),
         required: &["location"],
         looks: true,
         run: last_write,
@@ -295,7 +327,7 @@ pub const TOOLS: &[Tool] = &[
         name: "origin",
         about: "Where a value came from: every place it was copied from, the latest first, up to \
                 the step that computed it or read it from outside.",
-        parameters: || json!({"machine": machine(), "location": location()}),
+        parameters: || json!({"machine": machine(), "hart": hart(), "location": location()}),
         required: &["location"],
         looks: true,
         run: origin,
@@ -307,6 +339,7 @@ pub const TOOLS: &[Tool] = &[
         parameters: || {
             json!({
                 "machine": machine(),
+                "hart": hart(),
                 "set": {
                     "type": "object",
                     "description": "Values by location, both expressions: {\"a0\": 5, \"*counter\": \"a1 + 1\", \"pc\": \"main\"}. A floating point register also takes a number: {\"fa0\": 1.5}, or \"1.5f\" for single precision",
@@ -354,7 +387,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "machines",
-        about: "All machines, and where each one is.",
+        about: "All machines, and where each one and its harts are.",
         parameters: || json!({}),
         required: &[],
         looks: true,
@@ -416,8 +449,35 @@ impl Server {
             self.current = self.session.find(name)?;
         }
         let subject = self.session.subjects.get_mut(self.current);
-        subject.ok_or_else(|| "no machine is loaded; call `load` first".into())
+        let subject = subject.ok_or("no machine is loaded; call `load` first")?;
+        if let Some(hart) = arguments.count("hart")? {
+            let harts = subject.machine().harts();
+            let known = u8::try_from(hart).ok().filter(|hart| *hart < harts);
+            let known = known
+                .ok_or_else(|| format!("there is no hart {hart}; {} has {harts}", subject.name))?;
+            subject.timeline.look_at(known);
+        }
+        Ok(subject)
     }
+}
+
+/// How many harts a new machine gets, and their turns.
+fn harts(arguments: &Arguments) -> Result<(u8, Turns), String> {
+    let harts = arguments.count("harts")?.unwrap_or(1);
+    let harts = u8::try_from(harts).ok().filter(|n| (1..=8).contains(n));
+    let harts = harts.ok_or("`harts` is a number from 1 to 8")?;
+    let mean = arguments.count("turns")?;
+    let mean = mean.map(|steps| u32::try_from(steps).ok().filter(|steps| *steps > 0));
+    let mean = match mean {
+        Some(None) => return Err("`turns` is a number of steps from 1 on".into()),
+        Some(mean) => mean,
+        None => None,
+    };
+    let seed = arguments.count("seed")?;
+    if harts < 2 && (mean.is_some() || seed.is_some()) {
+        return Err("`turns` and `seed` need `harts` of at least 2".into());
+    }
+    load::turns(harts, mean, seed).map(|turns| (harts, turns))
 }
 
 fn load_program(server: &mut Server, arguments: &Arguments) -> Outcome {
@@ -440,7 +500,8 @@ fn load_program(server: &mut Server, arguments: &Arguments) -> Outcome {
         rv64: arguments.flag("rv64")?,
         args: arguments.text("args")?.map(Into::into),
     };
-    let loaded = load::load_with(&options, None, Some(&server.interrupted))?;
+    let harts = harts(arguments)?;
+    let loaded = load::load_with(&options, Some(harts), Some(&server.interrupted))?;
     let subject = Subject::new(&name, loaded)?;
     let mut result = present::here(&subject);
     result.insert("board".into(), subject.source.board.clone().into());
@@ -514,7 +575,8 @@ fn stopped(reason: &Reason, limit: u64, machine: View) -> String {
         Reason::Interrupted => "interrupted".into(),
         Reason::Idle { hart, steps } => {
             format!(
-                "hart {hart} has not made a step in {}",
+                "hart {hart} has not made a step in {}; it sleeps or gets no turn, and \
+                 `step` again waits on",
                 describe::steps(*steps)
             )
         }
@@ -540,14 +602,21 @@ fn step(server: &mut Server, arguments: &Arguments) -> Outcome {
     let mut printed = vec![];
     subject.timeline.discard_output();
     let mut reason = Reason::Limit;
+    let mut listed = None;
     match (calls, back) {
         ("into", false) => {
             let timeline = &mut subject.timeline;
-            reason = timeline.forward(steps, &[], &interrupted, |run| {
-                printed.extend(run.take_output());
-            });
+            let live = |run: &mut Run| printed.extend(run.take_output());
+            if steps <= LISTED {
+                let made;
+                (reason, made) = timeline.each_step(steps, &interrupted, live);
+                let made = made.into_iter().filter_map(|at| subject.step_at(at));
+                listed = Some(made.collect());
+            } else {
+                reason = timeline.steps(steps, &interrupted, live);
+            }
         }
-        ("into", true) => reason = subject.timeline.back(steps, &[], &interrupted),
+        ("into", true) => reason = subject.timeline.steps_back(steps, &interrupted),
         ("over" | "out", _) => {
             for _ in 0..steps {
                 if back {
@@ -580,10 +649,15 @@ fn step(server: &mut Server, arguments: &Arguments) -> Outcome {
         );
     }
     let after = subject.timeline.position();
-    if (1..=LISTED).contains(&after.saturating_sub(before)) {
-        let done = subject
+    if listed.is_none() && (1..=LISTED).contains(&after.saturating_sub(before)) {
+        let mut done = subject
             .recent(after - before, &interrupted)
             .ok_or("interrupted")?;
+        let hart = subject.timeline.hart();
+        done.retain(|done| done.step.hart == hart);
+        listed = Some(done);
+    }
+    if let Some(done) = listed.filter(|done: &Vec<Done>| !done.is_empty()) {
         let done = done.iter().map(|done| present::step(subject, done));
         result.insert("steps".into(), done.collect::<Vec<_>>().into());
     }
@@ -600,6 +674,13 @@ fn goto(server: &mut Server, arguments: &Arguments) -> Outcome {
         _ => arguments.count("position")?.unwrap_or(0),
     };
     timeline.go_to(position)?;
+    // The number of a step means that one, whichever hart makes it.
+    let numbered = arguments
+        .get("position")
+        .is_some_and(|position| !matches!(position.as_str(), Some("start" | "end")));
+    if numbered && arguments.get("hart").is_none() {
+        timeline.look_at(timeline.machine().hart());
+    }
     Ok(present::here(subject).into())
 }
 
@@ -908,6 +989,9 @@ fn machines(server: &mut Server, _: &Arguments) -> Outcome {
     let machines = server.session.subjects.iter().map(|subject| {
         let mut result = present::here(subject);
         result.insert("program".into(), subject.program.name.clone().into());
+        if subject.machine().harts() > 1 {
+            result.insert("harts".into(), present::harts(subject));
+        }
         if let Some((parent, position)) = &subject.parent {
             let parent = json!({"machine": parent, "until": position});
             result.insert("shares_the_past_of".into(), parent);

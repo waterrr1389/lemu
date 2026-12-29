@@ -670,15 +670,9 @@ fn step(debugger: &mut Debugger, text: &str) -> Result<String, String> {
         if !few {
             return timeline.steps(steps, &interrupted, |run| terminal.exchange(run));
         }
-        // One by one, to know which they were among those of other harts.
-        for _ in 0..steps {
-            let reason = timeline.steps(1, &interrupted, |run| terminal.exchange(run));
-            if reason != Reason::Limit {
-                return reason;
-            }
-            done.push(timeline.position() - 1);
-        }
-        Reason::Limit
+        let reason;
+        (reason, done) = timeline.each_step(steps, &interrupted, |run| terminal.exchange(run));
+        reason
     };
     let line = debugger.moved(&[], |timeline| attached(timeline, run));
     let subject = debugger.subject();

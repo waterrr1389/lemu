@@ -195,8 +195,8 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 - 不支持向量扩展。
 - 不支持网络设备。
-- 多个 hart 仅可用于 `lemu run --harts`、`lemu debug --harts` 和库中的 `Config::harts`。
-  `lemu serve`、`lemu gdb`、Studio 和 Python 只支持一个 hart。
+- 多个 hart 仅可用于 `lemu run`、`lemu debug`、`lemu serve` 和库中。
+  `lemu gdb`、Studio 和 Python 只支持一个 hart。
 - 仅支持 RISC-V。计划支持 AArch64。
 - 在 Windows 上，`lemu run` 仅接受来自文件或管道的输入，不支持终端输入。
 
