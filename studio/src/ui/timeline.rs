@@ -577,8 +577,10 @@ impl Studio {
         )
     }
 
-    /// The title above the names of the runs. It is dragged out of the window
-    /// like a tab, and has the menu of the history.
+    /// The row above the names of the runs, level with the ruler, with the
+    /// menu of the history. In the main window it names the history and is
+    /// dragged out of the window like a tab; in its own window the strip
+    /// above already names it.
     fn history_title(&self, time: Time, cx: &mut Context<Self>) -> Stateful<Div> {
         let studio = cx.weak_entity();
         let main = time == Time::Main;
@@ -588,13 +590,13 @@ impl Studio {
             .debug_selector(|| "history-title".into())
             .h(px(RULER))
             .flex_shrink_0()
-            .pl(px(if main { 6. } else { 12. }))
+            .pl(px(6.))
             .pr_3()
             .gap(px(6.))
-            .when(main, |s| s.child(grip()))
-            .child(text("History", TEXT).font_weight(FontWeight::MEDIUM))
             .when(main, |s| {
-                s.cursor_grab()
+                s.child(grip())
+                    .child(text("History", TEXT).font_weight(FontWeight::MEDIUM))
+                    .cursor_grab()
                     .hover(|s| s.bg(rgb(HOVER)))
                     .on_hover(cx.listener(|this, inside: &bool, _, cx| {
                         this.point_at(workbench::Pointing::HistoryTitle, *inside, cx);
