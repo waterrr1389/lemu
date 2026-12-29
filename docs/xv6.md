@@ -60,17 +60,48 @@ them out, without solutions. They work, except for two:
 
 - `net` needs a network card on a PCI bus. LeMU has neither, and the kernel of
   this branch panics in `pci_init` before the shell starts.
-- `lock` is about harts that wait for each other. With one hart nobody waits:
-  the first test of `kalloctest` says OK before anything is solved, and
-  `rwlktest` waits for harts that are not there. QEMU does the same with
-  `CPUS=1`, so use QEMU with several harts to judge a solution. xv6 itself runs
-  here, and GDB works with it. `lemu run --harts 3` runs xv6 on three harts,
-  without a debugger.
+- `lock` needs four harts, which `lemu gdb` does not have. With one, the first
+  test of `kalloctest` says OK before anything is solved, and `rwlktest` waits
+  for harts that are not there. So run its tests with
+  [`lemu run`](#the-lock-lab).
 
 `make grade` starts QEMU itself, on the same port as here. End `lemu gdb` first,
 or it says that QEMU appears to be running already. It also begins with
 `make clean`, so build the kernel, `fs.img` and `.gdbinit` again before you go
 on here.
+
+### The lock lab
+
+```sh
+printf 'rwlktest\n' > input.txt
+lemu run --harts 4 --disk fs.img --input input.txt kernel/kernel
+```
+
+The shell of xv6 reads the command from the file. Ctrl+C ends the machine. The
+tests come out as on QEMU: `kalloctest` and `rwlktest` fail before the lab is
+solved, and a correct solution passes them and `usertests -q`. They take longer,
+since LeMU does the work of all harts one after the other: `rwlktest` about 20
+seconds, the other two about ten minutes each.
+
+Passing is no proof, here or on QEMU. QEMU runs the harts at the same time and
+finds a mistake in locking at least as often in one run, and `make grade` uses it,
+so run the tests there too. What LeMU adds is that you can choose the order and
+repeat it. A mistake shows here only if the harts change at the wrong moment. If
+the tests pass but you doubt your code, let the harts change more often, and in
+other orders:
+
+```sh
+lemu run --harts 4 --turns 100 --seed 1 --disk fs.img --input input.txt kernel/kernel
+```
+
+`--turns` is how many steps a hart makes on average before the next one goes on,
+300 if you do not say. Try 100 and 30, each with several seeds. The same seed
+with the same input file gives the same run again, so what went wrong once can
+be repeated. What you type yourself arrives at another moment each time.
+
+Two mistakes can stay hidden, because a hart sees at once what another one has
+stored: a missing memory barrier, which shows only if the compiler has moved
+something, and a missing `sfence.vma` on another hart, which never shows.
 
 ## Going back
 
