@@ -617,7 +617,7 @@ impl Studio {
         let all = (width >= WIDE || !says).then_some(all);
         let hints = self.hints(w).into_iter().take(keys).chain(all);
         let running = matches!(w.frame.status, Status::Running) && w.frame.rate > 0. && !past;
-        let mode = match w.state().privilege() {
+        let mode = match w.on_hart().privilege() {
             0 => "User mode",
             1 => "Supervisor mode",
             _ => "Machine mode",

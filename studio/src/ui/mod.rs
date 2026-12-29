@@ -18,6 +18,7 @@ mod screen;
 mod settings;
 mod state;
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "there is one hart")]
 mod tests;
 mod text_input;
 pub mod theme;
@@ -41,7 +42,7 @@ use lemu_studio::engine::examples::EXAMPLES;
 use lemu_studio::engine::{
     keys::{machine_key, terminal_bytes},
     listing::Listing,
-    machine::{Line, board_with, has_keyboard, line},
+    machine::{Line, OnHart, board_with, has_keyboard, line},
     pace::Speed,
     past::Question,
     session::{Change, Command, Status},
@@ -372,7 +373,7 @@ impl Studio {
     fn add_names(&mut self, paths: Vec<(PathBuf, bool)>, cx: &mut Context<Self>) {
         let Some(w) = &self.workspace else { return };
         let mut symbols = Symbols::clone(&w.symbols);
-        let state = w.state().clone();
+        let (state, hart) = (w.state().clone(), w.on_hart().hart());
         let ticket = self.opened;
         self.opening = Some("Reading names".into());
         let work = cx.background_spawn(async move {
@@ -382,7 +383,7 @@ impl Studio {
                 file.add_to(&mut symbols)?;
                 files.push(file);
             }
-            let listing = Listing::new(&state, &symbols);
+            let listing = Listing::new(OnHart::new(&state, hart), &symbols);
             Ok::<_, String>((files, Arc::new(symbols), listing))
         });
         cx.spawn(async move |this, cx| {
@@ -806,7 +807,7 @@ impl Studio {
             }
             SetPc => {
                 w.send(Command::Edit(Edit::Pc {
-                    hart: w.state().hart(),
+                    hart: w.on_hart().hart(),
                     value: w.line(),
                 }));
                 w.cursor = None;
@@ -1239,7 +1240,7 @@ impl Studio {
             }
             Purpose::Interrupt => {
                 let cause = u8::try_from(parse_value(text, 8)?).map_err(|e| e.to_string())?;
-                let hart = w.state().hart();
+                let hart = w.on_hart().hart();
                 w.send(Command::Send(lemu::Input::Interrupt { hart, cause }));
             }
             Purpose::Step => {

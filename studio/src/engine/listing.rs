@@ -1,7 +1,7 @@
 //! The program as rows of instructions.
 
-use super::machine::instruction_len;
-use lemu::{Computer, Machine, Scope, Symbols};
+use super::machine::{OnHart, instruction_len};
+use lemu::{Machine, Scope, Symbols};
 use std::{collections::BTreeSet, ops::Range};
 
 /// Instructions added around code that the program did not declare.
@@ -22,9 +22,9 @@ pub struct Listing {
 }
 
 impl Listing {
-    pub fn new(state: &Machine, symbols: &Symbols) -> Self {
+    pub fn new(state: OnHart, symbols: &Symbols) -> Self {
         let mut listing = Self::default();
-        let names = symbols.scope(state, state.hart());
+        let names = state.scope(symbols);
         for range in symbols.code() {
             // Data between functions must not shift the ones after it.
             let mut starts = symbols.functions().map(|f| f.addr).peekable();
@@ -71,7 +71,7 @@ impl Listing {
     /// Whether the rows from `addr` on are the instructions that are there now.
     /// Programs also execute what they were not declared to contain, and one
     /// address can be different code in every process.
-    pub fn fits(&self, addr: u64, state: &Machine, symbols: &Symbols) -> bool {
+    pub fn fits(&self, addr: u64, state: OnHart, symbols: &Symbols) -> bool {
         let (found, end) = Self::found(addr, state, symbols);
         let rows = &self.rows[self.between(addr, end)];
         // Only declared code may end earlier.
@@ -81,7 +81,7 @@ impl Listing {
     }
 
     /// Replaces the rows from `addr` on by the instructions that are there now.
-    pub fn include(&mut self, addr: u64, state: &Machine, symbols: &Symbols) {
+    pub fn include(&mut self, addr: u64, state: OnHart, symbols: &Symbols) {
         let (found, end) = Self::found(addr, state, symbols);
         let old = self.between(addr, end);
         self.rows.splice(old, found.rows);
@@ -93,9 +93,9 @@ impl Listing {
     }
 
     /// Some instructions from `addr` on, and where they end.
-    fn found(addr: u64, state: &Machine, symbols: &Symbols) -> (Self, u64) {
+    fn found(addr: u64, state: OnHart, symbols: &Symbols) -> (Self, u64) {
         let mut found = Self::default();
-        let names = symbols.scope(state, state.hart());
+        let names = state.scope(symbols);
         // As in the whole listing, a function begins where it says.
         let reach = addr..addr.saturating_add(4 * FOUND as u64);
         let programs = names.programs().map(|program| program.symbols());
@@ -152,7 +152,7 @@ mod tests {
         let state = state(&[0x0013, 0, 0x0001, 0xffff, 0x0013, 0]);
         let code = std::iter::once(BASE..BASE + 12).collect();
         let symbols = Symbols::new([function(BASE), function(BASE + 8)], code);
-        let listing = Listing::new(&state, &symbols);
+        let listing = Listing::new(OnHart::next(&state), &symbols);
         // The data looks like the start of a longer instruction, and yet the
         // function after it begins where it begins.
         assert_eq!(addrs(&listing), [0, 4, 6, 8]);
@@ -165,12 +165,12 @@ mod tests {
     fn undeclared_code_is_added_where_it_runs() {
         let state = state(&[0x0013, 0, 0x0013, 0, 0x0001, 0x0001]);
         let symbols = Symbols::default();
-        let mut listing = Listing::new(&state, &symbols);
+        let mut listing = Listing::new(OnHart::next(&state), &symbols);
         assert!(listing.rows().is_empty());
         let mut include = |addr| {
-            let fitted = listing.fits(addr, &state, &symbols);
-            listing.include(addr, &state, &symbols);
-            assert!(listing.fits(addr, &state, &symbols));
+            let fitted = listing.fits(addr, OnHart::next(&state), &symbols);
+            listing.include(addr, OnHart::next(&state), &symbols);
+            assert!(listing.fits(addr, OnHart::next(&state), &symbols));
             (fitted, addrs(&listing))
         };
         let (fitted, rows) = include(BASE + 8);
@@ -185,7 +185,7 @@ mod tests {
         assert!(!fitted);
         assert_eq!(rows[..4], [0, 2, 4, 8]);
         assert!(include(BASE + 4).0);
-        assert!(listing.fits(0x10, &state, &symbols));
+        assert!(listing.fits(0x10, OnHart::next(&state), &symbols));
     }
 
     #[test]
@@ -195,10 +195,10 @@ mod tests {
         let other = state(&[0x0001, 0x0013, 0, 0x0001]);
         let symbols = Symbols::default();
         let mut listing = Listing::default();
-        listing.include(BASE, &one, &symbols);
+        listing.include(BASE, OnHart::next(&one), &symbols);
         assert_eq!(addrs(&listing)[..3], [0, 4, 8]);
-        assert!(!listing.fits(BASE, &other, &symbols));
-        listing.include(BASE, &other, &symbols);
+        assert!(!listing.fits(BASE, OnHart::next(&other), &symbols));
+        listing.include(BASE, OnHart::next(&other), &symbols);
         assert_eq!(addrs(&listing)[..4], [0, 2, 6, 8]);
     }
 
@@ -207,12 +207,12 @@ mod tests {
         let state = state(&[0x0001; 200]);
         let symbols = Symbols::default();
         let mut listing = Listing::default();
-        listing.include(BASE, &state, &symbols);
+        listing.include(BASE, OnHart::next(&state), &symbols);
         let last = BASE + 2 * (FOUND as u64 - 1);
         assert_eq!(listing.find(last), Some(FOUND - 1));
-        assert!(!listing.fits(last, &state, &symbols));
-        listing.include(last, &state, &symbols);
-        assert!(listing.fits(last, &state, &symbols));
+        assert!(!listing.fits(last, OnHart::next(&state), &symbols));
+        listing.include(last, OnHart::next(&state), &symbols);
+        assert!(listing.fits(last, OnHart::next(&state), &symbols));
         assert!(listing.find(last + 2 * (FOUND as u64 - 1)).is_some());
     }
 
@@ -221,9 +221,9 @@ mod tests {
         let state = state(&[0x0013, 0, 0x0013, 0, 0x0013, 0]);
         let code = std::iter::once(BASE..BASE + 8).collect();
         let symbols = Symbols::new([function(BASE)], code);
-        let listing = Listing::new(&state, &symbols);
-        assert!(listing.fits(BASE, &state, &symbols));
-        assert!(listing.fits(BASE + 4, &state, &symbols));
-        assert!(!listing.fits(BASE + 8, &state, &symbols));
+        let listing = Listing::new(OnHart::next(&state), &symbols);
+        assert!(listing.fits(BASE, OnHart::next(&state), &symbols));
+        assert!(listing.fits(BASE + 4, OnHart::next(&state), &symbols));
+        assert!(!listing.fits(BASE + 8, OnHart::next(&state), &symbols));
     }
 }

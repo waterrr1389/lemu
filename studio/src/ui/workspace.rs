@@ -4,7 +4,7 @@ use super::{screen::ScreenView, text_input::TextInput, viewport::Viewport, *};
 use lemu::{Computer, Input, Isa, Saved, Snapshot, Symbols, history::Event, riscv::Board};
 use lemu_studio::engine::{
     listing::Listing,
-    machine::{has_console, takes_disk},
+    machine::{OnHart, has_console, takes_disk},
     past::{Answer, Moment, Past, Question, Survey, is_edited, writes},
     session::{Cause, Change, Command, Frame, Run, RunId, Session, Status},
     stops::Stops,
@@ -190,7 +190,7 @@ impl Prepared {
         }
         let machine = program.machine_with(config);
         let machine = machine.map_err(|e| format!("{name}: {e}"))?;
-        let listing = Listing::new(&machine, &program.symbols);
+        let listing = Listing::new(OnHart::next(&machine), &program.symbols);
         let mut execution = Execution::new(machine);
         for &answer in &source.answers {
             // On a machine that asks for no numbers there are none to give.
@@ -407,6 +407,11 @@ impl Workspace {
             Some(moment) => &moment.state,
             None => &self.frame.state,
         }
+    }
+
+    /// The state, as the hart sees it that is looked at.
+    pub fn on_hart(&self) -> OnHart<'_> {
+        OnHart::next(self.state())
     }
 
     pub fn moment(&self) -> Option<&Moment> {
@@ -826,32 +831,27 @@ impl Workspace {
 
     /// Shows the next instruction.
     pub fn follow_pc(&mut self) {
-        let pc = self.state().pc();
+        let pc = self.on_hart().pc();
         self.show_code(pc);
     }
 
     pub fn show_code(&mut self, addr: u64) {
-        let state = match &self.moment {
-            Some(moment) => &moment.state,
-            None => &self.frame.state,
-        };
-        let symbols = &self.symbols;
-        let function = symbols
-            .scope(&**state, state.hart())
-            .function_at(addr)
-            .map(|f| f.addr);
+        let mut listing = std::mem::take(&mut self.listing);
+        let (state, symbols) = (self.on_hart(), &self.symbols);
+        let function = state.scope(symbols).function_at(addr).map(|f| f.addr);
         for start in function.into_iter().chain([addr]) {
-            if !self.listing.fits(start, state, symbols) {
-                Rc::make_mut(&mut self.listing).include(start, state, symbols);
+            if !listing.fits(start, state, symbols) {
+                Rc::make_mut(&mut listing).include(start, state, symbols);
             }
         }
+        self.listing = listing;
         if let Some(row) = self.listing.find(addr) {
             code::reveal(&self.code_scroll, row);
         }
     }
 
     pub fn move_cursor(&mut self, down: bool) {
-        let from = self.cursor.unwrap_or(self.state().pc());
+        let from = self.cursor.unwrap_or(self.on_hart().pc());
         let rows = self.listing.rows();
         let Some(mut at) = self.listing.find(from) else {
             return;
@@ -923,7 +923,7 @@ impl Workspace {
 
     /// The line that commands about code mean.
     pub fn line(&self) -> u64 {
-        self.cursor.unwrap_or(self.state().pc())
+        self.cursor.unwrap_or(self.on_hart().pc())
     }
 
     pub fn change_stops(&mut self, change: impl FnOnce(&mut Stops)) {

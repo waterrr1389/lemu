@@ -5,7 +5,7 @@
 //! latest question only: whoever drags through time is interested in where they
 //! are now. In between it surveys the steps around the place looked at.
 
-use super::{console::Console, session::Change, stops::Stops};
+use super::{console::Console, machine::OnHart, session::Change, stops::Stops};
 use lemu::{
     Access, AccessKind, Computer, Location, Machine, Observer, Snapshot, Step, Symbols, Trap,
     history::{Edit, Event, Hit, Progress, Recording, Stepper, Trace, WrittenBy},
@@ -399,7 +399,7 @@ fn own_hit(
         if stops.owners.is_empty() || hit.access.is_some() {
             return Some(hit.step);
         }
-        if !stops.is_foreign(&recording.at(hit.step)?, symbols) {
+        if !stops.is_foreign(OnHart::next(&recording.at(hit.step)?), symbols) {
             return Some(hit.step);
         }
         last = Some(hit.step);
@@ -555,19 +555,24 @@ impl Around {
 
 impl Observer<Machine> for Around {
     fn stop(&mut self, machine: &Machine) -> bool {
-        let pc = machine.pc();
         if machine.position() > self.now {
-            self.step().next = pc;
+            let step = self.step();
+            // Another hart may go on.
+            step.next = machine.pc_of(step.hart);
             self.now = machine.position();
         }
         // The last state has no step from it here.
         if self.now <= self.position {
-            self.step().pc = pc;
+            let hart = machine.hart();
+            Observer::<Machine>::hart(self, hart, machine.pc_of(hart));
         }
         if self.now == self.position {
             self.state = Some(machine.clone());
         }
         false
+    }
+    fn hart(&mut self, hart: u8, pc: u64) {
+        Observer::<Machine>::hart(self.step(), hart, pc);
     }
     fn fetch(&mut self, pc: u64, raw: u32, len: u8) {
         Observer::<Machine>::fetch(self.step(), pc, raw, len);
@@ -619,6 +624,7 @@ fn moment(recording: &Recording<Machine>, position: u64) -> Option<Moment> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "there is one hart")]
 mod tests {
     use super::*;
     use lemu::history::Breakpoints;
@@ -935,5 +941,76 @@ mod tests {
                 .position(),
             40
         );
+    }
+
+    #[test]
+    fn the_steps_around_a_place_are_those_of_the_harts_that_made_them() {
+        // Each hart counts in t1 by its own number and one, in a loop of its own.
+        let code = [
+            0xf140_2573_u32, // csrr a0, mhartid
+            0x0015_0513,     // addi a0, a0, 1
+            0x00a3_0333,     // add t1, t1, a0
+            0xffdf_f06f,     // j -4
+        ];
+        let bytes: Vec<u8> = code.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let program = Program::flat("test", &bytes, BASE).unwrap();
+        // Turns of three steps, so that they end at every place in the loop.
+        let turns = lemu::riscv::Turns {
+            mean: 3,
+            seed: None,
+        };
+        let config = lemu::Config {
+            harts: 2,
+            turns,
+            ..Default::default()
+        };
+        let mut run = Execution::new(program.machine_with(config).unwrap());
+        run.run(60);
+        let recording = run.recording();
+        let mut machine = recording.at(0).unwrap();
+        let steps: Vec<Step> = (0..60).map(|_| Step::take(&mut machine).unwrap()).collect();
+        assert!(steps.iter().any(|step| step.hart == 1));
+        for position in 0..=60 {
+            let moment = moment(recording, position).unwrap();
+            let at = position as usize;
+            let last = at.checked_sub(1).map(|before| steps[before].clone());
+            assert_eq!(moment.last, last, "before {position}");
+            assert_eq!(moment.next, steps.get(at).cloned(), "after {position}");
+        }
+    }
+
+    #[test]
+    fn the_step_of_a_hart_that_is_woken_is_its_own() {
+        // Each hart lets its software interrupts wake it, sleeps, and counts.
+        let code = [
+            0x0080_0293_u32, // li t0, 8
+            0x3042_9073,     // csrw mie, t0
+            0x1050_0073,     // wfi
+            0x0013_0313,     // addi t1, t1, 1
+            0xffdf_f06f,     // j .-4
+        ];
+        let bytes: Vec<u8> = code.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let program = Program::flat("test", &bytes, BASE).unwrap();
+        for hart in 0..3 {
+            let config = lemu::Config {
+                harts: 3,
+                ..Default::default()
+            };
+            let mut run = Execution::new(program.machine_with(config).unwrap());
+            run.run(1000);
+            assert!((0..3).all(|hart| run.machine().is_asleep(hart)));
+            let asleep = run.position();
+            assert!(run.send(Input::Interrupt { hart, cause: 3 }));
+            run.run(10);
+            for position in [asleep, asleep + 1] {
+                let moment = moment(run.recording(), position).unwrap();
+                let step = match position == asleep {
+                    true => moment.next.unwrap(),
+                    false => moment.last.unwrap(),
+                };
+                let counted = (step.hart, step.pc, step.next);
+                assert_eq!(counted, (hart, BASE + 12, BASE + 16), "at {position}");
+            }
+        }
     }
 }

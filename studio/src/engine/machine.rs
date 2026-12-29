@@ -1,10 +1,70 @@
 //! Questions a window asks a RISC-V machine.
 
 use lemu::{
-    Computer, Machine,
+    Computer, Machine, Page, Scope, Symbols,
     riscv::{self, Asm, Board, Device},
 };
-use std::time::Duration;
+use std::{ops::Deref, time::Duration};
+
+/// A machine, and the hart that is meant by its registers and addresses.
+///
+/// `Machine` has the same short names for the hart that makes the next step. That
+/// is another one after every turn, so here they are forbidden, by `clippy.toml`.
+#[derive(Clone, Copy)]
+pub struct OnHart<'a> {
+    machine: &'a Machine,
+    hart: u8,
+}
+
+/// For what belongs to all harts.
+impl Deref for OnHart<'_> {
+    type Target = Machine;
+
+    fn deref(&self) -> &Machine {
+        self.machine
+    }
+}
+
+impl<'a> OnHart<'a> {
+    pub fn new(machine: &'a Machine, hart: u8) -> Self {
+        Self { machine, hart }
+    }
+
+    /// The hart that makes the next step.
+    pub fn next(machine: &'a Machine) -> Self {
+        Self::new(machine, machine.hart())
+    }
+
+    /// The hart that is meant, which need not be the one that makes the next step.
+    pub fn hart(&self) -> u8 {
+        self.hart
+    }
+
+    pub fn pc(&self) -> u64 {
+        self.machine.pc_of(self.hart)
+    }
+
+    pub fn control(&self, index: u16) -> Option<u64> {
+        self.machine.control_of(self.hart, index)
+    }
+
+    pub fn privilege(&self) -> u8 {
+        self.machine.privilege_of(self.hart)
+    }
+
+    pub fn translate(&self, addr: u64) -> Option<u64> {
+        self.machine.translate_of(self.hart, addr)
+    }
+
+    pub fn page(&self, addr: u64) -> Option<Page> {
+        self.machine.page_of(self.hart, addr)
+    }
+
+    /// The names that count for the hart.
+    pub fn scope(&self, symbols: &'a Symbols) -> Scope<'a, Machine> {
+        symbols.scope(self.machine, self.hart)
+    }
+}
 
 /// An instruction in memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,7 +123,7 @@ pub fn board_with(addr: u64, this: &Board) -> Option<&'static Board> {
 
 /// Reads code as the present address space has it at `addr`. What is not in it
 /// is taken from memory at the same address.
-fn read_code(machine: &Machine, addr: u64, buf: &mut [u8]) -> bool {
+fn read_code(machine: OnHart, addr: u64, buf: &mut [u8]) -> bool {
     // An instruction may lie on two pages.
     buf.chunks_mut(2).zip(0..).all(|(half, i)| {
         let addr = addr.wrapping_add(2 * i);
@@ -74,13 +134,13 @@ fn read_code(machine: &Machine, addr: u64, buf: &mut [u8]) -> bool {
 }
 
 /// Length of the instruction at `addr`, if there is memory.
-pub fn instruction_len(machine: &Machine, addr: u64) -> Option<u8> {
+pub fn instruction_len(machine: OnHart, addr: u64) -> Option<u8> {
     let mut first = [0; 2];
     read_code(machine, addr, &mut first).then(|| riscv::instruction_len(u16::from_le_bytes(first)))
 }
 
 /// The instruction at `addr`. `label` names the places it leads to.
-pub fn line(machine: &Machine, addr: u64, label: impl Fn(u64) -> Option<String>) -> Option<Line> {
+pub fn line(machine: OnHart, addr: u64, label: impl Fn(u64) -> Option<String>) -> Option<Line> {
     let len = instruction_len(machine, addr)?;
     let mut bytes = [0; 4];
     if !read_code(machine, addr, &mut bytes[..usize::from(len)]) {
@@ -92,6 +152,7 @@ pub fn line(machine: &Machine, addr: u64, label: impl Fn(u64) -> Option<String>)
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "there is one hart")]
 mod tests {
     use super::*;
     use lemu::{Config, Program};
@@ -124,7 +185,7 @@ mod tests {
         for (control, value) in [(0x180, 0x8008_0001), (0x341, MAPPED + 4), (0x300, 0x800)] {
             assert!(machine.set_control(control, value));
         }
-        let shown = |machine: &Machine, addr| line(machine, addr, |_| None);
+        let shown = |machine: &Machine, addr| line(OnHart::next(machine), addr, |_| None);
         assert_eq!(shown(&machine, MAPPED + 4), None);
         let _ = machine.run(1);
         assert_eq!(machine.pc(), MAPPED + 4);

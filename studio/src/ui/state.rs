@@ -15,7 +15,7 @@ impl Studio {
         let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
             return content;
         };
-        let hart = w.state().hart();
+        let hart = w.on_hart().hart();
         let (cells, name) = match panel {
             Panel::Float => {
                 let names = w.isa.registers.iter().zip(0..);
@@ -27,7 +27,7 @@ impl Studio {
             Panel::Control => {
                 // Hundreds of counters that count nothing would hide the rest.
                 let controls = w.state().controls().into_iter();
-                let value = |number| w.state().control(number).unwrap_or(0);
+                let value = |number| w.on_hart().control(number).unwrap_or(0);
                 let numbered = |name: &str| name.contains(|c: char| c.is_ascii_digit());
                 let telling = controls.filter(|(n, name)| value(*n) != 0 || !numbered(name));
                 let cells = telling.map(|(number, name)| {
@@ -73,7 +73,7 @@ impl Studio {
     ) -> impl IntoElement + use<> {
         let is_pc = location == PC;
         let value = if is_pc {
-            w.state().pc()
+            w.on_hart().pc()
         } else {
             w.value(location).unwrap_or(0)
         };

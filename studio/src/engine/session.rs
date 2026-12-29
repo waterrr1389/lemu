@@ -6,7 +6,7 @@
 
 use super::{
     console::Console,
-    machine::{elapsed, has_disk, ticks},
+    machine::{OnHart, elapsed, has_disk, ticks},
     pace::{Pace, Speed},
     samples::Samples,
     stops::Stops,
@@ -805,7 +805,7 @@ impl Worker {
     }
 
     fn is_at(&self, stops: &Stops) -> bool {
-        let machine = self.machine();
+        let machine = OnHart::next(self.machine());
         stops.stops_at(machine.pc(), machine, &self.symbols)
     }
 
@@ -883,7 +883,8 @@ impl Observer<Machine> for Guard<'_> {
         }
         self.late = self.deadline.is_some_and(|end| machine.time() > end);
         if !self.late {
-            self.samples.see(machine.position(), machine.pc());
+            let pc = machine.pc_of(machine.hart());
+            self.samples.see(machine.position(), pc);
         }
         self.late
     }
@@ -911,5 +912,6 @@ impl Observer<Machine> for Guard<'_> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "there is one hart")]
 #[path = "session_tests.rs"]
 mod tests;

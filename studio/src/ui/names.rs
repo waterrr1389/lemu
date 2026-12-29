@@ -125,7 +125,7 @@ fn find_names(
         let state = recordings.get(&life).and_then(|r| r.at(position));
         let scope = state
             .as_ref()
-            .map(|state| symbols.scope(state, state.hart()));
+            .map(|state| OnHart::next(state).scope(symbols));
         for addr in addrs {
             let name = scope.as_ref().and_then(|scope| scope.label(addr));
             found.push(((life, position, addr), name));
@@ -202,7 +202,7 @@ impl Deref for View<'_> {
 
 impl<'a> View<'a> {
     pub fn new(w: &'a Workspace) -> Self {
-        let scope = w.symbols.scope(w.state(), w.state().hart());
+        let scope = w.on_hart().scope(&w.symbols);
         let moves = OnceCell::new();
         Self { w, scope, moves }
     }
@@ -210,7 +210,7 @@ impl<'a> View<'a> {
     /// Where the code of a kernel sees a place in memory, if that is somewhere
     /// else and has names.
     pub fn seen_at(&self, place: u64) -> u64 {
-        let state = self.state();
+        let state = self.on_hart();
         let moves = self.moves.get_or_init(|| {
             let code = self.symbols.code().iter();
             code.filter_map(|range| Some(range.start.wrapping_sub(state.translate(range.start)?)))
@@ -323,7 +323,7 @@ impl<'a> View<'a> {
     }
 
     pub fn line_at(&self, addr: u64) -> Option<Line> {
-        line(self.state(), addr, |to| self.scope.label(to))
+        line(self.on_hart(), addr, |to| self.scope.label(to))
     }
 
     /// What a branch was made to try.

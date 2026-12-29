@@ -88,7 +88,7 @@ impl Studio {
             let symbols = &w.symbols;
             let hex = query.strip_prefix("0x").unwrap_or(&query);
             if let Ok(addr) = u64::from_str_radix(hex, 16)
-                && let place = w.state().translate(addr).unwrap_or(addr)
+                && let place = w.on_hart().translate(addr).unwrap_or(addr)
                 && w.state().read(place, &mut [0])
             {
                 let detail = w.scope.label(addr).unwrap_or_default();
@@ -139,7 +139,7 @@ impl Studio {
                     _ => 1,
                 };
                 // Memory is shown where it is, not where the program sees it.
-                let place = w.state().translate(object.addr).unwrap_or(object.addr);
+                let place = w.on_hart().translate(object.addr).unwrap_or(object.addr);
                 let bytes = format!("{} bytes", object.size);
                 let found = Found {
                     label: object.name.clone(),
@@ -155,7 +155,7 @@ impl Studio {
             found.extend(symbols.objects().filter_map(|o| object(o, None)));
             for (index, program) in symbols.programs().iter().enumerate() {
                 let name = program.name();
-                let here = program.is_in(w.state(), w.state().hart());
+                let here = program.is_in(w.state(), w.on_hart().hart());
                 for function in program.symbols().functions() {
                     let Some(at) = score(&function.name, &query) else {
                         continue;

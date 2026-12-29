@@ -66,7 +66,7 @@ impl Studio {
                     return vec![];
                 };
                 // Where the next instruction leads if it jumps.
-                let next = w.is_readable().then(|| w.line_at(w.state().pc()));
+                let next = w.is_readable().then(|| w.line_at(w.on_hart().pc()));
                 let target = next.flatten().and_then(|line| line.asm.target);
                 let rows = w.listing.rows().get(range).unwrap_or_default();
                 rows.iter()
@@ -78,7 +78,7 @@ impl Studio {
         .flex_1();
         // At full speed the list does not follow, and the name would stand
         // over other code.
-        let function = w.is_readable().then(|| w.function_at(w.state().pc()));
+        let function = w.is_readable().then(|| w.function_at(w.on_hart().pc()));
         let function = function.flatten();
         let scroll = w.code_scroll.0.borrow().base_handle.clone();
         column()
@@ -120,12 +120,12 @@ impl Studio {
         let Some(line) = w.line_at(addr) else {
             return div().h(px(ROW)).into_any_element();
         };
-        let next = w.is_readable() && w.state().pc() == addr;
+        let next = w.is_readable() && w.on_hart().pc() == addr;
         let past = w.is_past();
         let faulted = next && !past && matches!(w.frame.status, Status::Fault { .. });
         let selected = w.cursor == Some(addr);
         let marked = next || selected;
-        let stops = w.frame.stops.stops_at(addr, w.state(), &w.symbols);
+        let stops = w.frame.stops.stops_at(addr, w.on_hart(), &w.symbols);
         // The colour of the past is the same everywhere.
         let (tone, ground) = match (faulted, past) {
             (true, _) => (ERROR, ERROR_BG),

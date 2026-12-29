@@ -624,7 +624,7 @@ fn give_names(rig: &mut Rig, files: Vec<NameFile>) {
         for file in &files {
             file.add_to(&mut symbols).unwrap();
         }
-        let listing = Listing::new(w.state(), &symbols);
+        let listing = Listing::new(w.on_hart(), &symbols);
         w.take_names(files, Arc::new(symbols), listing);
     });
 }

@@ -42,7 +42,7 @@ pub fn faulty_inputs() -> Vec<u64> {
 mod tests {
     use super::*;
     use lemu::{
-        Input, Location, Machine, Program, Stop, Symbols,
+        Computer, Input, Location, Machine, Program, Stop, Symbols,
         history::{Execution, WrittenBy},
         riscv::Board,
     };
@@ -80,7 +80,7 @@ mod tests {
             let Some(WrittenBy::Step(step)) = recording.last_write(limit, recording.end()) else {
                 panic!("nothing wrote the limit");
             };
-            let pc = recording.at(step).unwrap().pc();
+            let pc = recording.at(step).unwrap().pc_of(0);
             symbols.function_at(pc).unwrap().name.clone()
         };
         assert_eq!(writer(&good), "main");
