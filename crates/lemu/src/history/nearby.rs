@@ -61,6 +61,27 @@ impl<C: Computer> Nearby<C> {
         (!recording.is_cancelled()).then(|| replay.finish())
     }
 
+    /// As [`replay`](Self::replay), but if this is
+    /// [cancelled](Recording::with_progress), it returns the machine where it has
+    /// got to. The observer has been asked there too, so it knows of everything up to
+    /// that position. `None` also if this was cancelled before the first step.
+    pub fn replay_until_cancelled<O: Observer<C>>(
+        &mut self,
+        recording: &Recording<C>,
+        from: u64,
+        to: u64,
+        observer: &mut O,
+    ) -> Option<C> {
+        if from > to || to > recording.end() {
+            return None;
+        }
+        let mut replay = self.replay_at(recording, from)?;
+        if from < to && !replay.run(to, observer) && replay.computer.position() < to {
+            observer.stop(&replay.computer);
+        }
+        Some(replay.finish())
+    }
+
     /// Positions before the one that was asked for last from which it takes no
     /// steps to start, in order. The snapshots of the recording are others.
     pub fn positions(&self) -> impl Iterator<Item = u64> {

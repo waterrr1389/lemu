@@ -371,6 +371,8 @@ pub enum Reason {
     },
     /// Going back reached the first position.
     Start,
+    /// Somebody asked for a pause. The machine is where it had got to by then, which in
+    /// the past is as far as it is known that there was nothing to stop at.
     Interrupted,
 }
 
@@ -694,7 +696,7 @@ impl Timeline {
             let machine = cancellable(interrupted, |progress| {
                 let recording = self.recording().with_progress(progress);
                 let mut nearby = self.nearby.borrow_mut();
-                nearby.replay(&recording, start, to, listener)
+                nearby.replay_until_cancelled(&recording, start, to, listener)
             });
             let Some(machine) = machine else {
                 return Reason::Interrupted;
@@ -705,6 +707,9 @@ impl Timeline {
             }
             if listener.arrived || listener.turn_is_over || self.position() == target {
                 return Reason::Limit;
+            }
+            if self.position() < to {
+                return Reason::Interrupted;
             }
         }
         // Also if this began in the past: the turn that does not end is at the end.
@@ -769,8 +774,12 @@ impl Timeline {
         } else {
             self.search_back(who, target..here, points, interrupted)
         };
-        let Ok(hit) = found else {
-            return Reason::Interrupted;
+        let hit = match found {
+            Ok(hit) => hit,
+            Err(searched) => {
+                self.end_search(searched, here);
+                return Reason::Interrupted;
+            }
         };
         let to = hit.as_ref().map_or(target, |hit| hit.step);
         self.go_to(to).expect("the position is in the recording");
@@ -781,6 +790,14 @@ impl Timeline {
         };
         self.look_at_cause(&reason);
         reason
+    }
+
+    /// Goes to where a search back from `here` was given up that had found nothing from
+    /// `searched` on. That is one step after it: whether a condition began to hold there
+    /// shows only in the step before, and going back from there would not ask again.
+    fn end_search(&mut self, searched: u64, here: u64) {
+        self.go_to(here.min(searched + 1))
+            .expect("the position is in the recording");
     }
 
     /// Goes back before the last steps of the hart that is looked at, and of
@@ -816,7 +833,10 @@ impl Timeline {
             counted.first.zip(index)
         };
         let count = || Count::new(self.hart, None);
-        let Some((first, index)) = self.backwards(start..here, interrupted, count, found)? else {
+        let Some((first, index)) = self
+            .backwards(start..here, interrupted, count, found)
+            .map_err(drop)?
+        else {
             return Ok(None);
         };
         cancellable(interrupted, |progress| {
@@ -830,14 +850,15 @@ impl Timeline {
         })
     }
 
-    /// The last hit in a range. An error means that the search was interrupted.
+    /// The last hit in a range. An error means that the search was interrupted, and
+    /// says from where on there is none.
     fn search_back(
         &self,
         who: Who,
         range: Range<u64>,
         points: &[Point],
         interrupted: &AtomicBool,
-    ) -> Result<Option<Hit>, ()> {
+    ) -> Result<Option<Hit>, u64> {
         let (edits, before) = (self.edits(), range.end);
         let lookout = || {
             let mut lookout = Lookout::last(points, before, edits.clone());
@@ -849,20 +870,21 @@ impl Timeline {
 
     /// What is `found` in the latest stretch of a range that has it, by an
     /// observer that listens to the whole stretch. An error means that this was
-    /// interrupted.
+    /// interrupted. It holds the position where the last stretch begins that was
+    /// searched to its end, or the end of the range: from there on nothing was found.
     fn backwards<O: Observer<Machine>, T>(
         &self,
         range: Range<u64>,
         interrupted: &AtomicBool,
         observer: impl Fn() -> O,
         found: impl Fn(O) -> Option<T>,
-    ) -> Result<Option<T>, ()> {
+    ) -> Result<Option<T>, u64> {
         cancellable(interrupted, |progress| {
             let recording = self.recording().with_progress(progress);
             let mut nearby = self.nearby.borrow_mut();
             // What is looked for may be close, so there should be places to
             // start from close by, besides the snapshots.
-            nearby.at(&recording, range.end).ok_or(())?;
+            nearby.at(&recording, range.end).ok_or(range.end)?;
             let snapshots = recording.snapshots().map(|snapshot| snapshot.position());
             let mut starts: Vec<_> = snapshots
                 .chain(nearby.positions())
@@ -885,7 +907,7 @@ impl Timeline {
                 if start < end {
                     nearby
                         .replay(&recording, start, end, &mut observer)
-                        .ok_or(())?;
+                        .ok_or(end)?;
                 }
                 if let Some(found) = found(observer) {
                     return Ok(Some(found));
@@ -1489,7 +1511,116 @@ mod tests {
     }
 
     #[test]
-    fn an_interrupted_search_stays_where_it_was() {
+    fn an_interrupted_run_through_the_past_ends_where_it_got_to() {
+        const END: u64 = 3_000_000;
+        let mut timeline = counting();
+        timeline.forward(END, &[], &quiet(), |_| {});
+        let symbols = Symbols::default();
+        let names = expr::Names::new(View::next(timeline.machine()), &symbols);
+        // They begin to hold once, close to the end that is reached last.
+        let late = timeline.at(END - 1000).unwrap().register_of(0, 10);
+        let late = expr::parse(&format!("a0 == {late}"), &names).unwrap();
+        let early = expr::parse("a0 == 100", &names).unwrap();
+        drop(names);
+        let when = |condition| [point(1, Kind::When { hart: 0, condition })];
+        for (forward, start, points) in [(true, 0, when(late)), (false, END, when(early))] {
+            let go = |timeline: &mut Timeline, interrupted: &AtomicBool| {
+                if forward {
+                    timeline.forward(u64::MAX, &points, interrupted, |_| {})
+                } else {
+                    timeline.back(u64::MAX, &points, interrupted)
+                }
+            };
+            timeline.go_to(start).unwrap();
+            let hit = go(&mut timeline, &quiet());
+            assert!(matches!(hit, Reason::Hit(_)), "{hit:?}");
+            let last = timeline.position();
+            let mut on_the_way = 0;
+            for pause in (0..).step_by(10).map(Duration::from_millis) {
+                timeline.go_to(start).unwrap();
+                let now = AtomicBool::new(false);
+                let reason = std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        std::thread::sleep(pause);
+                        now.store(true, Relaxed);
+                    });
+                    go(&mut timeline, &now)
+                });
+                if reason != Reason::Interrupted {
+                    assert_eq!(reason, hit);
+                    break;
+                }
+                let there = timeline.position();
+                let within = start.min(last)..=start.max(last);
+                assert!(within.contains(&there), "{there}, not in {within:?}");
+                if there == start {
+                    continue;
+                }
+                on_the_way += 1;
+                // Nothing was passed.
+                assert_eq!(go(&mut timeline, &quiet()), hit);
+                assert_eq!(timeline.position(), last);
+                if on_the_way == 2 {
+                    break;
+                }
+            }
+            assert!(on_the_way > 0, "forward: {forward}");
+        }
+    }
+
+    #[test]
+    fn an_interrupted_search_back_knows_only_of_whole_stretches() {
+        /// Notes where a stretch begins.
+        struct Begins<'a>(&'a Cell<Option<u64>>);
+        impl Observer<Machine> for Begins<'_> {
+            fn stop(&mut self, machine: &Machine) -> bool {
+                self.0.set(self.0.get().or(Some(machine.position())));
+                false
+            }
+        }
+        const END: u64 = 3_000_000;
+        let mut timeline = counting();
+        timeline.forward(END, &[], &quiet(), |_| {});
+        for whole in 0..3 {
+            let (interrupted, begun, searched) = (quiet(), Cell::new(0), Cell::new(END));
+            let begins = Cell::new(None);
+            let observer = || {
+                searched.set(begins.take().unwrap_or(END));
+                if begun.replace(begun.get() + 1) == whole {
+                    interrupted.store(true, Relaxed);
+                    // Until the search has been told.
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Begins(&begins)
+            };
+            let found = timeline.backwards(0..END, &interrupted, observer, |_| None::<()>);
+            assert_eq!(found, Err(searched.get()), "after {whole}");
+            assert_eq!(searched.get() == END, whole == 0);
+        }
+    }
+
+    #[test]
+    fn what_begins_to_hold_where_a_search_back_was_given_up_is_still_found() {
+        let mut timeline = counting();
+        timeline.forward(1000, &[], &quiet(), |_| {});
+        let symbols = Symbols::default();
+        let names = expr::Names::new(View::next(timeline.machine()), &symbols);
+        let when = |at| Kind::When {
+            hart: 0,
+            condition: expr::parse(&format!("step == {at}"), &names).unwrap(),
+        };
+        for (at, points) in [1, 500, 999, 1000].map(|at| (at, [point(1, when(at))])) {
+            // Nothing was found from there on, and before it nothing was searched.
+            timeline.end_search(at, 1000);
+            let reason = timeline.back(u64::MAX, &points, &quiet());
+            // At the end, where it began, the machine was before.
+            let found = matches!(&reason, Reason::Hit(hit) if hit.step == at);
+            assert_eq!(found, at < 1000, "{reason:?} at {at}");
+        }
+    }
+
+    #[test]
+    fn a_run_that_was_interrupted_says_so() {
         let mut timeline = counting();
         timeline.forward(1000, &[], &quiet(), |_| {});
         let never = point(

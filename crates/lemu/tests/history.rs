@@ -3,6 +3,7 @@
 use lemu::{
     Accesses, Breakpoints, Computer, Config, Edit, Execution, Input, Location, Machine, Observer,
     Program, Progress, Recording, Stop, Trace, Wait, Watch, WrittenBy,
+    history::Nearby,
     riscv::{Device, Ebreak, RAM_BASE},
 };
 use std::sync::Arc;
@@ -218,6 +219,36 @@ fn a_cancelled_search_answers_nothing() {
     assert_eq!(past.rfind(past.end(), |_| true), None);
     assert!(past.at(5).is_none());
     assert!(run.recording().at(5).is_some());
+}
+
+#[test]
+fn a_cancelled_replay_ends_where_its_observer_was_asked_last() {
+    struct Cancels(Arc<Progress>, u64);
+    impl Observer<Machine> for Cancels {
+        fn stop(&mut self, machine: &Machine) -> bool {
+            self.1 = machine.position();
+            if self.1 == 1_500_000 {
+                self.0.cancel();
+            }
+            false
+        }
+    }
+    let mut run = execution(&[0x0000_006f]); // j .
+    run.run(5_000_000);
+    let progress = Arc::new(Progress::default());
+    let past = run.recording().with_progress(progress.clone());
+    let mut observer = Cancels(progress, 0);
+    let mut nearby = Nearby::default();
+    let end = past.end();
+    let machine = nearby
+        .replay_until_cancelled(&past, 0, end, &mut observer)
+        .unwrap();
+    assert!((1_500_000..end).contains(&machine.position()));
+    assert_eq!(observer.1, machine.position());
+    assert!(run.recording().at(machine.position()).unwrap() == machine);
+    // There is nothing to return once it is cancelled.
+    let again = nearby.replay_until_cancelled(&past, 0, end, &mut observer);
+    assert!(again.is_none_or(|machine| machine.position() == 0));
 }
 
 #[test]

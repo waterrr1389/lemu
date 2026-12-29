@@ -106,8 +106,8 @@ console, there without `-exec`, goes over them. A command there applies to the
 function that is chosen in the call stack: click `kfork`, then enter
 `watch -l p->state`; `frame 1` and `up` have no effect on the next command.
 
-After going back, Continue runs through the recorded past first. Pause gives that
-up and leaves you where Continue began. To stop on the way, set a breakpoint.
+After going back, Continue runs through the recorded past first. Pause stops on the
+way, as it does while xv6 runs.
 
 ## Which extensions can go back
 

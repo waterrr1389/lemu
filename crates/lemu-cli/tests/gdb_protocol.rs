@@ -1127,3 +1127,29 @@ fn only_a_debugger_takes_the_place_of_one() {
         "{ended:?}"
     );
 }
+
+#[test]
+fn a_pause_in_the_past_ends_where_the_run_has_got_to() {
+    let server = Server::start(&program_of("pause.bin", &[0x0000_006f])); // j .
+    let mut client = Client::plainly(&server);
+    assert_eq!(client.ask("Z0,80000004,4"), "OK");
+    let pause = |client: &mut Client, packet: &str, after: u64| -> u64 {
+        client.send(packet);
+        std::thread::sleep(Duration::from_millis(after));
+        client.write("\u{3}");
+        let stop = client.packet();
+        assert!(stop.starts_with("T02"), "{stop}");
+        let step = client.monitor("print step").unwrap();
+        step.trim().rsplit(' ').next().unwrap().parse().unwrap()
+    };
+    let end = pause(&mut client, "vCont;c", 3000);
+    client.monitor("goto start").unwrap();
+    // This only shows where the machine is now.
+    client.go("vCont;c");
+    let there = pause(&mut client, "vCont;c", 300);
+    assert!(0 < there && there < end, "{there} of {end}");
+    client.monitor("goto end").unwrap();
+    client.go("vCont;c");
+    let there = pause(&mut client, "bc", 300);
+    assert!(0 < there && there <= end, "{there} of {end}");
+}
