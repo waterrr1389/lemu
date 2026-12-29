@@ -136,6 +136,39 @@ each with several seeds. The same seed with the same input file gives the same r
 again. What you type yourself arrives at another moment each time, and then only a
 saved run brings it back.
 
+To try seeds until one fails, and keep only that run, put this into a file `seeds.sh`,
+`kalloctest` into `input.txt`, and start `bash seeds.sh`:
+
+```sh
+for seed in $(seq 20); do
+  lemu run --harts 4 --seed $seed --save seed$seed.lemu --limit 150G \
+    --disk fs.img --input input.txt kernel/kernel > seed$seed.txt &
+  while kill -0 $! 2>/dev/null && ! grep -qE 'panic|FAIL|test4 OK' seed$seed.txt; do
+    sleep 1
+  done
+  kill -INT $! 2>/dev/null; wait $!
+  if grep -qE 'panic|FAIL' seed$seed.txt || ! grep -q 'test4 OK' seed$seed.txt; then
+    echo "seed $seed failed: seed$seed.lemu"; break
+  fi
+  rm seed$seed.lemu seed$seed.txt
+done
+```
+
+`test4 OK` is what `kalloctest` prints last if all went well. For `rwlktest` write
+`4/4 CPUs` instead, and `--limit 10G`. The limit, in steps, ends a run that hangs.
+If the text of the run has neither `FAIL` nor `panic`, it hung, or needed more steps;
+`rwlktest` says `3/4 CPUs` or less when it fails.
+
+With the lock forgotten in the `kfree` of a finished lab, about every other seed failed,
+so one or two tries were enough, of about five minutes each. If your solution is right,
+all 20 take more than three hours, so start with fewer, say `seq 5`. `lemu gdb` opens the
+run that failed.
+
+A deadlock shows in few runs, on QEMU as well: with one that we tried, `kalloctest` hung
+in 2 of 11 runs there, and in 1 of 7 here. So if a test hangs, do not just start it again.
+Ctrl+C ends the loop and keeps the run, and `lemu gdb` shows where each hart waits:
+`info threads`, or `thread apply all backtrace` for the way there.
+
 Two mistakes can stay hidden, because a hart sees at once what another one has
 stored: a missing memory barrier, which shows only if the compiler has moved
 something, and a missing `sfence.vma` on another hart, which never shows.
