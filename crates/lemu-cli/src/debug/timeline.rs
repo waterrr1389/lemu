@@ -2,13 +2,13 @@
 
 use super::{
     memory,
-    stops::{Detail, Hit, Lookout, Point, place_of},
+    stops::{Detail, Hit, Lookout, Point, only_writes, place_of},
     view::View,
 };
 use crate::run::Due;
 use lemu::{
     Access, Computer, Edit, Event, Execution, Flow, Input, Machine, Observer, Progress, Recording,
-    Step, Stop, Trap, Wait,
+    Step, Stop, Trap, Wait, Watch,
     history::{Nearby, Stepper},
     riscv::Exception,
 };
@@ -836,9 +836,10 @@ impl Timeline {
             left.set(left.get().saturating_sub(counted.made));
             counted.first.zip(index)
         };
-        let count = || Count::new(self.hart, None);
+        let hart = self.hart;
+        let count = || Count::new(hart, None);
         let Some((first, index)) = self
-            .backwards(start..here, interrupted, count, found)
+            .look_back(start..here, interrupted, None, count, found)
             .map_err(drop)?
         else {
             return Ok(None);
@@ -864,61 +865,29 @@ impl Timeline {
         interrupted: &AtomicBool,
     ) -> Result<Option<Hit>, u64> {
         let (edits, before) = (self.edits(), range.end);
+        let alone = (who == Who::Alone).then_some(self.hart);
         let lookout = || {
             let mut lookout = Lookout::last(points, before, edits.clone());
-            lookout.alone = (who == Who::Alone).then_some(self.hart);
+            lookout.alone = alone;
             lookout
         };
-        self.backwards(range, interrupted, lookout, |lookout| lookout.hit)
+        let writes = only_writes(points);
+        self.look_back(range, interrupted, writes.as_deref(), lookout, |l| l.hit)
     }
 
-    /// What is `found` in the latest stretch of a range that has it, by an
-    /// observer that listens to the whole stretch. An error means that this was
-    /// interrupted. It holds the position where the last stretch begins that was
-    /// searched to its end, or the end of the range: from there on nothing was found.
-    fn backwards<O: Observer<Machine>, T>(
+    /// As [`Recording::look_back`], until this is interrupted.
+    fn look_back<O: Observer<Machine> + Send, T>(
         &self,
         range: Range<u64>,
         interrupted: &AtomicBool,
-        observer: impl Fn() -> O,
-        found: impl Fn(O) -> Option<T>,
+        writes: Option<&[Watch]>,
+        observer: impl Fn() -> O + Sync,
+        found: impl FnMut(O) -> Option<T>,
     ) -> Result<Option<T>, u64> {
         cancellable(interrupted, |progress| {
             let recording = self.recording().with_progress(progress);
             let mut nearby = self.nearby.borrow_mut();
-            // What is looked for may be close, so there should be places to
-            // start from close by, besides the snapshots.
-            nearby.at(&recording, range.end).ok_or(range.end)?;
-            let snapshots = recording.snapshots().map(|snapshot| snapshot.position());
-            let mut starts: Vec<_> = snapshots
-                .chain(nearby.positions())
-                .filter(|position| range.contains(position) && *position > range.start)
-                // An observer is asked at the end of a stretch before anything
-                // arrives there, and would not see that it did.
-                .filter(|position| {
-                    let events = recording.events();
-                    events
-                        .binary_search_by_key(position, |event| event.0)
-                        .is_err()
-                })
-                .collect();
-            starts.sort_unstable();
-            starts.dedup();
-            starts.insert(0, range.start);
-            let mut end = range.end;
-            for &start in starts.iter().rev() {
-                let mut observer = observer();
-                if start < end {
-                    nearby
-                        .replay(&recording, start, end, &mut observer)
-                        .ok_or(end)?;
-                }
-                if let Some(found) = found(observer) {
-                    return Ok(Some(found));
-                }
-                end = start;
-            }
-            Ok(None)
+            recording.look_back(range, &mut nearby, writes, observer, found)
         })
     }
 
@@ -973,14 +942,15 @@ impl Timeline {
         if !returns(raw) {
             return None;
         }
+        let thread = Context::of(View::new(self.machine(), self.hart));
         let trapped = || Trapped {
-            thread: Context::of(View::new(self.machine(), self.hart)),
+            thread,
             here: None,
             found: None,
         };
         let here = self.position();
         let first = here.saturating_sub(MOST).max(self.recording().start());
-        let trap = self.backwards(first..here, interrupted, trapped, |trapped| trapped.found);
+        let trap = self.look_back(first..here, interrupted, None, trapped, |t| t.found);
         let (position, interrupted) = trap.ok()??;
         interrupted.then_some(position)
     }
@@ -1088,9 +1058,10 @@ mod tests {
         *,
     };
     use lemu::{
-        Accesses, Config, Program, Step, Symbols, Watch,
+        Accesses, Config, Program, Step, Symbols,
         riscv::{Turns, Xlen},
     };
+    use std::sync::Mutex;
 
     const BASE: u64 = 0x8000_0000;
 
@@ -1580,10 +1551,10 @@ mod tests {
     #[test]
     fn an_interrupted_search_back_knows_only_of_whole_stretches() {
         /// Notes where a stretch begins.
-        struct Begins<'a>(&'a Cell<Option<u64>>);
+        struct Begins<'a>(&'a Mutex<Option<u64>>);
         impl Observer<Machine> for Begins<'_> {
             fn stop(&mut self, machine: &Machine) -> bool {
-                self.0.set(self.0.get().or(Some(machine.position())));
+                self.0.lock().unwrap().get_or_insert(machine.position());
                 false
             }
         }
@@ -1591,20 +1562,24 @@ mod tests {
         let mut timeline = counting();
         timeline.forward(END, &[], &quiet(), |_| {});
         for whole in 0..3 {
-            let (interrupted, begun, searched) = (quiet(), Cell::new(0), Cell::new(END));
-            let begins = Cell::new(None);
+            let (interrupted, begun, begins) = (quiet(), Mutex::new(0), Mutex::new(None));
+            let searched = Mutex::new(END);
             let observer = || {
-                searched.set(begins.take().unwrap_or(END));
-                if begun.replace(begun.get() + 1) == whole {
+                let begin = begins.lock().unwrap().take();
+                *searched.lock().unwrap() = begin.unwrap_or(END);
+                let mut begun = begun.lock().unwrap();
+                if *begun == whole {
                     interrupted.store(true, Relaxed);
                     // Until the search has been told.
                     std::thread::sleep(Duration::from_millis(200));
                 }
+                *begun += 1;
                 Begins(&begins)
             };
-            let found = timeline.backwards(0..END, &interrupted, observer, |_| None::<()>);
-            assert_eq!(found, Err(searched.get()), "after {whole}");
-            assert_eq!(searched.get() == END, whole == 0);
+            let found = timeline.look_back(0..END, &interrupted, None, observer, |_| None::<()>);
+            let searched = searched.into_inner().unwrap();
+            assert_eq!(found, Err(searched), "after {whole}");
+            assert_eq!(searched == END, whole == 0);
         }
     }
 
@@ -1810,6 +1785,29 @@ mod tests {
         }
         let each = (timeline.recording().replayed() - first) / 1000;
         assert!(each < 2000, "{each} steps for each");
+    }
+
+    #[test]
+    fn a_step_back_with_a_point_elsewhere_repeats_few_steps() {
+        for harts in [1, 3] {
+            let mut timeline = counting_on(harts, Turns::default());
+            timeline.forward(3_000_000, &[], &quiet(), |_| {});
+            let nowhere = Kind::Code {
+                addr: BASE + 0x100,
+                condition: None,
+                owner: None,
+            };
+            let points = [point(1, nowhere)];
+            let mut step = || {
+                let reason = timeline.step_back(Who::All, &points, &quiet());
+                assert_eq!(reason, Reason::Limit);
+                timeline.recording().replayed()
+            };
+            let first = step();
+            let last = (0..100).fold(first, |_, _| step());
+            let each = (last - first) / 100;
+            assert!(each < 10_000, "{each} steps for each");
+        }
     }
 
     #[test]

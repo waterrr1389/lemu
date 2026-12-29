@@ -123,17 +123,13 @@ fn hash(addr: u64) -> u64 {
     1 << (addr >> 1 & 63)
 }
 
-/// Whether a watch is for this access.
-pub fn matches(watch: &Watch, access: &Access) -> bool {
-    let wanted = match watch.accesses {
-        Accesses::Reads => !access.kind.writes(),
-        Accesses::Writes => access.kind.writes(),
-        Accesses::All => true,
+/// The memory whose writes are looked for, if nothing else is.
+pub fn only_writes(points: &[Point]) -> Option<Vec<Watch>> {
+    let watch = |point: &Point| match point.kind {
+        Kind::Access(watch) if watch.accesses == Accesses::Writes => Some(watch),
+        _ => None,
     };
-    let within = |addr: u64, start: u64, size: u64| addr.wrapping_sub(start) < size;
-    let overlap = within(access.addr, watch.addr, watch.size)
-        || within(watch.addr, access.addr, access.size.into());
-    wanted && overlap
+    points.iter().map(watch).collect()
 }
 
 /// The place that a hart stands at, if there is one, whichever hart goes on next.
@@ -336,7 +332,7 @@ impl Observer<Machine> for Lookout<'_> {
     fn access(&mut self, access: Access) {
         self.done.memory = true;
         if self.access.is_none()
-            && let Some((index, _)) = self.watches.iter().find(|(_, w)| matches(w, &access))
+            && let Some((index, _)) = self.watches.iter().find(|(_, w)| w.matches(&access))
         {
             self.access = Some((*index, access));
         }

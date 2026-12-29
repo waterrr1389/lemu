@@ -1,9 +1,25 @@
 //! Questions about the past that are answered by executing it again, from the
 //! end backwards, one stretch between two snapshots at a time.
 
-use super::recording::{Edit, Event, Recording, Replay};
+use super::{
+    breakpoints::Watch,
+    nearby::Nearby,
+    recording::{Edit, Event, Recording, Replay},
+};
 use crate::{Access, Computer, DiskTransfer, Location, Observer, Trap};
-use std::ops::Range;
+use std::{
+    collections::VecDeque,
+    ops::Range,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc,
+    },
+};
+
+/// How many stretches a search may have begun for each thread before the latest of
+/// them is over. They are for nothing if that one has what is looked for.
+const AHEAD: usize = 4;
 
 /// What gave a location the value it has at some position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,18 +198,6 @@ impl<C: Computer> Recording<C> {
         })
     }
 
-    /// Executes a stretch again for `search`, which gets a replay at its start.
-    /// `None` also if it was cancelled.
-    fn look<T>(
-        &self,
-        (mark, stretch): (usize, Range<u64>),
-        search: impl FnOnce(&mut Replay<C>, Range<u64>) -> Option<T>,
-    ) -> Option<T> {
-        let mut replay = self.replay_from(mark);
-        replay.go(stretch.start);
-        search(&mut replay, stretch).filter(|_| !self.is_cancelled())
-    }
-
     /// The machine at a mark and at the next one, if there is one.
     fn states_around(&self, mark: usize) -> Option<(&C, &C)> {
         self.state_of(mark).zip(self.state_of(mark + 1))
@@ -206,49 +210,171 @@ impl<C: Computer> Recording<C> {
         states.is_some_and(|(earlier, next)| next.unwritten_since(earlier, addr, size))
     }
 
-    /// Finds something in the last stretch of `range` that has it. `skip` names
-    /// marks after which it certainly is not.
+    /// What is `found` in the last stretch of `range` that has it, by an observer
+    /// that listens to all of one stretch. So it is asked for the latest one first,
+    /// and may count.
+    ///
+    /// A stretch begins at a position where nothing arrives from outside, or where the
+    /// range does: at its end an observer is asked before anything arrives, so it would
+    /// not see what that changes. Where `writes` are given, nothing but accesses that
+    /// match them is looked for, and stretches that left this memory alone are passed
+    /// over.
+    ///
+    /// `nearby` makes it fast to ask again from about where something was found. Give
+    /// it the same one each time.
+    ///
+    /// An error means that this was [cancelled](Self::with_progress). It holds the
+    /// position from which on everything was searched, and nothing was found.
+    pub fn look_back<O: Observer<C> + Send, T>(
+        &self,
+        range: Range<u64>,
+        nearby: &mut Nearby<C>,
+        writes: Option<&[Watch]>,
+        observer: impl Fn() -> O + Sync,
+        mut found: impl FnMut(O) -> Option<T>,
+    ) -> Result<Option<T>, u64> {
+        let mut end = range.end.min(self.end());
+        let start = range.start.max(self.start());
+        if start >= end {
+            return Ok(None);
+        }
+        // What is looked for may be close, so there should be places to start from
+        // close by, besides the snapshots.
+        nearby.at(self, end).ok_or(end)?;
+        let mark = self.mark_before(end - 1).map_or(0, |m| self.position_of(m));
+        let within = |position: &u64| (start.max(mark) + 1..end).contains(position);
+        let close = nearby.positions().filter(within);
+        let close = close.filter(|p| !self.arrives_at(*p));
+        // Where the range begins is close, too, if it is after the last snapshot.
+        // From that one it may be far, even for a range of one step.
+        let first = (start > mark).then_some(start);
+        let close: Vec<_> = first.into_iter().chain(close).collect();
+        for from in close.into_iter().rev() {
+            let mut observer = observer();
+            nearby.replay(self, from, end, &mut observer).ok_or(end)?;
+            if let Some(found) = found(observer) {
+                return Ok(Some(found));
+            }
+            end = from;
+        }
+        let skip = |mark| writes.is_some_and(|all| self.leaves_alone(mark, all));
+        self.backwards(start..end, skip, |_, _| observer(), found)
+    }
+
+    /// Whether something came from outside at a position.
+    fn arrives_at(&self, position: u64) -> bool {
+        let events = self.events();
+        events.binary_search_by_key(&position, |e| e.0).is_ok()
+    }
+
+    /// Whether nothing between a mark and the next one wrote to what is watched.
+    pub(super) fn leaves_alone(&self, mark: usize, watches: &[Watch]) -> bool {
+        let mut watches = watches.iter();
+        watches.all(|watch| self.unwritten_after(mark, watch.addr, watch.size))
+    }
+
+    /// As [`look_back`](Self::look_back), but only from marks. `skip` names those after
+    /// which there certainly is nothing. An observer is made with the machine at the
+    /// start of its stretch.
     ///
     /// Stretches do not depend on each other, so several are executed at once
     /// if there are processors for it. The first one is executed alone, since
     /// what is looked for is often close.
-    pub(super) fn backwards<T: Send>(
+    pub(super) fn backwards<O: Observer<C> + Send, T>(
         &self,
         range: Range<u64>,
         skip: impl Fn(usize) -> bool,
-        search: impl Fn(&mut Replay<C>, Range<u64>) -> Option<T> + Sync,
-    ) -> Option<T> {
-        let mut stretches = self.stretches(range).filter(|stretch| !skip(stretch.0));
+        observer: impl Fn(&C, &Range<u64>) -> O + Sync,
+        mut found: impl FnMut(O) -> Option<T>,
+    ) -> Result<Option<T>, u64> {
+        let start = range.start.max(self.start());
+        let mut parts = self.stretches(range);
+        let mut stretches = std::iter::from_fn(|| {
+            loop {
+                let (mut mark, mut stretch) = parts.next()?;
+                let mut skipped = skip(mark);
+                while stretch.start > start && self.arrives_at(stretch.start) {
+                    let (earlier, part) = parts.next()?;
+                    skipped &= skip(earlier);
+                    (mark, stretch.start) = (earlier, part.start);
+                }
+                if !skipped {
+                    return Some((mark, stretch));
+                }
+            }
+        });
+        let over = AtomicBool::new(false);
+        // An error if it was cancelled before the end.
+        let listen = |(mark, stretch): (usize, Range<u64>)| -> Result<O, u64> {
+            let mut replay = self.replay_from(mark);
+            replay.over = Some(&over);
+            replay.go(stretch.start);
+            if replay.computer.position() == stretch.start {
+                let mut observer = observer(&replay.computer, &stretch);
+                // An observer may have heard enough before the end.
+                let stopped = replay.run(stretch.end, &mut observer);
+                if stopped || replay.computer.position() == stretch.end {
+                    return Ok(observer);
+                }
+            }
+            Err(stretch.end)
+        };
         // An error means that there are no threads here, as in a browser.
         let limit = std::thread::available_parallelism().map_or(1, usize::from);
-        let mut count = 1;
-        loop {
-            let batch: Vec<_> = stretches.by_ref().take(count).collect();
-            if batch.is_empty() || self.is_cancelled() {
-                return None;
+        if limit == 1 {
+            for stretch in stretches {
+                if let Some(found) = found(listen(stretch)?) {
+                    return Ok(Some(found));
+                }
             }
-            let found = if count == 1 {
-                batch.into_iter().find_map(|s| self.look(s, &search))
-            } else {
-                std::thread::scope(|scope| {
-                    let search = &search;
-                    let threads: Vec<_> = batch
-                        .into_iter()
-                        .map(|s| scope.spawn(move || self.look(s, search)))
-                        .collect();
-                    let results = threads.into_iter().map(|t| t.join());
-                    let results: Vec<_> = results
-                        .map(|r| r.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-                        .collect();
-                    results.into_iter().flatten().next()
-                })
-            };
-            // One that was cancelled may have missed a later place.
-            if found.is_some() && !self.is_cancelled() {
-                return found;
-            }
-            count = (2 * count).min(limit);
+            return Ok(None);
         }
+        // Some stretches are much longer than others, so none waits for the end of
+        // another one. What was heard counts from the last stretch to the first. Where
+        // one was cancelled, a later place may have been missed.
+        let (done, results) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let listen = &listen;
+            let mut heard = VecDeque::new();
+            // How many were started and taken from `heard`, how many run, and how many
+            // may.
+            let (mut taken, mut running, mut most) = (0, 0, 1);
+            loop {
+                while running < most && heard.len() < AHEAD * most {
+                    let Some(stretch) = stretches.next() else {
+                        break;
+                    };
+                    let (done, number) = (done.clone(), taken + heard.len());
+                    heard.push_back(None);
+                    running += 1;
+                    scope.spawn(move || {
+                        let result = catch_unwind(AssertUnwindSafe(|| listen(stretch)));
+                        // Nobody waits any more if something was found.
+                        let _ = done.send((number, result));
+                    });
+                }
+                if running == 0 {
+                    return Ok(None);
+                }
+                let (number, result) = results.recv().expect("there is a sender here");
+                running -= 1;
+                most = (most + 1).min(limit);
+                heard[number - taken] = Some(result.unwrap_or_else(|panic| {
+                    over.store(true, Relaxed);
+                    resume_unwind(panic)
+                }));
+                while let Some(Some(_)) = heard.front() {
+                    let result = heard.pop_front().flatten().expect("it is there");
+                    taken += 1;
+                    let found = result.map(&mut found).transpose();
+                    if let Some(found) = found {
+                        // The threads that are left need not go on.
+                        over.store(true, Relaxed);
+                        return found.map(Some);
+                    }
+                }
+            }
+        })
     }
 
     /// The last position before `before` where `condition` holds. This looks at
@@ -256,16 +382,16 @@ impl<C: Computer> Recording<C> {
     /// `None` if there is none, or if this was [cancelled](Self::with_progress).
     pub fn rfind(&self, before: u64, mut condition: impl FnMut(&C) -> bool) -> Option<u64> {
         // The condition may count, so it sees one stretch after the other.
-        self.stretches(0..before).find_map(|stretch| {
-            self.look(stretch, |replay, part| {
-                let mut last = LastPosition {
-                    end: part.end,
-                    found: None,
-                    condition: &mut condition,
-                };
-                replay.run(part.end, &mut last);
-                last.found
-            })
+        self.stretches(0..before).find_map(|(mark, part)| {
+            let mut replay = self.replay_from(mark);
+            replay.go(part.start);
+            let mut last = LastPosition {
+                end: part.end,
+                found: None,
+                condition: &mut condition,
+            };
+            replay.run(part.end, &mut last);
+            last.found.filter(|_| !self.is_cancelled())
         })
     }
 
@@ -369,17 +495,15 @@ impl<C: Computer> Recording<C> {
         skip: impl Fn(usize) -> bool,
         matches: impl Fn(Effect) -> bool + Sync,
     ) -> Option<u64> {
-        self.backwards(range, skip, |replay, part| {
-            let mut last = LastStep {
-                now: part.start,
-                hart: replay.computer.hart(),
-                does: false,
-                found: None,
-                matches: &matches,
-            };
-            replay.run(part.end, &mut last);
-            last.found
-        })
+        let observer = |computer: &C, part: &Range<u64>| LastStep {
+            now: part.start,
+            hart: computer.hart(),
+            does: false,
+            found: None,
+            matches: &matches,
+        };
+        let step = self.backwards(range, skip, observer, |last| last.found);
+        step.ok().flatten()
     }
 }
 

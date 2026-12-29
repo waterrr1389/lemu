@@ -10,7 +10,7 @@ use super::{
 use crate::{
     debug::{
         Debugger, describe,
-        stops::{self, Condition, Detail, Hit, Kind, Point},
+        stops::{Condition, Detail, Hit, Kind, Point},
         timeline::{Live, Reason, Who},
         view::View,
     },
@@ -1036,7 +1036,7 @@ impl Server {
                 Kind::Access(watch) => Some(watch),
                 _ => None,
             });
-            watches.any(|watch| stops::matches(watch, access))
+            watches.any(|watch| watch.matches(access))
         });
         let causes = hits.map(|mark| {
             let name = match mark.kind {

@@ -907,3 +907,161 @@ fn a_recording_and_a_trace_know_the_same_calls() {
         }
     });
 }
+
+/// Writes down where it is asked, and may cancel the search there.
+struct Listener<'a> {
+    asked: Vec<(u64, u64)>,
+    cancel_at: Option<(u64, &'a Progress)>,
+}
+
+impl Observer<Machine> for Listener<'_> {
+    fn stop(&mut self, machine: &Machine) -> bool {
+        if let Some((at, progress)) = self.cancel_at
+            && at == machine.position()
+        {
+            progress.cancel();
+        }
+        self.asked
+            .push((machine.position(), machine.pc_of(machine.hart())));
+        false
+    }
+}
+
+#[test]
+fn a_look_back_listens_to_whole_stretches_from_the_last_to_the_first() {
+    for_random_samples(150, |random, sample| {
+        let recording = sample.run.recording();
+        let mut nearby = Nearby::default();
+        let arrivals: Vec<u64> = recording.events().iter().map(|e| e.0).collect();
+        for _ in 0..6 {
+            let end = random.below(recording.end() + 1);
+            let start = random.below(end + 1);
+            let observer = || Listener {
+                asked: vec![],
+                cancel_at: None,
+            };
+            let mut parts = vec![];
+            let found = recording.look_back(start..end, &mut nearby, None, observer, |part| {
+                parts.push(part.asked);
+                None::<()>
+            });
+            assert_eq!(found, Ok(None));
+            let mut next = end;
+            for part in &parts {
+                let (first, last) = (part[0].0, part[part.len() - 1].0);
+                assert_eq!(last, next, "in {start}..{end}");
+                assert!(first == start || !arrivals.contains(&first), "at {first}");
+                // The one at the end is asked before something arrives there.
+                for &(position, pc) in &part[..part.len() - 1] {
+                    assert_eq!(pc, sample.log.steps[position as usize].pc, "at {position}");
+                }
+                next = first;
+            }
+            assert!(next == start || start == end, "{next}, not {start}");
+        }
+    });
+}
+
+#[test]
+fn a_look_back_for_writes_passes_over_nothing_that_wrote() {
+    for_random_samples(150, |random, sample| {
+        let recording = sample.run.recording();
+        let mut nearby = Nearby::default();
+        for _ in 0..12 {
+            let position = random.below(recording.end() + 1);
+            let watches = [(); 2].map(|()| Watch {
+                addr: DATA + random.below(80),
+                size: 1 + random.below(6),
+                accesses: Accesses::Writes,
+            });
+            let places = Breakpoints {
+                code: [].into(),
+                watches: watches.to_vec(),
+            };
+            let observer = || Lookout::new(&places, false, 0, position);
+            let hit = |lookout: Lookout| lookout.hit().map(|hit| hit.step);
+            let range = 0..position;
+            let found = recording.look_back(range, &mut nearby, Some(&watches), observer, hit);
+            let slow = watches.map(|watch| {
+                let (addr, size) = (watch.addr, watch.size as u8);
+                slow_last_step(&sample, Location::Memory { addr, size }, position)
+            });
+            let slow = slow.into_iter().flatten().max().map(|step| step as u64);
+            assert_eq!(found, Ok(slow), "{watches:?} before {position}");
+        }
+    });
+}
+
+#[test]
+fn a_look_back_that_was_cancelled_tells_how_far_it_was_complete() {
+    let given_up = std::cell::Cell::new(0);
+    for_random_samples(150, |random, sample| {
+        for _ in 0..6 {
+            let progress = std::sync::Arc::new(Progress::default());
+            let recording = sample.run.recording().with_progress(progress.clone());
+            let end = random.below(recording.end() + 1);
+            let cancel_at = Some((random.below(end + 1), &*progress));
+            let observer = || Listener {
+                asked: vec![],
+                cancel_at,
+            };
+            let mut heard = end;
+            let mut nearby = Nearby::default();
+            let found = recording.look_back(0..end, &mut nearby, None, observer, |part| {
+                assert_eq!(part.asked[part.asked.len() - 1].0, heard);
+                heard = part.asked[0].0;
+                None::<()>
+            });
+            match found {
+                Ok(_) => assert_eq!(heard, 0),
+                Err(complete) => {
+                    assert_eq!(complete, heard);
+                    given_up.set(given_up.get() + 1);
+                }
+            }
+        }
+    });
+    assert!(given_up.get() > 100, "{} were given up", given_up.get());
+}
+
+#[test]
+fn a_look_back_over_one_step_repeats_few_steps() {
+    const STEPS: u64 = 3_000_000;
+    let run = counting(STEPS);
+    let recording = run.recording();
+    let mut nearby = Nearby::default();
+    nearby.at(recording, STEPS).unwrap();
+    let first = recording.replayed();
+    for end in (STEPS - 1000..STEPS).rev() {
+        let observer = || Listener {
+            asked: vec![],
+            cancel_at: None,
+        };
+        let asked = |part: Listener| Some(part.asked.len());
+        let found = recording.look_back(end - 1..end, &mut nearby, None, observer, asked);
+        assert_eq!(found, Ok(Some(2)));
+    }
+    let each = (recording.replayed() - first) / 1000;
+    assert!(each < 1000, "{each} steps for each");
+}
+
+#[test]
+fn a_look_back_takes_an_observer_that_has_heard_enough() {
+    /// Stops there.
+    struct Until(u64, bool);
+    impl Observer<Machine> for Until {
+        fn stop(&mut self, machine: &Machine) -> bool {
+            self.1 = machine.position() == self.0;
+            self.1
+        }
+    }
+    let run = counting(3_000_000);
+    for at in [10, 2_999_990] {
+        let mut nearby = Nearby::default();
+        let observer = || Until(at, false);
+        let stopped = |until: Until| until.1.then_some(());
+        let recording = run.recording();
+        let found = recording.look_back(0..3_000_000, &mut nearby, None, observer, stopped);
+        assert_eq!(found, Ok(Some(())), "at {at}");
+    }
+}

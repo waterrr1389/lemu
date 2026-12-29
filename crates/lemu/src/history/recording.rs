@@ -365,6 +365,7 @@ impl<C: Computer> Recording<C> {
             next: mark.events,
             printed: mark.printed,
             progress: self.progress.as_deref(),
+            over: None,
             replayed: Some(&self.replayed),
         }
     }
@@ -486,6 +487,8 @@ pub(super) struct Replay<'a, C: Computer> {
     /// Bytes printed before the mark it started from.
     printed: u64,
     progress: Option<&'a Progress>,
+    /// Ends it, too, if this becomes true.
+    pub over: Option<&'a AtomicBool>,
     /// Where its steps are counted.
     replayed: Option<&'a AtomicU64>,
 }
@@ -505,6 +508,7 @@ impl<'a, C: Computer> Replay<'a, C> {
             next,
             printed: 0,
             progress: recording.and_then(|r| r.progress.as_deref()),
+            over: None,
             replayed: recording.map(|r| &*r.replayed),
         }
     }
@@ -562,6 +566,12 @@ impl<'a, C: Computer> Replay<'a, C> {
                     return false;
                 }
                 progress.position.store(now, Relaxed);
+                until = until.min(now + SLICE);
+            }
+            if let Some(over) = self.over {
+                if over.load(Relaxed) {
+                    return false;
+                }
                 until = until.min(now + SLICE);
             }
             let skip = (until < to).then_some(until);

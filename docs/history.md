@@ -97,12 +97,16 @@ also checks a condition at each step while it records.
 
 The stretch between two snapshots is executed again from its start, and the last
 hit in it counts. Stretches are searched from the end, several at once if there
-are processors for them.
+are processors for them. One stretch is the work of one thread, so a recording with
+few snapshots gains less from more processors.
 
 - `last_write` tells which step or edit gave a location its value. A write of
   the value already there counts. For memory, any byte of it counts.
 - `last_hit` finds the last breakpoint or watched access; `rfind` the last
   position for which any condition on the machine holds.
+- `look_back` takes an observer of the caller's own for each stretch, for whatever else
+  is to be found. The debuggers search with it. If it is cancelled, it tells from
+  which position on everything was searched.
 - With `with_progress`, another thread can follow a search and cancel it. A
   cancelled question has the answer `None`, never a wrong one.
 - `search` looks in parts for the last write, also one to the disk, the last

@@ -3,7 +3,7 @@
 
 use super::{execution::Execution, recording::Recording, search::overlap};
 use crate::{Access, Computer, Observer, Stop};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Range};
 
 /// Which accesses a [`Watch`] is interested in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -30,7 +30,8 @@ pub struct Watch {
 }
 
 impl Watch {
-    fn matches(&self, access: &Access) -> bool {
+    /// Whether it is for this access.
+    pub fn matches(&self, access: &Access) -> bool {
         let wanted = match self.accesses {
             Accesses::Reads => !access.kind.writes(),
             Accesses::Writes => access.kind.writes(),
@@ -108,7 +109,7 @@ fn hash(addr: u64) -> u64 {
 }
 
 impl Lookout {
-    fn new(places: &Breakpoints, stops: bool, start: u64, end: u64) -> Self {
+    pub(super) fn new(places: &Breakpoints, stops: bool, start: u64, end: u64) -> Self {
         Self {
             hashes: places.code.iter().fold(0, |all, &pc| all | hash(pc)),
             places: places.clone(),
@@ -205,15 +206,9 @@ impl<C: Computer> Recording<C> {
         // Only writes leave traces in the snapshots.
         let writes = |watch: &Watch| watch.accesses == Accesses::Writes;
         let only_writes = places.code.is_empty() && places.watches.iter().all(writes);
-        let unwritten = |mark: usize| {
-            let mut watches = places.watches.iter();
-            watches.all(|watch| self.unwritten_after(mark, watch.addr, watch.size))
-        };
-        let skip = |mark| only_writes && unwritten(mark);
-        self.backwards(0..position, skip, |replay, part| {
-            let mut lookout = Lookout::new(places, false, part.start, part.end);
-            replay.run(part.end, &mut lookout);
-            lookout.hit
-        })
+        let skip = |mark| only_writes && self.leaves_alone(mark, &places.watches);
+        let lookout = |_: &C, part: &Range<u64>| Lookout::new(places, false, part.start, part.end);
+        let hit = self.backwards(0..position, skip, lookout, |lookout| lookout.hit);
+        hit.ok().flatten()
     }
 }
