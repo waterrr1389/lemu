@@ -246,6 +246,9 @@ fn difference(end: &Difference, a: &Subject, b: &Subject) -> Value {
     if end.memory.len() > MOST {
         out.insert("more_ranges".into(), (end.memory.len() - MOST).into());
     }
+    if let Some(what) = describe::elsewhere(end) {
+        out.insert("elsewhere".into(), what.into());
+    }
     out.into()
 }
 

@@ -142,6 +142,18 @@ fn a_wrong_value_is_followed_to_its_origin_and_corrected_in_the_past() {
 }
 
 #[test]
+fn a_comparison_says_so_if_nothing_that_it_lists_differs() {
+    let mut client = Client::new();
+    client.load("serve-inputs.bin", &PROGRAM);
+    client.call("fork", json!({"name": "other"}));
+    client.call("change", json!({"answers": [3]}));
+    let result = client.call("compare", json!({"with": "main"}));
+    assert_eq!(result["same"], false);
+    let text = result["at_the_ends"]["elsewhere"].as_str().unwrap();
+    assert!(text.contains("registers and memory are the same"), "{text}");
+}
+
+#[test]
 fn mistakes_say_what_would_be_right() {
     let mut client = Client::new();
     assert!(client.fail("run", json!({})).contains("call `load` first"));

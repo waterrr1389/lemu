@@ -281,6 +281,21 @@ fn two_futures_are_compared_where_they_part() {
 }
 
 #[test]
+fn a_comparison_says_so_if_nothing_that_it_lists_differs() {
+    let (text, _) = debug(
+        &program("comparing-inputs.bin"),
+        "fork other\nanswer 3\ncompare main\n",
+    );
+    assert_order(
+        &text,
+        &[
+            "At their ends (other, main):",
+            "registers and memory are the same",
+        ],
+    );
+}
+
+#[test]
 fn a_call_that_took_long_is_still_one_step_back() {
     const LONG: [u32; 9] = [
         0x8000_1137, // 00: lui sp, 0x80001

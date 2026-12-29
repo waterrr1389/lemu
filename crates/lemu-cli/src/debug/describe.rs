@@ -8,7 +8,7 @@ use crate::{load, number::grouped};
 use lemu::{
     Access, AccessKind, Computer, DiskTransfer, Location, Machine, Scope, Step, Stop, Symbols,
     Wait,
-    history::{Comparison, Via},
+    history::{Comparison, Difference, Via},
     riscv::{Exception, disassemble, float},
 };
 
@@ -313,7 +313,19 @@ pub fn comparison(result: &Comparison, (a, b): (&Subject, &Subject)) -> String {
         let left = end.memory.len() - MOST;
         say(format!("  and {left} more ranges of memory"));
     }
+    if let Some(what) = elsewhere(end) {
+        say(format!("  {what}"));
+    }
     text
+}
+
+/// Where two machines differ if it is in nothing that a [`Difference`] lists.
+pub fn elsewhere(end: &Difference) -> Option<&'static str> {
+    let listed = end.position.is_some() || !end.harts.is_empty() || !end.memory.is_empty();
+    (!end.equal && !listed).then_some(
+        "registers and memory are the same; what differs is in a device, an input that was \
+         not read yet, or whose turn it is",
+    )
 }
 
 /// What goes before the name of a register to tell whose it is, if there are
