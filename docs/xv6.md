@@ -231,7 +231,7 @@ New value = 16843009
 60        r->next = kmem.freelist;
 (gdb) backtrace
 #0  0x0000000080000abe in kfree (pa=0x87f3f000) at kernel/kalloc.c:60
-#1  0x000000008000128a in uvmunmap (...) at kernel/vm.c:209
+#1  0x000000008000128a in uvmunmap (..., npages=npages@entry=21, ...) at kernel/vm.c:209
 #2  0x0000000080001412 in uvmfree (...) at kernel/vm.c:288
 #3  0x0000000080001ac4 in proc_freepagetable (...) at kernel/proc.c:214
 #4  0x0000000080004ac6 in kexec (path=path@entry=0x3fffff9ef0 "ls", ...) at kernel/exec.c:138
@@ -245,7 +245,8 @@ shell, still uses this page. So `uvmcopy` has to count its users.
 ### Trying a repair before writing it
 
 What if that page had not been freed? Go back to where `uvmunmap` begins, and
-change its argument:
+change its argument. The number of pages is the one in your backtrace; it depends on the
+size of `ls`:
 
 ```text
 (gdb) delete
