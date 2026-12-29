@@ -44,7 +44,7 @@ What to expect, on a notebook processor of 2024 that has other work to do:
 | `linux.elf`, firmware and kernel | 5.4 MB |
 | `disk.img` | 128 MiB, of which 55 are used |
 | To download, without the source of Linux | 24 MB |
-| From power on to the login | 820 million steps, 11 to 13 s |
+| From power on to the login | 880 million steps, 11 to 13 s |
 | Starting Python and adding 20,000 square roots | 275 million steps, 4 s |
 
 The 128 MiB of RAM that the board has are enough; 108 of them are free after the

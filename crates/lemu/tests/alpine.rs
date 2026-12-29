@@ -36,7 +36,7 @@ fn enter(run: &mut Execution<Machine>, line: &str) -> Result<String, String> {
     panic!("no prompt after {line:?}: {output}");
 }
 
-fn boot(disk: Vec<u8>) -> Execution<Machine> {
+fn boot(disk: Vec<u8>, harts: u8) -> Execution<Machine> {
     let source = Source {
         name: "linux.elf".into(),
         file: std::fs::read(folder() + "/linux.elf").unwrap(),
@@ -44,7 +44,7 @@ fn boot(disk: Vec<u8>) -> Execution<Machine> {
         rv64: false,
         memory: None,
         disk: Some(disk),
-        harts: 1,
+        harts,
         turns: Turns::default(),
     };
     Execution::new(source.machine().unwrap().1)
@@ -81,13 +81,19 @@ fn the_recipe_refuses_forged_packages() {
 #[test]
 #[ignore = "needs an Alpine Linux that alpine/build.sh has built"]
 fn a_distribution_boots_works_and_keeps_its_files() {
+    for harts in [1, 4] {
+        a_distribution_works(harts);
+    }
+}
+
+fn a_distribution_works(harts: u8) {
     let start = std::time::Instant::now();
-    let mut run = boot(new_disk());
+    let mut run = boot(new_disk(), harts);
     let output = enter(&mut run, "").unwrap();
     assert!(output.contains("Welcome to Alpine Linux"), "{output}");
     enter(&mut run, "root").unwrap();
     println!(
-        "a shell after {} steps and {:.1} s",
+        "{harts} harts: a shell after {} steps and {:.1} s",
         run.position(),
         start.elapsed().as_secs_f64()
     );
@@ -98,6 +104,7 @@ fn a_distribution_boots_works_and_keeps_its_files() {
         assert!(output.contains(expected), "{line}: {output}");
     };
     check("cat /etc/alpine-release; id", "uid=0(root)");
+    check("nproc", &format!("{harts}\r\n"));
     check("rc-status -a | grep syslog", "started");
     check(
         "seq 1000 | awk '{ s += $1 / 8 } END { print s }'",
@@ -150,7 +157,7 @@ fn a_distribution_boots_works_and_keeps_its_files() {
     assert!(output.status.success(), "{text}");
 
     // The next machine goes on with them.
-    let mut again = boot(image);
+    let mut again = boot(image, harts);
     enter(&mut again, "").unwrap();
     enter(&mut again, "root").unwrap();
     let same = "[ $(sha256sum data.db | cut -c1-64) = $(cat data.sum) ] && echo unchanged";
@@ -167,14 +174,20 @@ impl Observer<Machine> for Nothing {}
 #[test]
 #[ignore = "needs an Alpine Linux that alpine/build.sh has built"]
 fn a_copied_and_observed_machine_boots_the_same_way() {
+    for harts in [1, 4] {
+        a_copied_machine_boots_the_same_way(harts);
+    }
+}
+
+fn a_copied_machine_boots_the_same_way(harts: u8) {
     const PART: u64 = 50_000_000;
-    let mut machine = boot(new_disk()).machine().clone();
+    let mut machine = boot(new_disk(), harts).machine().clone();
     let mut other = machine.clone();
     let mut piece = 1;
     // Past the login, with a program that calculates.
-    for (part, line) in (0..32).map(|part| match part {
-        18 => (part, "root\r"),
-        19 => (
+    for (part, line) in (0..36).map(|part| match part {
+        20 => (part, "root\r"),
+        21 => (
             part,
             "python3 -c 'print(sum(i / 3 for i in range(100000)))'\r",
         ),
