@@ -29,14 +29,14 @@ Two things of the host are used to be faster, and neither can change an answer:
 
 - *Its arithmetic for floating point.* `riscv/float/exact.rs` defines every result
   with integers alone. The interpreter takes a shortcut through the host only
-  where it can prove result and flags, and never for a NaN. Each run first computes
-  a few numbers whose results are known, since a program that embeds the library
-  may have changed the rounding of its thread or turned subnormal numbers into
-  zeros. If one is wrong, the run uses integers only. So those settings must not
-  change during a run, as from an `Observer`, and exceptions for floating point
-  must not be made to end the program. Which snapshots a long recording keeps is
-  computed with it as well, without this check; that decides only how much has to
-  be executed again.
+  where it can prove result and flags, and never for a NaN. At its first
+  instruction for floating point, each run computes a few numbers whose results
+  are known, since a program that embeds the library may have changed the rounding
+  of its thread or turned subnormal numbers into zeros. If one is wrong, the run
+  uses integers only. So those settings must not change during a run, as from an
+  `Observer`, and exceptions for floating point must not be made to end the
+  program. Which snapshots a long recording keeps is computed with it as well,
+  without this check; that decides only how much has to be executed again.
 - *Its processors.* A search backwards looks at several stretches of a recording
   at the same time, as many as there are processors. Their results are taken in the
   order of the stretches, so the last place wins whichever thread is done first.

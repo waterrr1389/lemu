@@ -65,8 +65,8 @@ struct Active<'a, O, const RV64: bool> {
     machine: &'a mut Machine,
     tables: &'a mut Tables,
     observer: &'a mut O,
-    /// Whether the arithmetic of this thread can be used.
-    host_floats: bool,
+    /// Whether the arithmetic of this thread can be used, once that was needed.
+    host_floats: Option<bool>,
     /// The encoding of an instruction that is not remembered.
     raw: u32,
     /// Page table entries that a step has changed: their place and contents
@@ -96,13 +96,11 @@ impl Machine {
         for (_, reservation) in reserved {
             tables.reserve(reservation.place, &mut self.ram);
         }
-        // A machine without floating point has no use for the answer.
-        let host_floats = self.float && host::is_usable();
         let mut hart = Active::<O, RV64> {
             machine: self,
             tables: &mut tables,
             observer,
-            host_floats,
+            host_floats: None,
             raw: 0,
             updated: vec![],
             updated_at: 0,
@@ -1100,7 +1098,8 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
             return self.illegal();
         };
         let raised = Flags(self.machine.hart.csrs.fcsr as u8 & 0x1f);
-        let (value, flags) = f.on(format, mode, raised, &operands, self.host_floats);
+        let host = *self.host_floats.get_or_insert_with(host::is_usable);
+        let (value, flags) = f.on(format, mode, raised, &operands, host);
         // A flag that was already set changes nothing.
         let fcsr = self.machine.hart.csrs.fcsr | u64::from(flags.0);
         if fcsr != self.machine.hart.csrs.fcsr {

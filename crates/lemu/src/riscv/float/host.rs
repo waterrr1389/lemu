@@ -22,6 +22,8 @@ const RELIABLE: bool = cfg!(not(all(target_arch = "x86", not(target_feature = "s
 /// granted, but a program in another language that calls the library may have
 /// chosen another rounding, or zeros instead of subnormal numbers. The other
 /// functions here are only right if this is true.
+#[cold]
+#[inline(never)]
 pub fn is_usable() -> bool {
     /// Computes with values that the compiler does not know.
     macro_rules! right {
