@@ -1,17 +1,18 @@
-//! `Machine` and the views and copies of it.
+//! `Machine`, its harts, and the views and copies of it.
 
 use crate::{
     arguments::{self, Address, File, OneOrMany, Range},
     results::{Difference, Instruction, Screen, Step, Stop, Stopped, Write},
 };
 use lemu::{
-    Computer, Edit, Execution, Input, Location, Observer, Program, Saved, Source,
+    Breakpoints, Computer, Edit, Execution, Input, Location, Lookout, Observer, OnHart, Program,
+    Saved, Source,
     riscv::{Turns, csr_number, disassemble, instruction_len, nemu::key_code},
 };
 use pyo3::{
     exceptions::{PyIndexError, PyKeyError, PyValueError},
     prelude::*,
-    types::{PyBytes, PyString},
+    types::{PyBytes, PyString, PyTuple},
 };
 use std::sync::Arc;
 
@@ -24,6 +25,9 @@ pub struct Machine {
     source: Arc<Source>,
     program: Arc<Program>,
     run: Execution<lemu::Machine>,
+    /// Where a run with these breakpoints ended because the machine waits. What comes
+    /// next may wake a hart that stands at one of them, which only this lookout counts.
+    waited: Option<(u64, Breakpoints, Lookout)>,
 }
 
 impl PartialEq for Machine {
@@ -41,6 +45,32 @@ impl Machine {
         self.run.machine()
     }
 
+    fn on(&self, hart: u8) -> OnHart<'_> {
+        OnHart::new(self.machine(), hart)
+    }
+
+    /// The hart that is meant if nobody says which. The one that makes the next step
+    /// is another one after every turn, so with several harts there is none.
+    fn only_hart(&self) -> PyResult<u8> {
+        match self.machine().harts() {
+            1 => Ok(0),
+            harts => Err(refuse(format!(
+                "this machine has {harts} harts: say which one, as in machine.harts[0]"
+            ))),
+        }
+    }
+
+    fn known_hart(&self, hart: Option<u8>) -> PyResult<u8> {
+        let harts = self.machine().harts();
+        match hart {
+            Some(hart) if hart >= harts => {
+                Err(PyIndexError::new_err(format!("there is no hart {hart}")))
+            }
+            Some(hart) => Ok(hart),
+            None => self.only_hart(),
+        }
+    }
+
     fn resolve(&self, addr: Address) -> PyResult<u64> {
         addr.resolve(&self.program.symbols)
     }
@@ -52,7 +82,16 @@ impl Machine {
     }
 
     fn edit(&mut self, edit: Edit) -> PyResult<()> {
+        // The next run starts where a hart is put, and does not count a breakpoint there.
+        if matches!(edit, Edit::Pc { .. }) {
+            self.waited = None;
+        }
         self.run.edit(edit).map_err(refuse)
+    }
+
+    fn place(&self, on: &OnHart) -> String {
+        let label = self.program.symbols.label(on.pc());
+        label.unwrap_or_else(|| format!("{:#x}", on.pc()))
     }
 
     /// Runs in slices, so that the interpreter can react to signals and other
@@ -73,6 +112,12 @@ impl Machine {
             }
             py.check_signals()?;
         }
+    }
+
+    /// Lets arrive what was scheduled for this position. A turn that is given to a
+    /// hart decides whose step comes next.
+    fn receive(&mut self) {
+        let _ = self.run.run(0);
     }
 
     fn send(&mut self, input: Input, at: Option<u64>) -> PyResult<()> {
@@ -104,6 +149,47 @@ impl Machine {
         Step::new(step, position, text, self.machine())
     }
 
+    /// Instructions from `addr` on, or those that a hart sees at its program counter.
+    fn instructions(&self, from: Result<Address, u8>, count: usize) -> PyResult<Vec<Instruction>> {
+        let machine = self.machine();
+        let on = from.as_ref().err().map(|&hart| self.on(hart));
+        let mut addr = match from {
+            Ok(addr) => self.resolve(addr)?,
+            Err(hart) => self.on(hart).pc(),
+        };
+        // Halves of an instruction may be in different pages.
+        let half = |addr: u64, bytes: &mut [u8]| {
+            let place = match on {
+                Some(on) => on.page(addr).map(|page| page.addr),
+                None => Some(addr),
+            };
+            place.is_some_and(|place| machine.read(place, bytes))
+        };
+        let mut found = vec![];
+        while found.len() < count {
+            let mut bytes = [0; 4];
+            let mut read = half(addr, &mut bytes[..2]);
+            let size = instruction_len(u16::from_le_bytes([bytes[0], bytes[1]]));
+            if read && size == 4 {
+                read = half(addr.wrapping_add(2), &mut bytes[2..]);
+            }
+            if !read {
+                return Err(PyIndexError::new_err(format!(
+                    "there is no instruction at {addr:#x}"
+                )));
+            }
+            let raw = u32::from_le_bytes(bytes);
+            found.push(Instruction {
+                addr,
+                size,
+                raw,
+                text: self.text(raw, addr),
+            });
+            addr = addr.wrapping_add(size.into());
+        }
+        Ok(found)
+    }
+
     /// `before`, or the present, if it is not later than that.
     fn past(&self, before: Option<u64>) -> PyResult<u64> {
         let now = self.run.position();
@@ -119,7 +205,9 @@ impl Machine {
 #[pymethods]
 impl Machine {
     #[new]
-    #[pyo3(signature = (program, *, name=None, board=None, rv64=false, memory=None, disk=None))]
+    #[pyo3(signature = (program, *, name=None, board=None, rv64=false, memory=None, disk=None,
+                        harts=1, turns=None, seed=None))]
+    #[allow(clippy::too_many_arguments, reason = "Python names them")]
     fn new(
         program: File,
         name: Option<String>,
@@ -127,7 +215,14 @@ impl Machine {
         rv64: bool,
         memory: Option<u64>,
         disk: Option<File>,
+        harts: u8,
+        turns: Option<u32>,
+        seed: Option<u64>,
     ) -> PyResult<Self> {
+        let turns = match (turns, seed) {
+            (None, None) => Turns::default(),
+            _ => arguments::turns(harts, turns, seed)?,
+        };
         let own_name = match &program {
             File::Contents(_) => "program".into(),
             File::Path(path) => {
@@ -153,14 +248,15 @@ impl Machine {
             rv64,
             memory,
             disk,
-            harts: 1,
-            turns: Turns::default(),
+            harts,
+            turns,
         };
         let (program, machine) = source.machine().map_err(refuse)?;
         Ok(Self {
             source: Arc::new(source),
             program: Arc::new(program),
             run: Execution::new(machine),
+            waited: None,
         })
     }
 
@@ -185,28 +281,36 @@ impl Machine {
         self.machine().time()
     }
     #[getter]
-    fn pc(&self) -> u64 {
-        self.machine().pc()
+    fn hart(&self) -> u8 {
+        self.machine().hart()
+    }
+    #[getter]
+    fn harts(this: Bound<'_, Self>) -> PyResult<Bound<'_, PyTuple>> {
+        let harts = 0..this.borrow().machine().harts();
+        let harts = harts.map(|number| Hart {
+            machine: this.clone().unbind(),
+            number,
+        });
+        PyTuple::new(this.py(), harts.collect::<Vec<_>>())
+    }
+    #[getter]
+    fn pc(&self) -> PyResult<u64> {
+        Ok(self.on(self.only_hart()?).pc())
     }
     #[setter]
     fn set_pc(&mut self, value: Address) -> PyResult<()> {
-        let pc = self.resolve(value)?;
-        let hart = self.machine().hart();
-        self.edit(Edit::Pc { hart, value: pc })
+        let (hart, value) = (self.only_hart()?, self.resolve(value)?);
+        self.edit(Edit::Pc { hart, value })
     }
     #[getter]
-    fn registers(this: Py<Self>) -> Registers {
-        Registers {
-            machine: this,
-            controls: false,
-        }
+    fn registers(this: &Bound<'_, Self>) -> PyResult<Registers> {
+        let hart = this.borrow().only_hart()?;
+        Ok(Registers::new(this.clone().unbind(), hart, false))
     }
     #[getter]
-    fn controls(this: Py<Self>) -> Registers {
-        Registers {
-            machine: this,
-            controls: true,
-        }
+    fn controls(this: &Bound<'_, Self>) -> PyResult<Registers> {
+        let hart = this.borrow().only_hart()?;
+        Ok(Registers::new(this.clone().unbind(), hart, true))
     }
 
     fn read<'py>(
@@ -230,9 +334,8 @@ impl Machine {
         Ok(PyBytes::new(py, &bytes))
     }
 
-    /// See [`Computer::translate`].
     fn translate(&self, addr: Address) -> PyResult<Option<u64>> {
-        Ok(self.machine().translate(self.resolve(addr)?))
+        Ok(self.on(self.only_hart()?).translate(self.resolve(addr)?))
     }
 
     fn write(&mut self, addr: Address, data: Vec<u8>) -> PyResult<()> {
@@ -256,6 +359,7 @@ impl Machine {
     }
 
     fn step(&mut self) -> PyResult<Step> {
+        self.receive();
         let position = self.run.position();
         let hart = self.machine().hart();
         let mut step = lemu::Step {
@@ -272,6 +376,10 @@ impl Machine {
         }
     }
 
+    /// Runs until the program ends, cannot go on or reaches one of the places.
+    ///
+    /// A hart that is woken where it stands at a breakpoint stops the next run with the
+    /// same places, unless the `pc` of any hart was set after the machine fell asleep.
     #[pyo3(signature = (limit=None, *, code=Default::default(), reads=Default::default(),
                         writes=Default::default()))]
     fn run(
@@ -287,8 +395,16 @@ impl Machine {
             let stop = self.drive(py, limit, &mut ())?;
             return Ok(Stop::new(stop, self.run.position()));
         }
-        let mut lookout = places.lookout(self.machine());
+        self.receive();
+        let here = self.run.position();
+        let mut lookout = match self.waited.take() {
+            Some((at, before, lookout)) if at == here && before == places => lookout,
+            _ => places.lookout(self.machine()),
+        };
         let stop = self.drive(py, limit, &mut lookout)?;
+        if lookout.hit().is_none() && matches!(stop, lemu::Stop::Waiting(_)) {
+            self.waited = Some((self.run.position(), places, lookout.clone()));
+        }
         Ok(match lookout.hit() {
             Some(hit) => Stop::hit(hit),
             None => Stop::new(stop, self.run.position()),
@@ -303,6 +419,7 @@ impl Machine {
     ) -> PyResult<Stop> {
         let start = this.borrow().run.position();
         loop {
+            this.borrow_mut().receive();
             // Without a borrow, so that the condition may look at the machine.
             let met = condition.call1((this,))?.is_truthy()?;
             let run = &mut this.borrow_mut().run;
@@ -337,15 +454,31 @@ impl Machine {
         self.send(Input::Key { code, down }, at)
     }
 
-    #[pyo3(signature = (cause, *, at=None))]
-    fn send_interrupt(&mut self, cause: u8, at: Option<u64>) -> PyResult<()> {
-        self.send(
-            Input::Interrupt {
-                hart: self.machine().hart(),
-                cause,
-            },
-            at,
-        )
+    #[pyo3(signature = (cause, *, hart=None, at=None))]
+    fn send_interrupt(&mut self, cause: u8, hart: Option<u8>, at: Option<u64>) -> PyResult<()> {
+        let hart = self.known_hart(hart)?;
+        self.send(Input::Interrupt { hart, cause }, at)
+    }
+
+    #[pyo3(signature = (hart, steps=u64::MAX, *, at=None))]
+    fn give_turn(&mut self, hart: u8, steps: u64, at: Option<u64>) -> PyResult<()> {
+        let hart = self.known_hart(Some(hart))?;
+        arguments::turns(self.machine().harts(), None, None)?;
+        if steps == 0 {
+            return Err(refuse("a turn has at least one step".into()));
+        }
+        self.send(Input::Turn { hart, steps }, at)
+    }
+
+    #[pyo3(signature = (turns=None, seed=None, *, at=None))]
+    fn set_turns(
+        &mut self,
+        turns: Option<u32>,
+        seed: Option<u64>,
+        at: Option<u64>,
+    ) -> PyResult<()> {
+        let turns = arguments::turns(self.machine().harts(), turns, seed)?;
+        self.send(Input::Turns(turns), at)
     }
 
     #[pyo3(signature = (*values))]
@@ -381,6 +514,7 @@ impl Machine {
         Ok(Self {
             source: self.source.clone(),
             program: self.program.clone(),
+            waited: self.waited.clone().filter(|w| w.0 == run.position()),
             run,
         })
     }
@@ -393,15 +527,24 @@ impl Machine {
         self.run.forget_schedule();
     }
 
-    #[pyo3(signature = (place, before=None))]
-    fn last_write(&self, py: Python<'_>, place: Range, before: Option<u64>) -> PyResult<Write> {
+    #[pyo3(signature = (place, before=None, *, hart=None))]
+    fn last_write(
+        &self,
+        py: Python<'_>,
+        place: Range,
+        before: Option<u64>,
+        hart: Option<u8>,
+    ) -> PyResult<Write> {
         let before = self.past(before)?;
         let location = match place {
             Range::Byte(Address::Name(ref name)) if self.register(name).is_some() => {
                 Location::Register {
-                    hart: self.machine().hart(),
+                    hart: self.known_hart(hart)?,
                     index: self.register(name).unwrap_or_default(),
                 }
+            }
+            _ if hart.is_some() => {
+                return Err(refuse("all harts have the same memory".into()));
             }
             place => {
                 let (addr, size) = place.resolve(&self.program.symbols)?;
@@ -456,6 +599,11 @@ impl Machine {
                 "a 32-bit and a 64-bit machine cannot be compared".into(),
             ));
         }
+        if a.harts() != b.harts() {
+            return Err(refuse(
+                "machines with different numbers of harts cannot be compared".into(),
+            ));
+        }
         Ok(py.detach(|| Difference::between(a, b)))
     }
 
@@ -469,44 +617,8 @@ impl Machine {
 
     #[pyo3(signature = (addr=None, count=1))]
     fn disassemble(&self, addr: Option<Address>, count: usize) -> PyResult<Vec<Instruction>> {
-        let machine = self.machine();
-        // The next instruction is where the program sees it.
-        let translated = addr.is_none();
-        let mut addr = match addr {
-            Some(addr) => self.resolve(addr)?,
-            None => machine.pc(),
-        };
-        // Halves of an instruction may be in different pages.
-        let half = |addr: u64, bytes: &mut [u8]| {
-            let place = match translated {
-                true => machine.page(addr).map(|page| page.addr),
-                false => Some(addr),
-            };
-            place.is_some_and(|place| machine.read(place, bytes))
-        };
-        let mut found = vec![];
-        while found.len() < count {
-            let mut bytes = [0; 4];
-            let mut read = half(addr, &mut bytes[..2]);
-            let size = instruction_len(u16::from_le_bytes([bytes[0], bytes[1]]));
-            if read && size == 4 {
-                read = half(addr.wrapping_add(2), &mut bytes[2..]);
-            }
-            if !read {
-                return Err(PyIndexError::new_err(format!(
-                    "there is no instruction at {addr:#x}"
-                )));
-            }
-            let raw = u32::from_le_bytes(bytes);
-            found.push(Instruction {
-                addr,
-                size,
-                raw,
-                text: self.text(raw, addr),
-            });
-            addr = addr.wrapping_add(size.into());
-        }
-        Ok(found)
+        let from = addr.map_or_else(|| self.only_hart().map(Err), |addr| Ok(Ok(addr)))?;
+        self.instructions(from, count)
     }
 
     #[pyo3(signature = (position=None))]
@@ -520,18 +632,13 @@ impl Machine {
     #[pyo3(signature = (data, limit=10_000_000_000))]
     fn open(py: Python<'_>, data: Vec<u8>, limit: u64) -> PyResult<Self> {
         let saved = Saved::from_bytes(&data).map_err(refuse)?;
-        let harts = saved.source.harts;
-        if harts > 1 {
-            return Err(refuse(format!(
-                "this execution has {harts} harts, and a Machine has only one yet"
-            )));
-        }
         let (program, run) = py.detach(|| saved.open(limit)).map_err(refuse)?;
         let position = saved.position;
         let machine = Self {
             source: Arc::new(saved.source),
             program: Arc::new(program),
             run,
+            waited: None,
         };
         machine.fork(py, Some(position))
     }
@@ -543,9 +650,13 @@ impl Machine {
         self.clone()
     }
     fn __repr__(&self) -> String {
-        let (name, pc) = (&self.source.name, self.machine().pc());
-        let place = self.label(pc).unwrap_or_else(|| format!("{pc:#x}"));
-        format!("<Machine {name} at {}, {place}>", self.run.position())
+        let on = OnHart::next(self.machine());
+        let whose = match on.harts() {
+            1 => String::new(),
+            _ => format!("hart {} at ", on.hart()),
+        };
+        let (name, position) = (&self.source.name, self.run.position());
+        format!("<Machine {name} at {position}, {whose}{}>", self.place(&on))
     }
 }
 
@@ -566,11 +677,78 @@ impl Snapshot {
     }
 }
 
-/// The registers or the control registers of a machine.
+/// One hart of a machine.
+#[pyclass(frozen, module = "lemu")]
+pub struct Hart {
+    machine: Py<Machine>,
+    number: u8,
+}
+
+#[pymethods]
+impl Hart {
+    #[getter]
+    fn number(&self) -> u8 {
+        self.number
+    }
+    #[getter]
+    fn pc(&self, py: Python<'_>) -> u64 {
+        self.machine.borrow(py).on(self.number).pc()
+    }
+    #[setter]
+    fn set_pc(&self, py: Python<'_>, value: Address) -> PyResult<()> {
+        let mut machine = self.machine.borrow_mut(py);
+        let value = machine.resolve(value)?;
+        let hart = self.number;
+        machine.edit(Edit::Pc { hart, value })
+    }
+    #[getter]
+    fn registers(&self, py: Python<'_>) -> Registers {
+        Registers::new(self.machine.clone_ref(py), self.number, false)
+    }
+    #[getter]
+    fn controls(&self, py: Python<'_>) -> Registers {
+        Registers::new(self.machine.clone_ref(py), self.number, true)
+    }
+    #[getter]
+    fn privilege(&self, py: Python<'_>) -> u8 {
+        self.machine.borrow(py).on(self.number).privilege()
+    }
+    #[getter]
+    fn asleep(&self, py: Python<'_>) -> bool {
+        self.machine.borrow(py).machine().is_asleep(self.number)
+    }
+    fn translate(&self, py: Python<'_>, addr: Address) -> PyResult<Option<u64>> {
+        let machine = self.machine.borrow(py);
+        Ok(machine.on(self.number).translate(machine.resolve(addr)?))
+    }
+    #[pyo3(signature = (count=1))]
+    fn disassemble(&self, py: Python<'_>, count: usize) -> PyResult<Vec<Instruction>> {
+        let machine = self.machine.borrow(py);
+        machine.instructions(Err(self.number), count)
+    }
+    fn __repr__(&self, py: Python<'_>) -> String {
+        let machine = self.machine.borrow(py);
+        let place = machine.place(&machine.on(self.number));
+        format!("<Hart {} at {place}>", self.number)
+    }
+}
+
+/// The registers or the control registers of a hart.
 #[pyclass(frozen, module = "lemu")]
 pub struct Registers {
     machine: Py<Machine>,
+    hart: u8,
     controls: bool,
+}
+
+impl Registers {
+    fn new(machine: Py<Machine>, hart: u8, controls: bool) -> Self {
+        Self {
+            machine,
+            hart,
+            controls,
+        }
+    }
 }
 
 fn unknown(name: &str) -> PyErr {
@@ -582,9 +760,9 @@ impl Registers {
     fn __getitem__(&self, py: Python<'_>, name: &str) -> PyResult<u64> {
         let this = self.machine.borrow(py);
         let value = if self.controls {
-            csr_number(name).and_then(|index| this.machine().control(index))
+            csr_number(name).and_then(|index| this.on(self.hart).control(index))
         } else {
-            this.register(name).map(|i| this.machine().register(i))
+            this.register(name).map(|i| this.on(self.hart).register(i))
         };
         value.ok_or_else(|| unknown(name))
     }
@@ -600,9 +778,9 @@ impl Registers {
         let mut bytes = arguments::number_bytes(value, size)?;
         bytes.resize(8, 0);
         let value = u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
-        let hart = this.machine().hart();
+        let hart = self.hart;
         let edit = if self.controls {
-            let known = csr_number(name).filter(|&i| this.machine().control(i).is_some());
+            let known = csr_number(name).filter(|&i| this.on(hart).control(i).is_some());
             Edit::Control {
                 hart,
                 index: known.ok_or_else(|| unknown(name))?,

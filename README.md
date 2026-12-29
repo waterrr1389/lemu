@@ -257,8 +257,7 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 - No vector extension.
 - No network device.
-- Several harts only on the command line, in the library and in Studio. Python and the web
-  page know one hart.
+- The web page knows only one hart.
 - RISC-V only. AArch64 is planned.
 - On Windows, `lemu run` takes input from a file or a pipe, not from the terminal.
 

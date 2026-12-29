@@ -52,7 +52,8 @@ Its users:
 - A web page that runs programs and operating systems, goes back in their past,
   finds what wrote a register, a word, a pixel or a place on the disk, and shares
   an instant as a link (`web/`).
-- Python bindings that run hundreds of forks in parallel (`bindings/python`).
+- Python bindings that run hundreds of forks in parallel, also of machines with several
+  harts (`bindings/python`).
 - Studio operates live machines and branches off from any point of their past.
 
 ### Removed

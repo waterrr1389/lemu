@@ -30,7 +30,11 @@ print(machine.compare(other))
 - `run()` stops at breakpoints (`code=`) and at accesses to memory (`reads=`,
   `writes=`). It does not hold the interpreter lock, so threads run machines in
   parallel, and Ctrl-C works.
-- `save()` gives bytes that `Machine.open()` and the web page open.
+- `save()` gives bytes that `Machine.open()` opens, and so do the other parts of
+  LeMU. The web page opens only machines with one hart.
+- `Machine(..., harts=2, seed=1)` has several harts. `machine.harts[1].registers`
+  are those of one of them, and `Step.hart` tells which one made a step. Forks with
+  `set_turns(seed=...)` try other orders, and `give_turn(1, 50)` decides about one.
 
 All of it is described in
 [`__init__.pyi`](python/lemu/__init__.pyi). `examples/fuzz.py` forks 400

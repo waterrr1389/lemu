@@ -1,6 +1,6 @@
 //! What the methods accept beyond plain numbers.
 
-use lemu::{Accesses, Breakpoints, Symbols, Watch};
+use lemu::{Accesses, Breakpoints, Symbols, Watch, riscv::Turns};
 use pyo3::{
     exceptions::{PyKeyError, PyOSError, PyOverflowError, PyValueError},
     prelude::*,
@@ -137,4 +137,20 @@ pub fn breakpoints(
         }
     }
     Ok(places)
+}
+
+/// Turns with this mean and seed, or the usual ones.
+pub fn turns(harts: u8, mean: Option<u32>, seed: Option<u64>) -> PyResult<Turns> {
+    if harts < 2 {
+        return Err(PyValueError::new_err("only several harts take turns"));
+    }
+    let usual = Turns::default();
+    let turns = Turns {
+        mean: mean.unwrap_or(usual.mean),
+        seed: seed.or(usual.seed),
+    };
+    if turns.mean == 0 {
+        return Err(PyValueError::new_err("a turn has at least one step"));
+    }
+    Ok(turns)
 }

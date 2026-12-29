@@ -261,10 +261,7 @@ def test_saved_executions(system):
 
 
 @pytest.mark.parametrize("saved", [TWO_HARTS, ONE_ALONE], ids=["all", "alone"])
-def test_several_harts_are_refused(saved, tmp_path):
-    with pytest.raises(ValueError, match="2 harts"):
-        lemu.Machine.open(saved)
-    # Nor is it taken for a program.
+def test_a_saved_execution_is_no_program(saved, tmp_path):
     path = tmp_path / "harts.lemu"
     path.write_bytes(saved)
     for program in [saved, path]:

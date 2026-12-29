@@ -1,7 +1,11 @@
 //! What the methods return.
 
-use lemu::{AccessKind, Computer, Wait, riscv::Exception};
-use pyo3::{create_exception, exceptions::PyException, prelude::*};
+use lemu::{AccessKind, Computer, OnHart, Wait, riscv::Exception};
+use pyo3::{
+    create_exception,
+    exceptions::{PyException, PyValueError},
+    prelude::*,
+};
 use std::collections::BTreeMap;
 
 create_exception!(lemu, Stopped, PyException);
@@ -240,25 +244,26 @@ impl Screen {
     }
 }
 
+type Differing = BTreeMap<String, (u64, u64)>;
+
 #[pyclass(frozen, get_all, module = "lemu")]
-pub struct Difference {
-    registers: BTreeMap<String, (u64, u64)>,
-    controls: BTreeMap<String, (u64, u64)>,
-    memory: Vec<(u64, u64)>,
-    other: bool,
+#[derive(Clone)]
+pub struct HartDifference {
+    registers: Differing,
+    controls: Differing,
 }
 
-impl Difference {
-    pub fn between(a: &lemu::Machine, b: &lemu::Machine) -> Self {
+impl HartDifference {
+    fn between(a: OnHart, b: OnHart) -> Self {
         type Values = Vec<(String, u64)>;
-        let registers = |machine: &lemu::Machine| -> Values {
-            let names = machine.isa().registers.iter().map(|&name| name.into());
-            let named = names.zip((0..).map(|index| machine.register(index)));
-            named.chain([("pc".into(), machine.pc())]).collect()
+        let registers = |on: OnHart| -> Values {
+            let names = on.isa().registers.iter().map(|&name| name.into());
+            let named = names.zip((0..).map(|index| on.register(index)));
+            named.chain([("pc".into(), on.pc())]).collect()
         };
-        let controls = |machine: &lemu::Machine| -> Values {
-            let all = machine.controls().into_iter();
-            all.filter_map(|(index, name)| Some((name, machine.control(index)?)))
+        let controls = |on: OnHart| -> Values {
+            let all = on.controls().into_iter();
+            all.filter_map(|(index, name)| Some((name, on.control(index)?)))
                 .collect()
         };
         // Boards have different registers.
@@ -268,21 +273,66 @@ impl Difference {
                 .filter_map(|(name, x)| Some((others.get(&name).copied()?, name, x)))
                 .filter(|(y, _, x)| x != y)
                 .map(|(y, name, x)| (name, (x, y)))
-                .collect::<BTreeMap<_, _>>()
+                .collect::<Differing>()
         };
+        Self {
+            registers: differing(registers(a), registers(b)),
+            controls: differing(controls(a), controls(b)),
+        }
+    }
+
+    fn names(&self) -> Vec<&String> {
+        self.registers.keys().chain(self.controls.keys()).collect()
+    }
+}
+
+#[pymethods]
+impl HartDifference {
+    fn __bool__(&self) -> bool {
+        !self.names().is_empty()
+    }
+    fn __repr__(&self) -> String {
+        format!("<HartDifference in {:?}>", self.names())
+    }
+}
+
+#[pyclass(frozen, module = "lemu")]
+pub struct Difference {
+    /// By number.
+    #[pyo3(get)]
+    harts: Vec<HartDifference>,
+    #[pyo3(get)]
+    memory: Vec<(u64, u64)>,
+    #[pyo3(get)]
+    other: bool,
+}
+
+impl Difference {
+    /// Of two machines with the same number of harts.
+    pub fn between(a: &lemu::Machine, b: &lemu::Machine) -> Self {
+        let harts = (0..a.harts())
+            .map(|hart| HartDifference::between(OnHart::new(a, hart), OnHart::new(b, hart)));
+        let harts: Vec<_> = harts.collect();
         let memory: Vec<_> = a
             .differing(b)
             .into_iter()
             .flat_map(|range| differing_bytes(a, b, range))
             .collect();
-        let registers = differing(registers(a), registers(b));
-        let controls = differing(controls(a), controls(b));
-        let found = !(registers.is_empty() && controls.is_empty() && memory.is_empty());
+        let found = !memory.is_empty() || harts.iter().any(HartDifference::__bool__);
         Self {
             other: !found && a != b,
-            registers,
-            controls,
+            harts,
             memory,
+        }
+    }
+
+    fn only_hart(&self) -> PyResult<&HartDifference> {
+        match &self.harts[..] {
+            [one] => Ok(one),
+            harts => Err(PyValueError::new_err(format!(
+                "these machines have {} harts: say which one, as in difference.harts[0]",
+                harts.len()
+            ))),
         }
     }
 }
@@ -317,13 +367,29 @@ fn differing_bytes(
 
 #[pymethods]
 impl Difference {
+    #[getter]
+    fn registers(&self) -> PyResult<Differing> {
+        Ok(self.only_hart()?.registers.clone())
+    }
+    #[getter]
+    fn controls(&self) -> PyResult<Differing> {
+        Ok(self.only_hart()?.controls.clone())
+    }
     fn __bool__(&self) -> bool {
-        self.other
-            || !(self.registers.is_empty() && self.controls.is_empty() && self.memory.is_empty())
+        self.other || !self.memory.is_empty() || self.harts.iter().any(HartDifference::__bool__)
     }
     fn __repr__(&self) -> String {
-        let names: Vec<_> = self.registers.keys().chain(self.controls.keys()).collect();
         let bytes: u64 = self.memory.iter().map(|range| range.1).sum();
-        format!("<Difference in {names:?} and {bytes} bytes of memory>")
+        let names = match &self.harts[..] {
+            [one] => format!("{:?}", one.names()),
+            harts => {
+                let harts = harts.iter().enumerate().filter(|(_, hart)| hart.__bool__());
+                let names = harts.map(|(i, hart)| format!("{:?} of hart {i}", hart.names()));
+                Some(names.collect::<Vec<_>>().join(", "))
+                    .filter(|names| !names.is_empty())
+                    .unwrap_or_else(|| "[]".into())
+            }
+        };
+        format!("<Difference in {names} and {bytes} bytes of memory>")
     }
 }

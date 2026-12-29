@@ -16,10 +16,12 @@ fn _lemu(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("BOARDS", boards)?;
     module.add("Stopped", module.py().get_type::<results::Stopped>())?;
     module.add_class::<machine::Machine>()?;
+    module.add_class::<machine::Hart>()?;
     module.add_class::<machine::Registers>()?;
     module.add_class::<machine::Snapshot>()?;
     module.add_class::<results::Access>()?;
     module.add_class::<results::Difference>()?;
+    module.add_class::<results::HartDifference>()?;
     module.add_class::<results::Instruction>()?;
     module.add_class::<results::Screen>()?;
     module.add_class::<results::Step>()?;

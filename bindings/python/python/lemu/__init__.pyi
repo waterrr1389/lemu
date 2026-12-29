@@ -8,6 +8,8 @@ __all__ = [
     "BOARDS",
     "Access",
     "Difference",
+    "Hart",
+    "HartDifference",
     "Instruction",
     "Machine",
     "Registers",
@@ -36,6 +38,13 @@ class Machine:
     Without a `board`, the one that the program seems to be built for is taken.
     `disk` is what the disk of the board `virt` contains; the file itself is
     never changed.
+
+    A machine has 1 to 8 `harts`, which share its memory and take turns, one step
+    at a time. `turns` is how many steps a turn has on average, 300 if not given.
+    Each `seed` gives another order, and the same one always the same.
+
+    With several harts, `harts[1].registers` are those of hart 1. What means the
+    only hart of a machine, such as `registers` and `pc`, raises ValueError then.
     """
 
     def __new__(
@@ -47,6 +56,9 @@ class Machine:
         rv64: bool = False,
         memory: int | None = None,
         disk: str | PathLike[str] | bytes | None = None,
+        harts: int = 1,
+        turns: int | None = None,
+        seed: int | None = None,
     ) -> Self: ...
 
     @property
@@ -62,6 +74,13 @@ class Machine:
     @property
     def time(self) -> int:
         """The machine's own clock, 10 million ticks per second."""
+    @property
+    def hart(self) -> int:
+        """The number of the hart that makes the next step, unless a turn that
+        was scheduled for this position gives it to another."""
+    @property
+    def harts(self) -> tuple[Hart, ...]:
+        """Each hart, by number. A live view of the machine."""
     @property
     def pc(self) -> int: ...
     @pc.setter
@@ -103,7 +122,11 @@ class Machine:
         """Runs until the program ends or cannot go on, for at most `limit`
         steps, up to an instruction in `code`, or until memory in `reads` or
         `writes` was accessed. The breakpoint that a run starts at does not
-        count. Other threads run meanwhile."""
+        count. Other threads run meanwhile.
+
+        If the machine sleeps and a hart that stands at a breakpoint is woken, the
+        next run with the same places stops there at once. It does not if the `pc`
+        of any hart was set in between: that breakpoint is passed over then."""
     def run_until(
         self, condition: Callable[[Machine], object], limit: int | None = None
     ) -> Stop:
@@ -114,8 +137,20 @@ class Machine:
         """Characters for the serial line, now or at a later position."""
     def send_key(self, name: str, down: bool = True, *, at: int | None = None) -> None:
         """A key is pressed or released, such as "A", "RETURN" or "UP"."""
-    def send_interrupt(self, cause: int, *, at: int | None = None) -> None:
-        """Makes an interrupt pending, such as 7, the machine timer."""
+    def send_interrupt(
+        self, cause: int, *, hart: int | None = None, at: int | None = None
+    ) -> None:
+        """Makes an interrupt pending, such as 7, the machine timer. With
+        several harts it needs the `hart` that gets it."""
+    def give_turn(self, hart: int, steps: int = ..., *, at: int | None = None) -> None:
+        """Lets a hart make the next `steps` steps, or go on until it sleeps.
+        The turn ends early if the hart sleeps or finds a lock taken. Then the
+        others follow as usual. Has no effect on a hart that is asleep."""
+    def set_turns(
+        self, turns: int | None = None, seed: int | None = None, *, at: int | None = None
+    ) -> None:
+        """Another order of the harts from here on, as for a new machine. Forks
+        of one instant with different seeds have different futures."""
     def answer(self, *values: int) -> None:
         """Values for reads from outside, in the order in which they ask."""
 
@@ -134,10 +169,15 @@ class Machine:
         """Forgets everything that would arrive later."""
 
     def last_write(
-        self, place: _Address | tuple[_Address, int], before: int | None = None
+        self,
+        place: _Address | tuple[_Address, int],
+        before: int | None = None,
+        *,
+        hart: int | None = None,
     ) -> Write:
         """What gave a register, by name, or memory the value it has at the
-        position `before`, or now."""
+        position `before`, or now. With several harts a register needs the `hart`
+        that has it. `step_at` tells which hart wrote."""
     def last_hit(
         self,
         *,
@@ -151,8 +191,8 @@ class Machine:
     def step_at(self, position: int) -> Step:
         """What the step from a past position did."""
     def compare(self, other: Machine) -> Difference:
-        """How the present states of two machines differ. Registers that only one
-        of them has are not listed."""
+        """How the present states of two machines with as many harts differ.
+        Registers that only one of them has are not listed."""
 
     def address(self, name: str) -> int:
         """The address of a symbol. Raises KeyError if there is none."""
@@ -163,17 +203,41 @@ class Machine:
         would execute next if none of them jumped."""
 
     def save(self, position: int | None = None) -> bytes:
-        """The whole execution as bytes, which the command line and the web
-        page open too, there at `position`."""
+        """The whole execution as bytes, which the command line and Studio open
+        too, there at `position`, and the web page if there is one hart."""
     @staticmethod
     def open(data: bytes, limit: int = ...) -> Machine:
-        """Executes a saved execution again. Refuses more than `limit` steps, and
-        machines with several harts."""
+        """Executes a saved execution again. Refuses more than `limit` steps."""
 
     def __eq__(self, other: object, /) -> bool:
         """Whether the present states are equal, whatever led to them."""
     def __copy__(self) -> Machine: ...
     def __deepcopy__(self, memo: object) -> Machine: ...
+
+@final
+class Hart:
+    """One hart of a machine. A live view."""
+
+    @property
+    def number(self) -> int: ...
+    @property
+    def pc(self) -> int: ...
+    @pc.setter
+    def pc(self, value: _Address) -> None: ...
+    @property
+    def registers(self) -> Registers: ...
+    @property
+    def controls(self) -> Registers: ...
+    @property
+    def privilege(self) -> int:
+        """0 for user mode, 1 for supervisor mode, 3 for machine mode."""
+    @property
+    def asleep(self) -> bool:
+        """Whether it waits for an interrupt and makes no steps."""
+    def translate(self, addr: _Address) -> int | None:
+        """As `Machine.translate`, for what this hart would load."""
+    def disassemble(self, count: int = 1) -> list[Instruction]:
+        """Instructions that it would execute next if none of them jumped."""
 
 @final
 class Registers:
@@ -213,7 +277,9 @@ class Stop:
         """The access to watched memory, or the read that waits for an answer."""
     @property
     def position(self) -> int:
-        """Where the machine is, or for "watch" the step that made the access."""
+        """Where the machine is, or for "watch" the step that made the access.
+        With several harts, `machine.hart` is the one at a breakpoint, and
+        `step_at(position).hart` the one that made the access."""
 
 @final
 class Stopped(Exception):
@@ -304,12 +370,27 @@ class Screen:
         """Red, green and blue of each pixel, row by row."""
 
 @final
-class Difference:
-    """How two machines differ. False if they do not."""
+class HartDifference:
+    """How a hart of one machine differs from the same one of another. False if
+    it does not."""
 
     @property
     def registers(self) -> dict[str, tuple[int, int]]:
         """Values in the first and the second machine, "pc" included."""
+    @property
+    def controls(self) -> dict[str, tuple[int, int]]: ...
+    def __bool__(self) -> bool: ...
+
+@final
+class Difference:
+    """How two machines differ. False if they do not."""
+
+    @property
+    def harts(self) -> list[HartDifference]:
+        """For each hart, by number."""
+    @property
+    def registers(self) -> dict[str, tuple[int, int]]:
+        """Those of the only hart. Raises ValueError if there are several."""
     @property
     def controls(self) -> dict[str, tuple[int, int]]: ...
     @property
@@ -317,5 +398,6 @@ class Difference:
         """_Address and size of each range that differs."""
     @property
     def other(self) -> bool:
-        """Whether something else differs: devices, the clock or the position."""
+        """Whether only something else differs: devices, the clock, the position
+        or the order of the harts."""
     def __bool__(self) -> bool: ...
