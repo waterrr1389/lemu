@@ -66,6 +66,20 @@ them out, without solutions. They work, except for two:
   says OK before anything is solved, and `rwlktest` waits for harts that are not
   there. Its tests take long, so run them with [`lemu run`](#the-lock-lab).
 
+One hart is enough while you work on the others, and the quickest. The course runs
+them on three, except for `fs`, and many mistakes in locking show only with more than
+one. So when a lab works, run its tests and `usertests -q` once more with several harts,
+and save the run:
+
+```sh
+lemu run --harts 3 --save run.lemu --disk fs.img kernel/kernel
+```
+
+This matters most in `cow`, where harts share the counts of who uses a page.
+`usertests` takes two to four times the work of a run with one hart. Passing is no
+proof; `make grade` on QEMU is what counts. But if a test fails, end the machine with
+Ctrl+C, and you can [go back through that run](#example-two-harts-and-one-list).
+
 `make grade` starts QEMU itself, on the same port as here. End `lemu gdb` first,
 or it says that QEMU appears to be running already. It also begins with
 `make clean`, so build the kernel, `fs.img` and `.gdbinit` again before you go
@@ -82,7 +96,9 @@ The shell of xv6 reads the command from the file. Ctrl+C ends the machine. The
 tests come out as on QEMU: `kalloctest` and `rwlktest` fail before the lab is
 solved, and a correct solution passes them and `usertests -q`. They take longer,
 since LeMU does the work of all harts one after the other: `rwlktest` about 20
-seconds, the other two about ten minutes each.
+seconds, the other two about ten minutes each. The kernel of this lab makes that worse:
+as soon as a third process exists, a hart without work searches the process table again
+and again instead of sleeping with `wfi`.
 
 Passing is no proof, here or on QEMU. QEMU runs the harts at the same time and
 finds a mistake in locking at least as often in one run, and `make grade` uses it,
@@ -100,9 +116,10 @@ everything that happened, what you typed included, in a few megabytes. The next
 run with this name replaces it, so if something went wrong, rename the file first,
 say to `lost.lemu`. `lemu run lost.lemu` goes through the same run again, with the
 same mistake at the same step, and xv6 goes on from there. Opening it takes about as
-long as the run did without the pauses in which nothing happened, so eight minutes
-for a whole `kalloctest`, and tells how long is left. Use the same version of LeMU;
-another one may refuse the file. `lemu debug` and `lemu gdb` open it too.
+long as the run did without the pauses in which nothing happened, so about ten
+minutes for a whole `kalloctest`, and tells how long is left. Use the same version of
+LeMU; another one may refuse the file. `lemu debug` and `lemu gdb` open it too;
+there is an [example](#example-two-harts-and-one-list) below.
 
 A mistake shows here only if the harts change at the wrong moment. If the tests
 pass but you doubt your code, let the harts change more often, and in other orders:
@@ -208,6 +225,77 @@ idea is right, and nothing had to be compiled or started again. Only this one
 page table was spared, though: the next command you type frees shared pages
 again and brings the bug back. That is what the counting in the kernel is for.
 
+## Example: two harts and one list
+
+Take the kernel of the lock lab as it is handed out, and forget the lock in `kfree`:
+
+```c
+  r = (struct run *)pa;
+  r->next = kmem.freelist;
+  kmem.freelist = r;
+```
+
+Start it with `lemu run --harts 4 --save lost.lemu --disk fs.img kernel/kernel`.
+`kalloctest` does not get far:
+
+```text
+$ kalloctest
+start test1
+scause=0xd sepc=0x80000110 stval=0x505050505050505
+panic: kerneltrap
+```
+
+The instruction at `sepc` is in `kalloc`. It takes `r` from the free list and reads
+`r->next`, but this `r` is no address: 0x05 is the junk that `kalloc` fills a page with.
+So a page was on the list and in use at once. The next run may end differently, but this
+one is saved. End it with Ctrl+C, and open it:
+
+```sh
+lemu gdb lost.lemu --port $(make -s print-gdbport)
+```
+
+Start GDB in another terminal, as above. It is at the end of the run. `kfree` reads the
+head of the list and replaces it one line later. Did another hart come in between? GDB
+can ask that at the second line, and go back to the last time it was so:
+
+```text
+(gdb) break kalloc.c:60 if kmem.freelist != r->next
+(gdb) reverse-continue
+Thread 4 hit Breakpoint 1, kfree (pa=0x87f43000) at kernel/kalloc.c:60
+60        kmem.freelist = r;
+(gdb) print r->next
+$1 = (struct run *) 0x87f46000
+(gdb) print kmem.freelist
+$2 = (struct run *) 0x87f19000
+```
+
+Hart 3 has read `0x87f46000`, but that is no longer the head. Who changed it?
+
+```text
+(gdb) watch -l kmem.freelist
+(gdb) reverse-continue
+Thread 1 hit Hardware watchpoint 2: -location kmem.freelist
+
+Old value = (struct run *) 0x87f19000
+New value = (struct run *) 0x87f46000
+0x0000000080000116 in kalloc () at kernel/kalloc.c:74
+74          kmem.freelist = r->next;
+(gdb) info threads
+  Id   Target Id         Frame
+* 1    Thread 1 (hart 0) 0x0000000080000116 in kalloc () at kernel/kalloc.c:74
+  2    Thread 2 (hart 1) 0x0000000080005f12 in acquire (...) at kernel/spinlock.c:64
+  3    Thread 3 (hart 2) 0x0000000080001288 in scheduler () at kernel/proc.c:452
+  4    Thread 4 (hart 3) kfree (pa=0x87f43000) at kernel/kalloc.c:60
+```
+
+Hart 0 was just taking `0x87f46000` for itself. Going back, GDB shows the later value as
+the old one. Then hart 3 puts it on the list again behind its own page, and the next to
+ask for a page gets one that is in use. Hart 0 does hold the lock, but that helps only if
+hart 3 asks for it, too.
+
+The same question works for other mistakes in locking: stop where a hart writes what it
+has worked out, on the condition that what it had read is no longer true.
+
 ## Another future
 
 A change in the past, by `set variable`, `return` or `jump`, begins another
@@ -275,5 +363,5 @@ runs, only that of the program.
   interrupt instead.
 - Ctrl+C does not end a `monitor` command. `monitor stack` may look through the
   whole past.
-- A machine under GDB has one hart, and none has a network card; see [the labs](#the-labs).
+- No machine has a network card; see [the labs](#the-labs).
 - Only one GDB can be connected at a time.

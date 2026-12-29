@@ -109,6 +109,22 @@ function that is chosen in the call stack: click `kfork`, then enter
 After going back, Continue runs through the recorded past first. Pause stops on the
 way, as it does while xv6 runs.
 
+C/C++ has no Pause while a command after `-exec` runs. For a long way back, use
+`-exec set exec-direction reverse` and Continue.
+
+## Several harts
+
+With `--harts 3`, each hart is a thread in the call stack, with its own functions
+and variables. Native Debug names them `hart 0` to `hart 2`; C/C++ numbers them
+from 1, so `[1]` is hart 0. When one stops, all stop.
+
+With C/C++, a step moves the hart that is chosen in the call stack while the others
+run on; commands after `-exec` need `-exec thread 2` to choose one, here hart 1.
+With Native Debug, a step moves the hart that stopped, whichever is chosen.
+
+The first Continue takes longer than with one hart, about three times with three:
+while the first hart sets up the memory of xv6, the others wait actively.
+
 ## Which extensions can go back
 
 VS Code shows the two buttons when an extension declares `supportsStepBack`.
@@ -124,7 +140,7 @@ VS Code shows the two buttons when an extension declares `supportsStepBack`.
 What was tried was tried in December 2026 with VS Code 1.151 in a browser, xv6,
 and GDB 17.2 and 18.1: a breakpoint in `uvmcopy`, steps forward and back, and
 back to the start of the machine or to who last wrote `p->state`. Ending and
-restarting a session was tried with GDB 17.2.
+restarting a session, and three harts, were tried with GDB 17.2.
 
 [vscode-cpptools#2130]: https://github.com/microsoft/vscode-cpptools/issues/2130
 [MIEngine#1037]: https://github.com/microsoft/MIEngine/pull/1037
