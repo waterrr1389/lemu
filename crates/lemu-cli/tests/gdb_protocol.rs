@@ -1,7 +1,7 @@
 //! `lemu gdb`, asked with the packets of GDB's remote protocol.
 
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::{Ipv4Addr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, ChildStderr, Command, Stdio},
@@ -1108,4 +1108,22 @@ fn a_run_saved_while_one_thread_goes_on_alone_goes_on_with_all() {
     assert!(on.exists(), "{}", String::from_utf8_lossy(&output.stderr));
     let server = Server::start(&on);
     assert_eq!(Client::plainly(&server).ask("m80001000,4"), "03000000");
+}
+
+#[test]
+fn only_a_debugger_takes_the_place_of_one() {
+    let server = Server::start(&program("strangers.bin"));
+    // Both stay connected while the debugger comes.
+    let _silent = Client::connect(&server);
+    let mut browser = Client::connect(&server);
+    browser.write("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    let mut client = Client::plainly(&server);
+    assert_eq!(client.ask("p20"), "00000080");
+    // It is not left waiting for an answer.
+    let ended = browser.0.read(&mut [0]);
+    assert!(
+        matches!(&ended, Ok(0))
+            || matches!(&ended, Err(e) if e.kind() == ErrorKind::ConnectionReset),
+        "{ended:?}"
+    );
 }

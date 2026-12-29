@@ -70,7 +70,18 @@ impl Peers {
     }
 }
 
+/// Whether a debugger has connected. It speaks first: an acknowledgement, a packet,
+/// or the request to pause. Other programs try ports too, for example to find a web
+/// server. This waits for as long as nothing is said.
+fn is_debugger(stream: &TcpStream) -> bool {
+    let mut first = [0];
+    matches!(stream.peek(&mut first), Ok(1)) && matches!(first[0], b'+' | b'-' | b'$' | 0x03)
+}
+
 fn admit(stream: TcpStream, taken: &AtomicBool, admitted: &Sender<io::Result<TcpStream>>) {
+    if !is_debugger(&stream) {
+        return;
+    }
     let came = Instant::now();
     while taken.swap(true, SeqCst) {
         if came.elapsed() > PATIENCE {
