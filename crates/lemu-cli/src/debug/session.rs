@@ -7,6 +7,7 @@ use super::{
     memory,
     stops::{Detail, Kind, Point},
     timeline::{Reason, Timeline},
+    view::View,
 };
 use crate::{
     load::{Loaded, SymbolFile},
@@ -55,7 +56,14 @@ pub struct Done {
     pub position: u64,
     pub step: Step,
     /// A machine with the address space and in the mode in which it was made.
-    pub machine: Rc<Machine>,
+    machine: Rc<Machine>,
+}
+
+impl Done {
+    /// The machine, as the hart saw it that made the step.
+    pub fn machine(&self) -> View<'_> {
+        View::new(&self.machine, self.step.hart)
+    }
 }
 
 /// A place a value has been, and the step that brought it there.
@@ -84,8 +92,8 @@ impl Subject {
         })
     }
 
-    pub fn machine(&self) -> &Machine {
-        self.timeline.machine()
+    pub fn machine(&self) -> View<'_> {
+        View::next(self.timeline.machine())
     }
 
     pub fn symbols(&self) -> &Symbols {
@@ -94,7 +102,7 @@ impl Subject {
 
     /// The names that count at the present position.
     pub fn scope(&self) -> Scope<'_, Machine> {
-        self.symbols().scope(self.machine(), self.machine().hart())
+        self.machine().scope(self.symbols())
     }
 
     pub fn names(&self) -> Names<'_> {
@@ -438,9 +446,11 @@ impl Subject {
         let mut position = self.timeline.position();
         let mut calls = vec![];
         for frame in self.frames(position, interrupted)?.into_iter().rev() {
-            // Each in the address space that it ran in.
+            // Each in the address space that it ran in, and on the hart that made
+            // the call: the thread may have gone on on another one since.
             let machine = self.timeline.at(position)?;
-            let scope = self.symbols().scope(&machine, machine.hart());
+            let machine = View::next(&machine);
+            let scope = machine.scope(self.symbols());
             // It was entered at another function if that one ended in a jump to
             // this one, or if a new process began there and returned. A name that
             // is known to be another's is worse than none.
@@ -648,7 +658,8 @@ impl Subject {
                     }
                     Detail::Accessed(access) => {
                         let machine = self.timeline.at(hit.step);
-                        let scope = machine.as_ref().map(|m| self.symbols().scope(m, m.hart()));
+                        let machine = machine.as_ref().map(View::next);
+                        let scope = machine.map(|machine| machine.scope(self.symbols()));
                         let access = describe::access(access, scope.as_ref());
                         format!("Stopped at {}: {text}: step {} {access}", hit.id, hit.step)
                     }
@@ -693,7 +704,7 @@ impl Session {
             ));
         };
         let functions = added.symbols().functions().count();
-        let here = if added.is_in(subject.machine(), subject.machine().hart()) {
+        let here = if added.is_in(subject.machine().computer(), subject.machine().hart()) {
             "this process does"
         } else {
             "this place has something else, or nothing yet"

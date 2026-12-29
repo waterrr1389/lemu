@@ -3,6 +3,7 @@
 use super::{
     memory,
     stops::{Hit, Lookout, Point},
+    view::View,
 };
 use crate::run::Due;
 use lemu::{
@@ -91,7 +92,7 @@ struct Context {
 }
 
 impl Context {
-    fn of(machine: &Machine) -> Self {
+    fn of(machine: View) -> Self {
         Self {
             pc: machine.pc(),
             stack: machine.register(machine.isa().stack_pointer),
@@ -122,7 +123,7 @@ struct Trapped {
 
 impl Observer<Machine> for Trapped {
     fn stop(&mut self, machine: &Machine) -> bool {
-        self.here = Some((Context::of(machine), machine.position()));
+        self.here = Some((Context::of(View::next(machine)), machine.position()));
         false
     }
     fn trap(&mut self, trap: Trap, _: u64) {
@@ -147,7 +148,7 @@ impl Leaving {
 
     fn arrived(&mut self, machine: &Machine) -> bool {
         let position = machine.position();
-        let context = Context::of(machine);
+        let context = Context::of(View::next(machine));
         let last = self.here.replace((context, position));
         let interrupt = std::mem::take(&mut self.interrupt);
         // Two parts of a run ask twice where they meet.
@@ -563,7 +564,9 @@ impl Timeline {
         let returns = |raw| last.flow(raw) == Flow::TrapReturn;
         let mut raw = [0; 4];
         // Most steps are told by this, without a copy that executes them.
-        if !memory::read_code(last, last.pc(), &mut raw) || !returns(u32::from_le_bytes(raw)) {
+        if !memory::read_code(View::next(last), View::next(last).pc(), &mut raw)
+            || !returns(u32::from_le_bytes(raw))
+        {
             return None;
         }
         let (raw, _) = Step::take(&mut last.clone()).ok()?.inst?;
@@ -571,7 +574,7 @@ impl Timeline {
             return None;
         }
         let trapped = || Trapped {
-            thread: Context::of(self.machine()),
+            thread: Context::of(View::next(self.machine())),
             here: None,
             found: None,
         };
@@ -725,15 +728,18 @@ mod tests {
                 Kind::Code {
                     addr, condition, ..
                 } => {
-                    let holds = |c: &expr::Expr| c.eval(machine).unwrap() != 0;
-                    machine.pc() == *addr && condition.as_ref().is_none_or(holds)
+                    let holds = |c: &expr::Expr| c.eval(View::next(machine)).unwrap() != 0;
+                    machine.pc_of(0) == *addr && condition.as_ref().is_none_or(holds)
                 }
                 Kind::When(condition) => {
-                    let holds = |machine: &Machine| condition.eval(machine).unwrap() != 0;
+                    let holds =
+                        |machine: &Machine| condition.eval(View::next(machine)).unwrap() != 0;
                     holds(machine) && before.is_some_and(|before| !holds(before))
                 }
                 Kind::Change(value) => {
-                    let differs = |before: &Machine| value.eval(before) != value.eval(machine);
+                    let differs = |before: &Machine| {
+                        value.eval(View::next(before)) != value.eval(View::next(machine))
+                    };
                     if before.is_some_and(differs) && !edits.contains(&position) {
                         found.push((position - 1, position));
                     }
@@ -791,7 +797,7 @@ mod tests {
 
     fn points(timeline: &Timeline) -> Vec<Point> {
         let symbols = Symbols::default();
-        let names = expr::Names::new(timeline.machine(), &symbols);
+        let names = expr::Names::new(View::next(timeline.machine()), &symbols);
         let parse = |text| expr::parse(text, &names).unwrap();
         let access = |addr, size| {
             Kind::Access(Watch {
@@ -855,7 +861,7 @@ mod tests {
         const HALF: u64 = 5000;
         let mut timeline = counting();
         timeline.forward(HALF, &[], &quiet(), |_| {});
-        let left = timeline.machine().pc();
+        let left = timeline.machine().pc_of(0);
         timeline
             .edit(Edit::Register {
                 hart: 0,
@@ -872,7 +878,7 @@ mod tests {
         assert_ne!(left, BASE + 4);
         timeline.forward(HALF, &[], &quiet(), |_| {});
         let symbols = Symbols::default();
-        let names = expr::Names::new(timeline.machine(), &symbols);
+        let names = expr::Names::new(View::next(timeline.machine()), &symbols);
         let parse = |text| expr::parse(text, &names).unwrap();
         // It begins to hold by the edit.
         let begins = point(1, Kind::When(parse("a0 >= 1000000")));
@@ -919,9 +925,9 @@ mod tests {
             (0x3a0, 0x1f),
             (0x180, 8 << 60 | root >> 12),
         ] {
-            assert!(machine.set_control(csr, value));
+            assert!(machine.set_control_of(0, csr, value));
         }
-        machine.set_register(8, 1 << 17 | 1 << 11);
+        machine.set_register_of(0, 8, 1 << 17 | 1 << 11);
         Timeline::new(Execution::new(machine))
     }
 
@@ -930,7 +936,7 @@ mod tests {
         let mut timeline = switching();
         timeline.forward(40, &[], &quiet(), |_| {});
         let symbols = Symbols::default();
-        let names = expr::Names::new(timeline.machine(), &symbols);
+        let names = expr::Names::new(View::next(timeline.machine()), &symbols);
         let value = expr::parse("u8[0x80200000]", &names).unwrap();
         let mapped = expr::parse("u8[0x80200000] == 2", &names).unwrap();
         drop(names);
@@ -943,7 +949,10 @@ mod tests {
             }
         }
         // What was meant when asked is one place, which never changes.
-        let place = point(1, Kind::Change(value.placed(timeline.machine())));
+        let place = point(
+            1,
+            Kind::Change(value.placed(View::next(timeline.machine()))),
+        );
         assert!(expected(&timeline, &place).is_empty());
         check(&timeline, &place, &[], 0);
     }
@@ -955,7 +964,7 @@ mod tests {
         let snapshots = timeline.recording().snapshots().count();
         assert!(snapshots > 1, "the test needs several stretches");
         let symbols = Symbols::default();
-        let names = expr::Names::new(timeline.machine(), &symbols);
+        let names = expr::Names::new(View::next(timeline.machine()), &symbols);
         // It begins to hold once, long ago.
         let rare = expr::parse("a0 >= 1000", &names).unwrap();
         drop(names);
@@ -978,7 +987,7 @@ mod tests {
     fn a_change_in_the_past_leaves_the_old_future_alone() {
         let mut timeline = counting();
         timeline.forward(100, &[], &quiet(), |_| {});
-        let count = timeline.machine().register(10);
+        let count = timeline.machine().register_of(0, 10);
         timeline.go_to(50).unwrap();
         let old = timeline
             .edit(Edit::Register {
@@ -990,9 +999,9 @@ mod tests {
             .unwrap();
         assert_eq!((timeline.position(), timeline.end()), (50, 50));
         timeline.forward(50, &[], &quiet(), |_| {});
-        assert!(timeline.machine().register(10) > 7000);
+        assert!(timeline.machine().register_of(0, 10) > 7000);
         assert_eq!(old.position(), 100);
-        assert_eq!(old.machine().register(10), count);
+        assert_eq!(old.machine().register_of(0, 10), count);
         // At the end there is no other future to keep.
         assert!(
             timeline
@@ -1053,7 +1062,7 @@ mod tests {
         let machine = program.machine_with(Config::default()).unwrap();
         let mut timeline = Timeline::new(Execution::new(machine));
         timeline.forward(5, &[], &quiet(), |_| {});
-        assert_eq!(timeline.machine().pc(), LOOP);
+        assert_eq!(timeline.machine().pc_of(0), LOOP);
         timeline
     }
 
@@ -1073,8 +1082,8 @@ mod tests {
                 let reason = timeline.go_on(Some(range), &[], &quiet(), Alone);
                 assert_eq!(reason, Reason::Limit);
                 let machine = timeline.machine();
-                let registers = [10, 11].map(|register| machine.register(register));
-                (machine.position(), machine.pc(), registers)
+                let registers = [10, 11].map(|register| machine.register_of(0, register));
+                (machine.position(), machine.pc_of(0), registers)
             };
             // The interrupt, its handler and `mret` come before the instruction.
             assert_eq!(step(&mut timeline, 0..0), (9, LOOP + 4, [1, 1]));
@@ -1097,7 +1106,7 @@ mod tests {
         let replayed = |timeline: &Timeline| timeline.recording().replayed();
         let step = |timeline: &mut Timeline| {
             assert_eq!(timeline.step_back(&[], &quiet()), Reason::Limit);
-            assert!((LOOP..LOOP + 8).contains(&timeline.machine().pc()));
+            assert!((LOOP..LOOP + 8).contains(&timeline.machine().pc_of(0)));
         };
         step(&mut timeline);
         let first = replayed(&timeline);
@@ -1143,7 +1152,7 @@ mod tests {
     fn the_return_from_an_interrupt_to_a_thread_is_gone_back_over_with_few_steps() {
         let mut timeline = switching_threads();
         timeline.forward(6_000_000, &[], &quiet(), |_| {});
-        let stack = |timeline: &Timeline| timeline.machine().register(2);
+        let stack = |timeline: &Timeline| timeline.machine().register_of(0, 2);
         let (first, before) = (stack(&timeline), timeline.position());
         // The other thread runs for longer than what is indexed at once.
         timeline
@@ -1204,6 +1213,6 @@ mod tests {
         let points = [point(1, handler)];
         let reason = timeline.go_on(Some(0..0), &points, &quiet(), Alone);
         assert!(matches!(reason, Reason::Hit(_)), "{reason:?}");
-        assert_eq!(timeline.machine().pc(), HANDLER);
+        assert_eq!(timeline.machine().pc_of(0), HANDLER);
     }
 }

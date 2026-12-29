@@ -9,6 +9,7 @@ pub mod memory;
 pub mod session;
 pub mod stops;
 pub mod timeline;
+pub mod view;
 
 use crate::{
     load::{self, Loaded},

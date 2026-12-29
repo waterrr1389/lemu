@@ -1,6 +1,7 @@
 //! From files and options to a machine that is ready to run.
 
 use crate::{
+    debug::view::View,
     exit,
     number::{self, grouped},
     terminal,
@@ -148,7 +149,7 @@ pub fn boards() -> String {
 }
 
 /// Names a board that has what a program did not find, and says what that is.
-pub fn board_for(trap: &Exception, machine: &Machine) -> Option<(&'static str, &'static str)> {
+pub fn board_for(trap: &Exception, machine: View) -> Option<(&'static str, &'static str)> {
     match trap.0.cause {
         2 if needs_supervisor(trap.0.value as u32, machine.xlen()) => {
             let has = |board: &&Board| board.config().supervisor;
@@ -169,7 +170,7 @@ pub fn board_for(trap: &Exception, machine: &Machine) -> Option<(&'static str, &
 
 /// Whether an instruction failed because the program has not turned floating
 /// point on.
-pub fn float_is_off(trap: &Exception, machine: &Machine) -> bool {
+pub fn float_is_off(trap: &Exception, machine: View) -> bool {
     const FS: u64 = 3 << 13;
     let raw = trap.0.value as u32;
     let uses = || {

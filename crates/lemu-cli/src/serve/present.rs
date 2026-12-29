@@ -103,8 +103,8 @@ fn access(access: &Access, symbols: &Scope<Machine>) -> Value {
 
 /// A step and everything it did.
 pub fn step(subject: &Subject, done: &Done) -> Value {
-    let (step, machine) = (&done.step, &*done.machine);
-    let symbols = subject.symbols().scope(machine, machine.hart());
+    let (step, machine) = (&done.step, done.machine());
+    let symbols = machine.scope(subject.symbols());
     let mut result = Map::new();
     result.insert("position".into(), done.position.into());
     result.extend(place(step.pc, &symbols));

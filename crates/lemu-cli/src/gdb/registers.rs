@@ -1,7 +1,8 @@
 //! The registers as GDB numbers and describes them: the feature names and the
 //! registers in each are those that its manual asks for.
 
-use lemu::{Computer, Edit, Machine, riscv::csr_name};
+use crate::debug::view::View;
+use lemu::{Computer, Edit, riscv::csr_name};
 use std::fmt::Write;
 
 const PC: u32 = 32;
@@ -22,7 +23,7 @@ enum Place {
     Privilege,
 }
 
-fn place(machine: &Machine, number: u32) -> Option<Place> {
+fn place(machine: View, number: u32) -> Option<Place> {
     let registers = machine.isa().registers.len() as u32;
     match number {
         0..PC => Some(Place::Register(number as u8)),
@@ -42,7 +43,7 @@ fn place(machine: &Machine, number: u32) -> Option<Place> {
 }
 
 /// How many bytes GDB is told that a register has.
-fn size(machine: &Machine, place: Place) -> usize {
+fn size(machine: View, place: Place) -> usize {
     match place {
         Place::Register(register) if machine.isa().is_float(register) => 8,
         Place::Control(control) if FLOAT_CONTROLS.contains(&control) => 4,
@@ -51,7 +52,7 @@ fn size(machine: &Machine, place: Place) -> usize {
     }
 }
 
-fn value(machine: &Machine, place: Place) -> u64 {
+fn value(machine: View, place: Place) -> u64 {
     match place {
         Place::Register(register) => machine.register(register),
         Place::Pc => machine.pc(),
@@ -62,13 +63,13 @@ fn value(machine: &Machine, place: Place) -> u64 {
 
 /// The bytes of a register, the lowest first. `None` if there is none with this
 /// number.
-pub fn read(machine: &Machine, number: u32) -> Option<Vec<u8>> {
+pub fn read(machine: View, number: u32) -> Option<Vec<u8>> {
     let place = place(machine, number)?;
     let bytes = value(machine, place).to_le_bytes();
     Some(bytes[..size(machine, place)].into())
 }
 
-pub fn read_general(machine: &Machine) -> Vec<u8> {
+pub fn read_general(machine: View) -> Vec<u8> {
     GENERAL
         .filter_map(|number| read(machine, number))
         .flatten()
@@ -76,16 +77,16 @@ pub fn read_general(machine: &Machine) -> Vec<u8> {
 }
 
 /// The registers that a stop is reported with: GDB asks for them next.
-pub fn expedited(machine: &Machine) -> impl Iterator<Item = (u32, Vec<u8>)> {
+pub fn expedited(machine: View) -> impl Iterator<Item = (u32, Vec<u8>)> {
     const STACK: u32 = 2;
     const FRAME: u32 = 8;
     [PC, STACK, FRAME]
         .into_iter()
-        .filter_map(|number| Some((number, read(machine, number)?)))
+        .filter_map(move |number| Some((number, read(machine, number)?)))
 }
 
 /// The edit that gives a register a value, or none if it has that already.
-pub fn write(machine: &Machine, number: u32, bytes: &[u8]) -> Result<Option<Edit>, String> {
+pub fn write(machine: View, number: u32, bytes: &[u8]) -> Result<Option<Edit>, String> {
     let place = place(machine, number).ok_or("there is no such register")?;
     if bytes.len() != size(machine, place) {
         return Err("the value has another size than the register".into());
@@ -118,7 +119,7 @@ pub fn write(machine: &Machine, number: u32, bytes: &[u8]) -> Result<Option<Edit
 }
 
 /// The same for all in the packet of [`read_general`].
-pub fn write_general(machine: &Machine, bytes: &[u8]) -> Result<Vec<Edit>, String> {
+pub fn write_general(machine: View, bytes: &[u8]) -> Result<Vec<Edit>, String> {
     let mut parts = bytes.chunks(machine.isa().word.into());
     let mut edits = vec![];
     for number in GENERAL {
@@ -142,7 +143,7 @@ fn describe(text: &mut String, name: &str, bits: u32, number: u32, more: &str) {
 }
 
 /// The description of the machine, as an XML document.
-pub fn description(machine: &Machine) -> String {
+pub fn description(machine: View) -> String {
     let isa = machine.isa();
     let bits = machine.bits();
     // Without a system of its own, a GDB that is made for Linux would take the

@@ -11,6 +11,7 @@ use crate::{
         Debugger, describe,
         stops::{self, Detail, Hit, Kind, Point},
         timeline::{Live, Reason},
+        view::View,
     },
     load::Loaded,
     run::{BURST, Console, Due, Run},
@@ -61,7 +62,7 @@ impl Mark {
     }
 
     /// What a machine has in the watched places.
-    fn bytes(&self, machine: &Machine) -> Vec<u8> {
+    fn bytes(&self, machine: View) -> Vec<u8> {
         let places = self.places.iter();
         let bytes = places.flat_map(|&(addr, size)| {
             let mut bytes = vec![0; size as usize];
@@ -187,9 +188,9 @@ impl Server {
     }
 
     /// The machine that GDB sees.
-    fn machine(&self) -> &Machine {
+    fn machine(&self) -> View<'_> {
         let here = || self.debugger.subject().machine();
-        self.left.as_deref().unwrap_or_else(here)
+        self.left.as_deref().map_or_else(here, View::next)
     }
 
     /// Forgets what a GDB has set up that is gone.
@@ -425,7 +426,7 @@ impl Server {
         let text = unhex(digits).and_then(|bytes| String::from_utf8(bytes).ok());
         let text = text.ok_or("the command is no text")?;
         self.tell_of_future(send);
-        let before = monitor::may_change(&text).then(|| self.machine().clone());
+        let before = monitor::may_change(&text).then(|| self.machine().computer().clone());
         let answer = monitor::execute(&mut self.debugger, &text);
         // It may have been interrupted, which ends with it.
         self.interrupted.store(false, Relaxed);
@@ -438,7 +439,7 @@ impl Server {
                 self.detours.clear();
             }
             let named = answer.is_ok() && monitor::names_a_place(&text);
-            if self.left.is_none() && (named || monitor::differs(&before, self.machine())) {
+            if self.left.is_none() && (named || monitor::differs(&before, &self.machine())) {
                 self.left = Some(before.into());
             }
         }
@@ -541,7 +542,7 @@ impl Server {
             let here = self.debugger.subject().machine();
             let watched = self.marks.iter().chain(&self.removed);
             let watched = watched.filter(|mark| mark.kind == 2);
-            let changed = watched.filter(|mark| mark.bytes(&left) != mark.bytes(here));
+            let changed = watched.filter(|mark| mark.bytes(View::next(&left)) != mark.bytes(here));
             let changed: Vec<u64> = changed.map(|mark| mark.addr).collect();
             self.outdated.extend(changed);
         } else if self.outdated.is_empty() && !self.looking {
@@ -599,7 +600,7 @@ impl Server {
         let timeline = &mut self.debugger.subject_mut().timeline;
         // GDB takes a breakpoint away that it wants to get past. So one that is
         // here counts, as after the program counter was set to it.
-        let here = timeline.machine().pc();
+        let here = View::next(timeline.machine()).pc();
         let at = |point: &&Point| matches!(point.kind, Kind::Code { addr, .. } if addr == here);
         if range.is_none()
             && let Some(point) = points.iter().find(at)

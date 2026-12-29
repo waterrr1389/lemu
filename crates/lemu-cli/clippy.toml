@@ -1,0 +1,16 @@
+# These mean the hart that makes the next step. Which one that is changes with every
+# turn, so whoever asks has to say which hart is meant: `debug::view::View` does.
+disallowed-methods = [
+    { path = "lemu::Machine::pc", reason = "name the hart, as `View` does" },
+    { path = "lemu::Machine::set_pc", reason = "name the hart" },
+    { path = "lemu::Machine::register", reason = "name the hart, as `View` does" },
+    { path = "lemu::Machine::registers", reason = "name the hart, as `View` does" },
+    { path = "lemu::Machine::set_register", reason = "name the hart" },
+    { path = "lemu::Machine::control", reason = "name the hart, as `View` does" },
+    { path = "lemu::Machine::set_control", reason = "name the hart" },
+    { path = "lemu::Machine::translate", reason = "name the hart, as `View` does" },
+    { path = "lemu::Machine::page", reason = "name the hart, as `View` does" },
+    { path = "lemu::Machine::address_space", reason = "name the hart, as `View` does" },
+    { path = "lemu::Machine::privilege", reason = "name the hart, as `View` does" },
+    { path = "lemu::Machine::set_privilege", reason = "name the hart" },
+]

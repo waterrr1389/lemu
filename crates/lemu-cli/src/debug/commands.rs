@@ -488,7 +488,7 @@ impl Debugger {
         for _ in 0..times {
             let subject = &mut self.session.subjects[self.current];
             let mut attached = Attached::new(subject.timeline.execution());
-            let stepper = stepper(subject.machine(), &subject.program.symbols);
+            let stepper = stepper(subject.machine().computer(), &subject.program.symbols);
             let timeline = &mut subject.timeline;
             reason = timeline.step(stepper, &points, &self.interrupted, |run| {
                 attached.exchange(run);
@@ -952,8 +952,8 @@ fn last(debugger: &mut Debugger, text: &str) -> Result<String, String> {
         WrittenBy::Edit(position) => (position, format!("{text} was changed by hand")),
         WrittenBy::Step(position) => {
             let done = writer.done.ok_or("the step is not in the recording")?;
-            let (machine, step) = (&*done.machine, &done.step);
-            let symbols = subject.symbols().scope(machine, machine.hart());
+            let (machine, step) = (done.machine(), &done.step);
+            let symbols = machine.scope(subject.symbols());
             let line = describe::line(machine, step.pc, &symbols);
             (
                 position,
@@ -1085,7 +1085,7 @@ fn symbols(debugger: &mut Debugger, text: &str) -> Result<String, String> {
     };
     list(subject.symbols(), String::new());
     for program in subject.symbols().programs() {
-        let here = if program.is_in(subject.machine(), subject.machine().hart()) {
+        let here = if program.is_in(subject.machine().computer(), subject.machine().hart()) {
             "which this process runs"
         } else {
             "which this process does not run"

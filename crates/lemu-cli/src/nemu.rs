@@ -2,6 +2,7 @@
 
 use crate::{
     debug,
+    debug::view::View,
     load::{self, Loaded},
     number::grouped,
     run::{self, ConsoleOptions, Run},
@@ -81,7 +82,10 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
     };
     let position = run.position();
     let micros = started.elapsed().as_micros().max(1) as u64;
-    println!("nemu: {result} at pc = {:#010x}", run.machine().pc());
+    println!(
+        "nemu: {result} at pc = {:#010x}",
+        View::next(run.machine()).pc()
+    );
     if ended.halted != Some(0) {
         println!("nemu: {}", ended.reason);
     }

@@ -10,6 +10,7 @@ use crate::{
         session::{Session, Subject},
         stops::Detail,
         timeline::Reason,
+        view::View,
     },
     load, number, picture,
 };
@@ -504,7 +505,7 @@ fn run(server: &mut Server, arguments: &Arguments) -> Outcome {
 }
 
 /// Why a movement ended, and what can be done about it.
-fn stopped(reason: &Reason, limit: u64, machine: &lemu::Machine) -> String {
+fn stopped(reason: &Reason, limit: u64, machine: View) -> String {
     use lemu::{Stop, Wait};
     match reason {
         Reason::Hit(_) => "at a stop".into(),
@@ -553,7 +554,7 @@ fn step(server: &mut Server, arguments: &Arguments) -> Outcome {
                 } else {
                     Stepper::over
                 };
-                let stepper = new(subject.machine(), &subject.program.symbols);
+                let stepper = new(subject.machine().computer(), &subject.program.symbols);
                 let timeline = &mut subject.timeline;
                 reason = timeline.step(stepper, &[], &interrupted, |run| {
                     printed.extend(run.take_output());
@@ -745,7 +746,7 @@ fn symbols(server: &mut Server, arguments: &Arguments) -> Outcome {
     if !symbols.programs().is_empty() {
         let programs = symbols.programs().iter().map(|program| {
             let names = json!({
-                "in_this_process": program.is_in(subject.machine(), subject.machine().hart()),
+                "in_this_process": program.is_in(subject.machine().computer(), subject.machine().hart()),
                 "functions": list(&mut program.symbols().functions()),
                 "objects": list(&mut program.symbols().objects()),
             });

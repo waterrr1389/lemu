@@ -1,6 +1,9 @@
 //! Places and events at which the debugger pauses, forwards and backwards.
 
-use super::expr::{Expr, Owner, Reads};
+use super::{
+    expr::{Expr, Owner, Reads},
+    view::View,
+};
 use lemu::{Access, Accesses, Computer, Observer, Watch};
 use std::ops::Range;
 
@@ -178,7 +181,7 @@ impl<'a> Lookout<'a> {
             if !concerned {
                 continue;
             }
-            let new = value.expr.eval(computer).ok();
+            let new = value.expr.eval(View::next(computer)).ok();
             let old = std::mem::replace(&mut value.value, new);
             let Some(last) = last.filter(|_| old != new) else {
                 continue;
@@ -224,9 +227,14 @@ impl<C: Computer> Observer<C> for Lookout<'_> {
                     owner,
                 } = &point.kind
                     && *addr == pc
-                    && owner.as_ref().is_none_or(|owner| owner.is_at(computer, pc))
+                    && owner
+                        .as_ref()
+                        .is_none_or(|owner| owner.is_at(View::next(computer), pc))
                 {
-                    match condition.as_ref().map_or(Ok(1), |c| c.eval(computer)) {
+                    match condition
+                        .as_ref()
+                        .map_or(Ok(1), |c| c.eval(View::next(computer)))
+                    {
                         Ok(0) => {}
                         Ok(_) => self.found(index, position, Detail::Reached),
                         Err(why) => self.found(index, position, Detail::Unasked(why)),
