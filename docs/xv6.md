@@ -37,8 +37,10 @@ ignores `~/.gdbinit`.
 From here on everything is GDB: `break`, `continue`, `backtrace`, `print *p`,
 `layout src`. A few things differ from QEMU:
 
-- `lemu gdb` has one hart, as QEMU has with `make CPUS=1 qemu-gdb`. `CPUS` is only for
-  QEMU; the kernel is the same. A bug that needs two harts does not show here.
+- `lemu gdb` has one hart if you do not say `--harts`, as QEMU has with
+  `make CPUS=1 qemu-gdb`. `CPUS` is only for QEMU; the kernel is the same. A bug that
+  needs two harts shows only with `--harts 2` or more. Each hart is a thread of GDB
+  then, as with QEMU.
 - `fs.img` is never changed. Files that xv6 writes are gone with the machine.
 - However GDB leaves, by `quit`, `detach` or even `kill`, the machine stays where
   it is, with its past, for the next GDB. `monitor quit` in GDB ends it, and so
@@ -60,10 +62,9 @@ them out, without solutions. They work, except for two:
 
 - `net` needs a network card on a PCI bus. LeMU has neither, and the kernel of
   this branch panics in `pci_init` before the shell starts.
-- `lock` needs four harts, which `lemu gdb` does not have. With one, the first
-  test of `kalloctest` says OK before anything is solved, and `rwlktest` waits
-  for harts that are not there. So run its tests with
-  [`lemu run`](#the-lock-lab).
+- `lock` needs four harts, so `--harts 4`. With one, the first test of `kalloctest`
+  says OK before anything is solved, and `rwlktest` waits for harts that are not
+  there. Its tests take long, so run them with [`lemu run`](#the-lock-lab).
 
 `make grade` starts QEMU itself, on the same port as here. End `lemu gdb` first,
 or it says that QEMU appears to be running already. It also begins with
@@ -101,7 +102,7 @@ say to `lost.lemu`. `lemu run lost.lemu` goes through the same run again, with t
 same mistake at the same step, and xv6 goes on from there. Opening it takes about as
 long as the run did without the pauses in which nothing happened, so eight minutes
 for a whole `kalloctest`, and tells how long is left. Use the same version of LeMU;
-another one may refuse the file. `lemu debug` opens it too, `lemu gdb` not yet.
+another one may refuse the file. `lemu debug` and `lemu gdb` open it too.
 
 A mistake shows here only if the harts change at the wrong moment. If the tests
 pass but you doubt your code, let the harts change more often, and in other orders:

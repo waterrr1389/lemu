@@ -18,12 +18,27 @@ const PROGRAM: [u32; 7] = [
     0x00b2_8023, // sb a1, 0(t0)
     0x0010_0073, // ebreak
 ];
+/// Each hart, whose number is in `a0`, calls a function that adds one to a counter
+/// of all, and then goes round for ever.
+const HARTS: [u32; 7] = [
+    0x8000_13b7, // 00: lui t2, 0x80001
+    0x0010_0e13, // 04: li t3, 1
+    0x00c0_00ef, // 08: jal 14
+    0x0010_0093, // 0c: li ra, 1
+    0x0000_006f, // 10: j 10
+    0x01c3_a02f, // 14: amoadd.w zero, t3, (t2)
+    0x0000_8067, // 18: ret
+];
 /// Much longer than an answer takes.
 const PATIENCE: Duration = Duration::from_secs(60);
 
 fn program(name: &str) -> PathBuf {
+    program_of(name, &PROGRAM)
+}
+
+fn program_of(name: &str, code: &[u32]) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let image = PROGRAM.iter().flat_map(|word| word.to_le_bytes());
+    let image = code.iter().flat_map(|word| word.to_le_bytes());
     std::fs::write(&path, image.collect::<Vec<_>>()).unwrap();
     path
 }
@@ -36,10 +51,15 @@ struct Server {
 
 impl Server {
     fn start(program: &Path) -> Self {
+        Self::start_with(program, &[])
+    }
+
+    fn start_with(program: &Path, options: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_lemu"))
             .arg("gdb")
             .arg(program)
             .args(["--port", "0"])
+            .args(options)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -875,4 +895,154 @@ fn a_command_that_leads_out_of_a_call_says_that_it_stays() {
     client.go("vCont;s");
     let after = client.monitor("switch main").unwrap();
     assert!(!after.contains("not undone"), "{after}");
+}
+
+/// Three harts that change after every two steps.
+fn three_harts(name: &str) -> Server {
+    let options = ["--harts", "3", "--turns", "2"];
+    Server::start_with(&program_of(name, &HARTS), &options)
+}
+
+impl Client {
+    /// The program counter of a hart, whose thread has a number that is one higher.
+    fn pc_of(&mut self, hart: u8) -> String {
+        assert_eq!(self.ask(&format!("Hg{:x}", hart + 1)), "OK");
+        self.ask("p20")
+    }
+
+    fn places(&mut self) -> [String; 3] {
+        [0, 1, 2].map(|hart| self.pc_of(hart))
+    }
+}
+
+#[test]
+fn harts_are_threads() {
+    let server = three_harts("threads.bin");
+    let mut client = Client::plainly(&server);
+    assert_eq!(client.ask("qC"), "QC1");
+    assert_eq!(client.ask("qfThreadInfo"), "m1,2,3");
+    assert_eq!(client.ask("qsThreadInfo"), "l");
+    assert_eq!(client.ask("qThreadExtraInfo,2"), "686172742031");
+    assert_eq!(client.ask("T3"), "OK");
+    for wrong in ["T4", "Hg4", "Hgx", "qThreadExtraInfo,4", "vCont;c:4"] {
+        assert!(client.ask(wrong).starts_with('E'), "{wrong}");
+    }
+    // Registers are those of the hart that was named last.
+    for (hart, number) in [(2, "02000000"), (0, "00000000"), (1, "01000000")] {
+        assert_eq!(client.pc_of(hart), "00000080");
+        assert_eq!(client.ask("pa"), number);
+        assert_eq!(&client.ask("g")[80..88], number);
+    }
+    // Neither any thread nor all of them name another one.
+    for any in ["Hg0", "Hg-1", "Hc3"] {
+        assert_eq!(client.ask(any), "OK");
+        assert_eq!(client.ask("pa"), "01000000");
+    }
+    assert_eq!(client.ask("P9=07000000"), "OK");
+    assert_eq!(client.ask("p9"), "07000000");
+    assert_eq!(client.ask("Hg3"), "OK");
+    assert_eq!(client.ask("p9"), "00000000");
+}
+
+#[test]
+fn a_breakpoint_names_the_thread_that_reached_it() {
+    let server = three_harts("reached.bin");
+    let mut client = Client::plainly(&server);
+    client.ask("qSupported:swbreak+");
+    let mut reached = vec![];
+    for _ in 0..3 {
+        assert_eq!(client.ask("Z0,80000014,4"), "OK");
+        let (stop, _) = client.go("vCont;c");
+        assert!(stop.starts_with("T05swbreak:;20:14000080;"), "{stop}");
+        let (_, thread) = stop.split_once("thread:").unwrap();
+        let thread = thread.trim_end_matches(';').to_owned();
+        // As GDB gets past it: it takes it away for one step of this thread.
+        assert_eq!(client.ask("z0,80000014,4"), "OK");
+        let hart = thread.parse::<u8>().unwrap() - 1;
+        let mut before = client.places();
+        let (stop, told) = client.go(&format!("vCont;s:{thread}"));
+        assert!(stop.ends_with(&format!("thread:{thread};")), "{stop}");
+        assert_eq!(told, "");
+        before[usize::from(hart)] = "18000080".into();
+        assert_eq!(client.places(), before);
+        reached.push(thread);
+    }
+    reached.sort();
+    // Each of them once. None passed while the breakpoint was away.
+    assert_eq!(reached, ["1", "2", "3"]);
+}
+
+#[test]
+fn a_thread_steps_while_the_others_go_on_or_wait() {
+    let server = three_harts("stepping.bin");
+    let mut client = Client::plainly(&server);
+    // The others go on: they are at their loops long before this one.
+    for _ in 0..4 {
+        let (stop, _) = client.go("vCont;s:2;c");
+        assert!(stop.ends_with("thread:2;"), "{stop}");
+    }
+    assert_eq!(client.pc_of(1), "18000080");
+    let places = client.places();
+    assert!(
+        places[0] != "00000080" && places[2] != "00000080",
+        "{places:?}"
+    );
+    // They wait, also while this one goes on for much longer than a turn.
+    for _ in 0..50 {
+        let (stop, _) = client.go("vCont;s:2");
+        assert!(stop.ends_with("thread:2;"), "{stop}");
+    }
+    let now = client.places();
+    assert_eq!((&now[0], &now[2]), (&places[0], &places[2]));
+    assert_eq!(now[1], "10000080");
+    // A step of all is one of the thread that GDB looks at.
+    assert_eq!(client.ask("Hg3"), "OK");
+    let (stop, _) = client.go("vCont;s");
+    assert!(stop.ends_with("thread:3;"), "{stop}");
+    assert!(client.go("vCont;c:1;c:2").0.starts_with('E'));
+}
+
+#[test]
+fn a_thread_cannot_go_on_alone_where_the_past_was_another() {
+    let server = three_harts("past-turns.bin");
+    let mut client = Client::plainly(&server);
+    client.ask("qSupported:swbreak+");
+    // Hart 1 reaches the end of the function.
+    assert_eq!(client.ask("Z0,8000000c,4"), "OK");
+    let (stop, _) = client.go("vCont;c");
+    assert!(stop.contains("20:0c000080;"), "{stop}");
+    assert_eq!(client.ask("z0,8000000c,4"), "OK");
+    assert!(client.monitor("goto 0").unwrap().contains("GDB follows"));
+    let (stop, _) = client.go("vCont;s");
+    assert!(stop.ends_with("thread:1;"), "{stop}");
+    // Hart 0 makes the first step, so hart 2 cannot.
+    let (stop, told) = client.go("vCont;s:3");
+    assert!(
+        stop.starts_with("T00") && stop.ends_with("thread:3;"),
+        "{stop}"
+    );
+    assert!(told.contains("Hart 2 went no further"), "{told}");
+    assert_eq!(client.places(), ["00000080", "00000080", "00000080"]);
+}
+
+#[test]
+fn a_run_saved_while_one_thread_goes_on_alone_goes_on_with_all() {
+    let server = three_harts("alone.bin");
+    let mut client = Client::plainly(&server);
+    // For longer than its turn, before the others have added to the counter.
+    for _ in 0..50 {
+        client.go("vCont;s:2");
+    }
+    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let (alone, on) = (folder.join("alone.lemu"), folder.join("alone-on.lemu"));
+    client
+        .monitor(&format!("save {}", alone.display()))
+        .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lemu"));
+    command.arg("run").arg(&alone).args(["--limit", "10000"]);
+    command.arg("--save").arg(&on).stdin(Stdio::null());
+    let output = command.output().unwrap();
+    assert!(on.exists(), "{}", String::from_utf8_lossy(&output.stderr));
+    let server = Server::start(&on);
+    assert_eq!(Client::plainly(&server).ask("m80001000,4"), "03000000");
 }

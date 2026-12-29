@@ -195,8 +195,8 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 - ベクトル拡張には対応していません。
 - ネットワークデバイスには対応していません。
-- 複数の hart は `lemu run`、`lemu debug`、`lemu serve` とライブラリだけで使えます。
-  `lemu gdb`、Studio、Python は hart 一つに限ります。
+- 複数の hart はコマンドラインとライブラリだけで使えます。Studio、Python、Web ページは
+  hart 一つに限ります。
 - 対応するアーキテクチャは RISC-V のみです。AArch64 への対応を予定しています。
 - Windows の `lemu run` が受け付ける入力は、ファイルまたはパイプからのものに限られ、端末からの入力には対応していません。
 

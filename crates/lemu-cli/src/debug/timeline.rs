@@ -2,7 +2,7 @@
 
 use super::{
     memory,
-    stops::{Detail, Hit, Lookout, Point},
+    stops::{Detail, Hit, Lookout, Point, place_of},
     view::View,
 };
 use crate::run::Due;
@@ -70,6 +70,18 @@ impl<F: FnMut(&mut Execution<Machine>)> Live for Exchange<F> {
     fn exchange(&mut self, run: &mut Execution<Machine>) {
         (self.0)(run);
     }
+}
+
+/// The steps of a turn that ends only when all harts go on again.
+const HELD: u64 = u64::MAX;
+
+/// Which harts go on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    /// All in turn.
+    All,
+    /// Only the one that is looked at.
+    Alone,
 }
 
 /// What a movement ends at besides points.
@@ -148,6 +160,7 @@ impl Observer<Machine> for Count {
 /// Ends once an instruction has led out of a range of addresses. The handler of
 /// an interrupt that comes in between is no such instruction, wherever it is.
 struct Leaving {
+    hart: u8,
     range: Range<u64>,
     /// Where the machine was when asked last, and its position.
     here: Option<(Context, u64)>,
@@ -212,8 +225,9 @@ impl Observer<Machine> for Trapped {
 }
 
 impl Leaving {
-    fn new(range: Range<u64>) -> Self {
+    fn new(hart: u8, range: Range<u64>) -> Self {
         Self {
+            hart,
             range,
             here: None,
             interrupt: false,
@@ -221,9 +235,13 @@ impl Leaving {
         }
     }
 
-    fn arrived(&mut self, machine: &Machine) -> bool {
+    /// `made` is the hart that made a step since the last question.
+    fn arrived(&mut self, machine: &Machine, made: Option<u8>) -> bool {
+        if self.here.is_some() && made != Some(self.hart) {
+            return false;
+        }
         let position = machine.position();
-        let context = Context::of(View::next(machine));
+        let context = Context::of(View::new(machine, self.hart));
         let last = self.here.replace((context, position));
         let interrupt = std::mem::take(&mut self.interrupt);
         // Two parts of a run ask twice where they meet.
@@ -254,6 +272,8 @@ struct Listener<'a> {
     now: Option<(u64, u8)>,
     /// The hart that made the last step.
     made: Option<u8>,
+    /// Whether one hart goes on alone and it is another one's turn.
+    turn_is_over: bool,
     due: Option<Due>,
     /// Whether there is a goal or a time, so that runs with only points ask
     /// once before each step.
@@ -269,15 +289,20 @@ impl Listener<'_> {
         self.arrived |= match &mut self.goal {
             Goal::Nothing => false,
             Goal::Step(stepper) => stepper.stop(machine),
-            Goal::Leave(leaving) => leaving.arrived(machine),
+            Goal::Leave(leaving) => leaving.arrived(machine, made),
             Goal::Own(own) => own.arrived(machine, made),
         };
-        self.arrived || self.due.is_some_and(|due| due.has_passed(machine))
+        self.turn_is_over = self
+            .lookout
+            .alone
+            .is_some_and(|hart| hart != machine.hart());
+        self.arrived || self.turn_is_over || self.due.is_some_and(|due| due.has_passed(machine))
     }
 
     fn set_due(&mut self, due: Option<Due>) {
         self.due = due;
-        self.more = due.is_some() || !matches!(self.goal, Goal::Nothing);
+        let bound = self.lookout.alone.is_some() || !matches!(self.goal, Goal::Nothing);
+        self.more = due.is_some() || bound;
     }
 }
 
@@ -315,7 +340,11 @@ impl Observer<Machine> for Listener<'_> {
         match &mut self.goal {
             Goal::Nothing | Goal::Own(_) => {}
             Goal::Step(stepper) => Observer::<Machine>::trap(&mut **stepper, trap, to),
-            Goal::Leave(leaving) => leaving.interrupt = trap.interrupt,
+            Goal::Leave(leaving) => {
+                if self.now.is_some_and(|now| now.1 == leaving.hart) {
+                    leaving.interrupt = trap.interrupt;
+                }
+            }
         }
     }
 }
@@ -335,9 +364,28 @@ pub enum Reason {
         hart: u8,
         steps: u64,
     },
+    /// The hart that was to go on alone cannot: it sleeps, or this is the past and
+    /// another one had the turn.
+    Held {
+        hart: u8,
+    },
     /// Going back reached the first position.
     Start,
     Interrupted,
+}
+
+/// Lets the harts take turns again at the end of a run, if one had gone on alone.
+pub fn release(run: &mut Execution<Machine>) {
+    let events = run.recording().events().iter().rev();
+    let mut turns = events.filter_map(|(_, event)| match event {
+        Event::Input(Input::Turn { hart, steps }) => Some((*hart, *steps)),
+        Event::Input(Input::Turns(_)) => Some((0, 0)),
+        _ => None,
+    });
+    if let Some((hart, HELD)) = turns.next() {
+        // One that sleeps has lost its turn already.
+        let _ = run.send(Input::Turn { hart, steps: 1 });
+    }
 }
 
 /// Lets a long search be given up when `interrupted` becomes true.
@@ -523,16 +571,23 @@ impl Timeline {
     /// Runs forward to the first point, connected with the outside by `live`.
     /// With a `range`, it executes one instruction and goes on while the next
     /// is in there. Handlers of interrupts do not count for that, but points in
-    /// them do.
+    /// them do. The range is that of the hart that is looked at.
+    ///
+    /// A hart that goes on `Alone` keeps the turn, which is an input at the end of the
+    /// recording. In the past, where it has happened otherwise, it goes on only as
+    /// long as its turn. Where it arrives at a point with the last step of its turn,
+    /// that is no matter, so the order of the harts stays as it was.
     pub fn go_on(
         &mut self,
+        who: Who,
         range: Option<Range<u64>>,
         points: &[Point],
         interrupted: &AtomicBool,
         live: impl Live,
     ) -> Reason {
-        let goal = range.map_or(Goal::Nothing, |range| Goal::Leave(Leaving::new(range)));
-        self.follow(u64::MAX, points, goal, interrupted, live)
+        let leaving = |range| Goal::Leave(Leaving::new(self.hart, range));
+        let goal = range.map_or(Goal::Nothing, leaving);
+        self.follow_as(who, u64::MAX, points, goal, interrupted, live)
     }
 
     fn follow(
@@ -543,6 +598,37 @@ impl Timeline {
         interrupted: &AtomicBool,
         live: impl Live,
     ) -> Reason {
+        self.follow_as(Who::All, limit, points, goal, interrupted, live)
+    }
+
+    /// Gives the hart that goes on alone the turn that is over. Otherwise tells why
+    /// it has to stop.
+    fn keep_turn(&mut self, start: u64, points: &[Point]) -> Result<(), Reason> {
+        let hart = self.hart;
+        if self.position() > start
+            && let Some(hit) = place_of(points, View::new(self.machine(), hart))
+        {
+            return Err(Reason::Hit(hit));
+        }
+        if !self.is_past() {
+            let _ = self.run.send(Input::Turn { hart, steps: HELD });
+        }
+        if self.machine().hart() == hart {
+            Ok(())
+        } else {
+            Err(Reason::Held { hart })
+        }
+    }
+
+    fn follow_as(
+        &mut self,
+        who: Who,
+        limit: u64,
+        points: &[Point],
+        goal: Goal,
+        interrupted: &AtomicBool,
+        mut live: impl Live,
+    ) -> Reason {
         let start = self.position();
         let reached = self.reached.filter(|reached| reached.0 == start);
         let passed = 1 << self.hart | reached.map_or(0, |reached| 1 << reached.1);
@@ -552,10 +638,21 @@ impl Timeline {
             arrived: false,
             now: None,
             made: None,
+            turn_is_over: false,
             due: None,
             more: false,
         };
-        let mut reason = self.follow_with(&mut listener, limit, points, interrupted, live);
+        listener.lookout.alone = (who == Who::Alone).then_some(self.hart);
+        let mut reason = loop {
+            let reason = self.follow_with(&mut listener, limit, points, interrupted, &mut live);
+            if reason != Reason::Limit || listener.arrived || !listener.turn_is_over {
+                break reason;
+            }
+            listener.turn_is_over = false;
+            if let Err(reason) = self.keep_turn(start, points) {
+                break reason;
+            }
+        };
         match (&listener.goal, &reason) {
             // The thread may have come to another hart.
             (Goal::Step(_), Reason::Limit) => self.hart = listener.made.unwrap_or(self.hart),
@@ -587,7 +684,7 @@ impl Timeline {
         limit: u64,
         points: &[Point],
         interrupted: &AtomicBool,
-        mut live: impl Live,
+        live: &mut impl Live,
     ) -> Reason {
         let start = self.position();
         let target = start.saturating_add(limit);
@@ -606,15 +703,21 @@ impl Timeline {
             if let Some(hit) = listener.lookout.hit.take() {
                 return Reason::Hit(hit);
             }
-            if listener.arrived || self.position() == target {
+            if listener.arrived || listener.turn_is_over || self.position() == target {
                 return Reason::Limit;
             }
+        }
+        // Also if this began in the past: the turn that does not end is at the end.
+        if listener.lookout.alone.is_none() {
+            release(&mut self.run);
         }
         loop {
             let (part, due) = live.part();
             let steps = part.min(target - self.end());
             listener.set_due(due);
-            let plain = points.is_empty() && matches!(listener.goal, Goal::Nothing);
+            let plain = points.is_empty()
+                && listener.lookout.alone.is_none()
+                && matches!(listener.goal, Goal::Nothing);
             let stop = match due {
                 None if plain => self.run.run(steps),
                 Some(due) if plain => self.run.run_until(steps, |machine| due.has_passed(machine)),
@@ -624,7 +727,7 @@ impl Timeline {
             if let Some(hit) = listener.lookout.hit.take() {
                 return Reason::Hit(hit);
             }
-            if listener.arrived {
+            if listener.arrived || listener.turn_is_over {
                 return Reason::Limit;
             }
             let waiting = match stop {
@@ -1428,7 +1531,7 @@ mod tests {
         for _ in 0..2 {
             timeline.go_to(5).unwrap();
             let step = |timeline: &mut Timeline, range| {
-                let reason = timeline.go_on(Some(range), &[], &quiet(), Alone);
+                let reason = timeline.go_on(Who::All, Some(range), &[], &quiet(), Alone);
                 assert_eq!(reason, Reason::Limit);
                 let machine = timeline.machine();
                 let registers = [10, 11].map(|register| machine.register_of(0, register));
@@ -1560,7 +1663,7 @@ mod tests {
             owner: None,
         };
         let points = [point(1, handler)];
-        let reason = timeline.go_on(Some(0..0), &points, &quiet(), Alone);
+        let reason = timeline.go_on(Who::All, Some(0..0), &points, &quiet(), Alone);
         assert!(matches!(reason, Reason::Hit(_)), "{reason:?}");
         assert_eq!(timeline.machine().pc_of(0), HANDLER);
     }
@@ -1770,6 +1873,155 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The program counter and registers of all harts but one.
+    fn others(timeline: &Timeline, hart: u8) -> Vec<Vec<u64>> {
+        let machine = timeline.machine();
+        let others = (0..machine.harts()).filter(|other| *other != hart);
+        others
+            .map(|hart| {
+                let registers = (0..32).map(|index| machine.register_of(hart, index));
+                registers.chain([machine.pc_of(hart)]).collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_hart_that_was_not_resumed_never_steps() {
+        for turns in short_turns() {
+            let mut timeline = counting_on(3, turns);
+            timeline.forward(100, &[], &quiet(), |_| {});
+            let place = |machine: &Machine, hart| {
+                // Where it will be after some more steps of its own.
+                let mut alone = machine.clone();
+                for _ in 0..7 {
+                    assert!(alone.send(Input::Turn { hart, steps: 1 }));
+                    alone.run(1);
+                }
+                alone.pc_of(hart)
+            };
+            for (from, hart) in (50..=100).flat_map(|from| (0..3).map(move |hart| (from, hart))) {
+                let mut looking = timeline.clone();
+                looking.go_to(from).unwrap();
+                let past = looking.is_past();
+                let front = looking.machine().hart() == hart;
+                looking.look_at(hart);
+                let (before, events) = (others(&looking, hart), looking.recording().events().len());
+
+                // One step.
+                let mut step = looking.clone();
+                let reason = step.go_on(Who::Alone, Some(0..0), &[], &quiet(), Alone);
+                assert_eq!(others(&step, hart), before);
+                assert_eq!(step.hart(), hart);
+                let made = u64::from(!past || front);
+                assert_eq!(step.position(), from + made);
+                let expected = if made == 1 {
+                    Reason::Limit
+                } else {
+                    Reason::Held { hart }
+                };
+                assert_eq!(reason, expected);
+                // Nobody has another turn if this one makes the next step anyway.
+                let kept = step.recording().events().len() == events;
+                assert_eq!(kept, past || front);
+
+                // To a place some steps away.
+                let addr = place(looking.machine(), hart);
+                let points = [point(
+                    1,
+                    Kind::Code {
+                        addr,
+                        condition: None,
+                        owner: None,
+                    },
+                )];
+                let reason = looking.go_on(Who::Alone, None, &points, &quiet(), Alone);
+                assert_eq!(others(&looking, hart), before);
+                match reason {
+                    Reason::Hit(hit) => {
+                        assert_eq!((hit.hart, looking.machine().pc_of(hart)), (hart, addr));
+                    }
+                    // Its turn in the past was shorter.
+                    reason => assert!(past && reason == Reason::Held { hart }, "{reason:?}"),
+                }
+                // In the past nobody gets another turn, but past the end of it.
+                if looking.position() < 100 {
+                    assert_eq!(
+                        (looking.end(), looking.recording().events().len()),
+                        (100, 0)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_hart_that_went_on_alone_gives_the_turn_back() {
+        let turns = Turns {
+            mean: 5,
+            seed: None,
+        };
+        let mut timeline = counting_on(2, turns);
+        timeline.forward(12, &[], &quiet(), |_| {});
+        timeline.look_at(0);
+        let store = Kind::Access(Watch {
+            addr: 0x8000_1004,
+            size: 2,
+            accesses: Accesses::Writes,
+        });
+        // For much longer than a turn, and once more.
+        let points = [point(1, store)];
+        for _ in 0..2 {
+            let reason = timeline.go_on(Who::Alone, None, &points, &quiet(), Alone);
+            assert!(
+                matches!(&reason, Reason::Hit(hit) if hit.hart == 0),
+                "{reason:?}"
+            );
+        }
+        let alone = 12..timeline.position();
+        assert!(alone.end > 30);
+        let made = |timeline: &Timeline, range: Range<u64>| -> Vec<u8> {
+            let hart = |position| timeline.at(position).unwrap().hart();
+            range.map(hart).collect()
+        };
+        assert!(made(&timeline, alone.clone()).iter().all(|hart| *hart == 0));
+
+        let points = [point(
+            1,
+            Kind::Code {
+                addr: 0,
+                condition: None,
+                owner: None,
+            },
+        )];
+        let from = timeline.position();
+        let _ = timeline.go_on(Who::All, Some(0..0), &points, &quiet(), Alone);
+        timeline.forward(20, &[], &quiet(), |_| {});
+        assert_eq!(
+            made(&timeline, from..from + 12),
+            [0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1]
+        );
+    }
+
+    #[test]
+    fn a_turn_kept_at_the_end_is_given_back_when_all_go_on_from_the_past() {
+        let turns = Turns {
+            mean: 5,
+            seed: None,
+        };
+        let mut timeline = counting_on(2, turns);
+        timeline.forward(12, &[], &quiet(), |_| {});
+        timeline.look_at(0);
+        while timeline.position() < 40 {
+            let reason = timeline.go_on(Who::Alone, Some(0..0), &[], &quiet(), Alone);
+            assert_eq!(reason, Reason::Limit);
+        }
+        let end = timeline.end();
+        timeline.go_to(end - 10).unwrap();
+        timeline.forward(40, &[], &quiet(), |_| {});
+        let mut after = end..end + 30;
+        assert!(after.any(|position| timeline.at(position).unwrap().hart() == 1));
     }
 
     #[test]

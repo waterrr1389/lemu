@@ -300,16 +300,11 @@ fn progress(done: u64, end: u64, elapsed: Duration) -> String {
     format!("lemu: repeating {end} steps: {percent} %, {time} left")
 }
 
-pub fn load(options: &Options) -> Result<Loaded, String> {
-    load_with(options, None, None)
-}
-
-/// As [`load`], for a machine that may have several harts. A new one has so many
-/// that take turns like this. A long opening is given up when `interrupted` becomes
+/// A new machine has so many harts, which take turns like this. A long opening is given up when `interrupted` becomes
 /// true; without that, Ctrl+C ends the process.
-pub fn load_with(
+pub fn load(
     options: &Options,
-    harts: Option<(u8, Turns)>,
+    harts: (u8, Turns),
     interrupted: Option<&AtomicBool>,
 ) -> Result<Loaded, String> {
     let path = options.program.display();
@@ -338,7 +333,7 @@ fn read(
     file: Vec<u8>,
     disk: Option<Vec<u8>>,
     options: &Options,
-    harts: Option<(u8, Turns)>,
+    (harts, turns): (u8, Turns),
     interrupted: Option<&AtomicBool>,
 ) -> Result<Loaded, String> {
     if Saved::is_saved(&file) {
@@ -347,12 +342,9 @@ fn read(
             || options.memory.is_some()
             || options.args.is_some()
             || disk.is_some()
-            || harts.is_some_and(|harts| harts.0 > 1)
+            || harts > 1
         {
             return Err("a saved execution has its machine and arguments already".into());
-        }
-        if harts.is_none() && saved.source.harts > 1 {
-            return Err("`lemu gdb` cannot open a machine with several harts yet".into());
         }
         let (program, run) = open(&saved, interrupted)?;
         return Ok(Loaded {
@@ -371,7 +363,6 @@ fn read(
         None if disk.is_some() => board("virt")?,
         None => Program::load(name, &file)?.board(),
     };
-    let (harts, turns) = harts.unwrap_or((1, Turns::default()));
     let source = Source {
         name: name.into(),
         file,

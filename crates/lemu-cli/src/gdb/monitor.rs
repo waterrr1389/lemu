@@ -19,6 +19,7 @@ Move and stop with GDB's own commands, without `monitor`:
   Forwards   stepi, nexti, continue, advance, finish
   Backwards  reverse-stepi, reverse-nexti, reverse-continue, reverse-finish
   Stopping   break, watch, awatch, rwatch, info breakpoints, delete
+  Harts      info threads, thread; hart 0 is thread 1
   Leaving    detach, quit, kill; the machine is kept with its past after each
 
 `monitor quit` ends LeMU, and the recording with it.
@@ -52,6 +53,8 @@ const OWN: &[(&str, &[&str])] = &[
     ("stops", &["info breakpoints"]),
     ("delete", &["delete"]),
     ("info", &["info"]),
+    ("harts", &["info threads"]),
+    ("hart", &["thread"]),
 ];
 
 fn own(name: &str) -> Option<&'static [&'static str]> {

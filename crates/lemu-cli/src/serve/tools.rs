@@ -501,7 +501,7 @@ fn load_program(server: &mut Server, arguments: &Arguments) -> Outcome {
         args: arguments.text("args")?.map(Into::into),
     };
     let harts = harts(arguments)?;
-    let loaded = load::load_with(&options, Some(harts), Some(&server.interrupted))?;
+    let loaded = load::load(&options, harts, Some(&server.interrupted))?;
     let subject = Subject::new(&name, loaded)?;
     let mut result = present::here(&subject);
     result.insert("board".into(), subject.source.board.clone().into());
@@ -573,6 +573,7 @@ fn stopped(reason: &Reason, limit: u64, machine: View) -> String {
         Reason::Limit => format!("after {}", describe::steps(limit)),
         Reason::Start => "at the start of the recording".into(),
         Reason::Interrupted => "interrupted".into(),
+        Reason::Held { hart } => format!("hart {hart} cannot go on alone"),
         Reason::Idle { hart, steps } => {
             format!(
                 "hart {hart} has not made a step in {}; it sleeps or gets no turn, and \

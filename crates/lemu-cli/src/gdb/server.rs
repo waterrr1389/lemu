@@ -10,7 +10,7 @@ use crate::{
     debug::{
         Debugger, describe,
         stops::{self, Detail, Hit, Kind, Point},
-        timeline::{Live, Reason},
+        timeline::{Live, Reason, Who},
         view::View,
     },
     load::Loaded,
@@ -101,6 +101,8 @@ type Send<'a> = &'a mut dyn FnMut(&[u8]);
 
 pub struct Server {
     debugger: Debugger,
+    /// The hart that the registers and addresses in packets are about.
+    hart: u8,
     /// What GDB still sees after a command of `monitor` has led elsewhere. It
     /// keeps what it has read until the machine moves, so its next movement ends
     /// at the machine that the debugger looks at.
@@ -173,8 +175,10 @@ impl Server {
         console: Console,
         interrupted: Arc<AtomicBool>,
     ) -> Result<Self, String> {
+        let debugger = Debugger::with(loaded, Arc::clone(&interrupted))?;
         Ok(Self {
-            debugger: Debugger::with(loaded, Arc::clone(&interrupted))?,
+            hart: debugger.subject().timeline.hart(),
+            debugger,
             left: None,
             outdated: vec![],
             looking: false,
@@ -189,8 +193,19 @@ impl Server {
 
     /// The machine that GDB sees.
     fn machine(&self) -> View<'_> {
-        let here = || self.debugger.subject().machine();
-        self.left.as_deref().map_or_else(here, View::next)
+        let here = || self.debugger.subject().timeline.machine();
+        View::new(self.left.as_deref().unwrap_or_else(here), self.hart)
+    }
+
+    /// The hart with the number of a thread, which is one higher: 0 has a meaning
+    /// of its own. `None` for that and for -1, any thread and all of them.
+    fn thread(&self, number: &[u8]) -> Result<Option<u8>, Failure> {
+        if number == b"-1" || self::number(number)? == 0 {
+            return Ok(None);
+        }
+        let hart = u8::try_from(self::number(number)? - 1).ok();
+        let hart = hart.filter(|hart| *hart < self.machine().harts());
+        hart.map(Some).ok_or_else(|| "there is no such hart".into())
     }
 
     /// Forgets what a GDB has set up that is gone.
@@ -247,8 +262,18 @@ impl Server {
         let (&first, rest) = packet.split_first().unwrap_or((&0, b""));
         let reply = match first {
             b'?' => self.stopped(signal::TRAP, ""),
-            // There is one thread, whichever is meant.
-            b'H' | b'T' => b"OK".into(),
+            b'H' => {
+                // Which one goes on is said in `vCont`.
+                let thread = rest.strip_prefix(b"g").map(|thread| self.thread(thread));
+                if let Some(hart) = thread.transpose()?.flatten() {
+                    self.hart = hart;
+                }
+                b"OK".into()
+            }
+            b'T' => {
+                self.thread(rest)?;
+                b"OK".into()
+            }
             b'g' => hex(&registers::read_general(self.machine())).into(),
             b'G' => {
                 let bytes = unhex(rest).ok_or("the registers are no digits")?;
@@ -304,7 +329,7 @@ impl Server {
                     return Err("set the program counter first".into());
                 }
                 let range = matches!(first, b's' | b'S').then_some(0..0);
-                self.go_on(range, send)
+                self.go_on(Who::All, range, send)
             }
             b'b' => match rest {
                 b"s" => self.go_back(true, send)?,
@@ -328,20 +353,54 @@ impl Server {
         let Some(actions) = packet.strip_prefix(b"vCont;") else {
             return Ok(vec![]);
         };
-        // The first one that is for a thread counts, and there is only one.
-        let end = actions.iter().position(|byte| b";:".contains(byte));
-        let action = &actions[..end.unwrap_or(actions.len())];
-        // The program knows nothing of signals.
-        let range = match action.split_first() {
-            Some((b'c' | b'C', _)) => None,
-            Some((b's' | b'S', _)) => Some(0..0),
-            Some((b'r', range)) => {
-                let (start, end) = split(range, b',')?;
-                Some(number(start)?..number(end)?)
+        let harts = self.machine().harts();
+        // The first action that is for a hart counts. Within, the range of a step.
+        let mut each: Vec<Option<Option<Range<u64>>>> = vec![None; harts.into()];
+        for action in actions.split(|byte| *byte == b';') {
+            let thread = action.iter().position(|byte| *byte == b':');
+            let (action, thread) = action.split_at(thread.unwrap_or(action.len()));
+            let hart = match thread {
+                [] => None,
+                [_, thread @ ..] => self.thread(thread)?,
+            };
+            // The program knows nothing of signals.
+            let range = match action.split_first() {
+                Some((b'c' | b'C', _)) => None,
+                Some((b's' | b'S', _)) => Some(0..0),
+                Some((b'r', range)) => {
+                    let (start, end) = split(range, b',')?;
+                    Some(number(start)?..number(end)?)
+                }
+                _ => return Err("there is no such action".into()),
+            };
+            for (place, known) in (0..).zip(&mut each) {
+                if known.is_none() && hart.is_none_or(|hart| hart == place) {
+                    *known = Some(range.clone());
+                }
             }
-            _ => return Err("there is no such action".into()),
+        }
+        let resumed: Vec<u8> = (0..)
+            .zip(&each)
+            .filter(|h| h.1.is_some())
+            .map(|h| h.0)
+            .collect();
+        let who = match *resumed {
+            _ if resumed.len() == each.len() => Who::All,
+            [hart] => {
+                self.hart = hart;
+                Who::Alone
+            }
+            _ => return Err("either one hart goes on or all do".into()),
         };
-        Ok(self.go_on(range, send))
+        // Of several that are to step, the one that GDB looks at ends it.
+        let steps = |hart: u8| matches!(each[usize::from(hart)], Some(Some(_)));
+        if !steps(self.hart)
+            && let Some(hart) = resumed.iter().copied().find(|hart| steps(*hart))
+        {
+            self.hart = hart;
+        }
+        let range = each[usize::from(self.hart)].take().flatten();
+        Ok(self.go_on(who, range, send))
     }
 
     fn query(&mut self, packet: &[u8]) -> Result<Vec<u8>, Failure> {
@@ -365,9 +424,19 @@ impl Server {
                         ReverseStep+;ReverseContinue+";
             return Ok(format!("PacketSize={LARGEST:x};{ours}").into());
         }
+        let harts = self.machine().harts();
+        if let Some(thread) = packet.strip_prefix(b"qThreadExtraInfo,")
+            && harts > 1
+        {
+            let hart = self.thread(thread)?.ok_or("this is no hart")?;
+            return Ok(hex(format!("hart {hart}").as_bytes()).into());
+        }
         Ok(match packet {
-            b"qC" => b"QC1".into(),
-            b"qfThreadInfo" => b"m1".into(),
+            b"qC" => format!("QC{:x}", self.hart + 1).into(),
+            b"qfThreadInfo" => {
+                let threads: Vec<_> = (1..=harts).map(|thread| format!("{thread:x}")).collect();
+                format!("m{}", threads.join(",")).into()
+            }
             b"qsThreadInfo" => b"l".into(),
             // The machine was there before GDB, which leaves it alone at its end.
             b"qAttached" => b"1".into(),
@@ -426,6 +495,9 @@ impl Server {
         let text = unhex(digits).and_then(|bytes| String::from_utf8(bytes).ok());
         let text = text.ok_or("the command is no text")?;
         self.tell_of_future(send);
+        if self.left.is_none() {
+            self.debugger.subject_mut().timeline.look_at(self.hart);
+        }
         let before = monitor::may_change(&text).then(|| self.machine().computer().clone());
         let answer = monitor::execute(&mut self.debugger, &text);
         // It may have been interrupted, which ends with it.
@@ -539,6 +611,7 @@ impl Server {
     /// would miss a write of the value from before.
     fn arrive(&mut self) -> Option<Vec<u8>> {
         if let Some(left) = self.left.take() {
+            self.hart = self.debugger.subject().timeline.hart();
             let here = self.debugger.subject().machine();
             let watched = self.marks.iter().chain(&self.removed);
             let watched = watched.filter(|mark| mark.kind == 2);
@@ -592,15 +665,21 @@ impl Server {
 
     /// Lets the machine run until something stops it, or with a `range` until an
     /// instruction has led out of that. Returns the report of the stop.
-    fn go_on(&mut self, range: Option<Range<u64>>, send: Send) -> Vec<u8> {
+    fn go_on(&mut self, who: Who, range: Option<Range<u64>>, send: Send) -> Vec<u8> {
         if let Some(arrival) = self.arrive() {
             return arrival;
         }
         let points = self.prepare(range.is_some(), send);
         let timeline = &mut self.debugger.subject_mut().timeline;
+        timeline.look_at(self.hart);
         // GDB takes a breakpoint away that it wants to get past. So one that is
-        // here counts, as after the program counter was set to it.
-        let here = View::next(timeline.machine()).pc();
+        // here counts, as after the program counter was set to it. Here is where
+        // the first step will be made.
+        let hart = match who {
+            Who::All => timeline.machine().hart(),
+            Who::Alone => self.hart,
+        };
+        let here = View::new(timeline.machine(), hart).pc();
         let at = |point: &&Point| matches!(point.kind, Kind::Code { addr, .. } if addr == here);
         if range.is_none()
             && let Some(point) = points.iter().find(at)
@@ -608,13 +687,14 @@ impl Server {
             let hit = Hit {
                 id: point.id,
                 step: timeline.position(),
-                hart: timeline.hart(),
+                hart,
                 detail: Detail::Reached,
             };
+            timeline.look_at(hart);
             return self.report(&Reason::Hit(hit), send);
         }
         self.console.keep_time(timeline.execution());
-        let reason = timeline.go_on(range, &points, &self.interrupted, &mut self.console);
+        let reason = timeline.go_on(who, range, &points, &self.interrupted, &mut self.console);
         // GDB expects a RISC-V hart to stop before an access that is watched. It
         // executes that instruction itself then, to see what became of the value.
         if let Reason::Hit(hit) = &reason
@@ -630,6 +710,7 @@ impl Server {
     fn report(&mut self, reason: &Reason, send: Send) -> Vec<u8> {
         // A step may end by itself before anybody looks at the request.
         let interrupted = self.interrupted.swap(false, Relaxed);
+        self.hart = self.debugger.subject().timeline.hart();
         let machine = self.debugger.subject().machine();
         if let Some(detour) = self.detours.last_mut()
             && detour.stopped_inside(machine)
@@ -644,8 +725,11 @@ impl Server {
             Reason::Hit(hit) => self.stopped(signal::TRAP, &self.cause(hit)),
             Reason::Start => self.stopped(signal::TRAP, "replaylog:begin;"),
             Reason::Limit if !interrupted => self.stopped(signal::TRAP, ""),
-            Reason::Limit | Reason::Interrupted | Reason::Idle { .. } => {
-                self.stopped(signal::INTERRUPT, "")
+            Reason::Limit | Reason::Interrupted => self.stopped(signal::INTERRUPT, ""),
+            Reason::Held { .. } | Reason::Idle { .. } => {
+                let text = self.debugger.subject().explain(reason, &[]);
+                send(&console_output(&text));
+                self.stopped(signal::NONE, "")
             }
             Reason::Stopped(stop) => {
                 let text = describe::stop(stop, self.machine());
@@ -697,7 +781,8 @@ impl Server {
         let registers = registers::expedited(self.machine());
         let registers = registers.map(|(number, value)| format!("{number:x}:{};", hex(&value)));
         let registers: String = registers.collect();
-        format!("T{signal:02x}{cause}{registers}thread:1;").into()
+        let thread = self.hart + 1;
+        format!("T{signal:02x}{cause}{registers}thread:{thread:x};").into()
     }
 }
 

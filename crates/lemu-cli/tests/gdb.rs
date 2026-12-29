@@ -108,11 +108,17 @@ impl Server {
     }
 
     fn with_disk(program: &Path, disk: Option<&Path>) -> Self {
+        Self::with_harts(program, disk, 1)
+    }
+
+    fn with_harts(program: &Path, disk: Option<&Path>, harts: u8) -> Self {
+        let harts = harts.to_string();
         if is_qemu() {
-            return Self::start_qemu(program, disk);
+            return Self::start_qemu(program, disk, &harts);
         }
         let mut lemu = Command::new(env!("CARGO_BIN_EXE_lemu"));
         lemu.arg("gdb").arg(program).args(["--port", "0"]);
+        lemu.args(["--harts", &harts]);
         if let Some(disk) = disk {
             lemu.arg("--disk").arg(disk);
         }
@@ -121,7 +127,7 @@ impl Server {
         })
     }
 
-    fn start_qemu(program: &Path, disk: Option<&Path>) -> Self {
+    fn start_qemu(program: &Path, disk: Option<&Path>, harts: &str) -> Self {
         const ELF_CLASS: usize = 4;
         let bits = match std::fs::read(program).unwrap()[ELF_CLASS] {
             1 => 32,
@@ -132,7 +138,7 @@ impl Server {
         let socket = "socket,id=gdb,host=127.0.0.1,port=0,server=on,wait=on,nodelay=on";
         let mut qemu = Command::new(format!("qemu-system-riscv{bits}"));
         qemu.args(["-machine", "virt", "-bios", "none", "-display", "none"])
-            .args(["-serial", "stdio", "-monitor", "none"])
+            .args(["-serial", "stdio", "-monitor", "none", "-smp", harts])
             .args(["-S", "-chardev", socket, "-gdb", "chardev:gdb"])
             .arg("-kernel")
             .arg(program);
@@ -174,8 +180,13 @@ impl Server {
     }
 
     fn xv6() -> Self {
+        Self::xv6_on(1)
+    }
+
+    fn xv6_on(harts: u8) -> Self {
         let tree = xv6();
-        Self::with_disk(&tree.join("kernel/kernel"), Some(&tree.join("fs.img")))
+        let (kernel, disk) = (tree.join("kernel/kernel"), tree.join("fs.img"));
+        Self::with_harts(&kernel, Some(&disk), harts)
     }
 
     /// Types into the console of the machine.
@@ -2175,4 +2186,98 @@ fn monitor_switches_between_two_futures_of_xv6() {
     );
     let all = text + &errors;
     assert!(all.contains(ANOTHER_FUTURE), "{all}");
+}
+
+/// The values that `print` showed, from `$1` on.
+fn values(text: &str) -> Vec<String> {
+    let lines = text.lines().filter(|line| line.starts_with('$'));
+    let values = lines.filter_map(|line| line.split_once(" = "));
+    values.map(|(_, value)| value.into()).collect()
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn harts_of_xv6_are_threads() {
+    let server = Server::xv6_on(3);
+    let gdb = Gdb::xv6(
+        &server,
+        &[
+            "info threads",
+            "break scheduler",
+            "continue",
+            "print $_thread - 1 == $tp",
+            "continue",
+            "print $_thread - 1 == $tp",
+            "continue",
+            "print $_thread - 1 == $tp",
+            "backtrace",
+            // Whichever was last, each has its own registers.
+            "thread apply 1 2 3 print (long) $tp",
+        ],
+    );
+    let (text, errors) = gdb.finish();
+    let first = text.split("+break").next().unwrap();
+    for thread in ["* 1 ", "  2 ", "  3 "] {
+        let listed = first.lines().filter(|line| line.starts_with(thread));
+        assert_eq!(listed.count(), 1, "{text}");
+    }
+    let hits = text.lines().filter_map(|line| {
+        let (thread, _) = line.split_once(" hit Breakpoint 1, scheduler ()")?;
+        thread.strip_prefix("Thread ")
+    });
+    let mut hits: Vec<_> = hits.collect();
+    hits.sort_unstable();
+    assert_eq!(hits, ["1", "2", "3"], "{text}\n{errors}");
+    assert_eq!(values(&text), ["1", "1", "1", "0", "1", "2"], "{text}");
+    assert_order(&text, &["+backtrace", "#0  scheduler ()", "in main () at"]);
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn a_hart_of_xv6_that_is_not_resumed_stays() {
+    let server = Server::xv6_on(3);
+    // The first one starts the system, while the others wait for it in `main`.
+    let mut commands = vec!["break userinit", "continue", "delete"];
+    let others = ["thread apply 1 3 print $pc", "thread 2"];
+    commands.push("set scheduler-locking on");
+    commands.extend(others);
+    commands.extend(["stepi", "stepi", "stepi", "stepi 7", "print $_thread"]);
+    commands.extend(others);
+    // The others go on while this one steps, so the first one ends the wait.
+    commands.extend(["set scheduler-locking off", "break kvminithart", "continue"]);
+    commands.push("print $_thread > 1");
+    commands.push("print started");
+    let (text, errors) = Gdb::xv6(&server, &commands).finish();
+    let values = values(&text);
+    assert_eq!(values.len(), 7, "{text}\n{errors}");
+    assert!(values[0].contains("<userinit"), "{text}");
+    assert_eq!(values[..2], values[3..5], "{text}");
+    assert_eq!(
+        (&*values[2], &*values[5], &*values[6]),
+        ("2", "1", "1"),
+        "{text}"
+    );
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn a_watchpoint_of_xv6_names_the_hart_that_wrote() {
+    let server = Server::xv6_on(3);
+    let commands = [
+        "break scheduler",
+        "continue",
+        "delete",
+        // Where hart 1 runs a process.
+        "watch cpus[1].proc",
+        "continue",
+        "print $_thread",
+        "print cpus[1].proc != 0",
+        "continue",
+        "print $_thread",
+        "print cpus[1].proc",
+    ];
+    let (text, errors) = Gdb::xv6(&server, &commands).finish();
+    let values = values(&text);
+    assert_eq!(values[..3], ["2", "1", "2"], "{text}\n{errors}");
+    assert_eq!(values[3], "(struct proc *) 0x0", "{text}");
 }

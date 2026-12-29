@@ -55,11 +55,7 @@ pub struct Options {
 }
 
 pub fn run(options: &Options) -> Result<ExitCode, String> {
-    let mut debugger = Debugger::new(load::load_with(
-        &options.load,
-        Some(options.harts.get()?),
-        None,
-    )?)?;
+    let mut debugger = Debugger::new(load::load(&options.load, options.harts.get()?, None)?)?;
     println!("{}", debugger.greeting());
     for command in &options.commands {
         println!("> {command}");

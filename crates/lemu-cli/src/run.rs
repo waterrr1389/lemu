@@ -1,7 +1,7 @@
 //! `lemu run`: a program with the terminal as its console.
 
 use crate::{
-    debug::{self, view::View},
+    debug::{self, timeline, view::View},
     exit, load,
     number::{self, grouped},
     picture,
@@ -107,9 +107,11 @@ const PAUSE: u32 = 100;
 const KEY_HELD: Duration = Duration::from_millis(80);
 
 pub fn run(options: &Options) -> Result<ExitCode, String> {
-    let harts = Some(options.harts.get()?);
-    let mut loaded = load::load_with(&options.load, harts, None)?;
+    let harts = options.harts.get()?;
+    let mut loaded = load::load(&options.load, harts, None)?;
     let run = &mut loaded.run;
+    // It may have been saved in `lemu gdb` while one hart went on alone.
+    timeline::release(run);
     let start = run.position();
     let ended = follow(run, &options.console, |_| Ok(()))?;
     let steps = run.position() - start;

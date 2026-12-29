@@ -85,6 +85,9 @@ pub struct Lookout<'a> {
     /// A position at which it does not for some harts, a bit for each: they were
     /// there already.
     passed: (u64, u8),
+    /// The only hart whose hits count, if not those of all do. Where it goes on
+    /// alone, others may stand at a place that they do not leave.
+    pub alone: Option<u8>,
     /// Positions of edits: what they change was not changed by a step.
     edits: Vec<u64>,
     /// A bit for each address with a code point, by its hash.
@@ -121,6 +124,13 @@ pub fn matches(watch: &Watch, access: &Access) -> bool {
     wanted && overlap
 }
 
+/// The place that a hart stands at, if there is one, whichever hart goes on next.
+pub fn place_of(points: &[Point], machine: View) -> Option<Hit> {
+    let mut lookout = Lookout::first(points, machine.position(), 0, vec![]);
+    lookout.look_for_places(machine);
+    lookout.hit
+}
+
 impl<'a> Lookout<'a> {
     fn new(
         points: &'a [Point],
@@ -134,6 +144,7 @@ impl<'a> Lookout<'a> {
             wanted,
             counted,
             passed,
+            alone: None,
             edits,
             hashes: 0,
             followed: vec![],
@@ -182,6 +193,9 @@ impl<'a> Lookout<'a> {
     }
 
     fn found(&mut self, index: usize, (step, hart): (u64, u8), detail: Detail) {
+        if self.alone.is_some_and(|alone| alone != hart) {
+            return;
+        }
         // Several at one place: running stops at the first of them, and looking
         // back meets the later step first.
         let newer = self.hit.as_ref().is_none_or(|hit| match self.wanted {

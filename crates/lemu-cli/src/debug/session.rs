@@ -655,6 +655,13 @@ impl Subject {
             Reason::Limit => String::new(),
             Reason::Start => "This is the start of the recording.".into(),
             Reason::Interrupted => "Interrupted.".into(),
+            Reason::Held { hart } if self.timeline.is_past() => format!(
+                "Hart {hart} went no further in its turn. Only at the end of the recording can \
+                 it go on alone."
+            ),
+            Reason::Held { hart } => {
+                format!("Hart {hart} sleeps, and the others are not to go on.")
+            }
             Reason::Idle { hart, steps } => format!(
                 "Hart {hart} has not made a step in the last {}. It sleeps or gets no turn; \
                  the same command again waits on.",

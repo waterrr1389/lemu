@@ -35,7 +35,7 @@ use std::{
 /// ends everything. GDB connects with `target remote :PORT`, one at a time. When
 /// it leaves, the machine stays where it is, for the next one, even after `kill`.
 /// `monitor quit` in GDB ends it. `monitor help` lists what LeMU can do besides,
-/// such as `monitor origin a0`.
+/// such as `monitor origin a0`. Each hart is a thread.
 #[derive(Args)]
 #[command(after_help = format!("{}\nExamples:
   lemu gdb prog.elf
@@ -43,6 +43,8 @@ use std::{
 pub struct Options {
     #[command(flatten)]
     load: load::Options,
+    #[command(flatten)]
+    harts: load::Harts,
     /// Where to wait for GDB on this computer; 0 chooses a free port
     #[arg(long, value_name = "PORT", default_value_t = 1234)]
     port: u16,
@@ -52,7 +54,7 @@ pub struct Options {
 const GLANCE: Duration = Duration::from_millis(50);
 
 pub fn run(options: &Options) -> Result<ExitCode, String> {
-    let mut loaded = load::load(&options.load)?;
+    let mut loaded = load::load(&options.load, options.harts.get()?, None)?;
     // What a saved execution has printed is not news.
     loaded.run.take_output();
     let console = Console::new(&ConsoleOptions::default(), &mut loaded.run)?;
