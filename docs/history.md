@@ -81,9 +81,26 @@ fills 1 MiB again and again, and prints what it takes. On a desktop with 16
 processors (Ryzen 9 7940HX) that did other work, too, it reached the end in 7 to
 9 seconds. The process had then used 491 MiB at most (`VmHWM` of Linux): 478
 snapshots, with 1 MiB each that the program had changed. A longer run takes
-little more, because snapshots are dropped then: they may take 512 MiB unless
-`set_memory` says otherwise. Finding the last write one billion steps back took
+little more, because no more than 512 snapshots are kept, and they may take 1 GiB
+unless `set_memory` says otherwise. Finding the last write one billion steps back took
 0.03 seconds, and one step back from the end 2.5 milliseconds.
+
+A search backwards needs memory of its own: each thread executes a stretch on a copy
+of the machine, which grows by the pages that change there, at most to the size of the
+RAM. A run of 12.8 billion steps of xv6 with 4 harts and 128 MiB of RAM, which changes
+most of that again and again, took `lemu debug` 795 MiB to open. After a search through
+all of it that was at most:
+
+| Threads | 1 | 2 | 4 | 8 |
+| --- | --- | --- | --- | --- |
+| MiB | 817 | 850 | 883 | 948 |
+
+A recording and a search take at most the first state of the machine, the limit for the
+snapshots, and the RAM once for each thread. The machine itself and copies close to the
+position that is looked at come on top, and each future after a change in the past has a
+limit of its own. There are as many threads as
+the process may use processors, so `taskset -c 0,1 lemu gdb ...` makes do with less
+memory, and takes longer.
 
 Recording costs that program little: about 2 % more processor cycles in the best
 and the median of five runs each, `Machine::run` against `Execution::run`, which

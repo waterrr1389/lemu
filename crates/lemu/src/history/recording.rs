@@ -14,8 +14,10 @@ const SPACING: u64 = 1 << 22;
 const STEPS_PER_BYTE: u64 = 2;
 /// Snapshots kept at most.
 const SNAPSHOTS: usize = 512;
-/// Default for [`Recording::set_memory`].
-const MEMORY: u64 = 512 << 20;
+/// Default for [`Recording::set_memory`]. A snapshot may need as much as the whole RAM of
+/// the machine, 128 MiB for xv6, and with room for only a few of those almost all are
+/// dropped.
+const MEMORY: u64 = 1 << 30;
 
 /// Bytes of output kept at least, if that much was printed.
 const OUTPUT: usize = 1 << 20;
@@ -310,8 +312,8 @@ impl<C: Computer> Recording<C> {
         self.progress.as_ref().is_some_and(|p| p.is_cancelled())
     }
 
-    /// Bytes that snapshots may use beyond the first one. With less, going back
-    /// far takes longer.
+    /// Bytes that snapshots may use beyond the first one, 1 GiB at first. With less,
+    /// going back far takes longer.
     pub fn set_memory(&mut self, bytes: u64) {
         self.memory = bytes;
         self.thin_out();

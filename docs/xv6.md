@@ -426,6 +426,12 @@ runs, only that of the program.
   down the others at the same place.
 - With `set breakpoint always-inserted on`, which is not the default, use `set breakpoint
   condition-evaluation host` as well. Otherwise GDB may miss a stop in rare cases.
+- A long run needs memory for its past: up to 1 GiB, and while LeMU searches it, up to the
+  size of the machine's RAM (128 MiB) more for each processor of your computer. A run of 12.8
+  billion steps of `kalloctest` took 0.8 GiB, and 0.95 GiB in a search with 8 threads. Most runs
+  take less: 4 billion steps of `usertests` took 0.25 GiB, with the search. On a small laptop
+  with Linux or WSL, `taskset -c 0,1` in front of the command limits LeMU to two threads. A search takes
+  longer then.
 - Ctrl+C does not end a `monitor` command. `monitor stack` may look through the
   whole past.
 - No machine has a network card; see [the labs](#the-labs).
