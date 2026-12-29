@@ -12,13 +12,12 @@ use crate::{
         Debugger, describe,
         stops::{Condition, Detail, Hit, Kind, Point},
         timeline::{Live, Reason, Who},
-        view::View,
     },
     load::Loaded,
     run::{BURST, Console, Due, Run},
 };
 use lemu::{
-    Accesses, Computer, Edit, Machine, Stop, Watch,
+    Accesses, Computer, Edit, Machine, OnHart, Stop, Watch,
     riscv::{Exception, instruction_len},
 };
 use std::{
@@ -109,7 +108,7 @@ impl Mark {
     }
 
     /// What a machine has in the watched places.
-    fn bytes(&self, machine: View) -> Vec<u8> {
+    fn bytes(&self, machine: OnHart) -> Vec<u8> {
         let places = self.places.iter();
         let bytes = places.flat_map(|&(addr, size)| {
             let mut bytes = vec![0; size as usize];
@@ -249,7 +248,7 @@ fn movement(range: Option<&Range<u64>>) -> Movement {
 }
 
 /// Whether the instruction at `next` is the one behind that at `addr`.
-fn follows(machine: View, addr: u64, next: u64) -> bool {
+fn follows(machine: OnHart, addr: u64, next: u64) -> bool {
     let size = match memory::read(machine, addr, 2)[..] {
         [low, high] => instruction_len(u16::from_le_bytes([low, high])),
         _ => return false,
@@ -301,9 +300,9 @@ impl Server {
     }
 
     /// The machine that GDB sees.
-    fn machine(&self) -> View<'_> {
+    fn machine(&self) -> OnHart<'_> {
         let here = || self.debugger.subject().timeline.machine();
-        View::new(self.left.as_deref().unwrap_or_else(here), self.hart)
+        OnHart::new(self.left.as_deref().unwrap_or_else(here), self.hart)
     }
 
     /// The hart with the number of a thread, which is one higher: 0 has a meaning
@@ -783,7 +782,8 @@ impl Server {
             let here = self.debugger.subject().machine();
             let watched = self.marks.iter().chain(&self.removed);
             let watched = watched.filter(|mark| mark.kind == 2);
-            let changed = watched.filter(|mark| mark.bytes(View::next(&left)) != mark.bytes(here));
+            let changed =
+                watched.filter(|mark| mark.bytes(OnHart::next(&left)) != mark.bytes(here));
             let changed: Vec<u64> = changed.map(|mark| mark.addr).collect();
             self.outdated.extend(changed);
         } else if self.outdated.is_empty() && !self.looking {
@@ -845,7 +845,7 @@ impl Server {
         // Then nothing moves, and the stop is one that GDB did not ask for.
         let arrives = self.left.is_some() || self.looking || !self.outdated.is_empty();
         let machine = self.machine();
-        let places = (0..machine.harts()).map(|hart| View::new(machine.computer(), hart).pc());
+        let places = (0..machine.harts()).map(|hart| OnHart::new(machine.computer(), hart).pc());
         let places: Vec<u64> = places.collect();
         let result = go(self);
         let machine = self.machine();
@@ -940,7 +940,7 @@ impl Server {
             Who::All => timeline.machine().hart(),
             Who::Alone => self.hart,
         };
-        let here = View::new(timeline.machine(), hart);
+        let here = OnHart::new(timeline.machine(), hart);
         let at = |point: &&Point| match &point.kind {
             Kind::Code {
                 addr, condition, ..

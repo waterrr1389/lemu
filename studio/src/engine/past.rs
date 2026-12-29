@@ -8,12 +8,12 @@
 use super::{
     console::Console,
     harts::{Move, Mover, Turns},
-    machine::OnHart,
     session::Change,
     stops::Stops,
 };
 use lemu::{
-    Access, AccessKind, Computer, Location, Machine, Observer, Snapshot, Step, Symbols, Trap,
+    Access, AccessKind, Computer, Location, Machine, Observer, OnHart, Snapshot, Step, Symbols,
+    Trap,
     history::{Edit, Event, Hit, Progress, Recording, Trace, WrittenBy},
 };
 use std::{

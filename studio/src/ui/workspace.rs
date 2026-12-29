@@ -1,11 +1,13 @@
 //! An open program: its machine, and how it is being looked at.
 
 use super::{screen::ScreenView, text_input::TextInput, viewport::Viewport, *};
-use lemu::{Computer, Config, Input, Isa, Saved, Snapshot, Symbols, history::Event, riscv::Board};
+use lemu::{
+    Computer, Config, Input, Isa, OnHart, Saved, Snapshot, Symbols, history::Event, riscv::Board,
+};
 use lemu_studio::engine::{
     harts::Move,
     listing::Listing,
-    machine::{OnHart, has_console, takes_disk},
+    machine::{has_console, takes_disk},
     past::{Answer, Moment, Past, Question, Survey, is_edited, writes},
     session::{Cause, Change, Command, Frame, Run, RunId, Session, Status},
     stops::Stops,

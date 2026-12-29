@@ -2,14 +2,13 @@
 
 use crate::{
     debug,
-    debug::view::View,
     load::{self, Loaded},
     number::grouped,
     run::{self, ConsoleOptions, Run},
 };
 use clap::Args;
 use lemu::{
-    Execution, Machine, Observer, Program, Source,
+    Execution, Machine, Observer, OnHart, Program, Source,
     riscv::{Board, Turns, Xlen, disassemble},
 };
 use std::{
@@ -84,7 +83,7 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
     let micros = started.elapsed().as_micros().max(1) as u64;
     println!(
         "nemu: {result} at pc = {:#010x}",
-        View::next(run.machine()).pc()
+        OnHart::next(run.machine()).pc()
     );
     if ended.halted != Some(0) {
         println!("nemu: {}", ended.reason);

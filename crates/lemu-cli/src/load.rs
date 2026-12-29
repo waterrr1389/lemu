@@ -1,14 +1,13 @@
 //! From files and options to a machine that is ready to run.
 
 use crate::{
-    debug::view::View,
     exit,
     number::{self, grouped},
     terminal,
 };
 use clap::Args;
 use lemu::{
-    Computer, Edit, Execution, Machine, Opening, Program, Saved, Source, Symbols,
+    Computer, Edit, Execution, Machine, OnHart, Opening, Program, Saved, Source, Symbols,
     riscv::{
         Board, Exception, Turns, Xlen,
         inst::{Inst, Op, System},
@@ -149,7 +148,7 @@ pub fn boards() -> String {
 }
 
 /// Names a board that has what a program did not find, and says what that is.
-pub fn board_for(trap: &Exception, machine: View) -> Option<(&'static str, &'static str)> {
+pub fn board_for(trap: &Exception, machine: OnHart) -> Option<(&'static str, &'static str)> {
     match trap.0.cause {
         2 if needs_supervisor(trap.0.value as u32, machine.xlen()) => {
             let has = |board: &&Board| board.config().supervisor;
@@ -170,7 +169,7 @@ pub fn board_for(trap: &Exception, machine: View) -> Option<(&'static str, &'sta
 
 /// Whether an instruction failed because the program has not turned floating
 /// point on.
-pub fn float_is_off(trap: &Exception, machine: View) -> bool {
+pub fn float_is_off(trap: &Exception, machine: OnHart) -> bool {
     const FS: u64 = 3 << 13;
     let raw = trap.0.value as u32;
     let uses = || {

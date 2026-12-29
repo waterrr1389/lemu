@@ -1,7 +1,7 @@
 //! `lemu run`: a program with the terminal as its console.
 
 use crate::{
-    debug::{self, timeline, view::View},
+    debug::{self, timeline},
     exit, load,
     number::{self, grouped},
     picture,
@@ -9,7 +9,7 @@ use crate::{
 };
 use clap::Args;
 use lemu::{
-    Computer, Execution, Input, Machine, Saved, Stop, Wait,
+    Computer, Execution, Input, Machine, OnHart, Saved, Stop, Wait,
     riscv::{Device, Exception, device::STEPS_PER_TICK},
 };
 use std::{
@@ -116,7 +116,7 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
     let ended = follow(run, &options.console, |_| Ok(()))?;
     let steps = run.position() - start;
     if ended.halted.is_none() || options.verbose {
-        let (steps, pc) = (grouped(steps), View::next(run.machine()).pc());
+        let (steps, pc) = (grouped(steps), OnHart::next(run.machine()).pc());
         eprintln!(
             "lemu: {}, after {steps} steps, at pc {pc:#010x}",
             ended.reason
@@ -290,9 +290,9 @@ fn describe(stop: Option<Stop<Exception>>, machine: &Machine) -> (u8, String) {
             format!("the input ended, and the program reads from {addr:#x}"),
         ),
         Some(Stop::Fault(trap)) => {
-            let hint = load::board_for(&trap, View::next(machine))
+            let hint = load::board_for(&trap, OnHart::next(machine))
                 .map(|(other, what)| format!(" (--machine {other} has {what})"));
-            let off = load::float_is_off(&trap, View::next(machine));
+            let off = load::float_is_off(&trap, OnHart::next(machine));
             let hint = hint.or_else(|| off.then(|| format!(" ({})", load::FLOAT_IS_OFF)));
             (exit::FAULT, format!("{trap}{}", hint.unwrap_or_default()))
         }

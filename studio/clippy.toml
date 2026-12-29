@@ -1,5 +1,5 @@
 # These mean the hart that makes the next step. Which one that is changes with every
-# turn, so whoever asks has to say which hart is meant: `engine::machine::OnHart` does.
+# turn, so whoever asks has to say which hart is meant: `lemu::OnHart` does.
 disallowed-methods = [
     { path = "lemu::Machine::pc", reason = "name the hart, as `OnHart` does" },
     { path = "lemu::Machine::set_pc", reason = "name the hart" },

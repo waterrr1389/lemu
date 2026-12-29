@@ -3,8 +3,7 @@
 //! What is written down about the past, and what is looked for there, has
 //! physical addresses: the same place can have several others, and they change.
 
-use super::view::View;
-use lemu::Computer;
+use lemu::{Computer, OnHart};
 
 /// The smallest range that is translated as a whole.
 const PAGE: u64 = 4096;
@@ -13,7 +12,7 @@ const LARGEST: u64 = 1 << 32;
 
 /// The physical address of `size` bytes, if they lie together in memory. `None`
 /// also for more than 4 GiB.
-pub fn physical<C: Computer>(computer: View<C>, addr: u64, size: u64) -> Option<u64> {
+pub fn physical<C: Computer>(computer: OnHart<C>, addr: u64, size: u64) -> Option<u64> {
     if size > LARGEST {
         return None;
     }
@@ -30,18 +29,18 @@ pub fn physical<C: Computer>(computer: View<C>, addr: u64, size: u64) -> Option<
 
 /// Fills `buf` with what the program would load from `addr`. False if any byte
 /// is not memory for it.
-pub fn read<C: Computer>(computer: View<C>, addr: u64, buf: &mut [u8]) -> bool {
+pub fn read<C: Computer>(computer: OnHart<C>, addr: u64, buf: &mut [u8]) -> bool {
     read_from(computer, addr, buf, |at| computer.translate(at))
 }
 
 /// The same for instructions. Loads may go elsewhere, as those of firmware that
 /// looks into the memory of its caller.
-pub fn read_code<C: Computer>(computer: View<C>, addr: u64, buf: &mut [u8]) -> bool {
+pub fn read_code<C: Computer>(computer: OnHart<C>, addr: u64, buf: &mut [u8]) -> bool {
     read_from(computer, addr, buf, |at| Some(computer.page(at)?.addr))
 }
 
 fn read_from<C: Computer>(
-    computer: View<C>,
+    computer: OnHart<C>,
     addr: u64,
     buf: &mut [u8],
     place: impl Fn(u64) -> Option<u64>,
@@ -102,20 +101,26 @@ mod tests {
     fn reads_follow_the_page_tables() {
         let machine = translated();
         let mut bytes = [0; 4];
-        assert!(read(View::next(&machine), 3 * PAGE - 2, &mut bytes));
+        assert!(read(OnHart::next(&machine), 3 * PAGE - 2, &mut bytes));
         assert_eq!(bytes, [9, 9, 5, 5]);
-        assert!(!read(View::next(&machine), 4 * PAGE - 2, &mut bytes));
-        assert!(!read(View::next(&machine), 0, &mut bytes));
+        assert!(!read(OnHart::next(&machine), 4 * PAGE - 2, &mut bytes));
+        assert!(!read(OnHart::next(&machine), 0, &mut bytes));
     }
 
     #[test]
     fn a_range_has_one_place_only_if_its_pages_lie_together() {
         let machine = translated();
         let place = RAM_BASE + 8 * PAGE;
-        assert_eq!(physical(View::next(&machine), PAGE + 8, 8), Some(place + 8));
-        assert_eq!(physical(View::next(&machine), PAGE, 2 * PAGE), Some(place));
-        assert_eq!(physical(View::next(&machine), PAGE, 2 * PAGE + 1), None);
-        assert_eq!(physical(View::next(&machine), 3 * PAGE, PAGE + 1), None);
+        assert_eq!(
+            physical(OnHart::next(&machine), PAGE + 8, 8),
+            Some(place + 8)
+        );
+        assert_eq!(
+            physical(OnHart::next(&machine), PAGE, 2 * PAGE),
+            Some(place)
+        );
+        assert_eq!(physical(OnHart::next(&machine), PAGE, 2 * PAGE + 1), None);
+        assert_eq!(physical(OnHart::next(&machine), 3 * PAGE, PAGE + 1), None);
         // Without translation every address stands for itself.
         let plain = Machine::new(Config {
             xlen: Xlen::Rv64,
@@ -123,10 +128,10 @@ mod tests {
         })
         .unwrap();
         for (addr, size) in [(0, LARGEST), (u64::MAX - 7, 8), (u64::MAX, 1), (5, 0)] {
-            assert_eq!(physical(View::next(&plain), addr, size), Some(addr));
+            assert_eq!(physical(OnHart::next(&plain), addr, size), Some(addr));
         }
         for (addr, size) in [(0, LARGEST + 1), (0, u64::MAX), (u64::MAX - 7, 9)] {
-            assert_eq!(physical(View::next(&plain), addr, size), None);
+            assert_eq!(physical(OnHart::next(&plain), addr, size), None);
         }
     }
 }

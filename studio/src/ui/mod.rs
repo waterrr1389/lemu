@@ -34,7 +34,7 @@ use actions::Action;
 use gpui::{prelude::*, *};
 use layout::{Layout, Panel, Split};
 use lemu::{
-    AccessKind, Computer, Location, Machine, Program, Step, Symbols, Wait,
+    AccessKind, Computer, Location, Machine, OnHart, Program, Step, Symbols, Wait,
     history::{Accesses, Edit, Execution, Progress, Watch},
     riscv::Board,
 };
@@ -43,7 +43,7 @@ use lemu_studio::engine::{
     harts::Move,
     keys::{machine_key, terminal_bytes},
     listing::Listing,
-    machine::{Line, OnHart, board_with, has_keyboard, line},
+    machine::{Line, board_with, has_keyboard, line},
     pace::Speed,
     past::Question,
     session::{Change, Command, Status},

@@ -1,7 +1,6 @@
 //! Where machines stop, also in programs that share their addresses.
 
-use super::machine::OnHart;
-use lemu::{Symbols, history::Breakpoints};
+use lemu::{OnHart, Symbols, history::Breakpoints};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Breakpoints and watches. A breakpoint may belong to programs that an

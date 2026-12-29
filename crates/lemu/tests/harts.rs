@@ -1,8 +1,8 @@
 //! Several harts in one machine.
 
 use lemu::{
-    Access, Computer, Config, Edit, Execution, Input, Location, Machine, Observer, Sought, Step,
-    Stop, Trap, Wait, WrittenBy,
+    Access, Computer, Config, Edit, Execution, Input, Location, Machine, Observer, OnHart, Page,
+    Sought, Step, Stop, Trap, Wait, WrittenBy,
     history::Nearby,
     riscv::{Ebreak, RAM_BASE, Turns, Xlen},
 };
@@ -673,6 +673,63 @@ fn a_hart_can_be_changed_while_another_one_has_the_turn() {
     m.set_pc_of(2, RAM_BASE);
     assert!(m == before);
     assert_eq!(order(&mut m, 4), [0, 0, 0, 1]);
+}
+
+/// `OnHart` gives access to the machine, too, whose short names mean the hart that
+/// makes the next step. None of them may come through.
+#[test]
+fn a_hart_is_shown_as_it_is_whoever_has_the_turn() {
+    // Both use the same address, for memory of their own.
+    const ADDR: u64 = 0x4000_0000;
+    struct Expected {
+        satp: u64,
+        privilege: u8,
+        page: Page,
+    }
+    let config = Config {
+        pmp: 0,
+        ..config(2, equal(3))
+    };
+    let mut m = machine(config, &[NOP, NOP, STAY]);
+    let expected = [(0, 0x8000_0000, true), (1, 0xc000_0000, false)].map(|(hart, addr, user)| {
+        let table = DATA + 0x1000 * u64::from(hart);
+        // One page of 1 GiB, with every right.
+        let entry: u64 = addr >> 2 | if user { 0xdf } else { 0xcf };
+        assert!(m.write(table + 8, &entry.to_le_bytes()));
+        let satp = 8 << 60 | table >> 12;
+        let privilege = if user { 0 } else { 1 };
+        assert!(m.set_control_of(hart, 0x180, satp));
+        assert!(m.set_privilege_of(hart, privilege));
+        m.set_register_of(hart, A1, 100 + u64::from(hart));
+        m.set_pc_of(hart, ADDR + 4 * u64::from(hart));
+        Expected {
+            satp,
+            privilege,
+            page: Page { addr, user },
+        }
+    });
+    let controls = m.controls();
+    for next in 0..2 {
+        assert!(m.send(Input::Turn {
+            hart: next,
+            steps: 1
+        }));
+        assert_eq!(OnHart::next(&m).hart(), next);
+        // Which there are does not depend on the hart.
+        assert_eq!(m.controls(), controls);
+        for (hart, expected) in (0..).zip(&expected) {
+            let on = OnHart::new(&m, hart);
+            assert_eq!(on.hart(), hart);
+            assert_eq!(on.pc(), ADDR + 4 * u64::from(hart));
+            assert_eq!(on.register(A1), 100 + u64::from(hart));
+            assert_eq!(on.registers()[usize::from(A1)], 100 + u64::from(hart));
+            assert_eq!(on.control(0x180), Some(expected.satp));
+            assert_eq!(on.privilege(), expected.privilege);
+            assert_eq!(on.translate(ADDR), Some(expected.page.addr));
+            assert_eq!(on.page(ADDR), Some(expected.page));
+            assert_eq!(on.address_space(), Some(expected.satp));
+        }
+    }
 }
 
 #[test]

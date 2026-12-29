@@ -16,7 +16,7 @@ use super::{
     pmp::Use,
 };
 use crate::{
-    Computer, Explanation, Flow, Isa, Observer, Page, Screen, Snapshot, Step, Stop, Trap,
+    Computer, Explanation, Flow, Isa, Observer, OnHart, Page, Screen, Snapshot, Step, Stop, Trap,
     memory::Ram,
 };
 use std::{
@@ -645,8 +645,23 @@ impl Machine {
     }
 }
 
+impl<'a> OnHart<'a> {
+    /// The integer registers, as [`Machine::registers`] has them for the hart that
+    /// makes the next step.
+    pub fn registers(&self) -> &'a [u64; 32] {
+        &self.computer().state(self.hart()).regs
+    }
+
+    /// See [`Machine::privilege_of`].
+    pub fn privilege(&self) -> u8 {
+        self.computer().privilege_of(self.hart())
+    }
+}
+
+// `OnHart` dereferences to the machine. So whatever answers here for the hart in place
+// needs a method of the same name there, or it would answer there for the wrong one.
 /// Short forms of what [`Computer`] has for each hart. They mean the hart that
-/// makes the next step.
+/// makes the next step; [`OnHart`] has them for any.
 impl Machine {
     /// Address of the instruction that executes next.
     pub fn pc(&self) -> u64 {

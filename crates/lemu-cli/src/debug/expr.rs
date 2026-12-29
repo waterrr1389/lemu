@@ -6,8 +6,8 @@
 //! address, as in assembly; `*` reads the word there. `init:main` is a symbol of
 //! the user program `init`.
 
-use super::{memory, view::View};
-use lemu::{Computer, Symbols, UserProgram};
+use super::memory;
+use lemu::{Computer, OnHart, Symbols, UserProgram};
 use std::sync::Arc;
 
 /// The program that an address belongs to.
@@ -25,7 +25,7 @@ impl Eq for Owner {}
 impl Owner {
     /// Whether the program is what the present address space has at `addr`. An
     /// instruction that is not in memory yet will be reached once more.
-    pub fn is_at<C: Computer>(&self, computer: View<C>, addr: u64) -> bool {
+    pub fn is_at<C: Computer>(&self, computer: OnHart<C>, addr: u64) -> bool {
         computer.page(addr).is_some() && self.0.is_in(&*computer, computer.hart())
     }
 }
@@ -155,7 +155,7 @@ pub struct Names<'a> {
 }
 
 impl<'a> Names<'a> {
-    pub fn new<C: Computer>(computer: View<C>, symbols: &'a Symbols) -> Self {
+    pub fn new<C: Computer>(computer: OnHart<C>, symbols: &'a Symbols) -> Self {
         let isa = computer.isa();
         Self {
             symbols,
@@ -467,13 +467,13 @@ fn number(word: &str) -> Result<u64, String> {
 }
 
 impl Expr {
-    pub fn eval<C: Computer>(&self, computer: View<C>) -> Result<u64, String> {
+    pub fn eval<C: Computer>(&self, computer: OnHart<C>) -> Result<u64, String> {
         self.value(computer).map(|(value, _)| value)
     }
 
     /// The value, and whether it has 64 bits although registers have fewer. What
     /// is computed from it has as many, as in C.
-    pub fn value<C: Computer>(&self, computer: View<C>) -> Result<(u64, bool), String> {
+    pub fn value<C: Computer>(&self, computer: OnHart<C>) -> Result<(u64, bool), String> {
         let word = 8 * u32::from(computer.isa().word);
         let bits = |wide| if wide { 64 } else { word };
         let narrow = |value: u64, wide| value & u64::MAX >> (64 - bits(wide));
@@ -553,7 +553,7 @@ impl Expr {
     /// The same with memory at a fixed address of the program as the place where
     /// it is now, so that it stays the same place when the program runs in
     /// another address space or mode.
-    pub fn placed<C: Computer>(self, computer: View<C>) -> Self {
+    pub fn placed<C: Computer>(self, computer: OnHart<C>) -> Self {
         let placed = |value: Box<Self>| Box::new(value.placed(computer));
         match self {
             Self::Load(addr, size) if addr.reads() == Reads::default() => {
@@ -579,7 +579,7 @@ impl Expr {
     }
 
     /// A fixed address of which [`placed`](Self::placed) did not find the place.
-    pub fn unplaced<C: Computer>(&self, computer: View<C>) -> Option<u64> {
+    pub fn unplaced<C: Computer>(&self, computer: OnHart<C>) -> Option<u64> {
         match self {
             Self::Load(addr, _) if addr.reads() == Reads::default() => addr.eval(computer).ok(),
             Self::Load(value, _)
@@ -689,7 +689,7 @@ mod tests {
     #[test]
     fn values_follow_precedence_and_width() {
         let (machine, symbols) = (machine(), symbols());
-        let names = Names::new(View::next(&machine), &symbols);
+        let names = Names::new(OnHart::next(&machine), &symbols);
         for (text, expected) in [
             ("1 + 2 * 3 - 4 / 2", 5),
             ("(1+2)*3 == 9 && 10u % 4 == 2", 1),
@@ -719,7 +719,7 @@ mod tests {
             ("*counter << 8", 0x2233_4400),
             ("1 << u64[counter + 4]", 1),
         ] {
-            let value = parse(text, &names).and_then(|expr| expr.eval(View::next(&machine)));
+            let value = parse(text, &names).and_then(|expr| expr.eval(OnHart::next(&machine)));
             assert_eq!(value, Ok(expected), "{text}");
         }
     }
@@ -727,7 +727,7 @@ mod tests {
     #[test]
     fn mistakes_are_explained() {
         let (machine, symbols) = (machine(), symbols());
-        let names = Names::new(View::next(&machine), &symbols);
+        let names = Names::new(OnHart::next(&machine), &symbols);
         for (text, expected) in [
             ("", "a value is expected"),
             ("1 +", "a value is expected"),
@@ -738,7 +738,7 @@ mod tests {
             ("*4", "no memory at 0x4"),
             ("1 / (a0 - 7)", "division by zero"),
         ] {
-            let value = parse(text, &names).and_then(|expr| expr.eval(View::next(&machine)));
+            let value = parse(text, &names).and_then(|expr| expr.eval(OnHart::next(&machine)));
             let error = value.unwrap_err();
             assert!(error.contains(expected), "{text}: {error}");
         }
@@ -747,7 +747,7 @@ mod tests {
     #[test]
     fn whatever_is_typed_gives_an_answer() {
         let (symbols, machine) = (symbols(), machine());
-        let names = Names::new(View::next(&machine), &symbols);
+        let names = Names::new(OnHart::next(&machine), &symbols);
         for text in ["a0，1", "é", "1 é", "u8[é]"] {
             assert!(parse(text, &names).is_err(), "{text}");
         }
@@ -758,7 +758,7 @@ mod tests {
         for terms in [1000, 1001, 1_000_000] {
             let sum = parse(&vec!["1"; terms].join("+"), &names);
             assert_eq!(
-                sum.is_ok_and(|sum| sum.eval(View::next(&machine)).is_ok()),
+                sum.is_ok_and(|sum| sum.eval(OnHart::next(&machine)).is_ok()),
                 terms == 1000
             );
         }
@@ -772,7 +772,7 @@ mod tests {
         };
         let machine = Machine::new(config).unwrap();
         let symbols = Symbols::default();
-        let names = Names::new(View::next(&machine), &symbols);
+        let names = Names::new(OnHart::next(&machine), &symbols);
         assert_eq!(names.register("x31"), Some(31));
         assert_eq!(names.register("x32"), None);
         assert_eq!(names.register("fa0"), Some(42));
@@ -790,7 +790,7 @@ mod tests {
             let file = std::fs::read(path).unwrap();
             symbols.add_program(name, &file, 0).unwrap();
         }
-        let names = || Names::new(View::next(&machine), &symbols).anywhere();
+        let names = || Names::new(OnHart::next(&machine), &symbols).anywhere();
         assert!(parse("*main", &names()).is_err(), "both have it");
         for name in ["monitor", "race"] {
             let owner = parse(&format!("{name}:main"), &names()).unwrap();

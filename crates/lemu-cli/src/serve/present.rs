@@ -4,10 +4,9 @@
 use crate::debug::{
     describe,
     session::{Done, Subject, Writer},
-    view::View,
 };
 use lemu::{
-    Access, AccessKind, Computer, Location, Machine, Scope, WrittenBy,
+    Access, AccessKind, Computer, Location, Machine, OnHart, Scope, WrittenBy,
     history::{Comparison, Difference},
     riscv::{Exception, disassemble},
 };
@@ -56,7 +55,7 @@ pub fn here(subject: &Subject) -> Map<String, Value> {
 }
 
 /// Says which hart it is, if there are several.
-fn of_hart(to: &mut Map<String, Value>, machine: View) {
+fn of_hart(to: &mut Map<String, Value>, machine: OnHart) {
     if machine.harts() > 1 {
         to.insert("hart".into(), machine.hart().into());
     }
@@ -66,7 +65,7 @@ fn of_hart(to: &mut Map<String, Value>, machine: View) {
 pub fn harts(subject: &Subject) -> Value {
     let computer = subject.machine().computer();
     let harts = (0..computer.harts()).map(|hart| {
-        let machine = View::new(computer, hart);
+        let machine = OnHart::new(computer, hart);
         let mut here = Map::new();
         of_hart(&mut here, machine);
         here.extend(place(machine.pc(), &machine.scope(subject.symbols())));

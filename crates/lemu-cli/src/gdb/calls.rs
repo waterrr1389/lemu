@@ -5,8 +5,7 @@
 //! the first write begins another future. For a call that future is only a
 //! detour, which is left when the registers are as they were.
 
-use crate::debug::view::View;
-use lemu::Computer;
+use lemu::{Computer, OnHart};
 use std::ops::Range;
 
 const RETURN_ADDRESS: u8 = 1;
@@ -34,19 +33,19 @@ pub struct Detour {
 /// What GDB saves before a call and writes back after it, but for the flags of
 /// floating point: it writes those last, when the others have shown already
 /// that the call is over.
-fn registers(machine: View) -> Vec<u64> {
+fn registers(machine: OnHart) -> Vec<u64> {
     let registers = 0..machine.isa().registers.len() as u8;
     let registers = registers.map(|register| machine.register(register));
     registers.chain([machine.pc()]).collect()
 }
 
-fn stack(machine: View) -> u64 {
+fn stack(machine: OnHart) -> u64 {
     machine.register(machine.isa().stack_pointer)
 }
 
 impl Detour {
     /// To be made before the change that leaves `machine` behind as `kept`.
-    pub fn new(machine: View) -> Self {
+    pub fn new(machine: OnHart) -> Self {
         Self {
             hart: machine.hart(),
             kept: String::new(),
@@ -61,8 +60,8 @@ impl Detour {
     }
 
     /// The machine as the hart sees it that makes the call.
-    fn own<'a>(&self, machine: View<'a>) -> View<'a> {
-        View::new(machine.computer(), self.hart)
+    fn own<'a>(&self, machine: OnHart<'a>) -> OnHart<'a> {
+        OnHart::new(machine.computer(), self.hart)
     }
 
     /// Notes that GDB has written memory.
@@ -77,7 +76,7 @@ impl Detour {
     /// room for, and writes nothing elsewhere. So a change that the user made
     /// before the call is no part of it. A register that was changed before shows
     /// only when the call has returned and the registers are not as they were.
-    pub fn is_call(&mut self, machine: View) -> bool {
+    pub fn is_call(&mut self, machine: OnHart) -> bool {
         let machine = self.own(machine);
         if self.returns.is_none() {
             let room = stack(machine)..self.stack;
@@ -96,13 +95,13 @@ impl Detour {
     }
 
     /// Whether the machine has run and GDB has given it all registers back.
-    pub fn is_over(&self, machine: View) -> bool {
+    pub fn is_over(&self, machine: OnHart) -> bool {
         self.has_run() && registers(self.own(machine)) == self.before
     }
 
     /// To be asked when the machine has stopped: true once, if that is within the
     /// call. The user may stay there, and has to know in which future that is.
-    pub fn stopped_inside(&mut self, machine: View) -> bool {
+    pub fn stopped_inside(&mut self, machine: OnHart) -> bool {
         self.returned = self.returns == Some(self.own(machine).pc());
         let inside = self.returns.is_some() && !self.returned;
         inside && !std::mem::replace(&mut self.told, true)

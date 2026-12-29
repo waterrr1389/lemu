@@ -1,70 +1,10 @@
 //! Questions a window asks a RISC-V machine.
 
 use lemu::{
-    Computer, Machine, Page, Scope, Symbols,
+    Computer, Machine, OnHart,
     riscv::{self, Asm, Board, Device},
 };
-use std::{ops::Deref, time::Duration};
-
-/// A machine, and the hart that is meant by its registers and addresses.
-///
-/// `Machine` has the same short names for the hart that makes the next step. That
-/// is another one after every turn, so here they are forbidden, by `clippy.toml`.
-#[derive(Clone, Copy)]
-pub struct OnHart<'a> {
-    machine: &'a Machine,
-    hart: u8,
-}
-
-/// For what belongs to all harts.
-impl Deref for OnHart<'_> {
-    type Target = Machine;
-
-    fn deref(&self) -> &Machine {
-        self.machine
-    }
-}
-
-impl<'a> OnHart<'a> {
-    pub fn new(machine: &'a Machine, hart: u8) -> Self {
-        Self { machine, hart }
-    }
-
-    /// The hart that makes the next step.
-    pub fn next(machine: &'a Machine) -> Self {
-        Self::new(machine, machine.hart())
-    }
-
-    /// The hart that is meant, which need not be the one that makes the next step.
-    pub fn hart(&self) -> u8 {
-        self.hart
-    }
-
-    pub fn pc(&self) -> u64 {
-        self.machine.pc_of(self.hart)
-    }
-
-    pub fn control(&self, index: u16) -> Option<u64> {
-        self.machine.control_of(self.hart, index)
-    }
-
-    pub fn privilege(&self) -> u8 {
-        self.machine.privilege_of(self.hart)
-    }
-
-    pub fn translate(&self, addr: u64) -> Option<u64> {
-        self.machine.translate_of(self.hart, addr)
-    }
-
-    pub fn page(&self, addr: u64) -> Option<Page> {
-        self.machine.page_of(self.hart, addr)
-    }
-
-    /// The names that count for the hart.
-    pub fn scope(&self, symbols: &'a Symbols) -> Scope<'a, Machine> {
-        symbols.scope(self.machine, self.hart)
-    }
-}
+use std::time::Duration;
 
 /// An instruction in memory.
 #[derive(Clone, Debug, PartialEq, Eq)]

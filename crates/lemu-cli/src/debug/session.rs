@@ -7,15 +7,14 @@ use super::{
     memory,
     stops::{Condition, Detail, Kind, Point},
     timeline::{Reason, Timeline},
-    view::View,
 };
 use crate::{
     load::{Loaded, SymbolFile},
     number,
 };
 use lemu::{
-    Accesses, Computer, Edit, Execution, Flow, Location, Machine, Program, Scope, Source, Step,
-    Stop, Symbols, Watch, WrittenBy,
+    Accesses, Computer, Edit, Execution, Flow, Location, Machine, OnHart, Program, Scope, Source,
+    Step, Stop, Symbols, Watch, WrittenBy,
     history::{Frame, Hop, Trace, Via},
 };
 use std::{
@@ -64,8 +63,8 @@ pub struct Done {
 
 impl Done {
     /// The machine, as the hart saw it that made the step.
-    pub fn machine(&self) -> View<'_> {
-        View::new(&self.machine, self.step.hart)
+    pub fn machine(&self) -> OnHart<'_> {
+        OnHart::new(&self.machine, self.step.hart)
     }
 }
 
@@ -96,8 +95,8 @@ impl Subject {
         })
     }
 
-    pub fn machine(&self) -> View<'_> {
-        View::new(self.timeline.machine(), self.timeline.hart())
+    pub fn machine(&self) -> OnHart<'_> {
+        OnHart::new(self.timeline.machine(), self.timeline.hart())
     }
 
     pub fn symbols(&self) -> &Symbols {
@@ -475,8 +474,8 @@ impl Subject {
             // the call: the thread may have gone on on another one since.
             let machine = self.timeline.at(position)?;
             let machine = match calls.is_empty() {
-                true => View::new(&machine, self.timeline.hart()),
-                false => View::next(&machine),
+                true => OnHart::new(&machine, self.timeline.hart()),
+                false => OnHart::next(&machine),
             };
             let scope = machine.scope(self.symbols());
             // It was entered at another function if that one ended in a jump to
@@ -729,7 +728,7 @@ impl Subject {
                     }
                     Detail::Accessed(access) => {
                         let machine = self.timeline.at(hit.step);
-                        let machine = machine.as_ref().map(View::next);
+                        let machine = machine.as_ref().map(OnHart::next);
                         let scope = machine.map(|machine| machine.scope(self.symbols()));
                         let access = describe::access(access, scope.as_ref());
                         format!("Stopped at {}: {text}: step {} {access}", hit.id, hit.step)

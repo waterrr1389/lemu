@@ -1,7 +1,7 @@
 //! The program as rows of instructions.
 
-use super::machine::{OnHart, instruction_len};
-use lemu::{Machine, Scope, Symbols};
+use super::machine::instruction_len;
+use lemu::{Machine, OnHart, Scope, Symbols};
 use std::{collections::BTreeSet, ops::Range};
 
 /// Instructions added around code that the program did not declare.

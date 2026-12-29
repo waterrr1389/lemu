@@ -3,12 +3,11 @@
 use super::{
     memory,
     session::{Done, Origins, Subject},
-    view::View,
 };
 use crate::{load, number::grouped};
 use lemu::{
-    Access, AccessKind, Computer, DiskTransfer, Location, Machine, Scope, Step, Stop, Symbols,
-    Wait,
+    Access, AccessKind, Computer, DiskTransfer, Location, Machine, OnHart, Scope, Step, Stop,
+    Symbols, Wait,
     history::{Comparison, Difference, Via},
     riscv::{Exception, disassemble, float, instruction_len},
 };
@@ -24,7 +23,7 @@ pub fn place(addr: u64, symbols: &Scope<Machine>) -> String {
 /// First bytes, length and text of the instruction at an address. `None` where
 /// there is no memory.
 pub fn instruction(
-    machine: View,
+    machine: OnHart,
     addr: u64,
     symbols: &Scope<Machine>,
 ) -> Option<(u32, u8, String)> {
@@ -42,7 +41,7 @@ pub fn instruction(
 }
 
 /// `0x80000010 <main+0x4>  addi sp, sp, -16`
-pub fn line(machine: View, addr: u64, symbols: &Scope<Machine>) -> String {
+pub fn line(machine: OnHart, addr: u64, symbols: &Scope<Machine>) -> String {
     let text = instruction(machine, addr, symbols);
     let text = text.map_or("no memory here".into(), |instruction| instruction.2);
     format!("{:<34} {text}", place(addr, symbols))
@@ -90,7 +89,7 @@ pub fn other_accesses(step: &Step) -> impl Iterator<Item = &Access> {
 }
 
 /// What a register holds: its bits, and for floating point the number.
-pub fn held(register: u8, value: u64, machine: View) -> String {
+pub fn held(register: u8, value: u64, machine: OnHart) -> String {
     if machine.isa().is_float(register) {
         format!("{value:#x} = {}", float::text(value))
     } else {
@@ -99,7 +98,7 @@ pub fn held(register: u8, value: u64, machine: View) -> String {
 }
 
 /// What a step did: `a0 = 0x5, wrote 0x5 to 0x80000100 (4 bytes)`.
-pub fn effects(step: &Step, machine: View, symbols: &Scope<Machine>) -> String {
+pub fn effects(step: &Step, machine: OnHart, symbols: &Scope<Machine>) -> String {
     let isa = machine.isa();
     let controls = machine.controls();
     let name = |number: u16| {
@@ -170,7 +169,7 @@ pub fn origin(origin: &Origins, subject: &Subject) -> (String, String, String) {
     )
 }
 
-fn held_at(location: Location, value: u64, machine: View) -> String {
+fn held_at(location: Location, value: u64, machine: OnHart) -> String {
     match location {
         Location::Register {
             index: register, ..
@@ -191,7 +190,7 @@ fn used_as(step: &Step, addr: u64) -> Option<u64> {
 pub fn location(
     location: Location,
     step: Option<&Step>,
-    machine: View,
+    machine: OnHart,
     symbols: &Scope<Machine>,
 ) -> String {
     match location {
@@ -216,7 +215,7 @@ pub fn location(
 }
 
 /// How a value got to a place.
-fn via(via: &Via, step: Option<&Step>, machine: View, symbols: &Scope<Machine>) -> String {
+fn via(via: &Via, step: Option<&Step>, machine: OnHart, symbols: &Scope<Machine>) -> String {
     match via {
         Via::Copy => "copied from the next".into(),
         Via::Input { .. } => "came from outside".into(),
@@ -329,7 +328,7 @@ pub fn elsewhere(end: &Difference) -> Option<&'static str> {
 
 /// What goes before the name of a register to tell whose it is, if there are
 /// several harts.
-pub fn of_hart(hart: u8, machine: View) -> String {
+pub fn of_hart(hart: u8, machine: OnHart) -> String {
     match machine.harts() {
         1 => String::new(),
         _ => format!("hart {hart} "),
@@ -337,7 +336,7 @@ pub fn of_hart(hart: u8, machine: View) -> String {
 }
 
 /// A place in memory, with a name if the program uses the same address for it.
-fn physical(addr: u64, symbols: &Scope<Machine>, machine: View) -> String {
+fn physical(addr: u64, symbols: &Scope<Machine>, machine: OnHart) -> String {
     if machine.translate(addr) == Some(addr) {
         place(addr, symbols)
     } else {
@@ -346,7 +345,7 @@ fn physical(addr: u64, symbols: &Scope<Machine>, machine: View) -> String {
 }
 
 /// Why a machine does not go on by itself.
-pub fn stop(stop: &Stop<Exception>, machine: View) -> String {
+pub fn stop(stop: &Stop<Exception>, machine: OnHart) -> String {
     match stop {
         Stop::Met => "stopped".into(),
         Stop::Limit => "the step limit was reached".into(),
@@ -410,7 +409,7 @@ mod tests {
     #[test]
     fn what_a_disk_moves_is_told_once() {
         let machine = Machine::new(Config::default()).unwrap();
-        let machine = View::next(&machine);
+        let machine = OnHart::next(&machine);
         let transfer = |addr| Access {
             addr,
             virt: addr,

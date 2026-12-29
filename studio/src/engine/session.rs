@@ -7,13 +7,13 @@
 use super::{
     console::Console,
     harts::{Move, Mover, PATIENCE},
-    machine::{OnHart, elapsed, has_disk, ticks},
+    machine::{elapsed, has_disk, ticks},
     pace::{Pace, Speed},
     samples::Samples,
     stops::Stops,
 };
 use lemu::{
-    Access, Computer, Input, Machine, Observer, Snapshot, Stop, Symbols, Trap, Wait,
+    Access, Computer, Input, Machine, Observer, OnHart, Snapshot, Stop, Symbols, Trap, Wait,
     history::{Edit, Event, Execution, Lookout, Recording},
 };
 use std::{

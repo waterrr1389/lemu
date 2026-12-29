@@ -7,11 +7,10 @@ use super::{
     session::unattended,
     stops::{Kind, Point},
     timeline::{Reason, Timeline},
-    view::View,
 };
 use crate::{load::SymbolFile, number, picture};
 use lemu::{
-    Accesses, Computer, Input, Location, Machine, Symbols, WrittenBy,
+    Accesses, Computer, Input, Location, Machine, OnHart, Symbols, WrittenBy,
     history::Stepper,
     riscv::{float, nemu::key_code},
 };
@@ -887,7 +886,7 @@ fn harts(debugger: &mut Debugger, _: &str) -> Result<String, String> {
     let (looked_at, computer) = (subject.machine().hart(), subject.machine().computer());
     let mut text = String::new();
     for hart in 0..computer.harts() {
-        let machine = View::new(computer, hart);
+        let machine = OnHart::new(computer, hart);
         let marker = if hart == looked_at { '*' } else { ' ' };
         let line = describe::line(machine, machine.pc(), &machine.scope(subject.symbols()));
         let state = if computer.is_asleep(hart) {

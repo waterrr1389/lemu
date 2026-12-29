@@ -1,20 +1,17 @@
 //! Places and events at which the debugger pauses, forwards and backwards.
 
-use super::{
-    expr::{Expr, Owner, Reads},
-    view::View,
-};
-use lemu::{Access, Accesses, Computer, Machine, Observer, Watch};
+use super::expr::{Expr, Owner, Reads};
+use lemu::{Access, Accesses, Computer, Machine, Observer, OnHart, Watch};
 use std::{fmt::Debug, ops::Range, sync::Arc};
 
 /// What has to hold at a place, in whichever language it was said.
 pub trait Condition: Debug + Send + Sync {
     /// An error says why that cannot be told.
-    fn holds(&self, machine: View) -> Result<bool, String>;
+    fn holds(&self, machine: OnHart) -> Result<bool, String>;
 }
 
 impl Condition for Expr {
-    fn holds(&self, machine: View) -> Result<bool, String> {
+    fn holds(&self, machine: OnHart) -> Result<bool, String> {
         self.eval(machine).map(|value| value != 0)
     }
 }
@@ -133,7 +130,7 @@ pub fn only_writes(points: &[Point]) -> Option<Vec<Watch>> {
 }
 
 /// The place that a hart stands at, if there is one, whichever hart goes on next.
-pub fn place_of(points: &[Point], machine: View) -> Option<Hit> {
+pub fn place_of(points: &[Point], machine: OnHart) -> Option<Hit> {
     let mut lookout = Lookout::first(points, machine.position(), 0, vec![]);
     lookout.look_for_places(machine);
     lookout.hit
@@ -238,7 +235,7 @@ impl<'a> Lookout<'a> {
             if !concerned {
                 continue;
             }
-            let new = value.expr.eval(View::new(computer, value.hart)).ok();
+            let new = value.expr.eval(OnHart::new(computer, value.hart)).ok();
             let old = std::mem::replace(&mut value.value, new);
             let Some(last) = last.filter(|_| old != new) else {
                 continue;
@@ -275,7 +272,7 @@ impl<'a> Lookout<'a> {
     }
 
     /// Looks whether the hart stands at a place.
-    fn look_for_places(&mut self, machine: View) {
+    fn look_for_places(&mut self, machine: OnHart) {
         let (at, pc) = ((machine.position(), machine.hart()), machine.pc());
         for (index, point) in self.points.iter().enumerate() {
             if let Kind::Code {
@@ -316,7 +313,7 @@ impl Observer<Machine> for Lookout<'_> {
             && self.counted.contains(&position)
             && !(self.passed.0 == position && self.passed.1 >> hart & 1 != 0)
         {
-            self.look_for_places(View::new(computer, hart));
+            self.look_for_places(OnHart::new(computer, hart));
         }
         self.stops()
     }

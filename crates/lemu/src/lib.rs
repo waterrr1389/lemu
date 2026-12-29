@@ -49,6 +49,7 @@
 //!   [came from](Trace::origin). [`compare`] tells where two runs part.
 //! - [`Observer`] hears what every instruction does while it runs, and
 //!   [`Step`] is all of that for a single one.
+//! - [`OnHart`] shows a machine with several harts as one of them sees it.
 //! - [`Saved`] is a run as bytes, to open again elsewhere.
 //!
 //! All of this but `Program` is written against [`Computer`], which is what tools
@@ -64,6 +65,7 @@ mod elf;
 pub mod history;
 mod memory;
 mod observe;
+mod on_hart;
 mod program;
 pub mod riscv;
 mod saved;
@@ -78,6 +80,7 @@ pub use history::{
     Via, Watch, WrittenBy, compare, compare_machines,
 };
 pub use observe::{Access, AccessKind, DiskTransfer, Observer, Step, Trap};
+pub use on_hart::OnHart;
 pub use program::{Program, Segment};
 pub use riscv::{Config, Input, Machine};
 pub use saved::{Opening, Saved, Source};
