@@ -21,12 +21,16 @@ bindings are built on the same library.
 - **Reverse execution.** A recorded run can be returned to any instruction,
   searched for the last write of a value, and continued from there with
   different inputs or state.
+- **Several harts.** Up to eight harts take turns, and their order is part of the
+  state. A race between them happens again in every replay of the run, at the
+  same instruction.
 - **Conformance.** The specification defines the behaviour. Conventions of
   other emulators are available as separate machine configurations.
 
 Supported: RV32 and RV64; IMAFDC, Zicsr and Zifencei; machine, supervisor and
 user mode; Sv32 and Sv39 address translation; physical memory protection; traps
-and interrupts. xv6, Linux and Alpine Linux run on it.
+and interrupts; up to eight harts. xv6, Linux and Alpine Linux run on it, with one
+hart or several.
 
 > **Status.** All components are usable. Interfaces may change before 1.0. The
 > library and the command line are tested on Linux, macOS and Windows; the other
@@ -60,7 +64,12 @@ exit code of the program:
 lemu run program.elf
 lemu run snake-riscv32-nemu.elf --screen
 lemu run litenes-riscv32-nemu.elf --limit 400M --screenshot litenes.png
+lemu run kernel/kernel --disk fs.img --harts 4 --save run.lemu
 ```
+
+`--harts` sets the number of harts, and `--turns` and `--seed` change the order in
+which they run. `--save` writes the whole run to a file, which `lemu run`,
+`lemu debug`, `lemu gdb` and Studio open again.
 
 The machine is selected from the file, or with `--machine`. `lemu run --help`
 lists the available machines:
@@ -135,6 +144,10 @@ riscv64-linux-gnu-gdb kernel/kernel -ex 'target remote :1234'      # in another 
 A change in the past begins another future, and `monitor` passes commands such
 as `last` and `origin` to LeMU. However GDB leaves, even by `kill`, the machine
 is kept with its past for the next one; `monitor quit` ends it.
+
+With `--harts`, or in a saved run of several harts, each hart is a thread of GDB.
+Going back moves all of them, so a race can be followed from the panic to the hart
+that came in between.
 
 [Debugging xv6 with GDB](docs/xv6.md) is a guide for students of MIT 6.1810;
 [xv6 in VS Code](docs/vscode.md) has the configuration for the editor.

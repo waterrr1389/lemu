@@ -12,9 +12,10 @@ LeMU 是一个将计算机表示为普通值的库。机器可以在任意指令
 - **低开销分支。** 内存在写入之前由各机器共享。
 - **确定性执行。** 运行结果仅取决于机器状态与输入，不受宿主机时钟和文件的影响。相同的输入产生完全一致的运行过程。
 - **反向执行。** 对于已记录的运行，可返回任意指令，查找某个值的最后一次写入，并以不同的输入或状态从该处继续执行。
+- **多个 hart。** 最多八个 hart 轮流执行，执行顺序是机器状态的一部分。hart 之间的竞争在每次重放中都会在同一条指令处重现。
 - **遵循规范。** 行为以架构规范为准。其他模拟器的约定以独立的机器配置提供。
 
-支持范围：RV32 与 RV64；IMAFDC、Zicsr 与 Zifencei；机器模式、监管模式与用户模式；Sv32 与 Sv39 地址转换；物理内存保护；异常与中断。可运行 xv6、Linux 和 Alpine Linux。
+支持范围：RV32 与 RV64；IMAFDC、Zicsr 与 Zifencei；机器模式、监管模式与用户模式；Sv32 与 Sv39 地址转换；物理内存保护；异常与中断；最多八个 hart。可运行 xv6、Linux 和 Alpine Linux，单个或多个 hart 均可。
 
 > **状态。** 各组件均已可用。1.0 之前接口可能变更。库和命令行工具已在 Linux、macOS 和 Windows 上经过测试，其他组件仅在 Linux 上经过测试。参见[限制](#限制)。
 
@@ -45,7 +46,10 @@ python3 -m http.server --directory web 8000
 lemu run program.elf
 lemu run snake-riscv32-nemu.elf --screen
 lemu run litenes-riscv32-nemu.elf --limit 400M --screenshot litenes.png
+lemu run kernel/kernel --disk fs.img --harts 4 --save run.lemu
 ```
+
+`--harts` 指定 hart 的数量，`--turns` 和 `--seed` 改变各 hart 的执行顺序。`--save` 将完整的运行过程写入文件，可由 `lemu run`、`lemu debug`、`lemu gdb` 和 Studio 重新打开。
 
 机器类型根据文件自动选择，也可通过 `--machine` 指定。`lemu run --help` 列出可用的机器：
 
@@ -103,6 +107,8 @@ riscv64-linux-gnu-gdb kernel/kernel -ex 'target remote :1234'      # in another 
 ```
 
 在过去修改状态会产生新的时间线分支，原有的分支会保留。`monitor` 将 `last`、`origin` 等命令交给 LeMU 执行。无论 GDB 以何种方式退出，即使是 `kill`，机器及其历史都会保留，供下一个 GDB 连接；`monitor quit` 会结束 LeMU。
+
+使用 `--harts`，或打开包含多个 hart 的运行记录时，每个 hart 对应 GDB 的一个线程。反向执行时所有 hart 一同后退，因此可以从 panic 一直追溯到参与竞争的另一个 hart。
 
 [使用 GDB 调试 xv6](docs/xv6.md) 是面向 MIT 6.1810 学生的指南（英文），[在 VS Code 中调试 xv6](docs/vscode.md) 提供编辑器的配置（英文）。
 

@@ -12,9 +12,10 @@ LeMU は、コンピュータを通常の値として表現するライブラリ
 - **低コストの分岐。** メモリは、書き込まれるまでマシン間で共有されます。
 - **決定的な実行。** 実行結果はマシンの状態と入力のみで決まり、ホストの時計やファイルの影響を受けません。同じ入力からは、同一の実行が得られます。
 - **逆方向の実行。** 記録した実行では、任意の命令に戻り、値への最後の書き込みを検索し、異なる入力や状態でそこから実行を続けられます。
+- **複数の hart。** 最大 8 つの hart が交代で実行され、その順序もマシンの状態の一部です。hart 間の競合は、実行を再生するたびに同じ命令で再現されます。
 - **仕様への準拠。** 動作はアーキテクチャの仕様に従います。ほかのエミュレータの慣習は、独立したマシン構成として提供します。
 
-対応範囲は、RV32 と RV64、IMAFDC、Zicsr、Zifencei、マシンモード、スーパーバイザモード、ユーザモード、Sv32 と Sv39 のアドレス変換、物理メモリ保護、トラップと割り込みです。xv6、Linux、Alpine Linux が動作します。
+対応範囲は、RV32 と RV64、IMAFDC、Zicsr、Zifencei、マシンモード、スーパーバイザモード、ユーザモード、Sv32 と Sv39 のアドレス変換、物理メモリ保護、トラップと割り込み、最大 8 つの hart です。xv6、Linux、Alpine Linux が、1 つまたは複数の hart で動作します。
 
 > **開発状況。** すべてのコンポーネントが利用可能です。1.0 より前はインターフェースが変更される場合があります。ライブラリとコマンドラインは Linux、macOS、Windows で、その他のコンポーネントは Linux のみでテストしています。[制限事項](#制限事項)を参照してください。
 
@@ -45,7 +46,10 @@ python3 -m http.server --directory web 8000
 lemu run program.elf
 lemu run snake-riscv32-nemu.elf --screen
 lemu run litenes-riscv32-nemu.elf --limit 400M --screenshot litenes.png
+lemu run kernel/kernel --disk fs.img --harts 4 --save run.lemu
 ```
+
+`--harts` は hart の数を指定し、`--turns` と `--seed` は hart が実行される順序を変えます。`--save` は実行全体をファイルに保存します。このファイルは `lemu run`、`lemu debug`、`lemu gdb`、Studio で再び開けます。
 
 マシンはファイルに応じて選択されます。`--machine` で指定することもできます。利用可能なマシンは `lemu run --help` で確認できます。
 
@@ -103,6 +107,8 @@ riscv64-linux-gnu-gdb kernel/kernel -ex 'target remote :1234'      # in another 
 ```
 
 過去の状態を変更すると、別の未来が始まります。`monitor` は、`last` や `origin` などのコマンドを LeMU に渡します。GDB がどのように終了しても、`kill` の場合でも、マシンとその過去は次の GDB のために保持されます。`monitor quit` は LeMU を終了します。
+
+`--harts` を指定した場合や、複数の hart の実行を保存したファイルを開いた場合、各 hart は GDB のスレッドになります。逆方向に実行するとすべての hart が一緒に戻るため、パニックから、競合の相手となった hart までたどれます。
 
 [GDB による xv6 のデバッグ](docs/xv6.md)は MIT 6.1810 の受講者向けのガイド（英語）で、[VS Code での xv6](docs/vscode.md) にはエディタの設定（英語）があります。
 

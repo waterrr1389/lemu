@@ -6,25 +6,25 @@ lemu:
   ja: 8a8a99ebafd34270
   zh-CN: e7a88a68f11c5c99
 features:
-  en: 13ab00d1196a6a45
-  ja: f9864b731c176c3a
-  zh-CN: 8f85780b14a0bd0d
+  en: 067edf4754b54612
+  ja: 36658665970a2aa8
+  zh-CN: 5eb596c2a4e51ad5
 quick-start:
   en: dd056593746523ed
   ja: a173b66dd0c561c9
   zh-CN: 593a92d18f033d0f
 running-programs:
-  en: 31d4402f0eee9913
-  ja: a382e7660c15715e
-  zh-CN: 118bca1f24ca6811
+  en: cfdc696130eb61b8
+  ja: 7368ee51be561ec5
+  zh-CN: e86c58194f07aa71
 debugging:
   en: 35c54d3ff09861c8
   ja: 4b299cf544a1407b
   zh-CN: 3a3dc729024d45d3
 with-gdb:
-  en: 6fdce6ff51233fb2
-  ja: 8b1fcabe88f4c50e
-  zh-CN: a744fe6314de7ae6
+  en: c3e30d2ac014ca9e
+  ja: 83675ca02dc54397
+  zh-CN: 3cb21c7a85e6aa8b
 automation:
   en: 95f9403fe207663c
   ja: e166f1c0a7bbf0e0
