@@ -11,10 +11,37 @@
 //! Dekker's. Both are exact while nothing overflows or underflows, which the
 //! ranges here exclude.
 
+use std::hint::black_box;
+
 use super::{Flags, Format, Integer, Rounded, Rounding};
 
 /// Whether the host computes with the precision of the type.
 const RELIABLE: bool = cfg!(not(all(target_arch = "x86", not(target_feature = "sse2"))));
+
+/// Whether this thread computes as IEEE 754 says by default. Rust takes that for
+/// granted, but a program in another language that calls the library may have
+/// chosen another rounding, or zeros instead of subnormal numbers. The other
+/// functions here are only right if this is true.
+pub fn is_usable() -> bool {
+    /// Computes with values that the compiler does not know.
+    macro_rules! right {
+        ($type:ty) => {{
+            let one: $type = black_box(1.0);
+            // The distance from 1 to the next number.
+            let next: $type = black_box(<$type>::EPSILON);
+            let least: $type = black_box(<$type>::MIN_POSITIVE);
+            let subnormal: $type = black_box(<$type>::from_bits(1));
+            // Below, at and above the middle between two numbers.
+            one + next / 4.0 == 1.0
+                && one + next / 2.0 == 1.0
+                && one + next * 0.75 == 1.0 + <$type>::EPSILON
+                // A result, and then an operand, that is subnormal.
+                && (least / 3.0).to_bits() != 0
+                && subnormal / <$type>::EPSILON != 0.0
+        }};
+    }
+    RELIABLE && right!(f32) && right!(f64)
+}
 
 fn applies(rounding: Rounding) -> bool {
     RELIABLE && rounding == Rounding::NearestEven

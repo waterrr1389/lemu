@@ -1,9 +1,9 @@
 //! Arithmetic of IEEE 754 on the bits of numbers, in software.
 //!
-//! A run has to be the same everywhere, but the rounding modes, flags and NaNs
-//! of hosts differ. So the arithmetic of the host is used only where `host`
-//! can prove result and flags, which is most of what programs do. `exact` does
-//! the rest with integers.
+//! `exact` has the definition of everything, with integers alone, so the
+//! functions of this module give the same on every host. `host` has shortcuts
+//! through the arithmetic of the host, for the interpreter, which asks first
+//! whether that can be relied on.
 //!
 //! What IEEE 754 leaves open is decided as RISC-V does: a NaN result is always
 //! the canonical one, and a number is tiny if it is so after rounding.
@@ -11,6 +11,9 @@
 mod exact;
 pub(super) mod host;
 
+pub use exact::{
+    add, convert, divide, from_integer, multiply, multiply_add, square_root, to_integer,
+};
 use std::cmp::Ordering;
 
 /// A binary interchange format.
@@ -41,12 +44,24 @@ pub enum Rounding {
 /// suffix `f` a single, which has ones above it. The digits are as many as it
 /// takes to tell the number from others.
 pub fn text(register: u64) -> String {
+    /// `{:?}` compares the number with others, and a host that takes subnormal
+    /// ones for zero would choose the long form for them.
+    macro_rules! shortest {
+        ($number:expr) => {{
+            let number = $number;
+            if number.is_subnormal() {
+                format!("{number:e}")
+            } else {
+                format!("{number:?}")
+            }
+        }};
+    }
     if Format::Single.boxed(register) == register {
         let number = f32::from_bits(register as u32);
         let suffix = if number.is_finite() { "f" } else { "" };
-        format!("{number:?}{suffix}")
+        shortest!(number) + suffix
     } else {
-        format!("{:?}", f64::from_bits(register))
+        shortest!(f64::from_bits(register))
     }
 }
 
@@ -209,56 +224,9 @@ fn nan_from(format: Format, operands: &[u64]) -> Rounded {
     (format.nan(), Flags::INVALID.when(signaling))
 }
 
-/// `a + b`.
-pub fn add(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
-    host::add(format, rounding, a, b).unwrap_or_else(|| exact::add(format, rounding, a, b))
-}
-
 /// `a - b`.
 pub fn subtract(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
     add(format, rounding, a, negate(format, b))
-}
-
-/// `a * b`.
-pub fn multiply(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
-    host::multiply(format, rounding, a, b)
-        .unwrap_or_else(|| exact::multiply(format, rounding, a, b))
-}
-
-/// `a * b + c`, rounded once.
-pub fn multiply_add(format: Format, rounding: Rounding, a: u64, b: u64, c: u64) -> Rounded {
-    host::multiply_add(format, rounding, a, b, c)
-        .unwrap_or_else(|| exact::multiply_add(format, rounding, a, b, c))
-}
-
-/// `a / b`.
-pub fn divide(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
-    host::divide(format, rounding, a, b).unwrap_or_else(|| exact::divide(format, rounding, a, b))
-}
-
-/// The square root, which is invalid for numbers below zero.
-pub fn square_root(format: Format, rounding: Rounding, a: u64) -> Rounded {
-    host::square_root(format, rounding, a)
-        .unwrap_or_else(|| exact::square_root(format, rounding, a))
-}
-
-/// The number in another format.
-pub fn convert(from: Format, to: Format, rounding: Rounding, a: u64) -> Rounded {
-    host::convert(from, to, rounding, a).unwrap_or_else(|| exact::convert(from, to, rounding, a))
-}
-
-/// The number for an integer in the low bits of a register.
-pub fn from_integer(format: Format, rounding: Rounding, from: Integer, bits: u64) -> Rounded {
-    host::from_integer(format, rounding, from, bits)
-        .unwrap_or_else(|| exact::from_integer(format, rounding, from, bits))
-}
-
-/// An integer as a register holds it. What does not fit becomes the closest one
-/// that does, and a NaN the largest one. That is invalid, and then nothing else
-/// is raised.
-pub fn to_integer(format: Format, rounding: Rounding, to: Integer, a: u64) -> Rounded {
-    host::to_integer(format, rounding, to, a)
-        .unwrap_or_else(|| exact::to_integer(format, rounding, to, a))
 }
 
 /// How `a` compares with `b`, which nothing does with a NaN.

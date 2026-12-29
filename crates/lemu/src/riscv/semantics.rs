@@ -6,7 +6,10 @@
 //! analyses cannot disagree with execution about what an instruction does.
 
 use super::{
-    float::{self, Flags, Format, Rounded, Rounding, host::value},
+    float::{
+        self, Flags, Format, Rounded, Rounding,
+        host::{self, value},
+    },
     inst::{Alu, CsrOp, Fpu, Inst, Op, ROWS, Sources, System, Test, Width},
 };
 
@@ -323,17 +326,16 @@ impl Alu {
 }
 
 impl Fpu {
-    /// The result for the contents of registers, as many as the function has.
-    /// Integers are sign-extended to 64 bits.
+    /// The result by the arithmetic of the host, if there is a shortcut for it.
     /// Flags that are `raised` already may be missing.
     #[inline(always)]
-    pub fn on(
+    fn shortcut(
         self,
         format: Format,
         rounding: Rounding,
         raised: Flags,
         operands: &[u64],
-    ) -> Rounded {
+    ) -> Option<Rounded> {
         let number = |i: usize| format.unboxed(operands[i]);
         let sign = float::negate(format, 0);
         if raised.0 & Flags::INEXACT.0 != 0 {
@@ -357,9 +359,51 @@ impl Fpu {
                 _ => None,
             };
             if let Some(value) = value {
-                return (value, Flags::NONE);
+                return Some((value, Flags::NONE));
             }
         }
+        match self {
+            Self::Add => host::add(format, rounding, number(0), number(1)),
+            Self::Sub => {
+                let subtrahend = float::negate(format, number(1));
+                host::add(format, rounding, number(0), subtrahend)
+            }
+            Self::Mul => host::multiply(format, rounding, number(0), number(1)),
+            Self::Div => host::divide(format, rounding, number(0), number(1)),
+            Self::Sqrt => host::square_root(format, rounding, number(0)),
+            Self::MulAdd {
+                negate_product,
+                negate_sum,
+            } => {
+                let a = number(0) ^ if negate_product { sign } else { 0 };
+                let c = number(2) ^ if negate_sum { sign } else { 0 };
+                host::multiply_add(format, rounding, a, number(1), c)
+            }
+            Self::Convert(from) => host::convert(from, format, rounding, from.unboxed(operands[0])),
+            Self::ToInteger(to) => host::to_integer(format, rounding, to, number(0)),
+            Self::FromInteger(from) => host::from_integer(format, rounding, from, operands[0]),
+            _ => None,
+        }
+    }
+
+    /// The result for the contents of registers, as many as the function has.
+    /// Integers are sign-extended to 64 bits. Flags that are `raised` already may
+    /// be missing. `host` says that shortcuts through its arithmetic
+    /// can be taken, which makes no other difference.
+    #[inline(always)]
+    pub fn on(
+        self,
+        format: Format,
+        rounding: Rounding,
+        raised: Flags,
+        operands: &[u64],
+        host: bool,
+    ) -> Rounded {
+        if host && let Some(result) = self.shortcut(format, rounding, raised, operands) {
+            return result;
+        }
+        let number = |i: usize| format.unboxed(operands[i]);
+        let sign = float::negate(format, 0);
         let exact = |bits: u64| (bits, Flags::NONE);
         let signed = |by: u64| exact(number(0) & !sign | by & sign);
         let truth = |(holds, flags): (bool, Flags)| (u64::from(holds), flags);

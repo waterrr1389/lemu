@@ -184,6 +184,7 @@ fn sum(rounding: Rounding, a: Exact, b: Exact) -> Exact {
     }
 }
 
+/// `a + b`.
 pub fn add(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
     match (unpack(format, a), unpack(format, b)) {
         (Number::Nan, _) | (_, Number::Nan) => nan_from(format, &[a, b]),
@@ -205,6 +206,7 @@ fn product(a: Exact, b: Exact) -> Exact {
     }
 }
 
+/// `a * b`.
 pub fn multiply(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
     let negative = format.is_negative(a) != format.is_negative(b);
     match (unpack(format, a), unpack(format, b)) {
@@ -215,6 +217,7 @@ pub fn multiply(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
     }
 }
 
+/// `a * b + c`, rounded once.
 pub fn multiply_add(format: Format, rounding: Rounding, a: u64, b: u64, c: u64) -> Rounded {
     let negative = format.is_negative(a) != format.is_negative(b);
     let factors = (unpack(format, a), unpack(format, b));
@@ -240,6 +243,7 @@ pub fn multiply_add(format: Format, rounding: Rounding, a: u64, b: u64, c: u64) 
     }
 }
 
+/// `a / b`.
 pub fn divide(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
     let negative = format.is_negative(a) != format.is_negative(b);
     match (unpack(format, a), unpack(format, b)) {
@@ -272,6 +276,7 @@ pub fn divide(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
     }
 }
 
+/// The square root, which is invalid for numbers below zero.
 pub fn square_root(format: Format, rounding: Rounding, a: u64) -> Rounded {
     match unpack(format, a) {
         Number::Nan => nan_from(format, &[a]),
@@ -296,6 +301,7 @@ pub fn square_root(format: Format, rounding: Rounding, a: u64) -> Rounded {
     }
 }
 
+/// The number in another format.
 pub fn convert(from: Format, to: Format, rounding: Rounding, a: u64) -> Rounded {
     match unpack(from, a) {
         Number::Nan => (to.nan(), nan_from(from, &[a]).1),
@@ -304,6 +310,7 @@ pub fn convert(from: Format, to: Format, rounding: Rounding, a: u64) -> Rounded 
     }
 }
 
+/// The number for an integer in the low bits of a register.
 pub fn from_integer(format: Format, rounding: Rounding, from: Integer, bits: u64) -> Rounded {
     let value = from.value(bits);
     let exact = Exact {
@@ -314,6 +321,9 @@ pub fn from_integer(format: Format, rounding: Rounding, from: Integer, bits: u64
     round(format, rounding, exact)
 }
 
+/// An integer as a register holds it. What does not fit becomes the closest one
+/// that does, and a NaN the largest one. That is invalid, and then nothing else
+/// is raised.
 pub fn to_integer(format: Format, rounding: Rounding, to: Integer, a: u64) -> Rounded {
     let (least, most) = to.range();
     let (value, inexact) = match unpack(format, a) {
