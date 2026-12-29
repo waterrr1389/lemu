@@ -1,6 +1,6 @@
 //! Control and status registers.
 
-use super::{Machine, Xlen, hart::HartState, pmp::Pmp};
+use super::{Machine, Xlen, hart::HartState, paging::MODE_BITS, pmp::Pmp};
 
 /// Bits of `mstatus`.
 pub(super) const SIE: u64 = 1 << 1;
@@ -263,6 +263,7 @@ impl Machine {
         // A write takes the place of the count of the writing instruction, for
         // the half that is not written too.
         let now = self.steps;
+        let before = self.hart.csrs.mstatus;
         let set_low = |old: u64| {
             if rv32 {
                 old >> 32 << 32 | value & 0xffff_ffff
@@ -344,7 +345,12 @@ impl Machine {
         }
         match csr {
             0x3a0..=0x3ef => self.protection_changed(),
-            MSTATUS | 0x100 | SATP => self.caches.forget_mode(),
+            SATP => self.caches.forget_mode(),
+            // Kernels switch interrupts all the time, which addresses do not
+            // depend on.
+            MSTATUS | 0x100 if (before ^ self.hart.csrs.mstatus) & MODE_BITS != 0 => {
+                self.caches.forget_mode();
+            }
             _ => {}
         }
         self.reconsider_interrupts();

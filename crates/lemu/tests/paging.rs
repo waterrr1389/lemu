@@ -220,3 +220,70 @@ fn a_control_register_is_written_under_each_of_its_names() {
         assert_eq!(places, [from, mstatus]);
     }
 }
+
+/// What is allowed follows `mstatus` at once, whatever the machine remembers.
+#[test]
+fn every_change_of_mstatus_counts_for_the_next_access() {
+    // csrw mstatus, a1; ld a0, 0(s0); csrw mstatus, a2; and a load or a store
+    let load = [0x3005_9073, ld(10, 0, S0), 0x3006_1073, ld(10, 0, S0)];
+    let store = [load[0], 0x00a4_3023, load[2], 0x00a4_3023]; // sd a0, 0(s0)
+    let config = Config {
+        xlen: Xlen::Rv64,
+        supervisor: true,
+        ..Config::default()
+    };
+    let mut machine = Machine::new(config).unwrap();
+    let mut put = |addr: u64, value: u64| assert!(machine.write(addr, &value.to_le_bytes()));
+    let leaf = |to: u64, flags: u64| to >> 12 << 10 | flags;
+    put(ROOT, leaf(MIDDLE, 1));
+    put(ROOT + 2 * 8, leaf(RAM_BASE, 0xcf));
+    put(MIDDLE, leaf(LEAVES, 1));
+    // For the supervisor, for a user, and only to be executed; all marked.
+    let pages = [0xc7, 0xd7, 0xc9];
+    for (at, flags) in (5..).zip(pages) {
+        put(LEAVES + at * 8, leaf(FIRST.1 + 0x1000 * at, flags));
+        put(FIRST.1 + 0x1000 * at, at);
+    }
+    for (at, code) in (0..).zip([load, store].concat()) {
+        assert!(machine.write(RAM_BASE + 4 * at, &code.to_le_bytes()));
+    }
+    assert!(machine.set_control(0x180, 8 << 60 | ROOT >> 12));
+
+    // MPRV, SUM and MXR, each with every level to go back to, and with
+    // interrupts on and off.
+    let mut values = vec![];
+    for bits in 0..16 {
+        for level in [0, 1, 3] {
+            values.push((bits & 7) << 17 | level << 11 | bits >> 3 << 1);
+        }
+    }
+    let (mut allowed, mut refused) = (0, 0);
+    // RAM by its own address, too, which is the same with and without MPRV.
+    let places = [0x5000, 0x6000, 0x7000, FIRST.1 + 0x5000];
+    for (program, addr) in (0..2).flat_map(|program| places.map(|addr| (program, addr))) {
+        for (&before, &after) in values
+            .iter()
+            .flat_map(|v| values.iter().map(move |w| (v, w)))
+        {
+            machine.set_pc(RAM_BASE + 16 * program);
+            assert!(machine.set_privilege(3));
+            machine.set_register(S0 as u8, addr);
+            machine.set_register(11, before);
+            machine.set_register(12, after);
+            machine.set_register(10, 7);
+            // Only what was allowed is remembered.
+            machine.run(2);
+            if machine.pc() != RAM_BASE + 16 * program + 8 {
+                continue;
+            }
+            machine.run(1);
+            let mut fresh = machine.clone();
+            machine.run(1);
+            fresh.run(1);
+            assert!(machine == fresh, "{addr:#x}: {before:#x}, then {after:#x}");
+            let went_on = machine.pc() == RAM_BASE + 16 * program + 16;
+            *if went_on { &mut allowed } else { &mut refused } += 1;
+        }
+    }
+    assert!(allowed > 1000 && refused > 1000, "{allowed} {refused}");
+}

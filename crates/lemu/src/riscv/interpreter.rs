@@ -842,11 +842,12 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
     /// Where an access within one page goes.
     #[inline(always)]
     fn resolve(&mut self, virt: u64, size: u8, usage: Use) -> Result<Spot, Stopped> {
+        let tag = self.data_tag();
         let table = match usage {
             Use::Store => &self.tables.store,
             _ => &self.tables.load,
         };
-        if let Some(found) = find(table, self.machine.caches.data, virt) {
+        if let Some(found) = find(table, tag, virt) {
             let at = virt as usize % PAGE;
             return Ok(Spot {
                 phys: found.phys + at as u64,

@@ -20,6 +20,9 @@ const FOR_USER: u64 = 1 << 4;
 const ACCESSED: u64 = 1 << 6;
 const DIRTY: u64 = 1 << 7;
 
+/// The bits of `mstatus` that a [`Mode`] depends on.
+pub(super) const MODE_BITS: u64 = MPRV | MPP | SUM | MXR;
+
 /// Everything besides the tables that decides what an address means.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Mode {
