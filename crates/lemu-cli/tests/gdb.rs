@@ -2281,3 +2281,115 @@ fn a_watchpoint_of_xv6_names_the_hart_that_wrote() {
     assert_eq!(values[..3], ["2", "1", "2"], "{text}\n{errors}");
     assert_eq!(values[3], "(struct proc *) 0x0", "{text}");
 }
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn the_harts_of_xv6_go_back_together_and_step_back_each() {
+    if only_lemu("GDB cannot record several harts of QEMU") {
+        return;
+    }
+    let server = Server::xv6_on(3);
+    let commands = [
+        "break scheduler",
+        "continue",
+        "continue",
+        "continue",
+        "print $_thread",
+        // The one that stepped last, and another one.
+        "stepi",
+        "reverse-stepi",
+        "print $pc == scheduler",
+        "thread 1",
+        "reverse-stepi",
+        "print $_thread",
+        "reverse-next",
+        "print $_thread",
+        // To the ones that got there before.
+        "reverse-continue",
+        "print $_thread",
+        "reverse-continue",
+        "print $_thread",
+        "reverse-continue",
+    ];
+    let (text, errors) = Gdb::xv6(&server, &commands).finish();
+    let values = values(&text);
+    assert_eq!(values.len(), 6, "{text}\n{errors}");
+    assert_eq!(values[1..4], ["1", "1", "1"], "{text}\n{errors}");
+    let mut reached = vec![&*values[0], &*values[4], &*values[5]];
+    reached.sort_unstable();
+    assert_eq!(reached, ["1", "2", "3"], "{text}\n{errors}");
+    assert!(
+        text.contains("Reached end of recorded history"),
+        "{text}\n{errors}"
+    );
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn looking_at_other_harts_changes_no_step_back() {
+    if only_lemu("GDB cannot record several harts of QEMU") {
+        return;
+    }
+    let back = |look: &[&str]| {
+        let server = Server::xv6_on(3);
+        let mut commands = vec!["break scheduler", "continue", "continue", "continue"];
+        // A step first, so that GDB has forgotten the registers of all.
+        commands.extend(["delete", "stepi 5", "thread 2", "stepi 3"]);
+        commands.extend(look);
+        commands.extend(["reverse-stepi", "print $_thread", "monitor print step"]);
+        let (text, errors) = Gdb::xv6(&server, &commands).finish();
+        let thread = values(&text).pop().expect(&errors);
+        // GDB shows what `monitor` answers as errors.
+        let position = errors.lines().rev().find(|line| line.starts_with("0x"));
+        (thread, position.expect(&errors).to_owned())
+    };
+    let wanted = back(&[]);
+    assert_eq!(wanted.0, "2");
+    for look in [
+        "info threads",
+        "thread apply all info registers pc",
+        "thread apply 1 3 info registers a0",
+        "thread apply 3 echo",
+    ] {
+        assert_eq!(back(&[look]), wanted, "{look}");
+    }
+    assert_eq!(back(&["info threads", "thread 1", "thread 2"]), wanted);
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn a_function_can_be_called_on_another_hart_in_the_past() {
+    if only_lemu("GDB cannot record several harts of QEMU") {
+        return;
+    }
+    let server = Server::xv6_on(3);
+    let commands = [
+        "break scheduler",
+        "continue",
+        "continue",
+        "continue",
+        "delete",
+        "thread 3",
+        "reverse-stepi",
+        "print $pc",
+        "thread 2",
+        "print $pc",
+        "print cpuid()",
+        "print $pc",
+        "thread 3",
+        "print cpuid()",
+        "print $pc",
+        "monitor machines",
+    ];
+    let (text, errors) = Gdb::xv6(&server, &commands).finish();
+    let values = values(&text);
+    assert_eq!(values.len(), 6, "{text}\n{errors}");
+    assert_eq!((&*values[2], &*values[4]), ("1", "2"), "{text}\n{errors}");
+    assert_eq!(values[1], values[3], "{text}\n{errors}");
+    assert_eq!(values[0], values[5], "{text}\n{errors}");
+    // The futures of the calls are gone.
+    assert!(
+        !format!("{text}{errors}").contains("main.2"),
+        "{text}\n{errors}"
+    );
+}

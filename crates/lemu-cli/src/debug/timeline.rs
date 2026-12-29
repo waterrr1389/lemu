@@ -749,13 +749,25 @@ impl Timeline {
     /// `limit` steps. It ends before the step in question, so that going back
     /// again finds the one before.
     pub fn back(&mut self, limit: u64, points: &[Point], interrupted: &AtomicBool) -> Reason {
+        self.back_as(Who::All, limit, points, interrupted)
+    }
+
+    /// The same, but if only the hart that is looked at goes back, a point counts only
+    /// for that one. The others go back with it, since the time is that of all.
+    pub fn back_as(
+        &mut self,
+        who: Who,
+        limit: u64,
+        points: &[Point],
+        interrupted: &AtomicBool,
+    ) -> Reason {
         let here = self.position();
         let first = self.recording().start();
         let target = here.saturating_sub(limit).max(first);
         let found = if points.is_empty() {
             Ok(None)
         } else {
-            self.search_back(target..here, points, interrupted)
+            self.search_back(who, target..here, points, interrupted)
         };
         let Ok(hit) = found else {
             return Reason::Interrupted;
@@ -821,12 +833,17 @@ impl Timeline {
     /// The last hit in a range. An error means that the search was interrupted.
     fn search_back(
         &self,
+        who: Who,
         range: Range<u64>,
         points: &[Point],
         interrupted: &AtomicBool,
     ) -> Result<Option<Hit>, ()> {
         let (edits, before) = (self.edits(), range.end);
-        let lookout = || Lookout::last(points, before, edits.clone());
+        let lookout = || {
+            let mut lookout = Lookout::last(points, before, edits.clone());
+            lookout.alone = (who == Who::Alone).then_some(self.hart);
+            lookout
+        };
         self.backwards(range, interrupted, lookout, |lookout| lookout.hit)
     }
 
@@ -879,28 +896,32 @@ impl Timeline {
         })
     }
 
-    /// Goes back by one instruction, or to a point before that. As a step
+    /// Goes back by one instruction of the hart that is looked at, or to a point
+    /// before that. As a step
     /// forward does with [`go_on`](Self::go_on), it goes past the handlers of
     /// interrupts, of which several may follow each other, but not past points in
     /// them.
-    pub fn step_back(&mut self, points: &[Point], interrupted: &AtomicBool) -> Reason {
+    pub fn step_back(&mut self, who: Who, points: &[Point], interrupted: &AtomicBool) -> Reason {
+        let hart = self.hart;
         loop {
             let here = self.position();
-            if here == self.recording().start() {
-                return Reason::Start;
-            }
-            let last = self.at(here - 1).expect("it has been executed");
+            let step = match self.own_step(1, interrupted) {
+                Ok(Some(step)) => step,
+                Ok(None) => return self.back_as(who, u64::MAX, points, interrupted),
+                Err(()) => return Reason::Interrupted,
+            };
+            let last = self.at(step).expect("it has been executed");
             let Some(before) = self.before_interrupt(&last, interrupted) else {
                 if points.is_empty() {
                     self.past = Some(last.into());
                     return Reason::Limit;
                 }
-                return self.back(1, points, interrupted);
+                return self.back_as(who, here - step, points, interrupted);
             };
-            match self.back(here - before, points, interrupted) {
+            match self.back_as(who, here - before, points, interrupted) {
                 Reason::Limit => {}
                 // The program was at this place all the time.
-                Reason::Hit(hit) if hit.step == before => {}
+                Reason::Hit(hit) if hit.step == before && hit.hart == hart => {}
                 reason => return reason,
             }
         }
@@ -927,7 +948,7 @@ impl Timeline {
             return None;
         }
         let trapped = || Trapped {
-            thread: Context::of(View::next(self.machine())),
+            thread: Context::of(View::new(self.machine(), self.hart)),
             here: None,
             found: None,
         };
@@ -1557,7 +1578,7 @@ mod tests {
         timeline.forward(500, &[], &quiet(), |_| {});
         let replayed = |timeline: &Timeline| timeline.recording().replayed();
         let step = |timeline: &mut Timeline| {
-            assert_eq!(timeline.step_back(&[], &quiet()), Reason::Limit);
+            assert_eq!(timeline.step_back(Who::All, &[], &quiet()), Reason::Limit);
             assert!((LOOP..LOOP + 8).contains(&timeline.machine().pc_of(0)));
         };
         step(&mut timeline);
@@ -1620,7 +1641,7 @@ mod tests {
         assert_eq!(stack(&timeline), first);
 
         let replayed = timeline.recording().replayed();
-        assert_eq!(timeline.step_back(&[], &quiet()), Reason::Limit);
+        assert_eq!(timeline.step_back(Who::All, &[], &quiet()), Reason::Limit);
         // Twice through what the other thread did, and from the last snapshot
         // to it, but not through the whole past.
         let replayed = timeline.recording().replayed() - replayed;
@@ -1753,6 +1774,17 @@ mod tests {
                     assert_eq!(reason, Reason::Limit, "back, {what}");
                     let there = (looking.position(), looking.hart());
                     assert_eq!(there, (first as u64, hart), "back, {what}");
+
+                    for who in [Who::All, Who::Alone] {
+                        looking.go_to(from as u64).unwrap();
+                        looking.look_at(hart);
+                        for _ in 0..count {
+                            let reason = looking.step_back(who, &[], &quiet());
+                            assert_eq!(reason, Reason::Limit, "back, {what}");
+                        }
+                        let there = (looking.position(), looking.hart());
+                        assert_eq!(there, (first as u64, hart), "back, {what}");
+                    }
                 }
             }
             timeline.go_to(30).unwrap();

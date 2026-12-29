@@ -1026,6 +1026,69 @@ fn a_thread_cannot_go_on_alone_where_the_past_was_another() {
 }
 
 #[test]
+fn going_back_is_about_the_thread_that_is_named() {
+    let server = three_harts("back-threads.bin");
+    let mut client = Client::plainly(&server);
+    client.ask("qSupported:swbreak+");
+    // Hart 1 has gone round for some time, and so have the others.
+    for _ in 0..12 {
+        client.go("vCont;s:2;c");
+    }
+    assert_eq!(client.places(), ["10000080", "10000080", "10000080"]);
+    let thread = |stop: &str| -> String {
+        let (_, thread) = stop.split_once("thread:").unwrap();
+        thread.trim_end_matches(';').into()
+    };
+    // One step of the thread that GDB looks at, whoever made the last one.
+    assert_eq!(client.ask("Hc0"), "OK");
+    for wanted in ["1", "3", "2"] {
+        assert_eq!(client.ask(&format!("Hg{wanted}")), "OK");
+        let (stop, _) = client.go("bs");
+        assert_eq!(thread(&stop), wanted, "{stop}");
+    }
+    // As GDB does after a step of another one, off a breakpoint.
+    assert_eq!(client.ask("Hc3"), "OK");
+    assert_eq!(thread(&client.go("bs").0), "3");
+    assert_eq!(client.ask("T1"), "OK");
+    // Until it goes on, it still reads the registers of that one.
+    assert_eq!(client.ask("pa"), "02000000");
+    assert_eq!(client.ask("Hc0"), "OK");
+    assert_eq!(thread(&client.go("bs").0), "1");
+    // GDB does not repeat `Hc`: it holds, whatever is looked at or goes on.
+    assert_eq!(client.ask("Hc2"), "OK");
+    for between in ["Hg1", "Hg3", "T3"] {
+        assert_eq!(thread(&client.go("bs").0), "2");
+        assert_eq!(client.ask(between), "OK");
+    }
+    client.go("vCont;s:1");
+    assert_eq!(thread(&client.go("bs").0), "2");
+    assert_eq!(client.ask("Hc0"), "OK");
+    // To the last one that was at a place, or to a certain one.
+    assert_eq!(client.ask("Z0,80000014,4"), "OK");
+    let (stop, _) = client.go("bc");
+    assert!(stop.starts_with("T05swbreak:;20:14000080;"), "{stop}");
+    let last = thread(&stop);
+    let (stop, _) = client.go("bc");
+    assert_ne!(thread(&stop), last);
+    client.monitor("goto end").unwrap();
+    client.go("vCont;s");
+    for wanted in ["1", "2", "3"] {
+        client.monitor("goto end").unwrap();
+        client.go("vCont;s");
+        assert_eq!(client.ask(&format!("Hc{wanted}")), "OK");
+        let (stop, _) = client.go("bc");
+        assert!(stop.starts_with("T05swbreak:;20:14000080;"), "{stop}");
+        assert_eq!(thread(&stop), wanted, "{stop}");
+        // Out of the call, which this one made.
+        let (stop, _) = client.go("bs");
+        assert!(stop.contains("20:08000080;"), "{stop}");
+        assert_eq!(thread(&stop), wanted, "{stop}");
+        let (stop, _) = client.go("bc");
+        assert!(stop.contains("replaylog:begin;"), "{stop}");
+    }
+}
+
+#[test]
 fn a_run_saved_while_one_thread_goes_on_alone_goes_on_with_all() {
     let server = three_harts("alone.bin");
     let mut client = Client::plainly(&server);

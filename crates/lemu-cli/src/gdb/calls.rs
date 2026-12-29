@@ -14,6 +14,8 @@ const RETURN_ADDRESS: u8 = 1;
 /// Another future that a change in the past has begun, and that may be for a
 /// call.
 pub struct Detour {
+    /// The hart that is changed. Another one may be looked at, or stop, meanwhile.
+    pub hart: u8,
     /// The machine that the change left behind, and where it was.
     pub kept: String,
     pub position: u64,
@@ -46,6 +48,7 @@ impl Detour {
     /// To be made before the change that leaves `machine` behind as `kept`.
     pub fn new(machine: View) -> Self {
         Self {
+            hart: machine.hart(),
             kept: String::new(),
             position: machine.position(),
             before: registers(machine),
@@ -55,6 +58,11 @@ impl Detour {
             returned: false,
             told: false,
         }
+    }
+
+    /// The machine as the hart sees it that makes the call.
+    fn own<'a>(&self, machine: View<'a>) -> View<'a> {
+        View::new(machine.computer(), self.hart)
     }
 
     /// Notes that GDB has written memory.
@@ -70,6 +78,7 @@ impl Detour {
     /// before the call is no part of it. A register that was changed before shows
     /// only when the call has returned and the registers are not as they were.
     pub fn is_call(&mut self, machine: View) -> bool {
+        let machine = self.own(machine);
         if self.returns.is_none() {
             let room = stack(machine)..self.stack;
             let returns = machine.register(RETURN_ADDRESS);
@@ -88,13 +97,13 @@ impl Detour {
 
     /// Whether the machine has run and GDB has given it all registers back.
     pub fn is_over(&self, machine: View) -> bool {
-        self.has_run() && registers(machine) == self.before
+        self.has_run() && registers(self.own(machine)) == self.before
     }
 
     /// To be asked when the machine has stopped: true once, if that is within the
     /// call. The user may stay there, and has to know in which future that is.
     pub fn stopped_inside(&mut self, machine: View) -> bool {
-        self.returned = self.returns == Some(machine.pc());
+        self.returned = self.returns == Some(self.own(machine).pc());
         let inside = self.returns.is_some() && !self.returned;
         inside && !std::mem::replace(&mut self.told, true)
     }

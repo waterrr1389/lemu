@@ -103,6 +103,24 @@ pub struct Server {
     debugger: Debugger,
     /// The hart that the registers and addresses in packets are about.
     hart: u8,
+    /// The only one that goes on, if GDB has named one with `Hc`. Its manual has that
+    /// for "step and continue operations", and `bs` and `bc` are two of them. GDB
+    /// sends it only when it changes (`remote_target::set_thread` in its remote.c),
+    /// so it holds until the next. `vCont` has a way of its own to say it.
+    locked: Option<u8>,
+    /// The hart that the user of GDB has chosen, as far as the packets tell. Without
+    /// `scheduler-locking` GDB says `Hc0`, any thread, so nothing names the one that
+    /// `bs` is for, and GDB may have read the registers of others since, as for
+    /// `info threads`.
+    chosen: u8,
+    /// If the last packet asked whether a thread exists: the hart that was chosen
+    /// before. GDB does that for one that is chosen, and for one that it goes on
+    /// stepping after another one (`keep_going_stepped_thread` in its infrun.c), but
+    /// also for `thread apply`, which then asks what the thread is called.
+    before: Option<u8>,
+    /// Harts whose names GDB has asked for, a bit for each. It does so to list them,
+    /// so if it looks at one of them next, that is no choice.
+    listed: u8,
     /// What GDB still sees after a command of `monitor` has led elsewhere. It
     /// keeps what it has read until the machine moves, so its next movement ends
     /// at the machine that the debugger looks at.
@@ -176,8 +194,13 @@ impl Server {
         interrupted: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let debugger = Debugger::with(loaded, Arc::clone(&interrupted))?;
+        let hart = debugger.subject().timeline.hart();
         Ok(Self {
-            hart: debugger.subject().timeline.hart(),
+            hart,
+            locked: None,
+            chosen: hart,
+            before: None,
+            listed: 0,
             debugger,
             left: None,
             outdated: vec![],
@@ -214,6 +237,8 @@ impl Server {
         self.removed.clear();
         // A future that nobody has been told of yet is news for the next one.
         self.detours.retain(|detour| !detour.has_run());
+        self.locked = None;
+        self.settle();
         self.features.clear();
         self.left = None;
         self.outdated.clear();
@@ -260,18 +285,30 @@ impl Server {
     /// The answer to a packet. An empty one says that there is no such request.
     fn reply(&mut self, packet: &[u8], send: Send) -> Result<Vec<u8>, Failure> {
         let (&first, rest) = packet.split_first().unwrap_or((&0, b""));
+        let before = self.before.take();
         let reply = match first {
             b'?' => self.stopped(signal::TRAP, ""),
             b'H' => {
-                // Which one goes on is said in `vCont`.
-                let thread = rest.strip_prefix(b"g").map(|thread| self.thread(thread));
-                if let Some(hart) = thread.transpose()?.flatten() {
-                    self.hart = hart;
+                match rest.split_first() {
+                    Some((b'g', thread)) => {
+                        if let Some(hart) = self.thread(thread)? {
+                            self.hart = hart;
+                            if self.listed >> hart & 1 == 0 {
+                                self.chosen = hart;
+                            }
+                            self.listed &= !(1 << hart);
+                        }
+                    }
+                    Some((b'c', thread)) => self.locked = self.thread(thread)?,
+                    _ => return Err("there is no such operation".into()),
                 }
                 b"OK".into()
             }
             b'T' => {
-                self.thread(rest)?;
+                if let Some(hart) = self.thread(rest)? {
+                    self.before = Some(std::mem::replace(&mut self.chosen, hart));
+                    self.listed &= !(1 << hart);
+                }
                 b"OK".into()
             }
             b'g' => hex(&registers::read_general(self.machine())).into(),
@@ -329,7 +366,8 @@ impl Server {
                     return Err("set the program counter first".into());
                 }
                 let range = matches!(first, b's' | b'S').then_some(0..0);
-                self.go_on(Who::All, range, send)
+                let who = self.who();
+                self.go_on(who, range, send)
             }
             b'b' => match rest {
                 b"s" => self.go_back(true, send)?,
@@ -339,7 +377,7 @@ impl Server {
             b'v' => self.long(packet, send)?,
             b'q' => match packet.strip_prefix(b"qRcmd,") {
                 Some(digits) => self.monitor(digits, send)?,
-                None => self.query(packet)?,
+                None => self.query(packet, before)?,
             },
             _ => vec![],
         };
@@ -403,7 +441,7 @@ impl Server {
         Ok(self.go_on(who, range, send))
     }
 
-    fn query(&mut self, packet: &[u8]) -> Result<Vec<u8>, Failure> {
+    fn query(&mut self, packet: &[u8], before: Option<u8>) -> Result<Vec<u8>, Failure> {
         const DESCRIPTION: &[u8] = b"qXfer:features:read:target.xml:";
         if let Some(part) = packet.strip_prefix(DESCRIPTION) {
             let (offset, length) = range(part)?;
@@ -429,6 +467,8 @@ impl Server {
             && harts > 1
         {
             let hart = self.thread(thread)?.ok_or("this is no hart")?;
+            self.chosen = before.unwrap_or(self.chosen);
+            self.listed |= 1 << hart;
             return Ok(hex(format!("hart {hart}").as_bytes()).into());
         }
         Ok(match packet {
@@ -621,6 +661,7 @@ impl Server {
         } else if self.outdated.is_empty() && !self.looking {
             return None;
         }
+        self.settle();
         self.interrupted.store(false, Relaxed);
         if std::mem::take(&mut self.looking) {
             // Any other signal would keep GDB from comparing.
@@ -642,17 +683,39 @@ impl Server {
         Some(self.stopped(signal::NONE, ""))
     }
 
+    /// Takes the hart that a stop is about for the chosen one, as GDB does.
+    fn settle(&mut self) {
+        self.chosen = self.hart;
+        self.before = None;
+        self.listed = 0;
+    }
+
+    /// Which harts a movement is of that names none. It is about the hart of its
+    /// own then, whichever GDB looks at.
+    fn who(&mut self) -> Who {
+        self.hart = self.locked.unwrap_or(self.chosen);
+        self.debugger.subject_mut().timeline.look_at(self.hart);
+        match self.locked {
+            Some(_) => Who::Alone,
+            None => Who::All,
+        }
+    }
+
     /// Goes back by one step, or to the last stop before.
     fn go_back(&mut self, step: bool, send: Send) -> Result<Vec<u8>, Failure> {
         if let Some(arrival) = self.arrive() {
             return Ok(arrival);
         }
         let points = self.prepare(step, send);
+        let who = self.who();
         let subject = self.debugger.subject_mut();
         let reason = if step {
-            subject.timeline.step_back(&points, &self.interrupted)
+            subject.timeline.step_back(who, &points, &self.interrupted)
         } else {
-            subject.timeline.back(u64::MAX, &points, &self.interrupted)
+            let limit = u64::MAX;
+            subject
+                .timeline
+                .back_as(who, limit, &points, &self.interrupted)
         };
         // As when going forward, GDB undoes a watched access itself.
         if let Reason::Hit(hit) = &reason
@@ -711,6 +774,7 @@ impl Server {
         // A step may end by itself before anybody looks at the request.
         let interrupted = self.interrupted.swap(false, Relaxed);
         self.hart = self.debugger.subject().timeline.hart();
+        self.settle();
         let machine = self.debugger.subject().machine();
         if let Some(detour) = self.detours.last_mut()
             && detour.stopped_inside(machine)
