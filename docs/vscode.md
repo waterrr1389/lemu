@@ -62,14 +62,17 @@ one tells GDB not to load it.
 
 ## Ending a session
 
-The machine stays where it is, with its past, and the next session goes on
-there. To begin again, use `-exec reverse-continue` without breakpoints, or
-without `-exec` in Native Debug. Ctrl+C in the terminal of `lemu` ends it.
+The last button of the toolbar ends the session, not the machine. With C/C++ it
+is called Stop and kills the program as far as GDB knows, and VS Code says that
+the program has exited; with Native Debug it is called Disconnect. Either way
+`lemu` goes on waiting in its terminal, the machine stays where it is, with its
+past, and the next session goes on there. This also holds while xv6 runs.
 
-If the next session says that another GDB is connected, the one before has not
-ended: GDB does not leave by itself while the program runs. By their sources,
-both extensions see to that when a session is stopped. If it happens
-nevertheless, pause the program before you stop.
+Restart begins a new session, not xv6. To go to the start of xv6, disable the
+breakpoints, delete each watchpoint with `-exec delete` and the number that
+`watch` gave it, and use `-exec reverse-continue`. In Native Debug, that is
+`delete` without `-exec` and the button Reverse. Ctrl+C in the terminal of
+`lemu` ends the machine.
 
 ## Going back
 
@@ -80,8 +83,14 @@ console after `-exec`, and the editor follows them:
 -exec reverse-next
 -exec reverse-step
 -exec reverse-continue
+-exec frame 1
 -exec watch -l p->state
 ```
+
+With the last two, after a stop in `uvmcopy`, `-exec reverse-continue` goes back
+to where `p->state` was last written. `p` belongs to `kfork`, which called
+`uvmcopy`. Clicking `kfork` in the call stack shows its variables, but commands
+after `-exec` do not follow the click, so `frame 1` has to choose it.
 
 The buttons there are can also change their direction. After the first of these
 commands, Continue and the steps go back, until the second one:
@@ -93,7 +102,12 @@ commands, Continue and the steps go back, until the second one:
 
 Native Debug has the buttons Step Back and Reverse. Step Back is `reverse-step`,
 which goes into the functions that a line called; `reverse-next` in the debug
-console, there without `-exec`, goes over them.
+console, there without `-exec`, goes over them. A command there applies to the
+function that is chosen in the call stack: click `kfork`, then enter
+`watch -l p->state`; `frame 1` and `up` have no effect on the next command.
+
+After going back, Continue runs through the recorded past first. Pause gives that
+up and leaves you where Continue began. To stop on the way, set a breakpoint.
 
 ## Which extensions can go back
 
@@ -109,7 +123,8 @@ VS Code shows the two buttons when an extension declares `supportsStepBack`.
 
 What was tried was tried in December 2026 with VS Code 1.151 in a browser, xv6,
 and GDB 17.2 and 18.1: a breakpoint in `uvmcopy`, steps forward and back, and
-back to the start of the machine or to who last wrote `p->state`.
+back to the start of the machine or to who last wrote `p->state`. Ending and
+restarting a session was tried with GDB 17.2.
 
 [vscode-cpptools#2130]: https://github.com/microsoft/vscode-cpptools/issues/2130
 [MIEngine#1037]: https://github.com/microsoft/MIEngine/pull/1037
