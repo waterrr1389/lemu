@@ -732,6 +732,35 @@ fn harts(name: &str) -> PathBuf {
     path
 }
 
+/// Hart 1 waits for an interrupt, while the others go round.
+const SLEEPER: [u32; 6] = [
+    0x0015_4513, // 00: xori a0, a0, 1
+    0x0005_1863, // 04: bnez a0, 14
+    0x3044_6073, // 08: csrsi mie, 8
+    0x1050_0073, // 0c: wfi
+    0x0000_006f, // 10: j 10
+    0x0000_006f, // 14: j 14
+];
+
+#[test]
+fn a_hart_that_waits_for_an_interrupt_is_shown_as_asleep() {
+    let path = file("sleeper.bin");
+    let image = SLEEPER.iter().flat_map(|word| word.to_le_bytes());
+    std::fs::write(&path, image.collect::<Vec<_>>()).unwrap();
+    let commands = "hart 1\nstep 3\nharts\nstep\nharts\ninterrupt 3\nharts\n";
+    let (text, _) = debug_with(&THREE_HARTS, &path, commands);
+    let lists: Vec<_> = text.split("> harts\n").skip(1).collect();
+    let asleep = |list: &str| {
+        let lines = list.lines().take(3);
+        let asleep = lines.map(|line| line.ends_with("  (asleep)"));
+        asleep.collect::<Vec<_>>()
+    };
+    assert_eq!(asleep(lists[0]), [false; 3], "{text}");
+    assert_eq!(asleep(lists[1]), [false, true, false], "{text}");
+    assert!(lists[1].contains("* 1  0x80000010"), "{text}");
+    assert_eq!(asleep(lists[2]), [false; 3], "{text}");
+}
+
 const THREE_HARTS: [&str; 4] = ["--harts", "3", "--turns", "2"];
 
 #[test]

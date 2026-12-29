@@ -1077,7 +1077,7 @@ fn refused(input: &Input, harts: u8) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::expr, super::stops::Kind, *};
+    use super::{super::describe, super::expr, super::stops::Kind, *};
     use lemu::{
         Accesses, Config, Program, Step, Symbols, Watch,
         riscv::{Turns, Xlen},
@@ -1951,6 +1951,10 @@ mod tests {
         };
         assert_eq!(timeline.steps(1, &quiet(), |_| {}), idle);
         assert_eq!((timeline.position(), timeline.hart()), (from + 2000, 1));
+        assert_eq!(
+            describe::why_idle(timeline.machine(), 1),
+            "is asleep and waits for an interrupt"
+        );
         // The same in what has been recorded, and for a step over a call.
         timeline.go_to(from).unwrap();
         assert_eq!(timeline.steps(1, &quiet(), |_| {}), idle);

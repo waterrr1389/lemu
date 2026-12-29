@@ -679,9 +679,10 @@ impl Subject {
                 format!("Hart {hart} sleeps, and the others are not to go on.")
             }
             Reason::Idle { hart, steps } => format!(
-                "Hart {hart} has not made a step in the last {}. It sleeps or gets no turn; \
-                 the same command again waits on.",
-                describe::steps(*steps)
+                "Hart {hart} has not made a step in the last {}. It {}; the same command \
+                 again waits on.",
+                describe::steps(*steps),
+                describe::why_idle(self.machine().computer(), *hart)
             ),
             Reason::Stopped(stop) => {
                 let text = describe::stop(stop, self.machine());

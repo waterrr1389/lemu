@@ -372,6 +372,15 @@ fn bytes(count: u64) -> String {
     format!("{count} {}", if count == 1 { "byte" } else { "bytes" })
 }
 
+/// Why a hart makes no step while others do.
+pub fn why_idle(machine: &Machine, hart: u8) -> &'static str {
+    if machine.is_asleep(hart) {
+        "is asleep and waits for an interrupt"
+    } else {
+        "gets no turn"
+    }
+}
+
 pub fn steps(count: u64) -> String {
     let unit = if count == 1 { "step" } else { "steps" };
     format!("{} {unit}", grouped(count))

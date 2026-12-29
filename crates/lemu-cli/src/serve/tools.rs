@@ -576,9 +576,9 @@ fn stopped(reason: &Reason, limit: u64, machine: View) -> String {
         Reason::Held { hart } => format!("hart {hart} cannot go on alone"),
         Reason::Idle { hart, steps } => {
             format!(
-                "hart {hart} has not made a step in {}; it sleeps or gets no turn, and \
-                 `step` again waits on",
-                describe::steps(*steps)
+                "hart {hart} has not made a step in {}; it {}, and `step` again waits on",
+                describe::steps(*steps),
+                describe::why_idle(&machine, *hart)
             )
         }
         Reason::Stopped(stop) => {

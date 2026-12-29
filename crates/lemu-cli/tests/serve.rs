@@ -28,6 +28,16 @@ const HARTS: [u32; 7] = [
     0x01c3_a02f, // 14: amoadd.w zero, t3, (t2)
     0x0000_8067, // 18: ret
 ];
+/// Hart 1 waits for an interrupt, while the others go round.
+const SLEEPER: [u32; 6] = [
+    0x0015_4513, // 00: xori a0, a0, 1
+    0x0005_1863, // 04: bnez a0, 14
+    0x3044_6073, // 08: csrsi mie, 8
+    0x1050_0073, // 0c: wfi
+    0x0000_006f, // 10: j 10
+    0x0000_006f, // 14: j 14
+];
+
 /// Runs for ever.
 const LOOP: [u32; 1] = [0x0000_006f];
 
@@ -428,4 +438,17 @@ fn one_of_several_harts_is_asked_about_and_stepped() {
         machines["machines"][2]["harts"]
     );
     assert_eq!(opened["position"], hit["position"]);
+}
+
+#[test]
+fn a_hart_that_waits_for_an_interrupt_is_listed_as_asleep() {
+    let mut client = Client::new();
+    let turns = json!({"harts": 3, "turns": 2});
+    client.load_with("serve-sleeper.bin", &SLEEPER, turns);
+    client.call("step", json!({"hart": 1, "steps": 4}));
+    let machines = client.call("machines", json!({}));
+    let harts = machines["machines"][0]["harts"].as_array().unwrap();
+    let asleep: Vec<_> = harts.iter().map(|hart| hart["asleep"] == true).collect();
+    assert_eq!(asleep, [false, true, false], "{machines}");
+    assert_eq!(harts[1]["steps_next"], false);
 }

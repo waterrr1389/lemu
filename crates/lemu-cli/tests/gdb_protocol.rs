@@ -915,6 +915,36 @@ impl Client {
     }
 }
 
+/// Hart 1 waits for an interrupt, while the others go round.
+const SLEEPER: [u32; 6] = [
+    0x0015_4513, // 00: xori a0, a0, 1
+    0x0005_1863, // 04: bnez a0, 14
+    0x3044_6073, // 08: csrsi mie, 8
+    0x1050_0073, // 0c: wfi
+    0x0000_006f, // 10: j 10
+    0x0000_006f, // 14: j 14
+];
+
+#[test]
+fn a_thread_that_waits_for_an_interrupt_is_shown_as_asleep() {
+    let options = ["--harts", "3", "--turns", "2"];
+    let server = Server::start_with(&program_of("asleep.bin", &SLEEPER), &options);
+    let mut client = Client::plainly(&server);
+    let name = |client: &mut Client| {
+        let name = client.ask("qThreadExtraInfo,2");
+        let pairs = name.as_bytes().chunks(2);
+        let pairs = pairs.map(|pair| std::str::from_utf8(pair).unwrap());
+        let bytes = pairs.map(|pair| u8::from_str_radix(pair, 16).unwrap());
+        String::from_utf8(bytes.collect()).unwrap()
+    };
+    assert_eq!(name(&mut client), "hart 1");
+    for _ in 0..4 {
+        client.go("vCont;s:2;c");
+    }
+    assert_eq!(client.pc_of(1), "10000080");
+    assert_eq!(name(&mut client), "hart 1, asleep");
+}
+
 #[test]
 fn harts_are_threads() {
     let server = three_harts("threads.bin");

@@ -165,6 +165,13 @@ impl Machine {
         !hart.asleep || self.pending(hart) & hart.csrs.mie != 0
     }
 
+    /// Whether a hart has executed `WFI` and still waits for an interrupt: its program
+    /// counter is past that instruction already, but none that is enabled in its `mie`
+    /// is pending. Panics if there is no hart with this number.
+    pub fn is_asleep(&self, hart: u8) -> bool {
+        !self.is_awake(self.state(hart))
+    }
+
     /// Leaves the hart asleep until an interrupt that it listens to is pending.
     /// If one is already, the hart and its turn go on.
     pub(super) fn sleep(&mut self) {

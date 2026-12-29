@@ -70,7 +70,14 @@ pub fn harts(subject: &Subject) -> Value {
         let mut here = Map::new();
         of_hart(&mut here, machine);
         here.extend(place(machine.pc(), &machine.scope(subject.symbols())));
-        here.insert("steps_next".into(), (hart == computer.hart()).into());
+        let asleep = computer.is_asleep(hart);
+        here.insert(
+            "steps_next".into(),
+            (hart == computer.hart() && !asleep).into(),
+        );
+        if asleep {
+            here.insert("asleep".into(), true.into());
+        }
         Value::Object(here)
     });
     harts.collect::<Vec<_>>().into()

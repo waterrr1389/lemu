@@ -171,7 +171,7 @@ const GROUPS: &[(&str, &[Command])] = &[
             command(
                 &["harts", "threads"],
                 "",
-                "where each hart is, and which one steps next",
+                "where each hart is, which one steps next or is asleep",
                 harts,
             ),
             command(
@@ -890,12 +890,14 @@ fn harts(debugger: &mut Debugger, _: &str) -> Result<String, String> {
         let machine = View::new(computer, hart);
         let marker = if hart == looked_at { '*' } else { ' ' };
         let line = describe::line(machine, machine.pc(), &machine.scope(subject.symbols()));
-        let next = if hart == computer.hart() {
+        let state = if computer.is_asleep(hart) {
+            "  (asleep)"
+        } else if hart == computer.hart() {
             "  (steps next)"
         } else {
             ""
         };
-        let _ = writeln!(text, "{marker} {hart}  {line}{next}");
+        let _ = writeln!(text, "{marker} {hart}  {line}{state}");
     }
     Ok(text)
 }

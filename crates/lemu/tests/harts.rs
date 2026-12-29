@@ -628,6 +628,30 @@ fn harts_that_sleep_change_nothing_for_the_one_that_runs() {
     assert_eq!(alone, run(3));
 }
 
+#[test]
+fn a_hart_is_asleep_until_an_interrupt_that_it_listens_to_is_pending() {
+    const DUE: u64 = 200;
+    let mut m = machine(config(2, Turns::default()), &[STAY, WFI, STAY]);
+    m.set_pc_of(1, RAM_BASE + 4);
+    assert!(m.set_control_of(1, MIE, TIMER));
+    store(&mut m, MTIMECMP + 8, DUE);
+    assert!(!m.is_asleep(1));
+    steps(&mut m, 1, 1);
+    assert_eq!(m.pc_of(1), RAM_BASE + 8);
+    assert!(m.is_asleep(1) && !m.is_asleep(0));
+    // Only the timer counts for it, also before it gets a turn again.
+    assert!(m.send(Input::Interrupt { hart: 1, cause: 3 }));
+    let turn = Input::Turn {
+        hart: 0,
+        steps: 100 * DUE,
+    };
+    assert!(m.send(turn));
+    while m.time() < DUE + 10 {
+        assert_eq!(m.is_asleep(1), m.time() < DUE, "at {}", m.time());
+        assert_eq!((m.step(), m.hart()), (Ok(()), 0));
+    }
+}
+
 /// What a run tells an observer, with the hart of each step.
 #[derive(Clone, Default, PartialEq, Debug)]
 struct Heard {

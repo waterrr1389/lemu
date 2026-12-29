@@ -469,7 +469,9 @@ impl Server {
             let hart = self.thread(thread)?.ok_or("this is no hart")?;
             self.chosen = before.unwrap_or(self.chosen);
             self.listed |= 1 << hart;
-            return Ok(hex(format!("hart {hart}").as_bytes()).into());
+            let asleep = self.machine().is_asleep(hart);
+            let state = if asleep { ", asleep" } else { "" };
+            return Ok(hex(format!("hart {hart}{state}").as_bytes()).into());
         }
         Ok(match packet {
             b"qC" => format!("QC{:x}", self.hart + 1).into(),
