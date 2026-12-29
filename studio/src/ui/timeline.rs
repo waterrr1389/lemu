@@ -329,9 +329,10 @@ impl Studio {
                     .on_mouse_down(MouseButton::Left, press)
                     .on_click(cx.listener(|this, _, _, cx| this.dock(Away::History, cx))),
             );
+        // No background of its own: square, it would show past the round
+        // corners of the window, whose page already has the colour.
         column()
             .size_full()
-            .bg(rgb(PANEL))
             .child(strip)
             .children(self.timeline(Time::Own, cx))
     }

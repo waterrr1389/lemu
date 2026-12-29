@@ -106,6 +106,13 @@ pub fn frame(content: Div, window: &mut Window, reach: &Rc<Reach>) -> Div {
     };
     window.set_client_inset(MARGIN);
     let (top, bottom) = rounded_corners(window);
+    let radius = |rounded: bool| if rounded { RADIUS } else { px(0.) };
+    window.set_client_corner_radii(Corners {
+        top_left: radius(top),
+        top_right: radius(top),
+        bottom_right: radius(bottom),
+        bottom_left: radius(bottom),
+    });
     let content = content
         .border_color(rgb(BORDER))
         .when(!tiling.top, |s| s.border_t_1())
