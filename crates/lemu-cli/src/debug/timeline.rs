@@ -1077,7 +1077,12 @@ fn refused(input: &Input, harts: u8) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::describe, super::expr, super::stops::Kind, *};
+    use super::{
+        super::describe,
+        super::expr,
+        super::stops::{Condition, Kind},
+        *,
+    };
     use lemu::{
         Accesses, Config, Program, Step, Symbols, Watch,
         riscv::{Turns, Xlen},
@@ -1143,7 +1148,7 @@ mod tests {
                 Kind::Code {
                     addr, condition, ..
                 } => {
-                    let holds = |c: &expr::Expr| c.eval(View::next(machine)).unwrap() != 0;
+                    let holds = |c: &Arc<dyn Condition>| c.holds(View::next(machine)).unwrap();
                     machine.pc_of(machine.hart()) == *addr && condition.as_ref().is_none_or(holds)
                 }
                 Kind::When { hart, condition } => {
@@ -1266,7 +1271,7 @@ mod tests {
             },
             Kind::Code {
                 addr: BASE + 8,
-                condition: Some(parse("a0 % 5 == 2")),
+                condition: Some(Arc::new(parse("a0 % 5 == 2"))),
                 owner: None,
             },
             Kind::When {
@@ -1359,7 +1364,7 @@ mod tests {
         // The program was about to be there when the edit led it away.
         let place = Kind::Code {
             addr: left,
-            condition: Some(parse("a0 < 1000000")),
+            condition: Some(Arc::new(parse("a0 < 1000000"))),
             owner: None,
         };
         for point in [begins, point(2, place)] {

@@ -42,6 +42,11 @@ fn place(machine: View, number: u32) -> Option<Place> {
     }
 }
 
+/// Whether a number is that of a register for floating point.
+pub fn is_float(number: u32) -> bool {
+    (FIRST_FLOAT..FIRST_CONTROL).contains(&number)
+}
+
 /// How many bytes GDB is told that a register has.
 fn size(machine: View, place: Place) -> usize {
     match place {

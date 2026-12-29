@@ -2,6 +2,7 @@
 
 use super::{
     calls::Detour,
+    conditions::Conditions,
     memory, monitor,
     packet::{LARGEST, escape, hex, unescape, unhex},
     registers,
@@ -9,14 +10,17 @@ use super::{
 use crate::{
     debug::{
         Debugger, describe,
-        stops::{self, Detail, Hit, Kind, Point},
+        stops::{self, Condition, Detail, Hit, Kind, Point},
         timeline::{Live, Reason, Who},
         view::View,
     },
     load::Loaded,
     run::{BURST, Console, Due, Run},
 };
-use lemu::{Accesses, Computer, Edit, Machine, Stop, Watch, riscv::Exception};
+use lemu::{
+    Accesses, Computer, Edit, Machine, Stop, Watch,
+    riscv::{Exception, instruction_len},
+};
 use std::{
     ops::Range,
     sync::{
@@ -54,6 +58,49 @@ struct Mark {
     size: u64,
     /// For a watchpoint, where that is in memory.
     places: Vec<(u64, u64)>,
+    /// For a breakpoint, what has to hold there. GDB only says it if it could
+    /// translate all of it.
+    condition: Option<Arc<dyn Condition>>,
+    trust: Trust,
+    /// Whether GDB has shown a stop to its user since it said this.
+    old: bool,
+}
+
+/// Whether the condition of a breakpoint is all that GDB wants to stop for there.
+///
+/// To step over a call, GDB sets a breakpoint of its own where that returns to, and
+/// without a packet if it has one there already (`swap_insertion` in its
+/// breakpoint.c). Only GDB knows then that every hit counts. It says a condition again
+/// when it puts the breakpoint back after a step over it. What it says while its user or
+/// a script may still ask for something else is not enough: with `breakpoint
+/// always-inserted`, `finish` may follow, and that is not said.
+///
+/// One gap is left. That setting shows only when GDB leaves a breakpoint in place from
+/// a stop to the next movement, other than the one that it steps over then. Up to
+/// there, the packets are those of the default setting. A stop is lost if the user then
+/// sets a breakpoint with a condition that does not hold where GDB needs one of its own,
+/// such as where a call returns to, and an inner call or another hart gets there before
+/// the one that GDB waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trust {
+    /// As it was said, and GDB has had no reason since to set one of its own.
+    Said,
+    /// The machine ran and stopped only because of a doubt. If GDB lets it run again
+    /// right away, that may be for a breakpoint of its own. If it steps first, that is
+    /// over the breakpoint.
+    Kept,
+    /// There may be one of GDB's, so every hit counts.
+    Doubted,
+}
+
+/// What a movement is, as far as [`Trust`] goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Movement {
+    /// Of one instruction.
+    Step,
+    /// Of as many as lie in a range.
+    Steps,
+    Run,
 }
 
 impl Mark {
@@ -72,12 +119,15 @@ impl Mark {
         bytes.collect()
     }
 
-    fn kinds(&self) -> Vec<Kind> {
+    fn kinds(&self, hidden: bool) -> Vec<Kind> {
         let accesses = match self.kind {
             0 | 1 => {
                 return vec![Kind::Code {
                     addr: self.addr,
-                    condition: None,
+                    condition: match self.trust {
+                        Trust::Said if !hidden => self.condition.clone(),
+                        _ => None,
+                    },
                     owner: None,
                 }];
             }
@@ -129,6 +179,20 @@ pub struct Server {
     outdated: Vec<u64>,
     /// Whether GDB is looking at such a value. It makes a step for that.
     looking: bool,
+    /// Whether the machine has not moved since a stop that GDB's user or a script may
+    /// have seen, so that what GDB sets now may not be all.
+    shown: bool,
+    /// Whether GDB may have set one of its own where the user has one, until its user
+    /// sees the next stop. To say a condition again proves nothing then: GDB says what it
+    /// said before (`swap_insertion` exchanges that, too).
+    hidden: bool,
+    /// Whether the machine has run since then without that. What does so is no command
+    /// for steps, so a step after it is only one over a breakpoint.
+    ran: bool,
+    /// Whether GDB has left a breakpoint in place from a stop to the next movement, as
+    /// with `breakpoint always-inserted`. Without breakpoints nothing tells whether that still holds, so
+    /// this stays until GDB leaves.
+    always: bool,
     console: Console,
     interrupted: Arc<AtomicBool>,
     marks: Vec<Mark>,
@@ -175,6 +239,24 @@ fn range(data: &[u8]) -> Result<(u64, u64), Failure> {
     Ok((number(addr)?, number(length)?))
 }
 
+/// The movement that ends when an instruction has led out of `range`.
+fn movement(range: Option<&Range<u64>>) -> Movement {
+    match range {
+        None => Movement::Run,
+        Some(range) if range.is_empty() => Movement::Step,
+        Some(_) => Movement::Steps,
+    }
+}
+
+/// Whether the instruction at `next` is the one behind that at `addr`.
+fn follows(machine: View, addr: u64, next: u64) -> bool {
+    let size = match memory::read(machine, addr, 2)[..] {
+        [low, high] => instruction_len(u16::from_le_bytes([low, high])),
+        _ => return false,
+    };
+    addr.wrapping_add(size.into()) == next
+}
+
 /// The text of an error, without what has a meaning in packets.
 fn error(text: &str) -> Vec<u8> {
     let plain = |c: char| (c.is_ascii_graphic() || c == ' ') && !"#$}*".contains(c);
@@ -205,6 +287,10 @@ impl Server {
             left: None,
             outdated: vec![],
             looking: false,
+            shown: false,
+            hidden: false,
+            ran: false,
+            always: false,
             console,
             interrupted,
             marks: vec![],
@@ -243,6 +329,10 @@ impl Server {
         self.left = None;
         self.outdated.clear();
         self.looking = false;
+        self.shown = false;
+        self.hidden = false;
+        self.ran = false;
+        self.always = false;
     }
 
     /// Answers one packet through `send`.
@@ -367,11 +457,13 @@ impl Server {
                 }
                 let range = matches!(first, b's' | b'S').then_some(0..0);
                 let who = self.who();
-                self.go_on(who, range, send)
+                self.moving(movement(range.as_ref()), |server| {
+                    server.go_on(who, range, send)
+                })
             }
             b'b' => match rest {
-                b"s" => self.go_back(true, send)?,
-                b"c" => self.go_back(false, send)?,
+                b"s" => self.moving(Movement::Step, |server| server.go_back(true, send))?,
+                b"c" => self.moving(Movement::Run, |server| server.go_back(false, send))?,
                 _ => vec![],
             },
             b'v' => self.long(packet, send)?,
@@ -438,7 +530,9 @@ impl Server {
             self.hart = hart;
         }
         let range = each[usize::from(self.hart)].take().flatten();
-        Ok(self.go_on(who, range, send))
+        Ok(self.moving(movement(range.as_ref()), |server| {
+            server.go_on(who, range, send)
+        }))
     }
 
     fn query(&mut self, packet: &[u8], before: Option<u8>) -> Result<Vec<u8>, Failure> {
@@ -459,7 +553,7 @@ impl Server {
             self.features = features.split(';').map(Into::into).collect();
             let ours = "QStartNoAckMode+;qXfer:features:read+;swbreak+;hwbreak+;\
                         vContSupported+;error-message+;\
-                        ReverseStep+;ReverseContinue+";
+                        ReverseStep+;ReverseContinue+;ConditionalBreakpoints+";
             return Ok(format!("PacketSize={LARGEST:x};{ours}").into());
         }
         let harts = self.machine().harts();
@@ -476,6 +570,12 @@ impl Server {
         Ok(match packet {
             b"qC" => format!("QC{:x}", self.hart + 1).into(),
             b"qfThreadInfo" => {
+                // GDB asks this at every stop that its user sees (`normal_stop` in its
+                // infrun.c). What the user does next may need a breakpoint of its own.
+                self.show();
+                self.hidden = false;
+                self.ran = false;
+                self.marks.iter_mut().for_each(|mark| mark.old = true);
                 let threads: Vec<_> = (1..=harts).map(|thread| format!("{thread:x}")).collect();
                 format!("m{}", threads.join(",")).into()
             }
@@ -486,16 +586,24 @@ impl Server {
         })
     }
 
-    /// `KIND,ADDRESS,SIZE`
+    /// `KIND,ADDRESS,SIZE`, and for breakpoints `;` and their conditions.
     fn mark(&mut self, insert: bool, text: &[u8]) -> Result<Vec<u8>, Failure> {
         let (kind, place) = split(text, b',')?;
         let &[kind @ b'0'..=b'4'] = kind else {
             return Ok(vec![]);
         };
         let kind = kind - b'0';
-        // Conditions are not asked for, so nothing else follows.
+        let conditions = place.iter().position(|byte| *byte == b';' && kind < 2);
+        let (place, conditions) = place.split_at(conditions.unwrap_or(place.len()));
+        let condition = conditions.strip_prefix(b";").and_then(Conditions::new);
+        let condition = condition.map(|all| Arc::new(all) as Arc<dyn Condition>);
         let (addr, size) = range(place)?;
         let name = (kind, addr, size);
+        let trust = if self.shown {
+            Trust::Doubted
+        } else {
+            Trust::Said
+        };
         let at = self.marks.iter().position(|mark| mark.is(name));
         match (insert, at) {
             (true, None) => {
@@ -504,7 +612,19 @@ impl Server {
                     Some(at) => self.removed.swap_remove(at),
                     None => self.new_mark(name)?,
                 };
-                self.marks.push(mark);
+                self.marks.push(Mark {
+                    condition,
+                    trust,
+                    old: false,
+                    ..mark
+                });
+            }
+            // If a condition has changed, GDB says it without taking the breakpoint
+            // away.
+            (true, Some(at)) => {
+                self.marks[at].condition = condition;
+                self.marks[at].trust = trust;
+                self.marks[at].old = false;
             }
             (false, Some(at)) => {
                 let mark = self.marks.swap_remove(at);
@@ -512,7 +632,7 @@ impl Server {
                     self.removed.push(mark);
                 }
             }
-            _ => {}
+            (false, None) => {}
         }
         Ok(b"OK".into())
     }
@@ -529,6 +649,9 @@ impl Server {
             addr,
             size,
             places,
+            condition: None,
+            trust: Trust::Said,
+            old: false,
         })
     }
 
@@ -636,7 +759,10 @@ impl Server {
         }
         (0..)
             .zip(&self.marks)
-            .flat_map(|(id, mark)| mark.kinds().into_iter().map(move |kind| (id, kind)))
+            .flat_map(|(id, mark)| {
+                let kinds = mark.kinds(self.hidden).into_iter();
+                kinds.map(move |kind| (id, kind))
+            })
             .map(|(id, kind)| Point {
                 id,
                 text: String::new(),
@@ -703,6 +829,76 @@ impl Server {
         }
     }
 
+    /// Makes a movement, and finds out which conditions can be relied on in it and
+    /// after it.
+    fn moving<T>(&mut self, movement: Movement, go: impl FnOnce(&mut Self) -> T) -> T {
+        let next = match movement {
+            Movement::Run => Trust::Doubted,
+            Movement::Step | Movement::Steps => Trust::Said,
+        };
+        self.retrust(Trust::Kept, next);
+        if std::mem::take(&mut self.shown) {
+            // Otherwise GDB would have said all of them again.
+            self.always |= self.marks.iter().any(|mark| mark.old);
+            self.hidden |= self.always;
+        }
+        // Then nothing moves, and the stop is one that GDB did not ask for.
+        let arrives = self.left.is_some() || self.looking || !self.outdated.is_empty();
+        let machine = self.machine();
+        let places = (0..machine.harts()).map(|hart| View::new(machine.computer(), hart).pc());
+        let places: Vec<u64> = places.collect();
+        let result = go(self);
+        let machine = self.machine();
+        let (from, to) = (places[usize::from(self.hart)], machine.pc());
+        // GDB sets one of its own for a call, or the way back out of a function, and
+        // these lead elsewhere than to the next instruction.
+        let calm = !arrives
+            && match movement {
+                Movement::Run => true,
+                Movement::Step => {
+                    self.ran || follows(machine, from, to) || follows(machine, to, from)
+                }
+                Movement::Steps => false,
+            };
+        // What stops here for a reason may be a script, which can set breakpoints and go
+        // on, or the end of a call that GDB made, after which its user is asked.
+        let here = |mark: &&Mark| mark.kind < 2 && mark.addr == to;
+        let (mut doubtful, mut reason) = (false, arrives);
+        for mark in self.marks.iter().filter(here) {
+            let holds = mark.condition.as_ref().map(|c| c.holds(machine));
+            match holds {
+                Some(Ok(false)) => doubtful = true,
+                _ => reason = true,
+            }
+        }
+        self.hidden |= !calm;
+        self.ran |= movement == Movement::Run && !self.hidden;
+        if reason || movement == Movement::Run && !doubtful {
+            self.show();
+            return result;
+        }
+        let next = match movement {
+            _ if !calm => Trust::Doubted,
+            Movement::Run => Trust::Kept,
+            Movement::Step | Movement::Steps => Trust::Said,
+        };
+        self.retrust(Trust::Said, next);
+        result
+    }
+
+    /// Notes that whoever uses GDB may do something else now than to go on.
+    fn show(&mut self) {
+        self.shown = true;
+        self.retrust(Trust::Said, Trust::Doubted);
+        self.retrust(Trust::Kept, Trust::Doubted);
+    }
+
+    fn retrust(&mut self, from: Trust, to: Trust) {
+        for mark in self.marks.iter_mut().filter(|mark| mark.trust == from) {
+            mark.trust = to;
+        }
+    }
+
     /// Goes back by one step, or to the last stop before.
     fn go_back(&mut self, step: bool, send: Send) -> Result<Vec<u8>, Failure> {
         if let Some(arrival) = self.arrive() {
@@ -744,8 +940,16 @@ impl Server {
             Who::All => timeline.machine().hart(),
             Who::Alone => self.hart,
         };
-        let here = View::new(timeline.machine(), hart).pc();
-        let at = |point: &&Point| matches!(point.kind, Kind::Code { addr, .. } if addr == here);
+        let here = View::new(timeline.machine(), hart);
+        let at = |point: &&Point| match &point.kind {
+            Kind::Code {
+                addr, condition, ..
+            } => {
+                let holds = |c: &Arc<dyn Condition>| c.holds(here) != Ok(false);
+                *addr == here.pc() && condition.as_ref().is_none_or(holds)
+            }
+            _ => false,
+        };
         if range.is_none()
             && let Some(point) = points.iter().find(at)
         {
@@ -823,7 +1027,7 @@ impl Server {
         };
         // Those that share the access are found by looking at all.
         let hits = self.marks.iter().filter(|mark| {
-            let kinds = mark.kinds();
+            let kinds = mark.kinds(self.hidden);
             let mut watches = kinds.iter().filter_map(|kind| match kind {
                 Kind::Access(watch) => Some(watch),
                 _ => None,

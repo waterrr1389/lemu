@@ -4,8 +4,20 @@ use super::{
     expr::{Expr, Owner, Reads},
     view::View,
 };
-use lemu::{Access, Accesses, Computer, Observer, Watch};
-use std::ops::Range;
+use lemu::{Access, Accesses, Computer, Machine, Observer, Watch};
+use std::{fmt::Debug, ops::Range, sync::Arc};
+
+/// What has to hold at a place, in whichever language it was said.
+pub trait Condition: Debug + Send + Sync {
+    /// An error says why that cannot be told.
+    fn holds(&self, machine: View) -> Result<bool, String>;
+}
+
+impl Condition for Expr {
+    fn holds(&self, machine: View) -> Result<bool, String> {
+        self.eval(machine).map(|value| value != 0)
+    }
+}
 
 /// Something to stop for.
 #[derive(Clone, Debug)]
@@ -22,7 +34,7 @@ pub enum Kind {
     /// `owner`, only in processes of that program.
     Code {
         addr: u64,
-        condition: Option<Expr>,
+        condition: Option<Arc<dyn Condition>>,
         owner: Option<Owner>,
     },
     /// Before a step at which a condition begins to hold. Its registers are those
@@ -214,7 +226,7 @@ impl<'a> Lookout<'a> {
 
     /// Looks at the values that the last step may have changed. That is `None` where
     /// this begins to listen, otherwise its position and hart.
-    fn follow<C: Computer>(&mut self, computer: &C, last: Option<(u64, u8)>, position: u64) {
+    fn follow(&mut self, computer: &Machine, last: Option<(u64, u8)>, position: u64) {
         let done = std::mem::take(&mut self.done);
         let edited = self.edits.binary_search(&position).is_ok();
         let mut followed = std::mem::take(&mut self.followed);
@@ -250,7 +262,7 @@ impl<'a> Lookout<'a> {
     }
 
     /// Looks at what the last step did. `last` is as for [`follow`](Self::follow).
-    fn look_at_step<C: Computer>(&mut self, computer: &C, last: Option<(u64, u8)>) {
+    fn look_at_step(&mut self, computer: &Machine, last: Option<(u64, u8)>) {
         if let Some((index, access)) = self.access.take()
             && let Some(last) = last
         {
@@ -267,7 +279,7 @@ impl<'a> Lookout<'a> {
     }
 
     /// Looks whether the hart stands at a place.
-    fn look_for_places<C: Computer>(&mut self, machine: View<C>) {
+    fn look_for_places(&mut self, machine: View) {
         let (at, pc) = ((machine.position(), machine.hart()), machine.pc());
         for (index, point) in self.points.iter().enumerate() {
             if let Kind::Code {
@@ -278,9 +290,9 @@ impl<'a> Lookout<'a> {
                 && *addr == pc
                 && owner.as_ref().is_none_or(|owner| owner.is_at(machine, pc))
             {
-                match condition.as_ref().map_or(Ok(1), |c| c.eval(machine)) {
-                    Ok(0) => {}
-                    Ok(_) => self.found(index, at, Detail::Reached),
+                match condition.as_ref().map_or(Ok(true), |c| c.holds(machine)) {
+                    Ok(false) => {}
+                    Ok(true) => self.found(index, at, Detail::Reached),
                     Err(why) => self.found(index, at, Detail::Unasked(why)),
                 }
             }
@@ -288,9 +300,9 @@ impl<'a> Lookout<'a> {
     }
 }
 
-impl<C: Computer> Observer<C> for Lookout<'_> {
+impl Observer<Machine> for Lookout<'_> {
     #[inline]
-    fn stop(&mut self, computer: &C) -> bool {
+    fn stop(&mut self, computer: &Machine) -> bool {
         let (position, hart) = (computer.position(), computer.hart());
         let last = std::mem::replace(&mut self.now, position);
         let made = std::mem::replace(&mut self.hart, hart);

@@ -29,6 +29,13 @@ const HARTS: [u32; 7] = [
     0x01c3_a02f, // 14: amoadd.w zero, t3, (t2)
     0x0000_8067, // 18: ret
 ];
+/// Counts in `a0` for ever.
+const COUNTER: [u32; 4] = [
+    0x0000_0513, // 00: li a0, 0
+    0x0015_0513, // 04: addi a0, a0, 1
+    0x0000_0013, // 08: nop
+    0xff9f_f06f, // 0c: j 04
+];
 /// Much longer than an answer takes.
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -1182,4 +1189,110 @@ fn a_pause_in_the_past_ends_where_the_run_has_got_to() {
     client.go("vCont;c");
     let there = pause(&mut client, "bc", 300);
     assert!(0 < there && there <= end, "{there} of {end}");
+}
+
+/// The code for `$a0 == NUMBER`, as a packet has it.
+fn counted(number: u8) -> String {
+    format!("X7,26000a22{number:02x}1327")
+}
+
+#[test]
+fn conditions_of_a_breakpoint_are_evaluated_here() {
+    let server = Server::start(&program_of("conditions.bin", &COUNTER));
+    let mut client = Client::plainly(&server);
+    let features = client.ask("qSupported:swbreak+");
+    assert!(features.contains(";ConditionalBreakpoints+"), "{features}");
+    let mut goes = |set: &str, go: &str, count: &str| {
+        assert_eq!(client.ask(set), "OK");
+        let (stop, _) = client.go(go);
+        assert!(stop.starts_with("T05swbreak:;"), "{stop}");
+        assert_eq!(client.ask("pa"), format!("{count}000000"), "{set}");
+        // As GDB does to get past it.
+        assert_eq!(client.ask("z0,80000008,4"), "OK");
+        client.go("vCont;s");
+    };
+    let set = |what: &str| format!("Z0,80000008,4;{what}");
+    goes(&set(&counted(5)), "vCont;c", "05");
+    let either = counted(9) + &counted(7);
+    goes(&set(&either), "vCont;c", "07");
+    goes(&set(&either), "vCont;c", "09");
+    goes(&set(&either), "bc", "09");
+    goes(&set(&counted(3)), "bc", "03");
+    // These cannot be told, so that GDB has to: something unknown, a division by
+    // zero, no memory, and floating point. The next time counts.
+    goes(&set("X1,30"), "vCont;c", "04");
+    goes(&set("X6,220122000627"), "vCont;c", "05");
+    goes(&set("X4,22101a27"), "vCont;c", "06");
+    goes(&set("X4,26002b27"), "vCont;c", "07");
+}
+
+#[test]
+fn a_condition_is_replaced_where_the_breakpoint_stays() {
+    let server = Server::start(&program_of("replaced.bin", &COUNTER));
+    let mut client = Client::plainly(&server);
+    client.ask("qSupported:swbreak+");
+    for (place, count) in [
+        (format!("Z0,80000008,4;{}", counted(5)), "05"),
+        (format!("Z0,80000008,4;{}", counted(8)), "08"),
+        // Now it counts always.
+        ("Z0,80000008,4".into(), "09"),
+        (format!("Z0,80000008,4;{}", counted(12)), "0c"),
+    ] {
+        // Away from where it is. Before that, what is said does not count yet.
+        client.go("vCont;s");
+        assert_eq!(client.ask(&place), "OK");
+        let (stop, _) = client.go("vCont;c");
+        assert!(stop.starts_with("T05swbreak:;"), "{stop}");
+        assert_eq!(client.ask("pa"), format!("{count}000000"));
+    }
+}
+
+/// GDB does not say where it wants to stop itself if it has a breakpoint there
+/// already, so a condition that is not said again hides nothing.
+#[test]
+fn a_condition_counts_only_while_gdb_stands_by_it() {
+    let server = Server::start(&program_of("trusted.bin", &COUNTER));
+    let mut client = Client::plainly(&server);
+    client.ask("qSupported:swbreak+");
+    let set = |place: u64, count| format!("Z0,8000000{place:x},4;{}", counted(count));
+    let mut does = |packets: &[&str], place: &str, count: &str| {
+        for packet in packets {
+            match *packet {
+                "c" | "s" => _ = client.go(&format!("vCont;{packet}")),
+                _ => _ = client.ask(packet),
+            }
+        }
+        let at = (client.ask("p20"), client.ask("pa"));
+        assert_eq!(at, (format!("{place}000080"), format!("{count}000000")));
+    };
+    let never = set(8, 100);
+    does(&[&set(4, 3), &never, "c"], "04", "03");
+    // It has stopped for a reason, so what was said before does not count.
+    does(&["z0,80000004,4", "s", &set(4, 6), "c"], "08", "04");
+    // This stop had none, and changes nothing for others.
+    does(&["z0,80000008,4", "s", &never, "c"], "04", "06");
+    // A step leads elsewhere than to the next instruction, as for a call.
+    does(&["z0,80000004,4", "s"], "08", "07");
+    let new = ["z0,80000008,4", "qfThreadInfo", "s", &never];
+    does(&new, "0c", "07");
+    does(&["s", "c"], "08", "08");
+    // To say it again proves nothing until GDB has shown a stop.
+    does(&["z0,80000008,4", "s", &never, "c"], "08", "09");
+    // One over a range may have.
+    does(&new, "0c", "09");
+    does(&["vCont;r8000000c,80000010:1", "c"], "08", "0a");
+    // Once the machine has run, a step is one over a breakpoint, wherever it leads.
+    does(&new, "0c", "0a");
+    does(&[&set(12, 12), "c"], "0c", "0c");
+    does(
+        &["z0,8000000c,4", "s", &never, &set(12, 14), "c"],
+        "0c",
+        "0e",
+    );
+    // It shows the stop to its user, who wants something else.
+    does(
+        &["z0,8000000c,4", "s", &never, "qfThreadInfo", "c"],
+        "08",
+        "0f",
+    );
 }

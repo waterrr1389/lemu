@@ -18,6 +18,7 @@ use std::{
 };
 
 const LEDGER: &str = "ledger.elf";
+const LEDGER_32: &str = "ledger32.elf";
 const CALLS: &str = "calls.elf";
 /// The directory of the program, which its debug information starts from.
 const SOURCES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/gdb");
@@ -1681,6 +1682,7 @@ fn a_long_way_back_can_be_interrupted() {
             "echo searching\\n",
             "reverse-continue",
             "print idle > 0 && idle <= $late",
+            "info breakpoints",
             "delete",
             "watch ledger.limit",
             "reverse-continue",
@@ -1703,6 +1705,8 @@ fn a_long_way_back_can_be_interrupted() {
             "Program received signal SIGINT, Interrupt.",
             "+print idle",
             "= 1",
+            // So it was LeMU that searched, and not GDB between two stops.
+            "stop only if idle < 0 (target evals)",
             "Old value = 429496729690",
             "New value = 90",
             "= 9",
@@ -2392,4 +2396,717 @@ fn a_function_can_be_called_on_another_hart_in_the_past() {
         !format!("{text}{errors}").contains("main.2"),
         "{text}\n{errors}"
     );
+}
+
+/// Who evaluates a condition if LeMU offers to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum By {
+    Lemu,
+    /// It cannot be translated.
+    Gdb,
+}
+
+/// Runs to breakpoints with conditions, forward and back, and returns what GDB says
+/// about them. `mode` is that of `set breakpoint condition-evaluation`. The way
+/// forward ends at one of the `limits`, and the way back at `first`: at the very
+/// beginning GDB stays with the hart that it looked at last, which depends on what it
+/// was asked before.
+fn conditional(
+    connect: &dyn Fn(&[&str]) -> Gdb,
+    mode: &str,
+    limits: &[&str],
+    first: &str,
+    conditions: &[(&str, &str, By)],
+) -> String {
+    let mut commands = vec![format!("set breakpoint condition-evaluation {mode}")];
+    let mut add = |command: &str| commands.push(command.into());
+    let limits: Vec<_> = limits.iter().map(|at| format!("break {at}")).collect();
+    // There has to be a past to go back through.
+    limits.iter().for_each(|limit| add(limit));
+    add("continue");
+    add("continue");
+    add("delete");
+    for (place, condition, _) in conditions {
+        for (from, go) in [("start", "continue"), ("end", "reverse-continue")] {
+            add(&format!("monitor goto {from}"));
+            // GDB learns where that is.
+            add("stepi");
+            add(&format!("break {place} if {condition}"));
+            if go == "continue" {
+                limits.iter().for_each(|limit| add(limit));
+            } else {
+                add(&format!("break {first}"));
+            }
+            for _ in 0..2 {
+                add(go);
+                add("print $_thread");
+                add("monitor print step");
+            }
+            add("info breakpoints");
+            add("delete");
+        }
+    }
+    let commands: Vec<_> = commands.iter().map(|command| &**command).collect();
+    let (text, errors) = connect(&commands).finish();
+    let (_, text) = text.split_once("+delete").expect(&errors);
+    // The first lines name the port.
+    let errors: Vec<_> = errors
+        .lines()
+        .skip_while(|line| !line.contains(" = "))
+        .collect();
+    format!("{text}\n{}", errors.join("\n"))
+}
+
+/// What GDB says is the same whoever evaluates the conditions.
+#[track_caller]
+fn assert_same_stops(
+    connect: &dyn Fn(&[&str]) -> Gdb,
+    limits: &[&str],
+    first: &str,
+    conditions: &[(&str, &str, By)],
+) {
+    let of_gdb = conditional(connect, "host", limits, first, conditions);
+    let of_lemu = conditional(connect, "auto", limits, first, conditions);
+    let evaluators = |text: &str| -> Vec<By> {
+        let lines = text.lines().filter(|line| line.contains("stop only if"));
+        let by = |line: &str| match line.ends_with(" (target evals)") {
+            true => By::Lemu,
+            false => By::Gdb,
+        };
+        lines.map(by).collect()
+    };
+    assert!(
+        evaluators(&of_gdb).iter().all(|by| *by == By::Gdb),
+        "{of_gdb}"
+    );
+    let expected: Vec<_> = conditions.iter().flat_map(|c| [c.2, c.2]).collect();
+    assert_eq!(evaluators(&of_lemu), expected, "{of_lemu}");
+    let plain = |text: String| {
+        let text = text.replace(" (target evals)", "");
+        text.replace(" (host evals)", "")
+    };
+    let (of_gdb, of_lemu) = (plain(of_gdb), plain(of_lemu));
+    for (ours, theirs) in of_lemu.lines().zip(of_gdb.lines()) {
+        assert_eq!(ours, theirs, "\n{of_lemu}\n--- GDB alone:\n{of_gdb}");
+    }
+    assert_eq!(of_lemu, of_gdb);
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn conditions_on_the_stack_hold_where_gdb_says() {
+    if only_lemu("QEMU evaluates no conditions") {
+        return;
+    }
+    use By::{Gdb as Theirs, Lemu as Ours};
+    let conditions = [
+        ("deposit", "amount == 50", Ours),
+        ("deposit", "account->balance > 1050", Ours),
+        ("deposit", "account == &savings", Ours),
+        ("deposit", "account->owner[0] == 115", Ours),
+        // The next of the last account is nowhere, so reading that fails.
+        ("deposit", "account->next->balance == 20", Ours),
+        (
+            "deposit",
+            "account->next && account->next->balance == 20",
+            Ours,
+        ),
+        ("deposit", "*(int *)0 == 1", Ours),
+        // By zero at first.
+        ("deposit", "amount / account->deposits == 30", Ours),
+        ("deposit", "account->deposits % 2 == 1", Ours),
+        ("deposit", "-amount < -60", Ours),
+        ("deposit", "-amount / 7 == -8 || -amount % 7 == -3", Ours),
+        ("deposit", "(unsigned)-amount > 0xffffffc0", Ours),
+        ("deposit", "amount * 1000000 * 100 < 0", Ours),
+        ("deposit", "(amount << 26) > 0", Ours),
+        ("deposit", "(-amount >> 3) == -4", Ours),
+        (
+            "deposit",
+            "((unsigned)-amount >> 28) == 15 && amount >= 40",
+            Ours,
+        ),
+        ("deposit", "(char)(amount * 3) > 200", Ours),
+        ("deposit", "(signed char)(amount * 3) < 0", Ours),
+        ("deposit", "(short)(amount * 1000) < 0", Ours),
+        ("deposit", "!(amount & 16) && (amount | 1) != 41", Ours),
+        ("deposit", "(amount ^ 8) == 38 || ~amount == -81", Ours),
+        (
+            "deposit",
+            "amount > 30 ? ledger.total < 200 : ledger.total == 0",
+            Ours,
+        ),
+        ("deposit", "$a1 == 30", Ours),
+        ("deposit", "$pc == 0 || $sp == 0", Ours),
+        ("deposit", "*(long *)($sp - 100) != 0", Ours),
+        ("pay", "day == 3 || day == 8", Ours),
+        // The breakpoint that ends the way forward has no condition, so there GDB is
+        // asked anyway.
+        ("ledger.c:44", "value / 10 == 5", Ours),
+        ("deposit", "ledger.receipts[amount / 10 - 1] == 0", Ours),
+        // GDB keeps these for itself.
+        ("deposit", "account->owner[0] == 's'", Theirs),
+        ("deposit", "$_streq(account->owner, \"wages\")", Theirs),
+        ("deposit", "$nothing == 1", Theirs),
+    ];
+    for program in [LEDGER, LEDGER_32] {
+        let server = std::cell::RefCell::new(None);
+        let connect = |commands: &[&str]| {
+            let fresh = Server::start(&Path::new(SOURCES).join(program));
+            let gdb = Gdb::start(&fresh, Path::new(program), commands);
+            *server.borrow_mut() = Some(fresh);
+            gdb
+        };
+        assert_same_stops(&connect, &["print_number"], "main", &conditions);
+    }
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6"]
+fn conditions_in_xv6_hold_where_gdb_says() {
+    if only_lemu("QEMU evaluates no conditions") {
+        return;
+    }
+    use By::{Gdb as Theirs, Lemu as Ours};
+    let conditions = [
+        // Locals in registers, behind the line that sets them.
+        ("kalloc.c:62", "kmem.freelist != r->next", Ours),
+        ("kalloc.c:62", "((uint64)r >> 12) % 100 == 7", Ours),
+        ("kfree", "(uint64)pa == 0x80ff0000", Ours),
+        ("kalloc", "kmem.freelist->next == 0", Ours),
+        (
+            "bget",
+            "blockno == 33 && bcache.head.next->refcnt == 0",
+            Ours,
+        ),
+        ("bget", "bcache.buf[blockno % 30].valid", Ours),
+        (
+            "wakeup",
+            "proc[0].pid == 1 && (int)proc[0].state == 2",
+            Ours,
+        ),
+        // An enum is nothing that GDB translates.
+        ("wakeup", "proc[0].state == SLEEPING", Theirs),
+        ("syscall", "((struct proc *)$tp)->pid == 1", Ours),
+        ("syscall.c:143", "num == 15", Ours),
+        ("syscall.c:142", "p->trapframe->a7 == 7", Ours),
+        ("acquire", "lk == &kmem.lock && lk->cpu == 0", Ours),
+        ("acquire", "lk->name[0] == 112 && $satp != 0", Ours),
+        ("devintr", "$tp == 1", Ours),
+        ("devintr", "$priv == 1 && ($sstatus & 256)", Ours),
+        // Nothing is mapped there in the kernel.
+        ("syscall", "*(int *)0x10 == 1", Ours),
+        ("syscall", "cpuid() == 0", Theirs),
+    ];
+    for harts in [1, 3] {
+        let server = std::cell::RefCell::new(None);
+        let connect = |commands: &[&str]| {
+            let fresh = Server::xv6_on(harts);
+            let gdb = Gdb::xv6(&fresh, commands);
+            *server.borrow_mut() = Some(fresh);
+            gdb
+        };
+        // It is called for init and for the shell, and then for nobody. A few at a time,
+        // since GDB alone takes long.
+        for conditions in conditions.chunks(4) {
+            assert_same_stops(&connect, &["kexec"], "kinit", conditions);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_condition_that_does_not_hold_hides_no_other_stop() {
+    if only_lemu("QEMU evaluates no conditions") {
+        return;
+    }
+    let server = Server::ledger();
+    let (text, _) = debug(
+        &server,
+        &[
+            "break pay",
+            "continue",
+            // Where the line after the next begins, and where `deposit` returns to.
+            "break 39 if amount == 78",
+            "next",
+            "next",
+            "continue",
+            "break deposit",
+            "continue",
+            "up",
+            "break *$pc if amount == 77",
+            "down",
+            "delete 1 2 3",
+            "finish",
+            "delete",
+            // Another condition for the same breakpoint, and then none.
+            "break deposit if amount == 30",
+            "continue",
+            "condition 5 amount == 50",
+            "continue",
+            "condition 5",
+            "continue",
+            // Two at one place.
+            "break deposit if amount == 80",
+            "condition 5 amount == 90",
+            "continue",
+            "continue",
+            "disable 5",
+            "reverse-continue",
+        ],
+    );
+    assert_order(
+        &text,
+        &[
+            "+next",
+            "38\t",
+            "+next",
+            "39\t  return amount;",
+            "+continue",
+            "+finish",
+            "pay (account=0x80001000 <savings>, day=2)",
+            "+break deposit if amount == 30",
+            "amount=30",
+            "+condition 5 amount == 50",
+            "amount=50",
+            "+condition 5",
+            "amount=60",
+            "+condition 5 amount == 90",
+            "amount=80",
+            "amount=90",
+            "+reverse-continue",
+            "amount=80",
+        ],
+    );
+}
+
+/// GDB sets breakpoints of its own to step, and says nothing if there is one of the
+/// user's already.
+#[test]
+#[ignore = "needs GDB"]
+fn conditions_that_do_not_hold_change_no_step() {
+    if only_lemu("QEMU evaluates no conditions") {
+        return;
+    }
+    // Where lines begin, and where calls return to.
+    let mut breakpoints: Vec<_> = (31..=59)
+        .map(|line| format!("break {line} if ledger.total == 12345"))
+        .collect();
+    for place in [
+        "*deposit",
+        "*pay",
+        "*print_number",
+        "*0x800000f0",
+        "*0x80000168",
+        "*0x800001d2",
+    ] {
+        breakpoints.push(format!("break {place} if ledger.total == 12345"));
+    }
+    let steps = [
+        // Over calls, into them and out of them, from lines that begin with one, too.
+        "next 3",
+        "next",
+        "step",
+        "step",
+        "step",
+        "step",
+        "finish",
+        "next",
+        "next",
+        "step",
+        "step",
+        "step",
+        "finish",
+        "next",
+        "until",
+        "until",
+        "next",
+        "stepi",
+        "nexti",
+        "nexti 9",
+        "stepi 40",
+        "finish",
+        "advance deposit",
+        "up",
+        "advance 39",
+        "step 7",
+        "next 5",
+        "until 39",
+        "nexti 30",
+        "step 11",
+        "tbreak print_number",
+        "continue",
+        "next",
+        "next",
+        "tbreak print_number",
+        "continue",
+        "finish",
+        "next",
+        // And the same back.
+        "reverse-step",
+        "reverse-step",
+        "reverse-next",
+        "reverse-next",
+        "reverse-finish",
+        "reverse-next",
+        "reverse-next",
+        "reverse-step",
+        "reverse-step",
+        "reverse-step",
+        "reverse-finish",
+        "reverse-stepi",
+        "reverse-nexti",
+        "reverse-nexti 12",
+        "reverse-step 9",
+        "reverse-next 5",
+        "reverse-finish",
+        "reverse-next 3",
+        "next 2",
+        "step 5",
+        "finish",
+        "reverse-next 2",
+        "step 3",
+        "reverse-stepi 25",
+        "finish",
+    ];
+    let run = |mode: &str, inserted: &str| {
+        let server = Server::ledger();
+        let mode = format!("set breakpoint condition-evaluation {mode}");
+        let inserted = format!("set breakpoint always-inserted {inserted}");
+        let mut commands = vec!["tbreak main", "continue", &mode, &inserted];
+        commands.extend(breakpoints.iter().map(String::as_str));
+        commands.push("echo stepping\\n");
+        for step in steps {
+            commands.extend([step, "print $pc", "print $sp", "print ledger.total"]);
+        }
+        let (text, _) = debug(&server, &commands);
+        let (_, text) = text.split_once("\nstepping\n").expect(&text);
+        text.to_string()
+    };
+    // Whether GDB takes its breakpoints away at a stop.
+    for inserted in ["off", "on"] {
+        let of_gdb = run("host", inserted);
+        assert_eq!(values(&of_gdb).len(), 3 * steps.len(), "{of_gdb}");
+        let of_lemu = run("auto", inserted);
+        for (ours, theirs) in of_lemu.lines().zip(of_gdb.lines()) {
+            assert_eq!(ours, theirs, "\n{of_lemu}\n--- GDB alone:\n{of_gdb}");
+        }
+        assert_eq!(of_lemu, of_gdb);
+    }
+}
+
+/// A breakpoint of GDB's own can be hit where it does not count, for another call of the
+/// same function. GDB then says the condition of the user's again, although its own is
+/// still there.
+#[test]
+#[ignore = "needs GDB"]
+fn conditions_that_do_not_hold_hide_no_breakpoint_of_gdb() {
+    if only_lemu("QEMU evaluates no conditions") {
+        return;
+    }
+    let never = "if ledger.total == 12345";
+    let returns = &format!("break *0x800000f0 {never}");
+    let begins = &format!("break *print_number {never}");
+    let line = &format!("break 39 {never}");
+    let always = "set breakpoint always-inserted on";
+    for commands in [
+        &["tbreak print_number", "continue", returns, "next"][..],
+        &["tbreak *0x800000ec", "continue", returns, "nexti"],
+        &[
+            "break 44",
+            "continue",
+            "continue",
+            "continue",
+            "delete",
+            begins,
+            "reverse-next",
+        ],
+        // The user's is there already when GDB sets its own.
+        &["break deposit", always, "continue", line, "finish"],
+        &["break deposit", always, "continue", line, "advance 39"],
+        // An inner call returns first, and nothing is left of what showed the setting.
+        &[
+            "break print_number",
+            "break main",
+            always,
+            "continue",
+            "continue",
+            "continue",
+            "delete",
+            returns,
+            "finish",
+        ],
+    ] {
+        let run = |mode: &str| {
+            let server = Server::ledger();
+            let mode = format!("set breakpoint condition-evaluation {mode}");
+            let mut all = vec![&*mode];
+            all.extend(commands);
+            all.extend(["print $pc", "print $sp", "print ledger.total"]);
+            let (text, _) = debug(&server, &all);
+            let values = values(&text).into_iter();
+            values.map(|value| value.to_string()).collect::<Vec<_>>()
+        };
+        let (ours, theirs) = (run("auto"), run("host"));
+        assert_eq!(theirs.len(), 3, "{commands:?}");
+        assert_eq!(ours, theirs, "{commands:?}");
+    }
+}
+
+/// Numbers that are the same in every run (SplitMix64).
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ mixed >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ mixed >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((mixed ^ mixed >> 31) % limit as u64) as usize
+    }
+
+    fn pick<'a>(&mut self, all: &[&'a str]) -> &'a str {
+        all[self.below(all.len())]
+    }
+}
+
+/// What random sessions with a program are made of.
+struct Subject<'a> {
+    /// These set the breakpoints up to the number `kept`, which stay.
+    start: &'a [&'a str],
+    kept: usize,
+    places: &'a [&'a str],
+    /// Conditions that never hold, and others.
+    never: &'a [&'a str],
+    sometimes: &'a [&'a str],
+    /// Movements that only this one has.
+    more: &'a [&'a str],
+    /// What is printed after each command.
+    shown: &'a [&'a str],
+    length: usize,
+}
+
+const MOVEMENTS: &[&str] = &[
+    "next",
+    "next",
+    "next 3",
+    "step",
+    "step",
+    "step 4",
+    "finish",
+    "finish",
+    "stepi",
+    "nexti",
+    "nexti 5",
+    "until",
+    "continue",
+    "up",
+    "down",
+    "reverse-next",
+    "reverse-step",
+    "reverse-finish",
+    "reverse-nexti",
+    "reverse-stepi 3",
+    "reverse-continue",
+];
+
+impl Subject<'_> {
+    fn breakpoint(&self, random: &mut Random) -> String {
+        let place = random.pick(self.places);
+        match random.below(20) {
+            0..14 => format!("break {place} if {}", random.pick(self.never)),
+            14..18 => format!("break {place} if {}", random.pick(self.sometimes)),
+            18 => format!("break {place}"),
+            _ => format!("tbreak {place}"),
+        }
+    }
+
+    fn session(&self, random: &mut Random) -> Vec<String> {
+        let inserted = random.pick(&["on", "off"]);
+        let mut all = vec![format!("set breakpoint always-inserted {inserted}")];
+        all.extend(self.start.iter().map(|command| command.to_string()));
+        for _ in 0..3 + random.below(10) {
+            all.push(self.breakpoint(random));
+        }
+        for _ in 0..self.length {
+            let number = self.kept + 1 + random.below(18);
+            all.push(match random.below(100) {
+                0..16 => self.breakpoint(random),
+                16..22 => format!("{} {number}", random.pick(&["delete", "disable", "enable"])),
+                22..25 => format!("condition {number} {}", random.pick(self.never)),
+                25..27 => format!("condition {number}"),
+                27..37 => {
+                    let command = random.pick(&["advance", "until"]);
+                    format!("{command} {}", random.pick(self.places))
+                }
+                37..50 if !self.more.is_empty() => random.pick(self.more).into(),
+                _ => random.pick(MOVEMENTS).into(),
+            });
+            all.extend(self.shown.iter().map(|command| command.to_string()));
+        }
+        all
+    }
+
+    /// Runs sessions once with the conditions evaluated by GDB and once by LeMU.
+    /// `LEMU_ROUNDS` sets how many, `LEMU_SEED` the number of the first.
+    fn compare(&self, rounds: u64, connect: impl Fn(&[&str]) -> (Server, Gdb)) {
+        let setting = |name: &str, usual: u64| {
+            let value = std::env::var(name).ok();
+            value.map_or(usual, |value| value.parse().unwrap())
+        };
+        let first = setting("LEMU_SEED", 1);
+        let rounds = setting("LEMU_ROUNDS", rounds);
+        let mut compared = 0;
+        for seed in first..first + rounds {
+            let session = self.session(&mut Random(seed << 20));
+            let run = |mode: &str| -> Option<Vec<String>> {
+                let mode = format!("set breakpoint condition-evaluation {mode}");
+                let mut commands = vec![&*mode];
+                commands.extend(session.iter().map(String::as_str));
+                let (_server, mut gdb) = connect(&commands);
+                if !ends(&mut gdb.child) {
+                    gdb.child.kill().unwrap();
+                    gdb.child.wait().unwrap();
+                    return None;
+                }
+                let text = gdb.output.all();
+                let (_, text) = text.split_once("+set breakpoint always").expect(&text);
+                // This comes with every stop in a call, also with one that GDB keeps to
+                // itself.
+                let lines = text
+                    .lines()
+                    .filter(|line| !line.contains("lemu: This call"));
+                Some(lines.map(str::to_string).collect())
+            };
+            // Some go to where the machine waits for ever, or take GDB too long.
+            let Some(of_gdb) = run("host") else {
+                println!("seed {seed}: GDB alone does not come to an end");
+                continue;
+            };
+            let of_lemu = run("auto");
+            let of_lemu = of_lemu.unwrap_or_else(|| panic!("seed {seed}: only LeMU is stuck"));
+            let same = of_lemu
+                .iter()
+                .zip(&of_gdb)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let around = |lines: &[String]| {
+                let end = lines.len().min(same + 6);
+                lines[same.saturating_sub(40).min(end)..end].join("\n")
+            };
+            assert!(
+                of_lemu == of_gdb,
+                "seed {seed}: LEMU_SEED={seed} LEMU_ROUNDS=1 repeats it\n\
+                 {}\n--- GDB alone:\n{}",
+                around(&of_lemu),
+                around(&of_gdb),
+            );
+            compared += 1;
+        }
+        println!("{compared} of {rounds} sessions compared");
+        assert!(
+            compared * 2 >= rounds,
+            "only {compared} of {rounds} compared"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs GDB, and takes long"]
+fn random_sessions_stop_where_gdb_says() {
+    if only_lemu("QEMU evaluates no conditions") {
+        return;
+    }
+    let lines: Vec<String> = (30..60).map(|line| line.to_string()).collect();
+    let mut places: Vec<&str> = lines.iter().map(String::as_str).collect();
+    // Functions, and where calls return to.
+    places.extend(["deposit", "pay", "print_number", "*deposit", "*pay"]);
+    places.extend(["*0x800000a8", "*0x800000f0", "*0x80000168", "*0x800001d2"]);
+    let subject = Subject {
+        start: &["tbreak main", "continue"],
+        kept: 1,
+        places: &places,
+        never: &[
+            "ledger.total == 12345",
+            "$sp == 3",
+            "account->balance == 7",
+            "amount == 78",
+        ],
+        sometimes: &[
+            "ledger.total > 60",
+            "ledger.total % 20 == 10",
+            "amount == 50",
+            "$sp > 4",
+        ],
+        more: &["print pay(&savings, 0)"],
+        shown: &["print $pc", "print $sp", "print ledger.total"],
+        length: 45,
+    };
+    subject.compare(100, |commands| {
+        let server = Server::ledger();
+        let gdb = Gdb::start(&server, Path::new(LEDGER), commands);
+        (server, gdb)
+    });
+}
+
+#[test]
+#[ignore = "needs GDB, and LEMU_XV6, and takes long"]
+fn random_sessions_with_harts_stop_where_gdb_says() {
+    if only_lemu("QEMU evaluates no conditions") {
+        return;
+    }
+    let subject = Subject {
+        // Behind `kinit`, whose loops GDB alone takes too long for.
+        start: &[
+            "tbreak main",
+            "continue",
+            "break procinit",
+            "break kexec",
+            "continue",
+        ],
+        kept: 3,
+        places: &[
+            "kalloc",
+            "kfree",
+            "acquire",
+            "release",
+            "memset",
+            "myproc",
+            "mycpu",
+            "push_off",
+            "pop_off",
+            "kalloc.c:58",
+            "kalloc.c:60",
+            "kalloc.c:62",
+            "kalloc.c:72",
+            "kalloc.c:73",
+            "kalloc.c:74",
+            "kalloc.c:75",
+            "kalloc.c:77",
+            "kalloc.c:78",
+            "initlock",
+            "mappages",
+            "walk",
+            "allocproc",
+            "scheduler",
+        ],
+        never: &["kmem.freelist == 5", "$sp == 3", "ticks == 987654321"],
+        sometimes: &["$a0 > 4", "$tp == 1", "kmem.freelist != 0"],
+        more: &[
+            "thread 1",
+            "thread 2",
+            "thread 3",
+            "set scheduler-locking on",
+            "set scheduler-locking off",
+            "set scheduler-locking step",
+            "set scheduler-locking replay",
+        ],
+        shown: &["print $pc", "print $sp", "print $tp", "print ticks"],
+        length: 18,
+    };
+    subject.compare(20, |commands| {
+        let server = Server::xv6_on(3);
+        let gdb = Gdb::xv6(&server, commands);
+        (server, gdb)
+    });
 }

@@ -5,7 +5,7 @@ use super::{
     describe,
     expr::{self, Expr, Names, Owner, Reads},
     memory,
-    stops::{Detail, Kind, Point},
+    stops::{Condition, Detail, Kind, Point},
     timeline::{Reason, Timeline},
     view::View,
 };
@@ -158,7 +158,11 @@ impl Subject {
         let start = start.filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
         let (place, rest) = expr::parse_prefix(start.unwrap_or(text), &names)?;
         let condition = match rest.strip_prefix("if ") {
-            Some(condition) => Some(self.condition(condition, place.owner())?),
+            Some(condition) => {
+                let condition: Arc<dyn Condition> =
+                    Arc::new(self.condition(condition, place.owner())?);
+                Some(condition)
+            }
             None if rest.is_empty() => None,
             None => {
                 return Err(format!(
