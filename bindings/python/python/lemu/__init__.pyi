@@ -167,7 +167,8 @@ class Machine:
         page open too, there at `position`."""
     @staticmethod
     def open(data: bytes, limit: int = ...) -> Machine:
-        """Executes a saved execution again. Refuses more than `limit` steps."""
+        """Executes a saved execution again. Refuses more than `limit` steps, and
+        machines with several harts."""
 
     def __eq__(self, other: object, /) -> bool:
         """Whether the present states are equal, whatever led to them."""

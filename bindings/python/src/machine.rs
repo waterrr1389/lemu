@@ -521,8 +521,11 @@ impl Machine {
     #[pyo3(signature = (data, limit=10_000_000_000))]
     fn open(py: Python<'_>, data: Vec<u8>, limit: u64) -> PyResult<Self> {
         let saved = Saved::from_bytes(&data).map_err(refuse)?;
-        if saved.source.harts > 1 {
-            return Err(refuse("a Machine has only one hart yet".into()));
+        let harts = saved.source.harts;
+        if harts > 1 {
+            return Err(refuse(format!(
+                "this execution has {harts} harts, and a Machine has only one yet"
+            )));
         }
         let (program, run) = py.detach(|| saved.open(limit)).map_err(refuse)?;
         let position = saved.position;

@@ -2,8 +2,8 @@
 #![allow(clippy::single_range_in_vec_init)]
 
 use lemu::{
-    Computer, Config, Program, Stop, Symbol, SymbolKind,
-    riscv::{Ebreak, RAM_BASE, Xlen},
+    Computer, Config, Execution, Program, Saved, Source, Stop, Symbol, SymbolKind,
+    riscv::{Ebreak, RAM_BASE, Turns, Xlen},
 };
 
 const CODE: [u32; 2] = [
@@ -313,6 +313,24 @@ fn damaged_files_never_panic() {
             }
         }
     }
+}
+
+#[test]
+fn a_saved_execution_is_no_program() {
+    let source = Source {
+        name: "x".into(),
+        file: words(&CODE),
+        board: "basic".into(),
+        rv64: false,
+        memory: None,
+        disk: None,
+        harts: 2,
+        turns: Turns::default(),
+    };
+    let run = Execution::new(source.machine().unwrap().1);
+    let saved = Saved::new(source, &run, 0).to_bytes();
+    let refused = Program::load("x", &saved).err().unwrap();
+    assert!(refused.contains("saved execution"), "{refused}");
 }
 
 #[test]

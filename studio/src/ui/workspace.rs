@@ -1,7 +1,7 @@
 //! An open program: its machine, and how it is being looked at.
 
 use super::{screen::ScreenView, text_input::TextInput, viewport::Viewport, *};
-use lemu::{Computer, Input, Isa, Snapshot, Symbols, history::Event, riscv::Board};
+use lemu::{Computer, Input, Isa, Saved, Snapshot, Symbols, history::Event, riscv::Board};
 use lemu_studio::engine::{
     listing::Listing,
     machine::{has_console, takes_disk},
@@ -136,6 +136,13 @@ impl Files {
         let mut files = Vec::new();
         for path in &self.opened {
             let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            // It would be taken for a flat image, or for the disk of a program.
+            if Saved::is_saved(&bytes) {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                return Err(format!(
+                    "{name} is a saved run, which Studio cannot open; `lemu debug` can"
+                ));
+            }
             files.push((path, bytes));
         }
         files.sort_by_key(|(_, bytes)| !Program::is_elf(bytes));

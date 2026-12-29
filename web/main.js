@@ -161,7 +161,6 @@ function attempt(open) {
     stopWork("search");
     open();
   } catch (error) {
-    running = false;
     fail(error);
     return false;
   }
@@ -170,6 +169,8 @@ function attempt(open) {
 }
 
 function fail(error) {
+  // The program before stays. If it went on, it would replace the message at once.
+  setRunning(false);
   $("message").textContent = `This cannot be opened: ${error.message}.`;
   $("message").className = "bad";
 }
@@ -219,6 +220,9 @@ async function openFiles(list) {
   const files = await Promise.all(Array.from(list, async (file) => (
     { name: file.name, bytes: new Uint8Array(await file.arrayBuffer()) })));
   if (files.length === 1 && isSaved(files[0].bytes)) return openSaved(files[0].bytes);
+  if (files.some(({ bytes }) => isSaved(bytes))) {
+    return fail(new Error("a saved run is opened on its own, without other files"));
+  }
   const elves = files.filter(({ bytes }) => isElf(bytes) && bytes.length >= 64);
   const disks = files.filter((file) => !elves.includes(file));
   // The first in memory is what the machine starts.

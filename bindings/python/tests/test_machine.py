@@ -22,6 +22,15 @@ SUM = assemble(
     0x0010_0073,  # ebreak
 )
 ILLEGAL = assemble(0xFFFF_FFFF)
+# Saved by `lemu run --harts 2`, and by `lemu gdb` while one hart went on alone.
+TWO_HARTS = bytes.fromhex(
+    "4c454d55040968617274732e62696e10b7130080130e10002fa0c3016f000000"
+    "0562617369630000000205010000c801c80100b8822b832e176532"
+)
+ONE_ALONE = bytes.fromhex(
+    "4c454d55040968617274732e62696e10b7130080130e10002fa0c3016f000000"
+    "0562617369630000000205010001000a01ffffffffffffffffff011e1e0024baac27a892af7d"
+)
 
 
 def test_a_program_comes_from_a_path_or_from_bytes():
@@ -249,6 +258,19 @@ def test_saved_executions(system):
         lemu.Machine.open(data[:-1])
     with pytest.raises(ValueError, match="steps"):
         lemu.Machine.open(data, limit=10)
+
+
+@pytest.mark.parametrize("saved", [TWO_HARTS, ONE_ALONE], ids=["all", "alone"])
+def test_several_harts_are_refused(saved, tmp_path):
+    with pytest.raises(ValueError, match="2 harts"):
+        lemu.Machine.open(saved)
+    # Nor is it taken for a program.
+    path = tmp_path / "harts.lemu"
+    path.write_bytes(saved)
+    for program in [saved, path]:
+        for board in [None, "virt"]:
+            with pytest.raises(ValueError, match="saved execution"):
+                lemu.Machine(program, board=board)
 
 
 def test_saving_keeps_what_has_not_arrived():

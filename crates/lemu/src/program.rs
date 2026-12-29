@@ -1,7 +1,7 @@
 //! RISC-V programs as loaded from a file, with their symbols.
 
 use crate::{
-    Computer, Config, Machine, Symbols,
+    Computer, Config, Machine, Saved, Symbols,
     elf::{self, Elf},
     riscv::{RAM_BASE, Xlen},
 };
@@ -46,10 +46,13 @@ struct Target {
 
 impl Program {
     /// Loads an ELF executable, recognized by its magic number, or else a flat
-    /// image for the start of RAM.
+    /// image for the start of RAM. A [saved execution](crate::Saved) is refused, as
+    /// its bytes are no code.
     pub fn load(name: &str, file: &[u8]) -> Result<Self, String> {
         if Self::is_elf(file) {
             Self::from_elf(name, file)
+        } else if Saved::is_saved(file) {
+            Err("this is a saved execution, not a program".into())
         } else {
             Self::flat(name, file, RAM_BASE)
         }

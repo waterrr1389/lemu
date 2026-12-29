@@ -241,6 +241,48 @@ const scenarios = {
     assert.match(await text("#message"), /cannot be opened/);
   },
 
+  async "a machine with several harts is refused, and the one before stays"() {
+    await open(page);
+    await until("the prompt", consoleShows("\n> "));
+    const before = await evaluate(`document.querySelector("#program").value`);
+    // Saved by `lemu run --harts 2`, and by `lemu gdb` while one hart went on alone.
+    const saved = {
+      "two.lemu": "4c454d55040968617274732e62696e10b7130080130e10002fa0c3016f000000"
+        + "0562617369630000000205010000c801c80100b8822b832e176532",
+      "alone.lemu": "4c454d55040968617274732e62696e10b7130080130e10002fa0c3016f000000"
+        + "0562617369630000000205010001000a01ffffffffffffffffff011e1e0024baac27a892af7d",
+    };
+    const folder = await mkdtemp(join(tmpdir(), "lemu-harts-"));
+    try {
+      for (const [name, bytes] of Object.entries(saved)) {
+        await writeFile(join(folder, name), Buffer.from(bytes, "hex"));
+      }
+      await writeFile(join(folder, "bad.elf"), "\x7fELF".padEnd(64, "x"));
+      const kernel = join(root, "programs/system-nemu.elf");
+      for (const [files, reason] of [
+        [[join(folder, "two.lemu")], /several harts/],
+        [[join(folder, "alone.lemu")], /several harts/],
+        // Nor is it the disk of a program.
+        [[kernel, join(folder, "two.lemu")], /saved/],
+        [[join(folder, "bad.elf")], /cannot be opened/],
+      ]) {
+        // While it runs, it writes its own messages.
+        if (await text("#run") === "Run") await click("#run");
+        await until("the machine to run", `document.querySelector("#message").textContent === ""`);
+        const { root: { nodeId } } = await call("DOM.getDocument");
+        const input = await call("DOM.querySelector", { nodeId, selector: "#file" });
+        await call("DOM.setFileInputFiles", { nodeId: input.nodeId, files });
+        await until("the refusal", `document.querySelector("#message").textContent !== ""`);
+        await pause(200);
+        assert.match(await text("#message"), reason);
+        assert.equal(await text("#run"), "Run");
+        assert.equal(await evaluate(`document.querySelector("#program").value`), before);
+      }
+    } finally {
+      await rm(folder, { recursive: true });
+    }
+  },
+
   async "a program goes on while its memory is looked at"() {
     await open(page);
     await until("the prompt", consoleShows("\n> "));
