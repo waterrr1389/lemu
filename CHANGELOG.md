@@ -6,6 +6,12 @@ may change the interface.
 
 ## Unreleased
 
+## 0.2.1 - 2026-12-30
+
+### Added
+
+- `lemu serve` is listed in the MCP Registry as `io.github.waterrr1389/lemu`.
+
 ## 0.2.0 *Infinity* - 2026-12-30
 
 The first version to be published.
