@@ -2,7 +2,7 @@
 
 use crate::{
     debug,
-    load::{self, Loaded},
+    load::Loaded,
     number::grouped,
     run::{self, ConsoleOptions, Run},
 };
@@ -44,10 +44,17 @@ pub struct Options {
     #[arg(short, long, value_name = "FILE")]
     elf: Option<PathBuf>,
     /// The devices and memory: nemu or npc, instead of what the program is for
-    #[arg(short, long, value_name = "NAME", value_parser = load::board)]
+    #[arg(short, long, value_name = "NAME", value_parser = board)]
     machine: Option<&'static Board>,
     #[command(flatten)]
     console: ConsoleOptions,
+}
+
+fn board(name: &str) -> Result<&'static Board, String> {
+    Board::find(name).ok_or_else(|| {
+        let names: Vec<_> = Board::ALL.iter().map(|board| board.name).collect();
+        format!("there are {}", names.join(", "))
+    })
 }
 
 /// Instructions in the log, NEMU's preset for its trace.

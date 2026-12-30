@@ -279,12 +279,7 @@ impl<C: Target> Debugger<C> {
                 ),
                 command(&["answer"], "NUMBER", "answer a read from outside", answer),
                 command(&["key"], "NAME", "press and release a key", key),
-                command(
-                    &["interrupt"],
-                    "CAUSE",
-                    "raise interrupt 3, 7 or 11",
-                    interrupt,
-                ),
+                command(&["interrupt"], "CAUSE", C::INTERRUPT, interrupt),
             ],
         ),
         (
@@ -355,12 +350,13 @@ out of date.";
 
 const LANGUAGE: &str = "\
 Expressions have the operators of C. Values are unsigned. Names are registers
-(a0, x10, pc, mepc), symbols, which stand for their address, and `step`, the
-position. `*counter` is the word at that address, and u8[...], u16[...],
-u32[...], u64[...] are other sizes. If the program translates addresses, all of
-these are its own; p8[...] to p64[...] take physical ones. `$a0` is the register
-even if a symbol has that name. A floating point register stands for its bits;
-`set fa0 = 1.5` gives it a number, and 1.5f one of single precision.
+(a0, pc, mepc, or x0, sp, elr_el1), symbols, which stand for their address, and
+`step`, the position. `*counter` is the word at that address, and u8[...],
+u16[...], u32[...], u64[...] are other sizes. If the program translates
+addresses, all of these are its own; p8[...] to p64[...] take physical ones.
+`$a0` is the register even if a symbol has that name. A floating point register
+stands for its bits; `set fa0 = 1.5` gives it a number, and 1.5f one of single
+precision.
 Numbers have as many bits as a register. Where registers have 32, those from
 u64[...], floating point registers and `step` have 64, and so has what is
 computed from them.
@@ -1338,7 +1334,7 @@ fn key<C: Target>(debugger: &mut Debugger<C>, name: &str) -> Result<String, Stri
 fn interrupt<C: Target>(debugger: &mut Debugger<C>, text: &str) -> Result<String, String> {
     let cause = text
         .parse()
-        .map_err(|_| "give a cause: 3 software, 7 timer, 11 external")?;
+        .map_err(|_| format!("give a number to {}", C::INTERRUPT))?;
     let hart = debugger.subject().machine().hart();
     debugger.send(vec![C::interrupt(hart, cause)])
 }

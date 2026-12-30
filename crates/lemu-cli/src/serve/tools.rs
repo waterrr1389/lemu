@@ -16,7 +16,7 @@ use crate::{
     run::Run,
 };
 use lemu::{
-    Location, OnHart,
+    Location, OnHart, aarch64,
     history::Stepper,
     riscv::{
         self, Turns,
@@ -34,7 +34,8 @@ const RUN_LIMIT: u64 = 200_000_000;
 /// Most steps whose effects are listed at once.
 const LISTED: u64 = 200;
 
-pub struct Tool<C: Target> {
+/// Something that can be asked for, whatever kind of machine it is about.
+pub struct Tool {
     pub name: &'static str,
     pub about: &'static str,
     /// Properties of a JSON schema.
@@ -42,16 +43,18 @@ pub struct Tool<C: Target> {
     pub required: &'static [&'static str],
     /// Whether it only looks.
     looks: bool,
-    pub action: Action<C>,
+    action: Action,
 }
 
 /// What a tool does.
-pub enum Action<C: Target> {
-    /// It makes a machine, of the kind that the program asks for.
-    Load,
-    /// It works with the machines of one kind.
-    On(fn(&mut Machines<C>, &Arguments) -> Result<Reply, String>),
+enum Action {
+    /// It is about machines of all kinds.
+    All(fn(&mut Server, &Arguments) -> Outcome),
+    /// It works with a machine of one kind: the same function for each.
+    On(Work<riscv::Machine>, Work<aarch64::Machine>),
 }
+
+type Work<C> = fn(&mut Machines<C>, &Arguments) -> Outcome;
 
 pub enum Reply {
     Data(Value),
@@ -67,7 +70,7 @@ impl From<Map<String, Value>> for Reply {
 
 type Outcome = Result<Reply, String>;
 
-impl<C: Target> Tool<C> {
+impl Tool {
     /// The form of the Model Context Protocol.
     pub fn describe(&self) -> Value {
         json!({
@@ -106,365 +109,403 @@ fn hart() -> Value {
 fn location() -> Value {
     json!({
         "type": "string",
-        "description": "A register (`a0`, `mepc`), memory (`*0x80001000`, `*counter`, `u8[sp + 3]`), \
+        "description": "A register (`a0`, `x0`, `mepc`, `elr_el1`), memory (`*0x80001000`, `*counter`, `u8[sp + 3]`), \
                         or an address or object, which means the value there",
     })
 }
 
-impl<C: Target> Machines<C> {
-    const TOOLS: &'static [Tool<C>] = &[
-        Tool {
-            name: "load",
-            about: "Make a machine from a RISC-V ELF file, a flat image, or a run saved by `save`. \
+pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "load",
+        about: "Make a machine from an ELF file for RISC-V or AArch64, a flat image, or a run saved by `save`. \
                 It stops before the first instruction, or where the run was saved.",
-            parameters: || {
-                let boards: Vec<_> = lemu::riscv::Board::ALL.iter().map(|b| b.name).collect();
-                json!({
-                    "path": {"type": "string"},
-                    "name": {"type": "string", "description": "What to call the machine; `main` if free"},
-                    "machine": {
-                        "type": "string",
-                        "enum": boards,
-                        "description": "Devices around the processor; follows from the program if left out",
-                    },
-                    "memory": {"type": "string", "description": "Size of the RAM, such as `32M`"},
-                    "disk": {
-                        "type": "string",
-                        "description": "File with the contents of the disk; it is never changed",
-                    },
-                    "rv64": {"type": "boolean", "description": "Run a flat image as a 64-bit program"},
-                    "args": {"type": "string", "description": "The arguments of an AM program"},
-                    "harts": {
-                        "type": "integer",
-                        "description": "How many harts take turns on the memory, from 1 to 8; 1 if left out",
-                    },
-                    "turns": {
-                        "type": "integer",
-                        "description": "Steps of a turn on average; shorter ones show races more often",
-                    },
-                    "seed": {
-                        "type": "integer",
-                        "description": "Another order of the harts for each number; the same one repeats a run",
-                    },
-                })
-            },
-            required: &["path"],
-            looks: false,
-            action: Action::Load,
+        parameters: || {
+            json!({
+                "path": {"type": "string"},
+                "name": {"type": "string", "description": "What to call the machine; `main` if free"},
+                "machine": {
+                    "type": "string",
+                    "enum": load::board_names(),
+                    "description": "Devices around the processor; follows from the program if left out",
+                },
+                "memory": {"type": "string", "description": "Size of the RAM, such as `32M`"},
+                "disk": {
+                    "type": "string",
+                    "description": "File with the contents of the disk; it is never changed",
+                },
+                "rv64": {"type": "boolean", "description": "Run a flat image as a 64-bit program"},
+                "args": {"type": "string", "description": "The arguments of an AM program"},
+                "harts": {
+                    "type": "integer",
+                    "description": "How many harts take turns on the memory, from 1 to 8; 1 if left out",
+                },
+                "turns": {
+                    "type": "integer",
+                    "description": "Steps of a turn on average; shorter ones show races more often",
+                },
+                "seed": {
+                    "type": "integer",
+                    "description": "Another order of the harts for each number; the same one repeats a run",
+                },
+            })
         },
-        Tool {
-            name: "run",
-            about: "Run to the first of several stops, forwards or backwards in time. Backwards it \
+        required: &["path"],
+        looks: false,
+        action: Action::All(Server::load),
+    },
+    Tool {
+        name: "run",
+        about: "Run to the first of several stops, forwards or backwards in time. Backwards it \
                 ends before the step in question. Says why it ended and what was printed.",
-            parameters: || {
-                json!({
-                    "machine": machine(),
-                    "hart": hart(),
-                    "stops": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "`break PLACE [if CONDITION]`: before an instruction. \
-                                        `when CONDITION`: when it begins to hold. \
-                                        `watch EXPRESSION`: after a step that changed the value. \
-                                        `access ADDRESS [SIZE]`: after a read or write there.",
-                    },
-                    "back": {"type": "boolean"},
-                    "steps": {
-                        "type": ["integer", "string"],
-                        "description": "Most steps to run, such as 5000 or `2G`; forwards `200M` if left out",
-                    },
-                })
-            },
-            required: &[],
-            looks: false,
-            action: Action::On(run),
+        parameters: || {
+            json!({
+                "machine": machine(),
+                "hart": hart(),
+                "stops": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "`break PLACE [if CONDITION]`: before an instruction. \
+                                    `when CONDITION`: when it begins to hold. \
+                                    `watch EXPRESSION`: after a step that changed the value. \
+                                    `access ADDRESS [SIZE]`: after a read or write there.",
+                },
+                "back": {"type": "boolean"},
+                "steps": {
+                    "type": ["integer", "string"],
+                    "description": "Most steps to run, such as 5000 or `2G`; forwards `200M` if left out",
+                },
+            })
         },
-        Tool {
-            name: "step",
-            about: "Execute a few instructions and tell what each did. Of several harts, one is \
+        required: &[],
+        looks: false,
+        action: Action::On(run, run),
+    },
+    Tool {
+        name: "step",
+        about: "Execute a few instructions and tell what each did. Of several harts, one is \
                 stepped while the others take their turns.",
-            parameters: || {
-                json!({
-                    "machine": machine(),
-                    "hart": hart(),
-                    "steps": {"type": "integer", "description": "1 if left out"},
-                    "calls": {
-                        "type": "string",
-                        "enum": ["into", "over", "out"],
-                        "description": "Go into calls (as without this), take them as one step, or run \
-                                        until the present function has returned",
-                    },
-                    "back": {"type": "boolean"},
-                })
-            },
-            required: &[],
-            looks: false,
-            action: Action::On(step),
+        parameters: || {
+            json!({
+                "machine": machine(),
+                "hart": hart(),
+                "steps": {"type": "integer", "description": "1 if left out"},
+                "calls": {
+                    "type": "string",
+                    "enum": ["into", "over", "out"],
+                    "description": "Go into calls (as without this), take them as one step, or run \
+                                    until the present function has returned",
+                },
+                "back": {"type": "boolean"},
+            })
         },
-        Tool {
-            name: "goto",
-            about: "Go to any position that has been executed.",
-            parameters: || {
-                json!({
-                    "machine": machine(),
-                    "hart": hart(),
-                    "position": {"type": ["integer", "string"], "description": "A step count, `start` or `end`"},
-                })
-            },
-            required: &["position"],
-            looks: false,
-            action: Action::On(goto),
+        required: &[],
+        looks: false,
+        action: Action::On(step, step),
+    },
+    Tool {
+        name: "goto",
+        about: "Go to any position that has been executed.",
+        parameters: || {
+            json!({
+                "machine": machine(),
+                "hart": hart(),
+                "position": {"type": ["integer", "string"], "description": "A step count, `start` or `end`"},
+            })
         },
-        Tool {
-            name: "registers",
-            about: "All registers, and the control registers that are not zero.",
-            parameters: || json!({"machine": machine(), "hart": hart()}),
-            required: &[],
-            looks: true,
-            action: Action::On(registers),
+        required: &["position"],
+        looks: false,
+        action: Action::On(goto, goto),
+    },
+    Tool {
+        name: "registers",
+        about: "All registers, and the control registers that are not zero.",
+        parameters: || json!({"machine": machine(), "hart": hart()}),
+        required: &[],
+        looks: true,
+        action: Action::On(registers, registers),
+    },
+    Tool {
+        name: "evaluate",
+        about: "The values of expressions, such as `a0 - *limit` or `u8[buffer + 2]`.",
+        parameters: || {
+            json!({
+                "machine": machine(),
+                "hart": hart(),
+                "expressions": {"type": "array", "items": {"type": "string"}},
+            })
         },
-        Tool {
-            name: "evaluate",
-            about: "The values of expressions, such as `a0 - *limit` or `u8[buffer + 2]`.",
-            parameters: || {
-                json!({
-                    "machine": machine(),
-                    "hart": hart(),
-                    "expressions": {"type": "array", "items": {"type": "string"}},
-                })
-            },
-            required: &["expressions"],
-            looks: true,
-            action: Action::On(evaluate),
+        required: &["expressions"],
+        looks: true,
+        action: Action::On(evaluate, evaluate),
+    },
+    Tool {
+        name: "memory",
+        about: "Read memory as words, bytes, or text up to the first zero.",
+        parameters: || {
+            json!({
+                "machine": machine(),
+                "hart": hart(),
+                "address": {"type": ["string", "integer"], "description": "An expression, such as `sp`"},
+                "size": {"type": ["integer", "string"], "description": "In bytes; 64 if left out"},
+                "as": {"type": "string", "enum": ["words", "bytes", "text"]},
+            })
         },
-        Tool {
-            name: "memory",
-            about: "Read memory as words, bytes, or text up to the first zero.",
-            parameters: || {
-                json!({
-                    "machine": machine(),
-                    "hart": hart(),
-                    "address": {"type": ["string", "integer"], "description": "An expression, such as `sp`"},
-                    "size": {"type": ["integer", "string"], "description": "In bytes; 64 if left out"},
-                    "as": {"type": "string", "enum": ["words", "bytes", "text"]},
-                })
-            },
-            required: &["address"],
-            looks: true,
-            action: Action::On(memory),
+        required: &["address"],
+        looks: true,
+        action: Action::On(memory, memory),
+    },
+    Tool {
+        name: "code",
+        about: "Disassemble instructions.",
+        parameters: || {
+            json!({
+                "machine": machine(),
+                "hart": hart(),
+                "at": {"type": ["string", "integer"], "description": "Where to begin, such as `main`; the pc if left out"},
+                "count": {"type": "integer", "description": "16 if left out"},
+            })
         },
-        Tool {
-            name: "code",
-            about: "Disassemble instructions.",
-            parameters: || {
-                json!({
-                    "machine": machine(),
-                    "hart": hart(),
-                    "at": {"type": ["string", "integer"], "description": "Where to begin, such as `main`; the pc if left out"},
-                    "count": {"type": "integer", "description": "16 if left out"},
-                })
-            },
-            required: &[],
-            looks: true,
-            action: Action::On(code),
-        },
-        Tool {
-            name: "add_symbols",
-            about: "Take names from another ELF file: from a kernel that the program loads (`vmlinux`), \
+        required: &[],
+        looks: true,
+        action: Action::On(code, code),
+    },
+    Tool {
+        name: "add_symbols",
+        about: "Take names from another ELF file: from a kernel that the program loads (`vmlinux`), \
                 or with `user` from a program or library that runs in processes. Names of the \
                 latter count only where the memory of the process holds the code of the file.",
-            parameters: || {
-                json!({
-                    "machine": machine(),
-                    "path": {"type": "string"},
-                    "user": {"type": "boolean", "description": "Whether it runs in user mode, in processes"},
-                    "offset": {
-                        "type": "string",
-                        "description": "What to add to the addresses in the file, such as `0x2aaaaaa000` \
-                                        or `-0x1000`; only if it runs elsewhere than it was linked for",
-                    },
-                })
-            },
-            required: &["path"],
-            looks: false,
-            action: Action::On(add_symbols),
-        },
-        Tool {
-            name: "symbols",
-            about: "Functions and objects of the program, with address and size.",
-            parameters: || {
-                json!({
-                    "machine": machine(),
-                    "hart": hart(),
-                    "containing": {"type": "string", "description": "Part of the name"},
-                })
-            },
-            required: &[],
-            looks: true,
-            action: Action::On(symbols),
-        },
-        Tool {
-            name: "stack",
-            about: "The open calls, innermost first, with the position each call was made at.",
-            parameters: || json!({"machine": machine(), "hart": hart()}),
-            required: &[],
-            looks: true,
-            action: Action::On(stack),
-        },
-        Tool {
-            name: "trace",
-            about: "The latest steps before the present position and what each did.",
-            parameters: || {
-                json!({
-                    "machine": machine(),
-                    "steps": {"type": "integer", "description": "10 if left out, at most 200"},
-                })
-            },
-            required: &[],
-            looks: true,
-            action: Action::On(trace),
-        },
-        Tool {
-            name: "last_write",
-            about: "The step that wrote a register or memory last, before the present position.",
-            parameters: || json!({"machine": machine(), "hart": hart(), "location": location()}),
-            required: &["location"],
-            looks: true,
-            action: Action::On(last_write),
-        },
-        Tool {
-            name: "origin",
-            about: "Where a value came from: every place it was copied from, the latest first, up to \
-                the step that computed it or read it from outside.",
-            parameters: || json!({"machine": machine(), "hart": hart(), "location": location()}),
-            required: &["location"],
-            looks: true,
-            action: Action::On(origin),
-        },
-        Tool {
-            name: "change",
-            about: "Change registers or memory, or send input. In the past this begins another \
-                future; the machine as it was is kept under the name that is returned.",
-            parameters: || {
-                json!({
-                    "machine": machine(),
-                    "hart": hart(),
-                    "set": {
-                        "type": "object",
-                        "description": "Values by location, both expressions: {\"a0\": 5, \"*counter\": \"a1 + 1\", \"pc\": \"main\"}. A floating point register also takes a number: {\"fa0\": 1.5}, or \"1.5f\" for single precision",
-                    },
-                    "type": {"type": "string", "description": "Text for the serial line; end a command with \\n"},
-                    "answers": {
-                        "type": "array",
-                        "items": {"type": ["integer", "string"]},
-                        "description": "Numbers for reads that wait for one",
-                    },
-                    "press": {"type": "array", "items": {"type": "string"}, "description": "Keys to press, such as `A` or `RETURN`"},
-                    "release": {"type": "array", "items": {"type": "string"}, "description": "Keys to release; run some steps in between"},
-                    "interrupt": {"type": "integer", "description": "3 software, 7 timer, 11 external"},
-                })
-            },
-            required: &[],
-            looks: false,
-            action: Action::On(change),
-        },
-        Tool {
-            name: "fork",
-            about: "Copy a machine as it is here, with its past. The copy costs little and goes its own way.",
-            parameters: || {
-                json!({
-                    "machine": machine(),
-                    "name": {"type": "string", "description": "What to call the copy"},
-                })
-            },
-            required: &[],
-            looks: false,
-            action: Action::On(fork),
-        },
-        Tool {
-            name: "compare",
-            about: "Where two machines took different ways, and what differs at their ends.",
-            parameters: || {
-                json!({"machine": machine(), "with": {
+        parameters: || {
+            json!({
+                "machine": machine(),
+                "path": {"type": "string"},
+                "user": {"type": "boolean", "description": "Whether it runs in user mode, in processes"},
+                "offset": {
                     "type": "string",
-                    "description": "The other machine; the other future of this one if left out",
-                }})
-            },
-            required: &[],
-            looks: true,
-            action: Action::On(compare),
+                    "description": "What to add to the addresses in the file, such as `0x2aaaaaa000` \
+                                    or `-0x1000`; only if it runs elsewhere than it was linked for",
+                },
+            })
         },
-        Tool {
-            name: "machines",
-            about: "All machines, and where each one and its harts are.",
-            parameters: || json!({}),
-            required: &[],
-            looks: true,
-            action: Action::On(machines),
+        required: &["path"],
+        looks: false,
+        action: Action::On(add_symbols, add_symbols),
+    },
+    Tool {
+        name: "symbols",
+        about: "Functions and objects of the program, with address and size.",
+        parameters: || {
+            json!({
+                "machine": machine(),
+                "hart": hart(),
+                "containing": {"type": "string", "description": "Part of the name"},
+            })
         },
-        Tool {
-            name: "remove",
-            about: "Forget a machine.",
-            parameters: || json!({"machine": machine()}),
-            required: &["machine"],
-            looks: false,
-            action: Action::On(remove),
+        required: &[],
+        looks: true,
+        action: Action::On(symbols, symbols),
+    },
+    Tool {
+        name: "stack",
+        about: "The open calls, innermost first, with the position each call was made at.",
+        parameters: || json!({"machine": machine(), "hart": hart()}),
+        required: &[],
+        looks: true,
+        action: Action::On(stack, stack),
+    },
+    Tool {
+        name: "trace",
+        about: "The latest steps before the present position and what each did.",
+        parameters: || {
+            json!({
+                "machine": machine(),
+                "steps": {"type": "integer", "description": "10 if left out, at most 200"},
+            })
         },
-        Tool {
-            name: "output",
-            about: "What the program has printed up to the present position; of a long text the end.",
-            parameters: || json!({"machine": machine()}),
-            required: &[],
-            looks: true,
-            action: Action::On(output),
+        required: &[],
+        looks: true,
+        action: Action::On(trace, trace),
+    },
+    Tool {
+        name: "last_write",
+        about: "The step that wrote a register or memory last, before the present position.",
+        parameters: || json!({"machine": machine(), "hart": hart(), "location": location()}),
+        required: &["location"],
+        looks: true,
+        action: Action::On(last_write, last_write),
+    },
+    Tool {
+        name: "origin",
+        about: "Where a value came from: every place it was copied from, the latest first, up to \
+                the step that computed it or read it from outside.",
+        parameters: || json!({"machine": machine(), "hart": hart(), "location": location()}),
+        required: &["location"],
+        looks: true,
+        action: Action::On(origin, origin),
+    },
+    Tool {
+        name: "change",
+        about: "Change registers or memory, or send input. In the past this begins another \
+                future; the machine as it was is kept under the name that is returned.",
+        parameters: || {
+            json!({
+                "machine": machine(),
+                "hart": hart(),
+                "set": {
+                    "type": "object",
+                    "description": "Values by location, both expressions: {\"a0\": 5, \"*counter\": \"a1 + 1\", \"pc\": \"main\"}. A floating point register also takes a number: {\"fa0\": 1.5}, or \"1.5f\" for single precision",
+                },
+                "type": {"type": "string", "description": "Text for the serial line; end a command with \\n"},
+                "answers": {
+                    "type": "array",
+                    "items": {"type": ["integer", "string"]},
+                    "description": "Numbers for reads that wait for one",
+                },
+                "press": {"type": "array", "items": {"type": "string"}, "description": "Keys to press, such as `A` or `RETURN`"},
+                "release": {"type": "array", "items": {"type": "string"}, "description": "Keys to release; run some steps in between"},
+                "interrupt": {
+                    "type": "integer",
+                    "description": format!(
+                        "For RISC-V, {}. For AArch64, {}",
+                        riscv::Machine::INTERRUPT,
+                        aarch64::Machine::INTERRUPT
+                    ),
+                },
+            })
         },
-        Tool {
-            name: "screen",
-            about: "The picture on the screen of the machine.",
-            parameters: || json!({"machine": machine()}),
-            required: &[],
-            looks: true,
-            action: Action::On(screen),
+        required: &[],
+        looks: false,
+        action: Action::On(change, change),
+    },
+    Tool {
+        name: "fork",
+        about: "Copy a machine as it is here, with its past. The copy costs little and goes its own way.",
+        parameters: || {
+            json!({
+                "machine": machine(),
+                "name": {"type": "string", "description": "What to call the copy"},
+            })
         },
-        Tool {
-            name: "save",
-            about: "Write the whole run to a file that `load`, `lemu debug` and others can open.",
-            parameters: || json!({"machine": machine(), "path": {"type": "string"}}),
-            required: &["path"],
-            looks: false,
-            action: Action::On(save),
+        required: &[],
+        looks: false,
+        action: Action::On(fork, fork),
+    },
+    Tool {
+        name: "compare",
+        about: "Where two machines took different ways, and what differs at their ends.",
+        parameters: || {
+            json!({"machine": machine(), "with": {
+                "type": "string",
+                "description": "The other machine; the other future of this one if left out",
+            }})
         },
-    ];
-}
+        required: &[],
+        looks: true,
+        action: Action::On(compare, compare),
+    },
+    Tool {
+        name: "machines",
+        about: "All machines, and where each one and its harts are.",
+        parameters: || json!({}),
+        required: &[],
+        looks: true,
+        action: Action::All(Server::machines),
+    },
+    Tool {
+        name: "remove",
+        about: "Forget a machine.",
+        parameters: || json!({"machine": machine()}),
+        required: &["machine"],
+        looks: false,
+        action: Action::All(Server::remove),
+    },
+    Tool {
+        name: "output",
+        about: "What the program has printed up to the present position; of a long text the end.",
+        parameters: || json!({"machine": machine()}),
+        required: &[],
+        looks: true,
+        action: Action::On(output, output),
+    },
+    Tool {
+        name: "screen",
+        about: "The picture on the screen of the machine.",
+        parameters: || json!({"machine": machine()}),
+        required: &[],
+        looks: true,
+        action: Action::On(screen, screen),
+    },
+    Tool {
+        name: "save",
+        about: "Write the whole run to a file that `load`, `lemu debug` and others can open.",
+        parameters: || json!({"machine": machine(), "path": {"type": "string"}}),
+        required: &["path"],
+        looks: false,
+        action: Action::On(save, save),
+    },
+];
 
-/// A tool as the server lists and calls it. Every kind of machine has the same
-/// ones, so they are told by the one kind there is.
-pub type Listed = Tool<riscv::Machine>;
-
-pub const TOOLS: &[Listed] = Machines::TOOLS;
-
-/// The machines of every kind.
+/// The machines of every kind. A name belongs to one of them all.
 pub struct Server {
     riscv: Machines<riscv::Machine>,
+    aarch64: Machines<aarch64::Machine>,
+    /// The kind of the machine that is meant when none is named.
+    current: Kind,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Riscv,
+    Aarch64,
 }
 
 impl Server {
     pub fn new(interrupted: Arc<AtomicBool>) -> Self {
         Self {
-            riscv: Machines::new(interrupted),
+            riscv: Machines::new(Arc::clone(&interrupted)),
+            aarch64: Machines::new(interrupted),
+            current: Kind::Riscv,
         }
     }
 
-    pub fn call(&mut self, tool: &Listed, arguments: &Arguments) -> Outcome {
-        match tool.action {
-            Action::Load => self.load(arguments),
-            Action::On(run) => run(&mut self.riscv, arguments),
+    pub fn call(&mut self, tool: &Tool, arguments: &Arguments) -> Outcome {
+        let result = match tool.action {
+            Action::All(run) => run(self, arguments),
+            Action::On(riscv, aarch64) => {
+                self.choose(arguments)?;
+                match self.current {
+                    Kind::Riscv => riscv(&mut self.riscv, arguments),
+                    Kind::Aarch64 => aarch64(&mut self.aarch64, arguments),
+                }
+            }
+        };
+        // A call may have added machines or taken some away.
+        self.riscv.session.others = self.aarch64.names();
+        self.aarch64.session.others = self.riscv.names();
+        result
+    }
+
+    /// Finds out which kind of machine a call is about.
+    fn choose(&mut self, arguments: &Arguments) -> Result<(), String> {
+        if let Some(name) = arguments.text("machine")? {
+            self.current = match self.riscv.session.find(name) {
+                Ok(_) => Kind::Riscv,
+                Err(_) if self.aarch64.session.find(name).is_ok() => Kind::Aarch64,
+                Err(error) => return Err(error),
+            };
         }
+        Ok(())
     }
 
     /// Makes a machine of the kind that the program is for.
     fn load(&mut self, arguments: &Arguments) -> Outcome {
-        let name = self.riscv.new_name(arguments)?;
+        // Either kind knows the names of all.
+        let session = &self.riscv.session;
+        let name = match arguments.text("name")? {
+            Some(name) => session.new_name(name)?,
+            None => session
+                .new_name("main")
+                .unwrap_or_else(|_| session.free_name("main")),
+        };
         let board = arguments.text("machine")?.map(load::board).transpose()?;
         let options = load::Options {
             program: PathBuf::from(arguments.text("path")?.unwrap_or_default()),
@@ -478,8 +519,37 @@ impl Server {
         };
         let harts = harts(arguments)?;
         match load::load(&options, harts, Some(&self.riscv.interrupted))? {
-            load::Any::Riscv(loaded) => self.riscv.add(&name, loaded),
+            load::Any::Riscv(loaded) => {
+                let result = self.riscv.add(&name, loaded)?;
+                self.current = Kind::Riscv;
+                Ok(result)
+            }
+            load::Any::Aarch64(loaded) => {
+                let result = self.aarch64.add(&name, loaded)?;
+                self.current = Kind::Aarch64;
+                Ok(result)
+            }
         }
+    }
+
+    fn machines(&mut self, _: &Arguments) -> Outcome {
+        let machines = [self.riscv.list(), self.aarch64.list()].concat();
+        Ok(Reply::Data(json!({ "machines": machines })))
+    }
+
+    fn remove(&mut self, arguments: &Arguments) -> Outcome {
+        self.choose(arguments)?;
+        let left = match self.current {
+            Kind::Riscv => self.riscv.remove(arguments)?,
+            Kind::Aarch64 => self.aarch64.remove(arguments)?,
+        };
+        if left == 0 {
+            self.current = match self.current {
+                Kind::Riscv => Kind::Aarch64,
+                Kind::Aarch64 => Kind::Riscv,
+            };
+        }
+        self.machines(arguments)
     }
 }
 
@@ -517,22 +587,41 @@ impl<C: Target> Machines<C> {
         Ok(subject)
     }
 
-    /// What a new machine is called.
-    fn new_name(&self, arguments: &Arguments) -> Result<String, String> {
-        Ok(match arguments.text("name")? {
-            Some(name) if self.session.find(name).is_ok() => {
-                return Err(format!("there is a machine called {name} already"));
+    fn names(&self) -> Vec<String> {
+        let subjects = self.session.subjects.iter();
+        subjects.map(|subject| subject.name.clone()).collect()
+    }
+
+    fn list(&self) -> Vec<Value> {
+        let machines = self.session.subjects.iter().map(|subject| {
+            let mut result = present::here(subject);
+            result.insert("program".into(), subject.program.name.clone().into());
+            if subject.machine().harts() > 1 {
+                result.insert("harts".into(), present::harts(subject));
             }
-            Some(name) => name.into(),
-            None if self.session.find("main").is_err() => "main".into(),
-            None => self.session.free_name("main"),
-        })
+            if let Some((parent, position)) = &subject.parent {
+                let parent = json!({"machine": parent, "until": position});
+                result.insert("shares_the_past_of".into(), parent);
+            }
+            Value::Object(result)
+        });
+        machines.collect()
+    }
+
+    /// Forgets the machine a call is about, and tells how many are left.
+    fn remove(&mut self, arguments: &Arguments) -> Result<usize, String> {
+        self.choose(arguments)?;
+        self.session.subjects.remove(self.current);
+        let left = self.session.subjects.len();
+        self.current = left.saturating_sub(1);
+        Ok(left)
     }
 
     /// Takes a machine that was loaded, and tells where it is.
     fn add(&mut self, name: &str, loaded: Loaded<C>) -> Outcome {
         let subject = Subject::new(name, loaded)?;
         let mut result = present::here(&subject);
+        result.insert("isa".into(), subject.machine().isa().name.into());
         result.insert("board".into(), subject.source.board.clone().into());
         let functions = subject.symbols().functions().count();
         result.insert("functions".into(), functions.into());
@@ -989,7 +1078,8 @@ fn change<C: Target>(machines: &mut Machines<C>, arguments: &Arguments) -> Outco
         }
     }
     if let Some(cause) = arguments.count("interrupt")? {
-        let cause = u8::try_from(cause).map_err(|_| "`interrupt` is 3, 7 or 11")?;
+        let cause = u8::try_from(cause);
+        let cause = cause.map_err(|_| format!("give `interrupt` a number to {}", C::INTERRUPT))?;
         inputs.push(C::interrupt(subject.machine().hart(), cause));
     }
     if edits.is_empty() && inputs.is_empty() {
@@ -1030,31 +1120,6 @@ fn compare<C: Target>(machines: &mut Machines<C>, arguments: &Arguments) -> Outc
     });
     let result = result.ok_or("they have no position in common, or this was interrupted")?;
     Ok(Reply::Data(present::comparison(&result, a, b)))
-}
-
-fn machines<C: Target>(machines: &mut Machines<C>, _: &Arguments) -> Outcome {
-    let machines = machines.session.subjects.iter().map(|subject| {
-        let mut result = present::here(subject);
-        result.insert("program".into(), subject.program.name.clone().into());
-        if subject.machine().harts() > 1 {
-            result.insert("harts".into(), present::harts(subject));
-        }
-        if let Some((parent, position)) = &subject.parent {
-            let parent = json!({"machine": parent, "until": position});
-            result.insert("shares_the_past_of".into(), parent);
-        }
-        Value::Object(result)
-    });
-    Ok(Reply::Data(
-        json!({"machines": machines.collect::<Vec<_>>()}),
-    ))
-}
-
-fn remove<C: Target>(machines: &mut Machines<C>, arguments: &Arguments) -> Outcome {
-    machines.choose(arguments)?;
-    machines.session.subjects.remove(machines.current);
-    machines.current = machines.session.subjects.len().saturating_sub(1);
-    self::machines(machines, arguments)
 }
 
 fn output<C: Target>(machines: &mut Machines<C>, arguments: &Arguments) -> Outcome {

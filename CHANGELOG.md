@@ -17,6 +17,10 @@ may change the interface.
   addresses are those of the `virt` machine of QEMU.
 - `Program` loads ELF files for AArch64, and `Boot`, `Inspect` and saved
   executions work with their machine.
+- `lemu run`, `debug`, `serve` and `gdb` take programs for AArch64 and executions
+  of them that were saved. `--machine` names a board of the instruction set of the
+  program; for AArch64 there is `virt`. `lemu serve` keeps machines of both kinds at
+  the same time, and `load` says of which kind one is in `isa`.
 - `Program::instruction_set` tells which instruction set a program is for, and
   for RISC-V what its file says about the hart.
 - The trait `Boot` makes a machine for a program, so that code can be written

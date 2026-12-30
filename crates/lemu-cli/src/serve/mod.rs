@@ -21,7 +21,7 @@ use std::{
         mpsc,
     },
 };
-use tools::{Listed, Reply, Server, TOOLS};
+use tools::{Reply, Server, TOOLS, Tool};
 
 /// Let a program or an agent work with machines
 ///
@@ -56,7 +56,7 @@ const VERSIONS: [&str; 5] = [
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 
 const INSTRUCTIONS: &str = "\
-LeMU runs RISC-V programs and remembers everything they did. Call `load` \
+LeMU runs programs for RISC-V and AArch64 and remembers everything they did. Call `load` \
 first, then `run` with stops. Going back costs little: from a crash or a wrong \
 value, use `origin` to follow the value to where it was made, `last_write` for \
 the step that wrote a place, `stack` for the calls, and `trace` for the latest \
@@ -64,7 +64,7 @@ steps. To test an idea, `change` something in the past; the machine as it was \
 stays under another name, and `compare` shows where the two part.
 
 A position is the number of steps executed. Places and values are expressions: \
-registers (a0, pc, mepc), symbols, which stand for their address, numbers, \
+registers (a0, pc, mepc, or x0, sp, elr_el1), symbols, which stand for their address, numbers, \
 C operators, `*counter` for the word there, and u8[...] to u64[...], or p8[...] \
 to p64[...] for physical addresses if the program translates its own.
 
@@ -250,7 +250,7 @@ fn answer(
         }
         "ping" => Ok(json!({})),
         "tools/list" => {
-            let tools: Vec<_> = TOOLS.iter().map(Listed::describe).collect();
+            let tools: Vec<_> = TOOLS.iter().map(Tool::describe).collect();
             Ok(lasting(json!({"tools": tools})))
         }
         "tools/call" => {
@@ -303,7 +303,7 @@ fn answer(
     }
 }
 
-fn find(name: &str) -> Result<&'static Listed, Failure> {
+fn find(name: &str) -> Result<&'static Tool, Failure> {
     TOOLS.iter().find(|tool| tool.name == name).ok_or_else(|| {
         let names: Vec<_> = TOOLS.iter().map(|tool| tool.name).collect();
         let message = format!("there is no `{name}`; there are {}", names.join(", "));
@@ -311,7 +311,7 @@ fn find(name: &str) -> Result<&'static Listed, Failure> {
     })
 }
 
-fn call(server: &mut Server, tool: &Listed, given: Map<String, Value>) -> Result<Reply, String> {
+fn call(server: &mut Server, tool: &Tool, given: Map<String, Value>) -> Result<Reply, String> {
     let arguments = Arguments::new(tool, given)?;
     server.call(tool, &arguments)
 }

@@ -927,3 +927,85 @@ fn one_hart_is_not_talked_about() {
     assert_order(&text, &["* 0  0x80000000", "only hart 0"]);
     assert_eq!(output.status.code(), Some(1));
 }
+
+const AARCH64: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../lemu/tests/aarch64-programs"
+);
+
+/// The process asks the system to add the squares of 1 to 4, and has 10 for that
+/// of 3. The system adds in `add`, which it calls for each `svc`.
+#[test]
+fn a_wrong_argument_of_a_system_call_is_followed_and_corrected() {
+    let path = PathBuf::from(format!("{AARCH64}/calls.elf"));
+    let saved = file("calls.lemu");
+    let commands = format!(
+        "break add if x0 == 10\ncontinue\nlast x0\norigin x0\nstack\nfork fixed\n\
+         set x0 = 9\ncontinue\noutput\ncompare main\nmachines\ngoto 545\nprint x0\n\
+         save {}\nswitch main\nprint x0\ndelete\ncontinue\noutput\ninterrupt 3\n",
+        saved.display()
+    );
+    let (text, output) = debug(&path, &commands);
+    assert_order(
+        &text,
+        &[
+            "calls.elf on virt",
+            "Stopped at 1: add if x0 == 10",
+            "<add>",
+            // The handler has loaded it from where the entry of the exception left
+            // it.
+            "> last x0",
+            "<handle_exception+0x",
+            "ldr x0, [x0]",
+            "> origin x0",
+            "ldr x0, [x0]",
+            "stp x0, x1, [sp]",
+            "x0 = 0xa: computed from nzcv = 0x60000000, x8 = 0x9",
+            "<square+0x",
+            "cinc x0, x8, eq",
+            "> stack",
+            "#0   add",
+            "#1   handle_exception",
+            "#2   entry",
+            "#3   vectors",
+            "entered by a trap",
+            "#4   process",
+            "> fork fixed",
+            "> set x0 = 9",
+            "The program ended with exit code 30.",
+            "> output\n1 5 14 30\n",
+            "> compare main",
+            "The same history up to 545.",
+            "They printed different things.",
+            "x0:",
+            "elr_el1:",
+            "<sum>",
+            "* fixed        at 1,204 of 1,204, shares the past of main up to 545",
+            "> print x0\n0x9 = 9",
+            "> print x0\n0xa = 10",
+            "The program ended with exit code 31.",
+            "> output\n1 5 15 31\n",
+        ],
+    );
+    let errors = String::from_utf8_lossy(&output.stderr).into_owned() + &text;
+    assert!(
+        errors.contains("this machine has no interrupts"),
+        "{errors}"
+    );
+
+    let commands = "print x0\nback\ngoto end\noutput\nreverse\nprint pc\n";
+    let (text, _) = debug(&saved, commands);
+    assert_order(
+        &text,
+        &[
+            "calls.elf on virt",
+            "<add>",
+            "> print x0\n0x9 = 9",
+            "> back",
+            "bl add",
+            "> output\n1 5 14 30\n",
+            "This is the start of the recording.",
+            "0x40200000",
+        ],
+    );
+}

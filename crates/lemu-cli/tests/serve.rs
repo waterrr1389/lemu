@@ -452,3 +452,124 @@ fn a_hart_that_waits_for_an_interrupt_is_listed_as_asleep() {
     assert_eq!(asleep, [false, true, false], "{machines}");
     assert_eq!(harts[1]["steps_next"], false);
 }
+
+#[test]
+fn machines_of_both_instruction_sets_have_their_names_in_common() {
+    const PROGRAMS: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../lemu/tests/aarch64-programs"
+    );
+    let mut client = Client::new();
+    let loaded = client.call("load", json!({"path": format!("{PROGRAMS}/calls.elf")}));
+    assert_eq!(
+        (&loaded["machine"], &loaded["isa"], &loaded["board"]),
+        (&json!("main"), &json!("AArch64"), &json!("virt"))
+    );
+    // The process has counted wrong, which the argument of a system call shows.
+    let stopped = client.call("run", json!({"stops": ["break add if x0 == 10"]}));
+    assert_eq!(
+        (&stopped["stopped"], &stopped["position"]),
+        (&json!("at a stop"), &json!(545))
+    );
+    let write = client.call("last_write", json!({"location": "x0"}));
+    assert!(write.to_string().contains("ldr x0, [x0]"), "{write}");
+    let origin = client.call("origin", json!({"location": "x0"})).to_string();
+    assert!(
+        origin.contains("cinc x0, x8, eq") && origin.contains("square"),
+        "{origin}"
+    );
+    let stack = client.call("stack", json!({})).to_string();
+    for function in ["add", "handle_exception", "vectors", "process"] {
+        assert!(stack.contains(function), "{stack}");
+    }
+    client.call("fork", json!({"name": "fixed"}));
+    client.call("change", json!({"set": {"x0": 9}}));
+    let ended = client.call("run", json!({}));
+    let reason = ended["stopped"].as_str().unwrap();
+    assert!(reason.contains("exit code 30"), "{ended}");
+    assert_eq!(client.call("output", json!({}))["output"], "1 5 14 30\n");
+    let compared = client.call("compare", json!({"machine": "fixed", "with": "main"}));
+    assert!(compared.to_string().contains("545"), "{compared}");
+    let went = client.call("goto", json!({"position": 100}));
+    assert_eq!(
+        (&went["machine"], &went["position"]),
+        (&json!("fixed"), &json!(100))
+    );
+
+    // One for RISC-V beside it. Its name is not one of the others, whatever kind
+    // they are, and the one used last is meant.
+    let loaded = client.load("both.bin", &PROGRAM);
+    assert_eq!(
+        (&loaded["machine"], &loaded["isa"]),
+        (&json!("main.2"), &json!("RV32"))
+    );
+    let error = client.fail("fork", json!({"name": "fixed"}));
+    assert!(error.contains("called fixed already"), "{error}");
+    let forked = client.call("fork", json!({}));
+    assert_eq!(forked["machine"], "main.3");
+    let error = client.fail("compare", json!({"with": "main"}));
+    assert!(error.contains("another instruction set"), "{error}");
+    assert_eq!(client.call("step", json!({}))["position"], 1);
+    let error = client.fail("change", json!({"interrupt": 4}));
+    assert!(error.contains("there are 3, 7 and 11"), "{error}");
+    let error = client.fail("run", json!({"machine": "other"}));
+    assert!(error.contains("main.2, main.3, main, fixed"), "{error}");
+    let other = client.call("fork", json!({"machine": "main"}));
+    assert_eq!(other["machine"], "main.4");
+    let error = client.fail("change", json!({"interrupt": 3}));
+    assert!(error.contains("no interrupts"), "{error}");
+
+    let all = client.call("machines", json!({}));
+    let names = |all: &Value| -> Vec<String> {
+        let machines = all["machines"].as_array().unwrap().iter();
+        machines
+            .map(|m| m["machine"].as_str().unwrap().into())
+            .collect()
+    };
+    assert_eq!(names(&all), ["main.2", "main.3", "main", "fixed", "main.4"]);
+    for name in ["main.2", "main.4"] {
+        client.call("remove", json!({"machine": name}));
+    }
+    let left = client.call("remove", json!({"machine": "main.3"}));
+    assert_eq!(names(&left), ["main", "fixed"]);
+
+    // With the last one for RISC-V gone, one of the others is meant.
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("both.lemu");
+    assert_eq!(
+        client.call("goto", json!({"position": 545}))["machine"],
+        "fixed"
+    );
+    client.call("save", json!({"path": path}));
+    let opened = client.call("load", json!({"path": path, "name": "opened"}));
+    assert_eq!(
+        (&opened["position"], &opened["isa"]),
+        (&json!(545), &json!("AArch64"))
+    );
+    let value = client.call("evaluate", json!({"expressions": ["x0"]}));
+    assert!(value.to_string().contains("0x9"), "{value}");
+    let ended = client.call("run", json!({}));
+    let reason = ended["stopped"].as_str().unwrap();
+    assert!(reason.contains("exit code 30"), "{ended}");
+    assert_eq!(client.call("output", json!({}))["output"], "1 5 14 30\n");
+}
+
+#[test]
+fn a_character_that_a_debugger_prints_has_no_address() {
+    const PROGRAM: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../lemu/tests/aarch64-programs/semihosting.elf"
+    );
+    let mut client = Client::new();
+    client.call("load", json!({"path": PROGRAM}));
+    // Where `main` prints a single character.
+    let stopped = client.call("run", json!({"stops": ["break *0x40200fec"]}));
+    assert_eq!(stopped["next"], "hlt #0xf000", "{stopped}");
+    client.call("step", json!({}));
+    let trace = client.call("trace", json!({"steps": 1}));
+    // An `a`, the first of the text.
+    assert_eq!(
+        trace["steps"][0]["memory"][1],
+        json!({"printed": "0x61"}),
+        "{trace}"
+    );
+}

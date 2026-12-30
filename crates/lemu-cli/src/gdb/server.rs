@@ -413,8 +413,7 @@ impl<C: Remote> Server<C> {
                 let (register, value) = split(rest, b'=')?;
                 let register = u32::try_from(number(register)?).unwrap_or(u32::MAX);
                 let bytes = unhex(value).ok_or("the value is no digits")?;
-                let edit = C::write_register(self.machine(), register, &bytes)?;
-                self.change(edit.into_iter().collect())?;
+                self.change(C::write_register(self.machine(), register, &bytes)?)?;
                 self.end_call()?
             }
             b'm' => {
@@ -735,8 +734,10 @@ impl<C: Remote> Server<C> {
     /// call. GDB shows text only while the machine runs and after `monitor`.
     fn tell_of_future(&mut self, send: Send) {
         let machine = self.debugger.subject().machine();
+        let marks = &self.marks;
+        let stops = |addr| marks.iter().any(|mark| mark.kind < 2 && mark.addr == addr);
         if let Some(detour) = self.detours.last_mut()
-            && !detour.is_call(machine)
+            && !detour.is_call(machine, stops)
         {
             send(&console_output(&format!(
                 "This is another future now. The one before the change is kept as `{0}`; \
@@ -962,7 +963,7 @@ impl<C: Remote> Server<C> {
         }
         self.console.keep_time(timeline.execution());
         let reason = timeline.go_on(who, range, &points, &self.interrupted, &mut self.console);
-        // GDB expects a RISC-V hart to stop before an access that is watched. It
+        // GDB expects these processors to stop before an access that is watched. It
         // executes that instruction itself then, to see what became of the value.
         if let Reason::Hit(hit) = &reason
             && let Detail::Accessed(_) = hit.detail

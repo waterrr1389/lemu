@@ -121,6 +121,10 @@ fn access<C: Target>(access: &Access, symbols: &Scope<C>) -> Value {
         AccessKind::Input => "input",
         AccessKind::Output => "printed",
     };
+    // What is printed without a device has no address.
+    if access.size == 0 {
+        return json!({what: hex(access.value)});
+    }
     let mut result =
         json!({what: hex(access.value), "address": hex(access.virt), "size": access.size});
     if access.virt != access.addr {

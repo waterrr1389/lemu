@@ -20,8 +20,10 @@ use std::{
 const LEDGER: &str = "ledger.elf";
 const LEDGER_32: &str = "ledger32.elf";
 const CALLS: &str = "calls.elf";
+const LEDGER_AARCH64: &str = "ledger-aarch64.elf";
 /// The directory of the program, which its debug information starts from.
 const SOURCES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/gdb");
+const GDB_FOR_RISCV: &str = "riscv64-linux-gnu-gdb";
 /// Much longer than anything here takes.
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -130,15 +132,23 @@ impl Server {
 
     fn start_qemu(program: &Path, disk: Option<&Path>, harts: &str) -> Self {
         const ELF_CLASS: usize = 4;
-        let bits = match std::fs::read(program).unwrap()[ELF_CLASS] {
-            1 => 32,
-            _ => 64,
-        };
         // QEMU says which port it chose only when it waits for a connection.
         // Choosing one for it could give two tests the same.
         let socket = "socket,id=gdb,host=127.0.0.1,port=0,server=on,wait=on,nodelay=on";
-        let mut qemu = Command::new(format!("qemu-system-riscv{bits}"));
-        qemu.args(["-machine", "virt", "-bios", "none", "-display", "none"])
+        let mut qemu = if is_aarch64(program) {
+            let mut qemu = Command::new("qemu-system-aarch64");
+            qemu.args(["-cpu", "cortex-a57", "-semihosting", "-nic", "none"]);
+            qemu
+        } else {
+            let bits = match std::fs::read(program).unwrap()[ELF_CLASS] {
+                1 => 32,
+                _ => 64,
+            };
+            let mut qemu = Command::new(format!("qemu-system-riscv{bits}"));
+            qemu.args(["-bios", "none"]);
+            qemu
+        };
+        qemu.args(["-machine", "virt", "-display", "none"])
             .args(["-serial", "stdio", "-monitor", "none", "-smp", harts])
             .args(["-S", "-chardev", socket, "-gdb", "chardev:gdb"])
             .arg("-kernel")
@@ -210,7 +220,15 @@ fn xv6() -> PathBuf {
     std::fs::canonicalize(folder).unwrap()
 }
 
-fn gdb_program() -> String {
+fn is_aarch64(program: &Path) -> bool {
+    const ELF_MACHINE: usize = 18;
+    const AARCH64: u8 = 183;
+    let program = std::fs::read(Path::new(SOURCES).join(program)).unwrap();
+    program[ELF_MACHINE] == AARCH64
+}
+
+/// The GDB to use, where `own` is one that knows only the processor in question.
+fn gdb_program(own: &str) -> String {
     if let Ok(name) = std::env::var("LEMU_GDB") {
         return name;
     }
@@ -218,9 +236,9 @@ fn gdb_program() -> String {
         let version = Command::new(name).arg("--version").output();
         version.is_ok_and(|output| output.status.success())
     };
-    let names = ["riscv64-linux-gnu-gdb", "gdb-multiarch", "gdb"];
+    let names = [own, "gdb-multiarch", "gdb"];
     let name = names.into_iter().find(|name| works(name));
-    name.expect("no GDB for RISC-V; LEMU_GDB can name one")
+    name.expect("no GDB for the program; LEMU_GDB can name one")
         .to_string()
 }
 
@@ -233,7 +251,12 @@ struct Gdb {
 
 impl Gdb {
     fn start(server: &Server, program: &Path, commands: &[&str]) -> Self {
-        let mut gdb = Self::command(Path::new(SOURCES));
+        let own = if is_aarch64(program) {
+            "aarch64-linux-gnu-gdb"
+        } else {
+            GDB_FOR_RISCV
+        };
+        let mut gdb = Self::command(own, Path::new(SOURCES));
         gdb.arg(program)
             .args(["-ex", &format!("target remote 127.0.0.1:{}", server.port)]);
         Self::spawn(gdb, commands)
@@ -250,13 +273,13 @@ impl Gdb {
         let name = format!("xv6-{}.gdbinit", server.port);
         let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         std::fs::write(&file, settings).unwrap();
-        let mut gdb = Self::command(&tree);
+        let mut gdb = Self::command(GDB_FOR_RISCV, &tree);
         gdb.arg("-x").arg(file);
         Self::spawn(gdb, commands)
     }
 
-    fn command(directory: &Path) -> Command {
-        let mut gdb = Command::new(gdb_program());
+    fn command(own: &str, directory: &Path) -> Command {
+        let mut gdb = Command::new(gdb_program(own));
         // Neither the user's settings nor the network matter here, and a GDB
         // may be installed without the files that its Python needs.
         gdb.args(["-nx", "-batch"])
@@ -316,12 +339,23 @@ fn debug(server: &Server, commands: &[&str]) -> (String, String) {
 /// has one. With QEMU, GDB records it by itself, which needs GDB 17.
 #[track_caller]
 fn debug_past(server: &Server, commands: &[&str]) -> String {
+    debug(server, &with_past(commands)).0
+}
+
+fn with_past<'a>(commands: &[&'a str]) -> Vec<&'a str> {
     let mut all = vec!["tbreak main", "continue"];
     if is_qemu() {
         all.push("record full");
     }
     all.extend(commands);
-    debug(server, &all).0
+    all
+}
+
+/// Runs the commands with the program that keeps a ledger, for AArch64.
+#[track_caller]
+fn debug_aarch64(commands: &[&str]) -> (String, String) {
+    let server = Server::start(&Path::new(SOURCES).join(LEDGER_AARCH64));
+    Gdb::start(&server, Path::new(LEDGER_AARCH64), commands).finish()
 }
 
 /// The texts appear in this order.
@@ -3197,4 +3231,320 @@ fn random_sessions_with_harts_stop_where_gdb_says() {
         let gdb = Gdb::xv6(&server, commands);
         (server, gdb)
     });
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_program_for_aarch64_stops_at_breakpoints_and_steps() {
+    let (text, _) = debug_aarch64(&[
+        "x/2i $pc",
+        "break deposit if amount == 70",
+        "continue",
+        "backtrace",
+        "print ledger.total",
+        "print/x $pc",
+        "stepi",
+        "print/x $pc",
+        "next",
+        "finish",
+        "tbreak print_number",
+        "continue",
+        "info breakpoints",
+    ]);
+    assert_order(
+        &text,
+        &[
+            "=> 0x40200000 <_start>:\tldr\tx1, 0x",
+            "<_start+4>:\tmov\tsp, x1",
+            "Breakpoint 1, deposit (account=0x40202020 <wages>, amount=70)",
+            "#0  deposit (account=0x40202020 <wages>, amount=70)",
+            "in pay (account=0x40202020 <wages>, day=7)",
+            "in main ()",
+            "$1 = 210",
+            "$2 = 0x40200fb4",
+            "+stepi",
+            "$3 = 0x40200fb8",
+            "+next",
+            "account->deposits++;",
+            "+finish",
+            "pay (account=0x40202020 <wages>, day=7)",
+            "return amount;",
+            "Temporary breakpoint 2, print_number (value=550)",
+            "stop only if amount == 70",
+            "breakpoint already hit 1 time",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_program_for_aarch64_is_watched() {
+    let (text, _) = debug_aarch64(&[
+        "watch ledger.limit",
+        "continue",
+        "print day",
+        "continue",
+        "print day",
+        "delete",
+        "rwatch ledger.total",
+        "continue",
+        "backtrace",
+        "x/i $pc",
+    ]);
+    assert_order(
+        &text,
+        &[
+            "Hardware watchpoint 1: ledger.limit",
+            "Old value = 5000",
+            "New value = 90",
+            "main () at ./ledger.c:",
+            "$1 = 8",
+            "Old value = 90",
+            "New value = 429496729690",
+            "$2 = 9",
+            "Hardware read watchpoint 2: ledger.total",
+            "Value = 550",
+            "in main ()",
+            "=> 0x",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn registers_and_memory_of_aarch64_can_be_changed() {
+    let (text, _) = debug_aarch64(&[
+        "break deposit",
+        "continue",
+        "set variable amount = 1010",
+        "set variable savings = wages",
+        "print savings",
+        "set variable $x19 = 0x123456789abcdef0",
+        "print/x $x19",
+        "print/x $cpsr & 0xf",
+        "set variable $cpsr = $cpsr | 0x60000000",
+        "print/x (unsigned) $cpsr >> 28 & 6",
+        "print $sp == $x29 - 32",
+        "delete",
+        "break print_number",
+        "continue",
+        "print value",
+        "print/x $x19",
+        "break halt",
+        // It prints nothing then.
+        "return",
+        "continue",
+        "x/2dg $x1",
+    ]);
+    assert_order(
+        &text,
+        &[
+            "\"wages\", balance = 1000, deposits = 0, next = 0x40202000 <savings>}",
+            "= 0x123456789abcdef0",
+            "= 0x5",
+            "= 0x6",
+            "Breakpoint 2, print_number (value=1550)",
+            "= 1550",
+            "= 0x123456789abcdef0",
+            "Breakpoint 3, ",
+            // What the program ends with: the reason, and the code of `main`.
+            "131110\t1",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_program_for_aarch64_goes_back() {
+    let (text, _) = debug_aarch64(&with_past(&[
+        "break print_number",
+        "continue",
+        "print ledger.limit",
+        "watch ledger.limit",
+        "reverse-continue",
+        "print day",
+        "print ledger.limit",
+        "reverse-continue",
+        "print day",
+        "delete",
+        "break deposit",
+        "reverse-continue",
+        "print $here = $pc",
+        "stepi",
+        "print $pc == $here + 4",
+        "reverse-stepi",
+        "print $pc == $here",
+        "reverse-stepi",
+        "print $pc == $here - 4",
+        "reverse-finish",
+    ]));
+    assert_order(
+        &text,
+        &[
+            "print_number (value=550)",
+            "$1 = 429496729690",
+            "+reverse-continue",
+            "Old value = 429496729690",
+            "New value = 90",
+            "$2 = 9",
+            "$3 = 90",
+            "+reverse-continue",
+            "Old value = 90",
+            "New value = 5000",
+            "$4 = 8",
+            "deposit (account=0x40202020 <wages>, amount=90)",
+            "$6 = 1",
+            "$7 = 1",
+            "$8 = 1",
+            "+reverse-finish",
+            "pay (account=0x40202020 <wages>, day=9)",
+            "deposit(account, amount);",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_change_in_the_past_of_aarch64_gives_another_future() {
+    let (text, _) = debug_aarch64(&with_past(&[
+        "break print_number",
+        "continue",
+        "tbreak deposit if amount == 70",
+        "reverse-continue",
+        "set variable amount = 1070",
+        "continue",
+    ]));
+    assert_order(
+        &text,
+        &[
+            "print_number (value=550)",
+            "deposit (account=0x40202020 <wages>, amount=70)",
+            "+continue",
+            "print_number (value=1550)",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_function_for_aarch64_can_be_called() {
+    let (text, _) = debug_aarch64(&[
+        "break deposit if amount == 20",
+        "continue",
+        "delete",
+        "print $before = $pc",
+        "print pay(&savings, 3)",
+        "print savings",
+        "print $pc == $before",
+        "break print_number",
+        "continue",
+    ]);
+    assert_order(
+        &text,
+        &[
+            "deposit (account=0x40202000 <savings>, amount=20)",
+            "$2 = 30",
+            "\"savings\", balance = 30, deposits = 1,",
+            "$4 = 1",
+            "print_number (value=580)",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs GDB"]
+fn a_call_in_the_past_of_aarch64_changes_nothing_there() {
+    if only_lemu("GDB does not go back after a call") {
+        return;
+    }
+    let (text, errors) = debug_aarch64(&[
+        "tbreak halt",
+        "continue",
+        "tbreak deposit if amount == 70",
+        "reverse-continue",
+        "print $here = $pc",
+        // It changes two variables on its way.
+        "print pay(&savings, 5)",
+        "print savings.balance",
+        "print $pc == $here",
+        // One that stops on its way is finished by hand.
+        "tbreak deposit",
+        "print pay(&savings, 6)",
+        "finish",
+        "finish",
+        "print savings.balance",
+        "watch ledger.limit",
+        "continue",
+        "print ledger.total",
+    ]);
+    assert_order(
+        &text,
+        &[
+            "deposit (account=0x40202020 <wages>, amount=70)",
+            "$2 = 50",
+            "$3 = 120",
+            "$4 = 1",
+            "deposit (account=0x40202000 <savings>, amount=60)",
+            "+finish",
+            "pay (account=0x40202000 <savings>, day=6)",
+            "= 60",
+            "= 120",
+            "Old value = 5000",
+            "New value = 90",
+            "= 450",
+        ],
+    );
+    assert!(!(text + &errors).contains(ANOTHER_FUTURE));
+}
+
+/// The process of this program calls the system, with 1 at first.
+#[test]
+#[ignore = "needs GDB"]
+fn a_step_goes_into_a_system_call_of_aarch64_and_back() {
+    if only_lemu("it names the system registers otherwise, and does not go back") {
+        return;
+    }
+    let program = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../lemu/tests/aarch64-programs/calls.elf"
+    );
+    let program = Path::new(program);
+    let server = Server::start(program);
+    let gdb = Gdb::start(
+        &server,
+        program,
+        &[
+            "tbreak add",
+            "continue",
+            "print $esr_el1 >> 26 == 0x15",
+            "print $call = $elr_el1 - 4",
+            "tbreak *$call",
+            "reverse-continue",
+            "x/i $pc",
+            "print $cpsr",
+            "print $sp == $sp_el0",
+            "stepi",
+            "print $pc == $vbar_el1 + 0x400",
+            "print $cpsr",
+            "print $sp == $sp_el0",
+            "reverse-stepi",
+            "print $pc == $call",
+        ],
+    );
+    let (text, _) = gdb.finish();
+    assert_order(
+        &text,
+        &[
+            "$1 = 1",
+            ":\tsvc\t#0x0",
+            "$3 = [ EL=0",
+            "$4 = 1",
+            "+stepi",
+            "$5 = 1",
+            "$6 = [ SP EL=1 F I A D",
+            "$7 = 0",
+            "+reverse-stepi",
+            "$8 = 1",
+        ],
+    );
 }

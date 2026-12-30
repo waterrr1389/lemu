@@ -436,3 +436,45 @@ fn a_very_long_saved_run_opens_until_ctrl_c_ends_that() {
     assert!(message.contains("interrupted while repeating"), "{message}");
     assert!(message.contains("of 200,000,000,000"), "{message}");
 }
+
+#[test]
+fn a_program_for_aarch64_uses_the_terminal_and_can_be_saved() {
+    let programs = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../lemu/tests/aarch64-programs"
+    );
+    let program = |name: &str| PathBuf::from(format!("{programs}/{name}.elf"));
+    let output = run(&program("echo"), &[], "hello, you.");
+    assert_eq!(text(&output.stdout), "HELLO, YOU");
+    assert_eq!(output.status.code(), Some(10));
+
+    let saved = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("exceptions.lemu");
+    let options = ["--machine", "virt", "--save", saved.to_str().unwrap()];
+    let output = run(&program("exceptions"), &options, "");
+    let printed = std::fs::read_to_string(format!("{programs}/exceptions.txt")).unwrap();
+    assert_eq!(
+        (text(&output.stdout), output.status.code()),
+        (&*printed, Some(7))
+    );
+    let output = run(&saved, &[], "");
+    assert_eq!(
+        (text(&output.stdout), output.status.code()),
+        (&*printed, Some(7))
+    );
+
+    for (options, reason) in [
+        (["--machine", "nemu"], "no board for AArch64 called nemu"),
+        (["--harts", "2"], "only one hart"),
+        (["--disk", "/dev/null"], "no place for a disk"),
+        (["--memory", "2T"], "too many"),
+        (["--args", "x"], "not an AM program"),
+    ] {
+        let output = run(&program("serial"), &options, "");
+        assert!(
+            text(&output.stderr).contains(reason),
+            "{options:?}: {output:?}"
+        );
+    }
+    let output = run(&program("serial"), &["--rv64"], "");
+    assert!(text(&output.stderr).contains("says its width itself"));
+}

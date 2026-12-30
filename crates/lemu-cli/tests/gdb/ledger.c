@@ -2,7 +2,7 @@
 // day, and a mistake. There are more days than `receipts` has room for, so the
 // last ones are written over `limit`.
 
-#define SERIAL (*(volatile char *)0x10000000)
+#define SERIAL (*(volatile char *)UART)
 #define DAYS 10
 
 struct account {

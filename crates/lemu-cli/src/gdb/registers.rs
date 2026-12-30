@@ -1,5 +1,5 @@
 //! The registers as GDB numbers and describes them: the feature names and the
-//! registers in each are those that its manual asks for.
+//! registers in each are those that its manual asks for. Those of RISC-V are here.
 
 use super::server::signal;
 use crate::load::Target;
@@ -22,12 +22,12 @@ pub trait Remote: Target {
     /// The registers that a stop is reported with: GDB asks for them next.
     fn expedited(machine: OnHart<Self>) -> Vec<(u32, Vec<u8>)>;
 
-    /// The edit that gives a register a value, or none if it has that already.
+    /// The edits that give a register a value, or none if it has that already.
     fn write_register(
         machine: OnHart<Self>,
         number: u32,
         bytes: &[u8],
-    ) -> Result<Option<Edit>, String>;
+    ) -> Result<Vec<Edit>, String>;
 
     /// The same for all in the packet of [`Remote::read_general`].
     fn write_general(machine: OnHart<Self>, bytes: &[u8]) -> Result<Vec<Edit>, String>;
@@ -66,8 +66,8 @@ impl Remote for Machine {
         machine: OnHart<Self>,
         number: u32,
         bytes: &[u8],
-    ) -> Result<Option<Edit>, String> {
-        write(machine, number, bytes)
+    ) -> Result<Vec<Edit>, String> {
+        write(machine, number, bytes).map(Vec::from_iter)
     }
 
     fn write_general(machine: OnHart<Self>, bytes: &[u8]) -> Result<Vec<Edit>, String> {
@@ -214,7 +214,19 @@ const READ_ONLY: [u16; 10] = [
     0xc00, 0xc01, 0xc02, 0xc80, 0xc81, 0xc82, 0xf11, 0xf12, 0xf13, 0xf14,
 ];
 
-fn describe(text: &mut String, name: &str, bits: u32, number: u32, more: &str) {
+/// How the description of a machine begins, with the name of its first feature.
+pub fn begin(architecture: &str, feature: &str) -> String {
+    // Without a system of its own, a GDB that is made for Linux would take the
+    // program for one of Linux, and not let the machine step.
+    format!(
+        "<?xml version=\"1.0\"?>\n<!DOCTYPE target SYSTEM \"gdb-target.dtd\">\n\
+         <target version=\"1.0\">\n<architecture>{architecture}</architecture>\n\
+         <osabi>none</osabi>\n\
+         <feature name=\"{feature}\">\n"
+    )
+}
+
+pub fn describe(text: &mut String, name: &str, bits: u32, number: u32, more: &str) {
     let _ = writeln!(
         text,
         "<reg name=\"{name}\" bitsize=\"{bits}\" regnum=\"{number}\"{more}/>"
@@ -224,14 +236,7 @@ fn describe(text: &mut String, name: &str, bits: u32, number: u32, more: &str) {
 fn description(machine: OnHart<Machine>) -> String {
     let isa = machine.isa();
     let bits = u32::from(isa.word) * 8;
-    // Without a system of its own, a GDB that is made for Linux would take the
-    // program for one of Linux, and not let the machine step.
-    let mut text = format!(
-        "<?xml version=\"1.0\"?>\n<!DOCTYPE target SYSTEM \"gdb-target.dtd\">\n\
-         <target version=\"1.0\">\n<architecture>riscv:rv{bits}</architecture>\n\
-         <osabi>none</osabi>\n\
-         <feature name=\"org.gnu.gdb.riscv.cpu\">\n"
-    );
+    let mut text = begin(&format!("riscv:rv{bits}"), "org.gnu.gdb.riscv.cpu");
     let next_feature = |text: &mut String, name: &str| {
         let _ = writeln!(
             text,

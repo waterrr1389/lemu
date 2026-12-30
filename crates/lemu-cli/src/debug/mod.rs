@@ -55,6 +55,7 @@ pub struct Options {
 pub fn run(options: &Options) -> Result<ExitCode, String> {
     match load::load(&options.load, options.harts.get()?, None)? {
         load::Any::Riscv(loaded) => run_loaded(options, loaded),
+        load::Any::Aarch64(loaded) => run_loaded(options, loaded),
     }
 }
 
@@ -155,7 +156,10 @@ impl<C: Target> Debugger<C> {
     pub fn with(loaded: Loaded<C>, interrupted: Arc<AtomicBool>) -> Result<Self, String> {
         let subjects = vec![Subject::new("main", loaded)?];
         Ok(Self {
-            session: Session { subjects },
+            session: Session {
+                subjects,
+                ..Session::default()
+            },
             current: 0,
             points: vec![],
             next_point: 1,

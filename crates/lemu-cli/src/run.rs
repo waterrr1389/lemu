@@ -9,7 +9,7 @@ use crate::{
     terminal::{self, Raw, Typed},
 };
 use clap::Args;
-use lemu::{Execution, Inspect, OnHart, STEPS_PER_TICK, Stop, Wait};
+use lemu::{Execution, Inspect, OnHart, STEPS_PER_TICK, Saved, Stop, Wait};
 use std::{
     fs,
     io::{self, IsTerminal, Write},
@@ -108,6 +108,7 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
     let harts = options.harts.get()?;
     match load::load(&options.load, harts, None)? {
         load::Any::Riscv(loaded) => run_loaded(options, loaded),
+        load::Any::Aarch64(loaded) => run_loaded(options, loaded),
     }
 }
 
@@ -134,7 +135,7 @@ fn run_loaded<C: Target>(options: &Options, mut loaded: Loaded<C>) -> Result<Exi
         eprintln!("lemu: {seconds:.3} s, {speed:.0} million steps per second");
     }
     if let Some(path) = &options.save {
-        let saved = C::saved(loaded.source.clone(), run, run.position());
+        let saved = Saved::new(loaded.source.clone(), run, run.position());
         fs::write(path, saved.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     if options.debug {

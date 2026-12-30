@@ -13,8 +13,8 @@ use crate::{
     number,
 };
 use lemu::{
-    Accesses, Edit, Execution, Flow, Location, OnHart, Program, Scope, Source, Step, Stop, Symbols,
-    Watch, WrittenBy,
+    Accesses, Edit, Execution, Flow, Location, OnHart, Program, Saved, Scope, Source, Step, Stop,
+    Symbols, Watch, WrittenBy,
     history::{Frame, Hop, Trace, Via},
 };
 use std::{
@@ -664,7 +664,7 @@ impl<C: Target> Subject<C> {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let position = self.timeline.position();
         let source = Source::clone(&self.source);
-        let saved = C::saved(source, self.timeline.execution(), position);
+        let saved = Saved::new(source, self.timeline.execution(), position);
         std::fs::write(path, saved.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))
     }
 
@@ -742,11 +742,16 @@ impl<C: Target> Subject<C> {
 /// The subjects of one debugger or client.
 pub struct Session<C: Target> {
     pub subjects: Vec<Subject<C>>,
+    /// Names of machines of other kinds that the client has beside these.
+    pub others: Vec<String>,
 }
 
 impl<C: Target> Default for Session<C> {
     fn default() -> Self {
-        Self { subjects: vec![] }
+        Self {
+            subjects: vec![],
+            others: vec![],
+        }
     }
 }
 
@@ -795,8 +800,12 @@ impl<C: Target> Session<C> {
             .iter()
             .position(|subject| subject.name == name);
         found.ok_or_else(|| {
-            let names: Vec<_> = self.subjects.iter().map(|s| s.name.as_str()).collect();
-            if names.is_empty() {
+            let others = self.others.iter().map(String::as_str);
+            let names = self.subjects.iter().map(|s| s.name.as_str());
+            let names: Vec<_> = names.chain(others).collect();
+            if names.contains(&name) {
+                format!("{name} is a machine for another instruction set")
+            } else if names.is_empty() {
                 "no machine is loaded".into()
             } else {
                 format!(
@@ -832,22 +841,32 @@ impl<C: Target> Session<C> {
         }
     }
 
+    /// The name for another machine, unless there is one with it.
+    pub fn new_name(&self, name: &str) -> Result<String, String> {
+        if self.is_taken(name) {
+            Err(format!("there is a machine called {name} already"))
+        } else {
+            Ok(name.into())
+        }
+    }
+
+    fn is_taken(&self, name: &str) -> bool {
+        self.find(name).is_ok() || self.others.iter().any(|other| other == name)
+    }
+
     /// A name that is free, such as `main.2` beside `main`.
     pub fn free_name(&self, base: &str) -> String {
         let base = base.split('.').next().unwrap_or(base);
         let mut names = (2..).map(|number| format!("{base}.{number}"));
         names
-            .find(|name| self.find(name).is_err())
+            .find(|name| !self.is_taken(name))
             .expect("numbers do not run out")
     }
 
     /// Adds a fork of a subject, from the position it is looked at.
     pub fn fork(&mut self, index: usize, name: Option<&str>) -> Result<usize, String> {
         let name = match name {
-            Some(name) if self.find(name).is_ok() => {
-                return Err(format!("there is a machine called {name} already"));
-            }
-            Some(name) => name.into(),
+            Some(name) => self.new_name(name)?,
             None => self.free_name(&self.subjects[index].name),
         };
         let from = &self.subjects[index];

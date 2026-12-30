@@ -1,5 +1,6 @@
 //! `lemu gdb`: a machine for GDB to debug, by its remote protocol.
 
+mod aarch64;
 mod calls;
 mod conditions;
 mod memory;
@@ -42,7 +43,8 @@ use std::{
 #[derive(Args)]
 #[command(after_help = format!("{}\nExamples:
   lemu gdb prog.elf
-  riscv64-linux-gnu-gdb prog.elf -ex 'target remote :1234'", load::boards()))]
+  riscv64-linux-gnu-gdb prog.elf -ex 'target remote :1234'
+  gdb-multiarch prog.elf -ex 'target remote :1234'", load::boards()))]
 pub struct Options {
     #[command(flatten)]
     load: load::Options,
@@ -59,6 +61,7 @@ const GLANCE: Duration = Duration::from_millis(50);
 pub fn run(options: &Options) -> Result<ExitCode, String> {
     match load::load(&options.load, options.harts.get()?, None)? {
         load::Any::Riscv(loaded) => serve(options, loaded),
+        load::Any::Aarch64(loaded) => serve(options, loaded),
     }
 }
 

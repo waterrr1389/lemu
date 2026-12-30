@@ -8,7 +8,7 @@ use crate::{
 use clap::Args;
 use lemu::{
     Boot, Computer, Edit, Execution, Inspect, InstructionSet, OnHart, Opening, Program, Saved,
-    Source, Symbols,
+    Source, Symbols, aarch64,
     riscv::{
         self, Board, Exception, Turns, Xlen,
         inst::{Inst, Op, System},
@@ -27,12 +27,13 @@ use std::{
 #[derive(Args)]
 #[group(skip)]
 pub struct Options {
-    /// The program: a RISC-V ELF file, or a flat image for the start of RAM
+    /// The program: an ELF file for RISC-V or AArch64, or a flat image for the
+    /// start of the RAM of a RISC-V machine
     pub program: PathBuf,
     /// The devices and memory around the processor, instead of what the program
     /// seems to be built for
     #[arg(short, long, value_name = "NAME", value_parser = board)]
-    pub machine: Option<&'static Board>,
+    pub machine: Option<&'static str>,
     /// Size of the RAM, such as 32M or 1G
     #[arg(long, value_name = "SIZE", value_parser = number::size)]
     pub memory: Option<u64>,
@@ -133,29 +134,46 @@ impl SymbolFile {
     }
 }
 
-pub fn board(name: &str) -> Result<&'static Board, String> {
-    Board::find(name).ok_or_else(|| {
-        let names: Vec<_> = Board::ALL.iter().map(|board| board.name).collect();
-        format!("there are {}", names.join(", "))
-    })
+/// The names of all boards. Those for different instruction sets may share one.
+pub fn board_names() -> Vec<&'static str> {
+    let riscv = Board::ALL.iter().map(|board| board.name);
+    let mut names: Vec<_> = riscv.collect();
+    for board in aarch64::Board::ALL {
+        if !names.contains(&board.name) {
+            names.push(board.name);
+        }
+    }
+    names
+}
+
+/// The name of a board. Which one it is follows from the program.
+pub fn board(name: &str) -> Result<&'static str, String> {
+    let names = board_names();
+    let found = names.iter().find(|known| **known == name);
+    found
+        .copied()
+        .ok_or_else(|| format!("there are {}", names.join(", ")))
 }
 
 /// Every board with what it has, for the help text.
 pub fn boards() -> String {
-    let lines = Board::ALL
-        .iter()
-        .map(|board| format!("  {:<8}{}\n", board.name, board.about));
-    format!("Machines:\n{}", lines.collect::<String>())
+    let line = |name, about| format!("  {name:<8}{about}\n");
+    let riscv = Board::ALL.iter().map(|b| line(b.name, b.about));
+    let aarch64 = aarch64::Board::ALL.iter().map(|b| line(b.name, b.about));
+    format!(
+        "Machines for RISC-V:\n{}\nMachines for AArch64:\n{}",
+        riscv.collect::<String>(),
+        aarch64.collect::<String>()
+    )
 }
 
 /// A kind of machine that the commands serve. Next to what the library tells
 /// about any machine, this is what only they know about each kind.
 pub trait Target: Inspect + Boot {
+    /// What somebody can do with the number of an interrupt, in words.
+    const INTERRUPT: &'static str;
     /// What may help after a fault that no handler took.
     fn hint(trap: &Self::Trap, machine: OnHart<Self>) -> Option<Hint>;
-    /// An execution and a position in it, to be kept in a file. `run` must
-    /// have started with a new machine of `source`.
-    fn saved(source: Source, run: &Execution<Self>, position: u64) -> Saved;
 }
 
 /// Advice for somebody whose program could not go on.
@@ -170,13 +188,20 @@ pub enum Hint {
 }
 
 impl Target for riscv::Machine {
+    const INTERRUPT: &'static str = "raise an interrupt: 3 software, 7 timer, 11 external";
+
     fn hint(trap: &Exception, machine: OnHart<Self>) -> Option<Hint> {
         let board = board_for(trap, machine).map(|(name, has)| Hint::Board { name, has });
         board.or_else(|| float_is_off(trap, machine).then_some(Hint::Program(FLOAT_IS_OFF)))
     }
+}
 
-    fn saved(source: Source, run: &Execution<Self>, position: u64) -> Saved {
-        Saved::new(source, run, position)
+impl Target for aarch64::Machine {
+    const INTERRUPT: &'static str = "raise an interrupt; this machine has none";
+
+    // There is one board, and nothing to be turned on first.
+    fn hint(_: &aarch64::Exception, _: OnHart<Self>) -> Option<Hint> {
+        None
     }
 }
 
@@ -282,26 +307,29 @@ pub struct Loaded<C: Computer> {
 
 /// What was loaded, with the kind of machine that its instruction set asks
 /// for. Everything after this is written for any kind.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "there is one, taken apart at once"
+)]
 pub enum Any {
     Riscv(Loaded<riscv::Machine>),
+    Aarch64(Loaded<aarch64::Machine>),
 }
 
 impl Any {
     fn program(&mut self) -> &mut Program {
         match self {
             Self::Riscv(loaded) => &mut loaded.program,
+            Self::Aarch64(loaded) => &mut loaded.program,
         }
     }
 }
 
-/// Repeats a saved execution, which takes as long as it did the first time. A file
-/// may come from anybody and ask for hours, so this tells how far it is, and Ctrl+C
-/// ends the process. With `interrupted`, it ends with an error instead when that
-/// becomes true.
-fn open(
-    saved: &Saved,
-    interrupted: Option<&AtomicBool>,
-) -> Result<(Program, Execution<riscv::Machine>), String> {
+/// Opens a saved execution by repeating it, which takes as long as it did the first
+/// time. A file may come from anybody and ask for hours, so this tells how far it
+/// is, and Ctrl+C ends the process. With `interrupted`, it ends with an error
+/// instead when that becomes true.
+fn open<C: Target>(saved: Saved, interrupted: Option<&AtomicBool>) -> Result<Loaded<C>, String> {
     let mut opening = saved.opening(u64::MAX)?;
     let pressed = interrupted.is_none().then(terminal::interruption);
     let interrupted = interrupted.or(pressed.as_deref()).expect("one of them");
@@ -324,7 +352,13 @@ fn open(
         eprint!("\r\x1b[K");
     }
     if ended? {
-        return opening.finish();
+        let (program, run) = opening.finish()?;
+        return Ok(Loaded {
+            source: saved.source,
+            program,
+            run,
+            position: saved.position,
+        });
     }
     let (at, end) = (grouped(done(&opening)), grouped(saved.end));
     let message = format!("interrupted while repeating the saved run, at step {at} of {end}");
@@ -396,42 +430,42 @@ fn read(
         {
             return Err("a saved execution has its machine and arguments already".into());
         }
-        // Its format has no other instruction set yet.
-        let (program, run) = open(&saved, interrupted)?;
-        return Ok(Any::Riscv(Loaded {
-            source: saved.source,
-            program,
-            run,
-            position: saved.position,
-        }));
+        let program = Program::load(&saved.source.name, &saved.source.file)?;
+        return match program.instruction_set() {
+            InstructionSet::Riscv(_) => open(saved, interrupted).map(Any::Riscv),
+            InstructionSet::Aarch64 => open(saved, interrupted).map(Any::Aarch64),
+        };
     }
     if options.rv64 && Program::is_elf(&file) {
         return Err("--rv64 is for flat images; an ELF file says its width itself".into());
     }
     let program = Program::load(name, &file)?;
     let has_disk = disk.is_some();
-    let source = |board: &Board| Source {
+    let source = |board: &str| Source {
         name: name.into(),
         file,
-        board: board.name.into(),
+        board: board.into(),
         rv64: options.rv64,
         memory: options.memory,
         disk,
         harts,
         turns,
     };
-    // The one place that chooses the kind of machine.
+    // With a saved execution above, the one place that chooses the kind of machine.
     match program.instruction_set() {
         InstructionSet::Riscv(_) => {
             let board = match options.machine {
                 Some(board) => board,
                 // Only one machine has a disk.
-                None if has_disk => board("virt")?,
-                None => program.board(),
+                None if has_disk => "virt",
+                None => program.board().name,
             };
             made(source(board), options).map(Any::Riscv)
         }
-        InstructionSet::Aarch64 => Err("this command runs RISC-V programs only".into()),
+        InstructionSet::Aarch64 => {
+            let board = options.machine.unwrap_or(aarch64::Board::ALL[0].name);
+            made(source(board), options).map(Any::Aarch64)
+        }
     }
 }
 

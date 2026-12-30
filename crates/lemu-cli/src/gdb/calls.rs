@@ -71,17 +71,20 @@ impl Detour {
     }
 
     /// To be asked before the machine runs: whether what was written is for a
-    /// call. GDB lets a call return to a place on the stack that it has made
-    /// room for, and writes nothing elsewhere. So a change that the user made
-    /// before the call is no part of it. A register that was changed before shows
-    /// only when the call has returned and the registers are not as they were.
-    pub fn is_call<C: Remote>(&mut self, machine: OnHart<C>) -> bool {
+    /// call. GDB makes room on the stack for every call, and writes nothing
+    /// elsewhere. It lets the call return to a place in that room, or for AArch64 to
+    /// the entry point of the program, and has a breakpoint there, which `stops`
+    /// knows. So a change that the user made before the call is no part of it. A
+    /// register that was changed before shows only when the call has returned and
+    /// the registers are not as they were.
+    pub fn is_call<C: Remote>(&mut self, machine: OnHart<C>, stops: impl Fn(u64) -> bool) -> bool {
         let machine = self.own(machine);
         if self.returns.is_none() {
             let room = stack(machine)..self.stack;
             let returns = C::return_address(machine);
             let inside = |part: &Range<u64>| room.start <= part.start && part.end <= room.end;
-            if room.contains(&returns) && self.written.iter().all(inside) {
+            let back = room.contains(&returns) || !room.is_empty() && stops(returns);
+            if back && self.written.iter().all(inside) {
                 self.returns = Some(returns);
             }
         }
