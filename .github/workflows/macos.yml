@@ -1,0 +1,31 @@
+name: macOS
+
+# Once a day rather than on every push: macOS runners can queue for longer than
+# the tests take, and a run that never gets one fails without testing anything.
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --workspace --locked
+      - name: Run the examples
+        shell: bash
+        run: |
+          for example in futures last_write device compare_runs count experiment; do
+            cargo run --locked -p lemu-emulator --example $example
+          done

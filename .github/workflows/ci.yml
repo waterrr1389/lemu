@@ -16,12 +16,10 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # macOS runs once a day in macos.yml: its runners can queue for longer than
+  # the tests take.
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --workspace --locked
