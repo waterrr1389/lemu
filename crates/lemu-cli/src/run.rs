@@ -9,7 +9,7 @@ use crate::{
     terminal::{self, Raw, Typed},
 };
 use clap::Args;
-use lemu::{Execution, Inspect, OnHart, Stop, Wait, riscv::device::STEPS_PER_TICK};
+use lemu::{Execution, Inspect, OnHart, STEPS_PER_TICK, Stop, Wait};
 use std::{
     fs,
     io::{self, IsTerminal, Write},

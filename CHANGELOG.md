@@ -37,6 +37,8 @@ may change the interface.
 - Breaking: `Source::machine` makes the kind of machine that its caller asks
   for. Where the type does not follow from its use, write
   `source.machine::<Machine>()`.
+- Breaking: `riscv::device::STEPS_PER_TICK` is `lemu::STEPS_PER_TICK`, since the
+  clock is the same for every kind of machine.
 - Breaking: `screen` is a method of the new trait `Inspect` instead of
   `Computer`, which keeps only what the library itself calls. Bring
   `lemu::Inspect` into scope to call it.

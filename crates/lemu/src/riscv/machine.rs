@@ -7,7 +7,7 @@ use super::{
         Csrs, MACHINE, MEI, MIE, MPIE, MPP, MSI, MTI, SEI, SIE, SPIE, SPP, SSI, STI, SUPERVISOR,
         USER, csr_name,
     },
-    device::{Clint, Device, STEPS_PER_TICK},
+    device::{Clint, Device},
     device_tree::device_tree,
     float,
     hart::{HARTS, HartState, Turns},
@@ -17,8 +17,8 @@ use super::{
     pmp::Use,
 };
 use crate::{
-    Boot, Computer, Explanation, Flow, Inspect, Isa, Observer, OnHart, Page, Program, Screen,
-    Snapshot, Source, Step, Stop, Trap, aside::Aside, memory::Ram,
+    Boot, Computer, Explanation, Flow, Inspect, Isa, Observer, OnHart, Page, Program,
+    STEPS_PER_TICK, Screen, Snapshot, Source, Step, Stop, Trap, aside::Aside, memory::Ram,
 };
 use std::{collections::VecDeque, fmt, ops::Range};
 

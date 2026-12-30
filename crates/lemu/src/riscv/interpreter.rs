@@ -7,7 +7,7 @@ use super::{
         FCSR, FS, MACHINE, MCAUSE, MEPC, MIE, MIP, MPIE, MPP, MPRV, MSTATUS, MTVAL, SCAUSE, SEI,
         SEPC, SIE, SIP, SPIE, SPP, STVAL, SUPERVISOR, TSR, TVM, TW, USER,
     },
-    device::{Device, Loaded, Stored},
+    device::Device,
     float::{Flags, Format, Rounding, host},
     hart::Reservation,
     inst::{Alu, CsrOp, Fpu, Inst, System, Test, Width, instruction_len},
@@ -17,7 +17,11 @@ use super::{
     semantics::{Hart, execute, execute_any},
     virtio::QUEUE,
 };
-use crate::{Access, AccessKind, Observer, Stop, Trap, Wait, memory::PAGE};
+use crate::{
+    Access, AccessKind, Observer, Stop, Trap, Wait,
+    device::{Loaded, Stored},
+    memory::PAGE,
+};
 
 /// Why an instruction did not complete normally.
 #[derive(Clone, Copy)]

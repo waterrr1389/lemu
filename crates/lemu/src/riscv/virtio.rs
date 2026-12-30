@@ -1,8 +1,9 @@
 //! A disk by the virtio specification, version 1: the block device (5.2),
 //! connected by memory-mapped registers (4.2) and one split queue (2.7).
 
-use super::device::{Loaded, Stored, part};
+use super::device::part;
 use crate::DiskTransfer;
+use crate::device::{Loaded, Stored};
 use crate::memory::{PAGE, Ram};
 use std::fmt;
 

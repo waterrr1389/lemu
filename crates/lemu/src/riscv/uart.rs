@@ -1,6 +1,6 @@
 //! A 16550 serial line.
 
-use super::device::Stored;
+use crate::device::Stored;
 use std::collections::VecDeque;
 
 /// Characters that the FIFO holds.

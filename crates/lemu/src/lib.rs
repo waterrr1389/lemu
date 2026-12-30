@@ -65,6 +65,8 @@
 pub mod aarch64;
 mod aside;
 mod computer;
+mod device;
+mod device_tree;
 mod elf;
 pub mod history;
 mod memory;
@@ -79,6 +81,7 @@ pub use computer::{
     Computer, Derivation, Explanation, Flow, Inspect, Isa, Location, Page, Screen, Snapshot, Stop,
     Wait,
 };
+pub use device::STEPS_PER_TICK;
 pub use history::{
     Accesses, Breakpoints, CallSearch, Comparison, Difference, Edit, Event, Execution, Frame,
     HartDifference, Hit, Hop, Lookout, Progress, Recording, Repeat, Search, Sought, Stepper, Trace,

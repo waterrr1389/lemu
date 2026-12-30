@@ -2,11 +2,9 @@
 //! from outside comes through [`Input`](super::Input).
 
 pub use super::{plic::Plic, uart::Uart, virtio::Disk};
+use crate::device::{Loaded, Stored};
 use std::collections::VecDeque;
 
-/// Steps for each tick of the 10 MHz clock: the machine behaves like one that
-/// executes 100 million instructions per second.
-pub const STEPS_PER_TICK: u64 = 10;
 const TICKS_PER_MICROSECOND: u64 = 10;
 pub(super) const TICKS_PER_SECOND: u32 = 10_000_000;
 
@@ -170,23 +168,6 @@ pub(super) fn part(register: u64, offset: u64, size: u8) -> Loaded {
     }
     let mask = u64::MAX >> (64 - 8 * u32::from(size));
     Loaded::Value(register >> (8 * offset) & mask)
-}
-
-pub(super) enum Loaded {
-    Value(u64),
-    /// The value has to come from outside.
-    Ask,
-    Fault,
-}
-
-pub(super) enum Stored {
-    Done,
-    Print(u8),
-    Halt(u64),
-    SetTime(u64),
-    /// The device now reads and writes memory by itself, see [`Disk::serve`].
-    Notify,
-    Fault,
 }
 
 impl Device {
