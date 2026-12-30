@@ -174,11 +174,12 @@ pub fn float_is_off(trap: &Exception, machine: OnHart) -> bool {
     let raw = trap.0.value as u32;
     let uses = || {
         let inst = Inst::decode(raw, machine.xlen())?;
-        let name = inst.encoding().name;
-        // Those of memory order are the only others with this letter. The flags
-        // and the rounding mode are the control registers from 1 to 3.
-        let float = name.starts_with('f') && !name.starts_with("fence");
-        Some(float || name.starts_with("csr") && (1..=3).contains(&inst.imm))
+        Some(match inst.op {
+            Op::FloatLoad(_) | Op::FloatStore(_) | Op::Float(..) => true,
+            // The flags and the rounding mode are the control registers from 1 to 3.
+            Op::Csr(_) | Op::CsrImm(_) => (1..=3).contains(&inst.imm),
+            _ => false,
+        })
     };
     let off = machine
         .control(0x300)
