@@ -78,6 +78,7 @@ mod program;
 pub mod riscv;
 mod saved;
 mod symbols;
+mod translation;
 
 pub use computer::{
     Computer, Derivation, Explanation, Flow, Inspect, Isa, Location, Page, Screen, Snapshot, Stop,

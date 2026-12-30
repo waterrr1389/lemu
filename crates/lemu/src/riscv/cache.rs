@@ -7,15 +7,13 @@
 //! nothing to do.
 
 use super::{Machine, inst::Inst, paging::Mode, pmp::Pmp};
-use crate::memory::{NOT_OWN, PAGE, Ram};
+use crate::{
+    memory::{PAGE, Ram},
+    translation::{self, EMPTY, Modes, Table},
+};
 
-/// Entries of each table of translations.
-const TRANSLATIONS: usize = 512;
 /// Pages of decoded instructions that are kept, 48 KiB each.
 const CODE_PAGES: usize = 1024;
-/// Where the number of the mode is in a tag. Page numbers have 52 bits.
-const MODE: u32 = 52;
-const MODES: u64 = 0xffe;
 
 /// Says which numbers in [`Tables`] are valid now. It is apart from them
 /// because everything that changes the mode of the hart reaches it.
@@ -26,14 +24,12 @@ pub(super) struct Caches {
     pub fetch: u64,
     /// The virtual page that is being executed, plus one if there is none.
     pub here: u64,
-    /// Modes that have a number: their place, from 1. With each is the number of
-    /// the protected memory that it was used with.
-    modes: Vec<(Mode, u8)>,
+    /// Modes that have a number. With each is the number of the protected memory
+    /// that it was used with.
+    modes: Modes<(Mode, u8)>,
     /// How memory is protected for one hart or several, at the place of its
     /// number, from 1.
     protections: Vec<Pmp>,
-    /// The number of the first of them, less 1.
-    before: u64,
     pub tables: Option<Box<Tables>>,
 }
 
@@ -44,9 +40,8 @@ impl Default for Caches {
             data: 0,
             fetch: 0,
             here: 1,
-            modes: vec![],
+            modes: Modes::default(),
             protections: vec![],
-            before: 0,
             tables: None,
         }
     }
@@ -63,28 +58,21 @@ impl Caches {
     /// To be called when page tables or protected memory have changed.
     pub fn forget_rights(&mut self) {
         self.forget_mode();
-        self.before += self.modes.len() as u64;
-        self.modes.clear();
+        self.modes.forget();
     }
 
     /// The tag for a mode with a [protection](Machine::protection).
     pub fn tag(&mut self, mode: Mode, protection: u8, tables: &mut Tables) -> u64 {
-        let mode = (mode, protection);
-        let known = self.modes.iter().position(|&known| known == mode);
-        let place = known.unwrap_or_else(|| {
-            if self.before + self.modes.len() as u64 >= MODES {
-                tables.fetch.fill(Translation::NONE);
-                tables.load.fill(Translation::NONE);
-                tables.store.fill(Translation::NONE);
-                self.forget_rights();
-                self.before = 0;
-            } else if self.modes.len() >= 32 {
-                self.forget_rights();
+        self.modes.tag((mode, protection)).unwrap_or_else(|mode| {
+            self.forget_rights();
+            if self.modes.restart() {
+                translation::clear(&mut tables.fetch);
+                translation::clear(&mut tables.load);
+                translation::clear(&mut tables.store);
             }
-            self.modes.push(mode);
-            self.modes.len() - 1
-        });
-        (self.before + place as u64 + 1) << MODE
+            let tag = self.modes.tag(mode);
+            tag.unwrap_or_else(|_| unreachable!("all were forgotten"))
+        })
     }
 }
 
@@ -115,29 +103,6 @@ impl Machine {
             *hart.protection = 0;
         }
     }
-}
-
-/// Where a virtual page is.
-#[derive(Clone, Copy)]
-pub(super) struct Translation {
-    /// Mode and number of the virtual page.
-    tag: u64,
-    /// Address of the physical page.
-    pub phys: u64,
-    /// The page of RAM, or for instructions the page of decoded ones.
-    pub page: u32,
-    /// For data, where the page is among the machine's own, if it is known to be
-    /// there. A store must not have to tell anybody about it then.
-    pub own: u32,
-}
-
-impl Translation {
-    const NONE: Self = Self {
-        tag: u64::MAX,
-        phys: 0,
-        page: 0,
-        own: NOT_OWN,
-    };
 }
 
 /// A decoded instruction with its encoding. Its length is 0 if it has not been
@@ -177,9 +142,10 @@ const PAGE_TABLE: u8 = 2;
 const RESERVED: u8 = 4;
 
 pub(super) struct Tables {
-    pub fetch: [Translation; TRANSLATIONS],
-    pub load: [Translation; TRANSLATIONS],
-    pub store: [Translation; TRANSLATIONS],
+    /// The pages in these are those of decoded instructions.
+    pub fetch: Table,
+    pub load: Table,
+    pub store: Table,
     /// The page that is being executed. It is outside of `code`, where another
     /// box keeps its place, so that it is found without a look at the list.
     pub current: Box<Code>,
@@ -195,9 +161,9 @@ pub(super) struct Tables {
 impl Tables {
     pub fn new(pages: usize) -> Box<Self> {
         Box::new(Self {
-            fetch: [Translation::NONE; TRANSLATIONS],
-            load: [Translation::NONE; TRANSLATIONS],
-            store: [Translation::NONE; TRANSLATIONS],
+            fetch: EMPTY,
+            load: EMPTY,
+            store: EMPTY,
             current: Code::new(usize::MAX),
             here: None,
             code: vec![],
@@ -238,7 +204,7 @@ impl Tables {
                 self.code.clear();
                 self.decoded.fill(0);
                 self.roles.iter_mut().for_each(|role| *role &= !CODE);
-                self.fetch.fill(Translation::NONE);
+                translation::clear(&mut self.fetch);
                 caches.here = 1;
             }
             self.code.push(Code::new(page));
@@ -286,11 +252,7 @@ impl Tables {
 
     fn guard(&mut self, page: usize, ram: &mut Ram) {
         ram.guard(page);
-        for entry in &mut self.store {
-            if entry.page == page as u32 {
-                entry.own = NOT_OWN;
-            }
-        }
+        translation::guarded(&mut self.store, page);
     }
 
     /// Forgets the instructions that these bytes are part of. A page without any
@@ -336,43 +298,10 @@ impl Tables {
     }
 }
 
-/// Looks up the page of an address. `tag` is that of the mode.
-#[inline(always)]
-pub(super) fn find(
-    table: &[Translation; TRANSLATIONS],
-    tag: u64,
-    virt: u64,
-) -> Option<&Translation> {
-    let page = virt / PAGE as u64;
-    let found = &table[page as usize % TRANSLATIONS];
-    (found.tag == tag | page).then_some(found)
-}
-
-pub(super) fn remember(
-    table: &mut [Translation; TRANSLATIONS],
-    tag: u64,
-    virt: u64,
-    phys: u64,
-    page: usize,
-    own: u32,
-) {
-    let number = virt / PAGE as u64;
-    table[number as usize % TRANSLATIONS] = Translation {
-        tag: tag | number,
-        phys: phys & !(PAGE as u64 - 1),
-        page: page as u32,
-        own,
-    };
-}
-
-/// The entry in which a translation of this address would be.
-pub(super) fn slot(table: &mut [Translation; TRANSLATIONS], virt: u64) -> &mut Translation {
-    &mut table[(virt / PAGE as u64) as usize % TRANSLATIONS]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::NOT_OWN;
 
     /// Otherwise each store to it would take the long way for ever.
     #[test]

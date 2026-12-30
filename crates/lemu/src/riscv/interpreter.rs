@@ -2,7 +2,7 @@
 
 use super::{
     Exception, Machine,
-    cache::{Decoded, Tables, Translation, find, remember, slot},
+    cache::{Decoded, Tables},
     csr::{
         FCSR, FS, MACHINE, MCAUSE, MEPC, MIE, MIP, MPIE, MPP, MPRV, MSTATUS, MTVAL, SCAUSE, SEI,
         SEPC, SIE, SIP, SPIE, SPP, STVAL, SUPERVISOR, TSR, TVM, TW, USER,
@@ -21,6 +21,7 @@ use crate::{
     Access, AccessKind, Observer, Stop, Trap, Wait,
     device::{Loaded, Stored},
     memory::PAGE,
+    translation::{Translation, find, remember, slot},
 };
 
 /// Why an instruction did not complete normally.
