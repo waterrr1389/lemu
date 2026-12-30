@@ -53,7 +53,12 @@ pub struct Options {
 }
 
 pub fn run(options: &Options) -> Result<ExitCode, String> {
-    let load::Any::Riscv(loaded) = load::load(&options.load, options.harts.get()?, None)?;
+    match load::load(&options.load, options.harts.get()?, None)? {
+        load::Any::Riscv(loaded) => run_loaded(options, loaded),
+    }
+}
+
+fn run_loaded<C: Target>(options: &Options, loaded: Loaded<C>) -> Result<ExitCode, String> {
     let mut debugger = Debugger::new(loaded)?;
     println!("{}", debugger.greeting());
     for command in &options.commands {

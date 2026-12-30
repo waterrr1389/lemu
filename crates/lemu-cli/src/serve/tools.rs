@@ -606,7 +606,7 @@ fn step(server: &mut Server, arguments: &Arguments) -> Outcome {
     match (calls, back) {
         ("into", false) => {
             let timeline = &mut subject.timeline;
-            let live = |run: &mut Run| printed.extend(run.take_output());
+            let live = |run: &mut Run<Machine>| printed.extend(run.take_output());
             if steps <= LISTED {
                 let made;
                 (reason, made) = timeline.each_step(steps, &interrupted, live);

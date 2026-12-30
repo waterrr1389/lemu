@@ -206,11 +206,11 @@ pub struct Server {
 }
 
 impl Live<Machine> for &mut Console {
-    fn exchange(&mut self, run: &mut Run) {
+    fn exchange(&mut self, run: &mut Run<Machine>) {
         // GDB goes on without a reader of the console.
         let _ = self.print(run);
     }
-    fn go_on(&mut self, run: &mut Run, waiting: bool) -> bool {
+    fn go_on(&mut self, run: &mut Run<Machine>, waiting: bool) -> bool {
         self.listen_or_rest(run, waiting)
     }
     fn part(&self) -> (u64, Option<Due>) {

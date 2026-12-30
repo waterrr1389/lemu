@@ -3,16 +3,13 @@
 use crate::{
     debug::{self, timeline},
     exit,
-    load::{self, Hint, Target},
+    load::{self, Hint, Loaded, Target},
     number::{self, grouped},
     picture,
     terminal::{self, Raw, Typed},
 };
 use clap::Args;
-use lemu::{
-    Execution, Inspect, OnHart, Stop, Wait,
-    riscv::{Device, Exception, Input, Machine, device::STEPS_PER_TICK},
-};
+use lemu::{Execution, Inspect, OnHart, Stop, Wait, riscv::device::STEPS_PER_TICK};
 use std::{
     fs,
     io::{self, IsTerminal, Write},
@@ -95,7 +92,7 @@ pub struct Ended {
 }
 
 /// The past is always recorded; it costs a few percent of the speed.
-pub type Run = Execution<Machine>;
+pub type Run<C> = Execution<C>;
 
 /// Steps between looks at the terminal. The machine's clock advances by 2 ms.
 pub const BURST: u64 = 200_000;
@@ -109,7 +106,12 @@ const KEY_HELD: Duration = Duration::from_millis(80);
 
 pub fn run(options: &Options) -> Result<ExitCode, String> {
     let harts = options.harts.get()?;
-    let load::Any::Riscv(mut loaded) = load::load(&options.load, harts, None)?;
+    match load::load(&options.load, harts, None)? {
+        load::Any::Riscv(loaded) => run_loaded(options, loaded),
+    }
+}
+
+fn run_loaded<C: Target>(options: &Options, mut loaded: Loaded<C>) -> Result<ExitCode, String> {
     let run = &mut loaded.run;
     if !options.debug {
         forget_snapshots(run);
@@ -132,7 +134,7 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
         eprintln!("lemu: {seconds:.3} s, {speed:.0} million steps per second");
     }
     if let Some(path) = &options.save {
-        let saved = Machine::saved(loaded.source.clone(), run, run.position());
+        let saved = C::saved(loaded.source.clone(), run, run.position());
         fs::write(path, saved.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     if options.debug {
@@ -145,16 +147,16 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
 /// For a run in which nobody will go back: lets its recording keep no snapshots
 /// but the first and the last one, which it always has. The events stay, and
 /// they are all that saving needs.
-pub fn forget_snapshots(run: &mut Run) {
+pub fn forget_snapshots<C: Target>(run: &mut Run<C>) {
     run.set_memory(0);
 }
 
 /// Runs a machine with the terminal as its console until it ends. `begin` may
 /// run it first, when input that was there from the start has been sent.
-pub fn follow(
-    run: &mut Run,
+pub fn follow<C: Target>(
+    run: &mut Run<C>,
     options: &ConsoleOptions,
-    begin: impl FnOnce(&mut Run) -> Result<(), String>,
+    begin: impl FnOnce(&mut Run<C>) -> Result<(), String>,
 ) -> Result<Ended, String> {
     for (wanted, option) in [
         (options.screen, "--screen"),
@@ -255,7 +257,7 @@ const TICKS_PER_MILLISECOND: u64 = 10_000;
 
 impl Clock {
     /// Begins at the present time of the machine.
-    fn set(pace: Pace, run: &Run) -> Self {
+    fn set<C: Target>(pace: Pace, run: &Run<C>) -> Self {
         Self {
             pace,
             since: Instant::now(),
@@ -275,14 +277,14 @@ impl Clock {
     }
 
     /// How far the machine is ahead, in ticks.
-    fn ahead(&self, run: &Run) -> u64 {
+    fn ahead<C: Target>(&self, run: &Run<C>) -> u64 {
         let machine = run.machine();
         machine.time().saturating_sub(self.due(0).at(machine))
     }
 }
 
 /// The exit status and the words for an end; `None` is Ctrl+C.
-fn describe(stop: Option<Stop<Exception>>, machine: &Machine) -> (u8, String) {
+fn describe<C: Target>(stop: Option<Stop<C::Trap>>, machine: &C) -> (u8, String) {
     match stop {
         // The low bits are all a process can pass on; a failure must not
         // become a success.
@@ -301,7 +303,7 @@ fn describe(stop: Option<Stop<Exception>>, machine: &Machine) -> (u8, String) {
             format!("the input ended, and the program reads from {addr:#x}"),
         ),
         Some(Stop::Fault(trap)) => {
-            let hint = match Machine::hint(&trap, OnHart::next(machine)) {
+            let hint = match C::hint(&trap, OnHart::next(machine)) {
                 Some(Hint::Board { name, has }) => format!(" (--machine {name} has {has})"),
                 Some(Hint::Program(advice)) => format!(" ({advice})"),
                 None => String::new(),
@@ -331,7 +333,7 @@ pub struct Console {
 }
 
 impl Console {
-    pub fn new(options: &ConsoleOptions, run: &mut Run) -> Result<Self, String> {
+    pub fn new<C: Target>(options: &ConsoleOptions, run: &mut Run<C>) -> Result<Self, String> {
         let mut open = options.input.is_none();
         let file = match &options.input {
             Some(path) => Some(fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?),
@@ -349,15 +351,10 @@ impl Console {
         }
         // Only characters for a serial line are passed on one by one. Numbers for a
         // port are typed as lines, which the terminal shows and lets people edit.
-        let mut devices = run.machine().devices();
-        let serial = devices.any(|(_, device)| matches!(device, Device::Uart(_)));
+        let serial = run.machine().has_serial();
         // An operating system never ends, and its timer never lets it wait. Without
         // a terminal, nothing may depend on how fast the host is.
-        let system = run
-            .machine()
-            .devices()
-            .any(|(_, device)| matches!(device, Device::Disk(disk) if disk.size().is_some()));
-        let system = system && open && io::stdin().is_terminal();
+        let system = run.machine().has_disk() && open && io::stdin().is_terminal();
         let pace = if options.realtime || options.screen {
             Some(Pace::Everything)
         } else {
@@ -382,7 +379,7 @@ impl Console {
     }
 
     /// Runs the machine to its end; `None` if the user interrupted it.
-    fn follow(&mut self, run: &mut Run) -> Result<Option<Stop<Exception>>, String> {
+    fn follow<C: Target>(&mut self, run: &mut Run<C>) -> Result<Option<Stop<C::Trap>>, String> {
         self.keep_time(run);
         let mut drawn = None;
         loop {
@@ -418,7 +415,7 @@ impl Console {
     }
 
     /// Begins to count real time now, from the present time of the machine.
-    pub fn keep_time(&mut self, run: &Run) {
+    pub fn keep_time<C: Target>(&mut self, run: &Run<C>) {
         if let Some(clock) = &mut self.clock {
             *clock = Clock::set(clock.pace, run);
         }
@@ -433,7 +430,7 @@ impl Console {
     /// Between two bursts, passes on what was typed, and pauses while the machine
     /// is ahead of the real clock or is `waiting` for something from outside.
     /// False if it waits and nothing more can come.
-    pub fn listen_or_rest(&mut self, run: &mut Run, waiting: bool) -> bool {
+    pub fn listen_or_rest<C: Target>(&mut self, run: &mut Run<C>, waiting: bool) -> bool {
         if waiting && !self.open {
             return false;
         }
@@ -463,7 +460,7 @@ impl Console {
     }
 
     /// Shows what the program has printed.
-    pub fn print(&mut self, run: &mut Run) -> Result<(), String> {
+    pub fn print<C: Target>(&mut self, run: &mut Run<C>) -> Result<(), String> {
         let output = run.take_output();
         if output.is_empty() {
             return Ok(());
@@ -478,7 +475,7 @@ impl Console {
             .map_err(|e| format!("cannot print: {e}"))
     }
 
-    fn draw(&mut self, run: &Run) -> Result<(), String> {
+    fn draw<C: Target>(&mut self, run: &Run<C>) -> Result<(), String> {
         let screen = run.machine().screen().expect("checked before the run");
         let tail = &self.output[self.output.len().saturating_sub(1000)..];
         let display = self.display.as_mut().expect("checked by the caller");
@@ -491,7 +488,7 @@ impl Console {
     ///
     /// Boards with a screen have a keyboard too. Elsewhere there is nothing a
     /// refused key could change.
-    fn listen(&mut self, run: &mut Run, patience: u32) -> bool {
+    fn listen<C: Target>(&mut self, run: &mut Run<C>, patience: u32) -> bool {
         match terminal::typed(patience) {
             Typed::Nothing => return false,
             Typed::Closed => {
@@ -506,13 +503,13 @@ impl Console {
                 for key in terminal::keys(&bytes) {
                     let code = key.code;
                     if key.down != Some(false) && self.held.iter().all(|held| held.1 != code) {
-                        let _ = run.send(Input::Key { code, down: true });
+                        let _ = run.send(C::key(code, true));
                     }
                     self.held.retain(|held| held.1 != code);
                     match key.down {
                         Some(true) => {}
                         Some(false) => {
-                            let _ = run.send(Input::Key { code, down: false });
+                            let _ = run.send(C::key(code, false));
                         }
                         None => self.held.push((Instant::now() + KEY_HELD, code)),
                     }
@@ -522,10 +519,10 @@ impl Console {
         true
     }
 
-    fn release(&mut self, run: &mut Run) {
+    fn release<C: Target>(&mut self, run: &mut Run<C>) {
         let now = Instant::now();
         for &(_, code) in self.held.iter().filter(|held| held.0 <= now) {
-            let _ = run.send(Input::Key { code, down: false });
+            let _ = run.send(C::key(code, false));
         }
         self.held.retain(|held| held.0 > now);
     }
@@ -549,9 +546,9 @@ struct Sender {
 }
 
 impl Sender {
-    fn send(&mut self, run: &mut Run, bytes: &[u8]) {
+    fn send<C: Target>(&mut self, run: &mut Run<C>, bytes: &[u8]) {
         for &byte in bytes {
-            self.refused |= !run.send(Input::Serial(byte));
+            self.refused |= !run.send(C::serial(byte));
             if byte.is_ascii_whitespace() {
                 self.finish(run);
             } else {
@@ -561,14 +558,14 @@ impl Sender {
     }
 
     /// To be called at the end of the input too, where no space follows.
-    fn finish(&mut self, run: &mut Run) {
+    fn finish<C: Target>(&mut self, run: &mut Run<C>) {
         let text = std::mem::take(&mut self.number);
         let value = match text.strip_prefix("0x") {
             Some(hex) => i64::from_str_radix(hex, 16),
             None => text.parse(),
         };
         match value {
-            Ok(value) => self.answered |= run.send(Input::Answer(value as u64)),
+            Ok(value) => self.answered |= run.send(C::answer(value as u64)),
             // On a serial line it is text like any other.
             Err(_) if self.refused && !text.is_empty() => {
                 eprintln!("lemu: `{text}` is not a number, which is all this machine reads");
@@ -607,8 +604,10 @@ mod tests {
     use super::*;
     use lemu::{
         Computer,
-        riscv::{Config, RAM_BASE},
+        riscv::{Config, Input, Machine, RAM_BASE},
     };
+
+    type Run = super::Run<Machine>;
 
     /// The first hart sleeps until its timer rings after 100 ms, again and
     /// again. Others do as `other` says.

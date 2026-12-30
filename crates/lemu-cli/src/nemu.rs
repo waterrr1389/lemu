@@ -140,7 +140,7 @@ fn load(options: &Options) -> Result<Loaded<Machine>, String> {
 }
 
 /// Runs the first steps and writes them down in NEMU's format.
-fn log(path: &Path, program: &Program, run: &mut Run, limit: u64) -> std::io::Result<()> {
+fn log(path: &Path, program: &Program, run: &mut Run<Machine>, limit: u64) -> std::io::Result<()> {
     struct Log<'a> {
         file: BufWriter<File>,
         program: &'a Program,
