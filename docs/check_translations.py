@@ -62,13 +62,29 @@ def links(section, all_sections):
     anchors = [slug(other.heading) for other in all_sections]
     targets = []
     for target in re.findall(r"\]\(([^)\s]+)\)", "\n".join(section.text)):
-        if target in FILES.values():
+        if target.removeprefix("/") in FILES.values():
             continue
         if target.startswith("#"):
             known = target[1:] in anchors
             target = f"section {anchors.index(target[1:])}" if known else f"nowhere: {target}"
         targets.append(target)
     return sorted(targets)
+
+
+def broken(target):
+    """What is wrong with a link to a file, if anything.
+
+    A README is also shown where its directory is another one: crates.io resolves
+    links against the directory of a package. A path from the root of the
+    repository, with `/` in front, leads to the same file there and on GitHub.
+    """
+    if target.startswith("section ") or re.match(r"[a-z]+:", target):
+        return None
+    if not target.startswith("/"):
+        return f"{target} is not a path from the root of the repository: /..."
+    if not (ROOT / target[1:].partition("#")[0]).exists():
+        return f"{target} does not exist"
+    return None
 
 
 def differences(texts):
@@ -79,7 +95,7 @@ def differences(texts):
     for language, own in parsed.items():
         name = FILES[language]
         for other in FILES.values():
-            if other != name and f"]({other})" not in texts[language]:
+            if other != name and f"](/{other})" not in texts[language]:
                 problems.append(f"{name} has no link to {other}")
         if [s.level for s in own] != [s.level for s in english]:
             problems.append(f"{name} has other sections than {FILES['en']}")
@@ -91,6 +107,7 @@ def differences(texts):
             to = links(section, own)
             if to != links(model, english) or any(t.startswith("nowhere") for t in to):
                 problems.append(f"{where}: the links differ from the English ones: {to}")
+            problems += [f"{where}: {problem}" for target in to if (problem := broken(target))]
     return problems
 
 

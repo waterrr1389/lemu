@@ -2,41 +2,41 @@
 # a change, bring the other languages along, and then record all of them with
 #   python3 docs/check_translations.py --write
 lemu:
-  en: a5794cf337ace110
-  ja: 8a8a99ebafd34270
-  zh-CN: e7a88a68f11c5c99
+  en: 8ef5cb8098f9b949
+  ja: 1963f3c1e9d0f9a3
+  zh-CN: aa6bdc6184645c1a
 features:
   en: 067edf4754b54612
   ja: 36658665970a2aa8
   zh-CN: 5eb596c2a4e51ad5
 quick-start:
-  en: dd056593746523ed
-  ja: a173b66dd0c561c9
-  zh-CN: 593a92d18f033d0f
+  en: 485520a24e8c37c2
+  ja: 462d5e4bbfd533c1
+  zh-CN: 514bca66442985f0
 running-programs:
-  en: cfdc696130eb61b8
-  ja: 7368ee51be561ec5
-  zh-CN: e86c58194f07aa71
+  en: 11087c1db6a1ff23
+  ja: 4ff7226ed024453c
+  zh-CN: b57dfdc0e213e532
 debugging:
   en: 35c54d3ff09861c8
   ja: 4b299cf544a1407b
   zh-CN: 3a3dc729024d45d3
 with-gdb:
-  en: c3e30d2ac014ca9e
-  ja: 83675ca02dc54397
-  zh-CN: 3cb21c7a85e6aa8b
+  en: 964830be64b64580
+  ja: 4906a5a0782edce4
+  zh-CN: 6f970402dbbabf93
 automation:
   en: 95f9403fe207663c
   ja: e166f1c0a7bbf0e0
   zh-CN: b0eaddbf0f704703
 python-bindings:
-  en: dc825303bc666f13
-  ja: 2fde42a676fcbdea
-  zh-CN: 0218ac3a3d59cbac
+  en: 66af8554a40e57b1
+  ja: 7a950bc12f2306fc
+  zh-CN: 4a841ce038e38eec
 differential-testing:
-  en: c76772ccf8dc672a
-  ja: 04e4a7c84befad4b
-  zh-CN: bb7ff830cb4e7636
+  en: e11d0db8270ddfca
+  ja: f65cfa553c0ce25f
+  zh-CN: d83a3d7be9a6af00
 library:
   en: 7a73e15cc6f167e5
   ja: 22a896d839d6b119
@@ -54,13 +54,13 @@ limitations:
   ja: 11c4bc52840424c3
   zh-CN: 70fbdd59c48276a3
 documentation:
-  en: 456d57d1c9c96884
-  ja: 18b99a03fa13722b
-  zh-CN: 4b63bbbd4a3904fa
+  en: f4602a0001ea65e3
+  ja: 9d97955aeebc22d5
+  zh-CN: c6ec3bd8e2062fd6
 license:
-  en: 05c29c8ad9e124f8
-  ja: d9353e5737e53712
-  zh-CN: ae693cfe8e443683
+  en: dc28a45167ba31e1
+  ja: 7b696b3bc8375f9a
+  zh-CN: bec1539b83c13ee0
 name:
   en: 41c1059574ee813d
   ja: 3b1a7d12a593f12b

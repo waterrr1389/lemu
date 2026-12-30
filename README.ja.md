@@ -1,6 +1,6 @@
 # LeMU
 
-[English](README.md) · **日本語** · [简体中文](README.zh-CN.md)
+[English](/README.md) · **日本語** · [简体中文](/README.zh-CN.md)
 
 **時間を巻き戻し、別の未来を選ぶ。** 逆方向の実行とタイムラインの分岐に対応した RISC-V エミュレータです。
 
@@ -36,7 +36,7 @@ web/build.sh
 python3 -m http.server --directory web 8000
 ```
 
-その後、<http://localhost:8000> を開きます。詳細は [web/README.md](web/README.md) を参照してください。
+その後、<http://localhost:8000> を開きます。詳細は [web/README.md](/web/README.md) を参照してください。
 
 ## プログラムの実行
 
@@ -56,7 +56,7 @@ lemu run kernel/kernel --disk fs.img --harts 4 --save run.lemu
 - `nemu` と `npc` は、[Abstract Machine](https://github.com/NJU-ProjectN/abstract-machine) 向けにビルドされたプログラムを実行します。
 - `virt` は、QEMU の同名のマシンと同じデバイスとメモリマップを備え、[xv6](https://github.com/mit-pdos/xv6-riscv) や Linux などのオペレーティングシステムを実行します。ディスクはマシンの一部です。イメージファイルは変更されず、分岐したマシンはそれぞれ独自のディスクを持ちます。
 
-[Linux](crates/lemu/tests/linux/README.md) と [Alpine Linux](crates/lemu/tests/alpine/README.md) をビルドするスクリプトが含まれています。`lemu nemu` は NEMU のオプションを受け付け、AM の Makefile で NEMU の代わりに使用できます。詳細は [workbench/README.md](workbench/README.md) を参照してください。
+[Linux](/crates/lemu/tests/linux/README.md) と [Alpine Linux](/crates/lemu/tests/alpine/README.md) をビルドするスクリプトが含まれています。`lemu nemu` は NEMU のオプションを受け付け、AM の Makefile で NEMU の代わりに使用できます。詳細は [workbench/README.md](/workbench/README.md) を参照してください。
 
 ## デバッグ
 
@@ -110,7 +110,7 @@ riscv64-linux-gnu-gdb kernel/kernel -ex 'target remote :1234'      # in another 
 
 `--harts` を指定した場合や、複数の hart の実行を保存したファイルを開いた場合、各 hart は GDB のスレッドになります。逆方向に実行するとすべての hart が一緒に戻るため、パニックから、競合の相手となった hart までたどれます。
 
-[GDB による xv6 のデバッグ](docs/xv6.md)は MIT 6.1810 の受講者向けのガイド（英語）で、[VS Code での xv6](docs/vscode.md) にはエディタの設定（英語）があります。
+[GDB による xv6 のデバッグ](/docs/xv6.md)は MIT 6.1810 の受講者向けのガイド（英語）で、[VS Code での xv6](/docs/vscode.md) にはエディタの設定（英語）があります。
 
 ## 自動化
 
@@ -135,11 +135,11 @@ pip install ./bindings/python
 python bindings/python/examples/fuzz.py
 ```
 
-この例では、同じ位置から 400 台のマシンを分岐させ、それぞれに異なる入力を送り、障害の原因となった命令を報告します。詳細は [bindings/python/README.md](bindings/python/README.md) を参照してください。
+この例では、同じ位置から 400 台のマシンを分岐させ、それぞれに異なる入力を送り、障害の原因となった命令を報告します。詳細は [bindings/python/README.md](/bindings/python/README.md) を参照してください。
 
 ## 差分テスト
 
-`crates/lemu-difftest` は、シミュレーション中の RISC-V プロセッサを検証するためのリファレンスモデルです。NEMU や Spike の共有ライブラリの代わりに使用できます。独自のインターフェースでは、検証対象によるデバイスの読み取り結果と割り込みを入力として受け取るため、デバイスにアクセスする命令も省略されずに検査されます。詳細は [crates/lemu-difftest/README.md](crates/lemu-difftest/README.md) を参照してください。
+`crates/lemu-difftest` は、シミュレーション中の RISC-V プロセッサを検証するためのリファレンスモデルです。NEMU や Spike の共有ライブラリの代わりに使用できます。独自のインターフェースでは、検証対象によるデバイスの読み取り結果と割り込みを入力として受け取るため、デバイスにアクセスする命令も省略されずに検査されます。詳細は [crates/lemu-difftest/README.md](/crates/lemu-difftest/README.md) を参照してください。
 
 ## ライブラリ
 
@@ -209,16 +209,16 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 ## ドキュメント
 
-- [アーキテクチャ](docs/architecture.md)
-- [記録と履歴](docs/history.md)
-- [GDB による xv6 のデバッグ](docs/xv6.md)
-- [VS Code での xv6](docs/vscode.md)
-- [コントリビューションガイド](CONTRIBUTING.md)
-- [変更履歴](CHANGELOG.md)
+- [アーキテクチャ](/docs/architecture.md)
+- [記録と履歴](/docs/history.md)
+- [GDB による xv6 のデバッグ](/docs/xv6.md)
+- [VS Code での xv6](/docs/vscode.md)
+- [コントリビューションガイド](/CONTRIBUTING.md)
+- [変更履歴](/CHANGELOG.md)
 
 ## ライセンス
 
-[MIT](LICENSE-MIT) または [Apache 2.0](LICENSE-APACHE) のいずれかを選択して利用できます。
+[MIT](/LICENSE-MIT) または [Apache 2.0](/LICENSE-APACHE) のいずれかを選択して利用できます。
 
 ## 名称
 

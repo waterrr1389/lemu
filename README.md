@@ -1,6 +1,6 @@
 # LeMU
 
-**English** · [日本語](README.ja.md) · [简体中文](README.zh-CN.md)
+**English** · [日本語](/README.ja.md) · [简体中文](/README.zh-CN.md)
 
 A reversible RISC-V emulator with branching timelines.
 
@@ -53,7 +53,7 @@ web/build.sh
 python3 -m http.server --directory web 8000
 ```
 
-Then open <http://localhost:8000>. See [web/README.md](web/README.md).
+Then open <http://localhost:8000>. See [web/README.md](/web/README.md).
 
 ## Running programs
 
@@ -81,10 +81,10 @@ lists the available machines:
   [xv6](https://github.com/mit-pdos/xv6-riscv) and Linux. The disk is part of
   the machine: the image file is never modified, and every fork has its own.
 
-Scripts to build [Linux](crates/lemu/tests/linux/README.md) and
-[Alpine Linux](crates/lemu/tests/alpine/README.md) are included. `lemu nemu`
+Scripts to build [Linux](/crates/lemu/tests/linux/README.md) and
+[Alpine Linux](/crates/lemu/tests/alpine/README.md) are included. `lemu nemu`
 accepts the options of NEMU and can replace it in the Makefiles of AM; see
-[workbench/README.md](workbench/README.md).
+[workbench/README.md](/workbench/README.md).
 
 ## Debugging
 
@@ -149,8 +149,8 @@ With `--harts`, or in a saved run of several harts, each hart is a thread of GDB
 Going back moves all of them, so a race can be followed from the panic to the hart
 that came in between.
 
-[Debugging xv6 with GDB](docs/xv6.md) is a guide for students of MIT 6.1810;
-[xv6 in VS Code](docs/vscode.md) has the configuration for the editor.
+[Debugging xv6 with GDB](/docs/xv6.md) is a guide for students of MIT 6.1810;
+[xv6 in VS Code](/docs/vscode.md) has the configuration for the editor.
 
 ## Automation
 
@@ -179,7 +179,7 @@ python bindings/python/examples/fuzz.py
 
 The example forks 400 machines from one position, sends each a different input,
 and reports the instruction that caused the failures. See
-[bindings/python/README.md](bindings/python/README.md).
+[bindings/python/README.md](/bindings/python/README.md).
 
 ## Differential testing
 
@@ -187,7 +187,7 @@ and reports the instruction that caused the failures. See
 can replace the shared library of NEMU or Spike. Its own interface takes device
 reads and interrupts of the design as inputs, so that instructions which access
 devices are checked instead of skipped. See
-[crates/lemu-difftest/README.md](crates/lemu-difftest/README.md).
+[crates/lemu-difftest/README.md](/crates/lemu-difftest/README.md).
 
 ## Library
 
@@ -263,16 +263,16 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 ## Documentation
 
-- [Architecture](docs/architecture.md)
-- [Recording and history](docs/history.md)
-- [Debugging xv6 with GDB](docs/xv6.md)
-- [xv6 in VS Code](docs/vscode.md)
-- [Contributing](CONTRIBUTING.md)
-- [Changelog](CHANGELOG.md)
+- [Architecture](/docs/architecture.md)
+- [Recording and history](/docs/history.md)
+- [Debugging xv6 with GDB](/docs/xv6.md)
+- [xv6 in VS Code](/docs/vscode.md)
+- [Contributing](/CONTRIBUTING.md)
+- [Changelog](/CHANGELOG.md)
 
 ## License
 
-Licensed under either [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at
+Licensed under either [MIT](/LICENSE-MIT) or [Apache 2.0](/LICENSE-APACHE), at
 your option.
 
 ## Name

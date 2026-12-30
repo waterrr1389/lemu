@@ -1,6 +1,6 @@
 # LeMU
 
-[English](README.md) · [日本語](README.ja.md) · **简体中文**
+[English](/README.md) · [日本語](/README.ja.md) · **简体中文**
 
 支持反向执行与时间线分支的 RISC-V 模拟器。
 
@@ -36,7 +36,7 @@ web/build.sh
 python3 -m http.server --directory web 8000
 ```
 
-然后打开 <http://localhost:8000>。参见 [web/README.md](web/README.md)。
+然后打开 <http://localhost:8000>。参见 [web/README.md](/web/README.md)。
 
 ## 运行程序
 
@@ -56,7 +56,7 @@ lemu run kernel/kernel --disk fs.img --harts 4 --save run.lemu
 - `nemu` 与 `npc` 用于运行为 [Abstract Machine](https://github.com/NJU-ProjectN/abstract-machine) 构建的程序。
 - `virt` 提供与 QEMU 同名机器一致的设备和内存布局，用于运行 [xv6](https://github.com/mit-pdos/xv6-riscv)、Linux 等操作系统。磁盘是机器的一部分：映像文件不会被修改，每个分支拥有各自的磁盘。
 
-仓库提供 [Linux](crates/lemu/tests/linux/README.md) 和 [Alpine Linux](crates/lemu/tests/alpine/README.md) 的构建脚本。`lemu nemu` 接受 NEMU 的命令行选项，可在 AM 的 Makefile 中替代 NEMU，参见 [workbench/README.md](workbench/README.md)。
+仓库提供 [Linux](/crates/lemu/tests/linux/README.md) 和 [Alpine Linux](/crates/lemu/tests/alpine/README.md) 的构建脚本。`lemu nemu` 接受 NEMU 的命令行选项，可在 AM 的 Makefile 中替代 NEMU，参见 [workbench/README.md](/workbench/README.md)。
 
 ## 调试
 
@@ -110,7 +110,7 @@ riscv64-linux-gnu-gdb kernel/kernel -ex 'target remote :1234'      # in another 
 
 使用 `--harts`，或打开包含多个 hart 的运行记录时，每个 hart 对应 GDB 的一个线程。反向执行时所有 hart 一同后退，因此可以从 panic 一直追溯到参与竞争的另一个 hart。
 
-[使用 GDB 调试 xv6](docs/xv6.md) 是面向 MIT 6.1810 学生的指南（英文），[在 VS Code 中调试 xv6](docs/vscode.md) 提供编辑器的配置（英文）。
+[使用 GDB 调试 xv6](/docs/xv6.md) 是面向 MIT 6.1810 学生的指南（英文），[在 VS Code 中调试 xv6](/docs/vscode.md) 提供编辑器的配置（英文）。
 
 ## 自动化接口
 
@@ -135,11 +135,11 @@ pip install ./bindings/python
 python bindings/python/examples/fuzz.py
 ```
 
-该示例从同一位置创建 400 个分支，分别发送不同的输入，并报告导致故障的指令。参见 [bindings/python/README.md](bindings/python/README.md)。
+该示例从同一位置创建 400 个分支，分别发送不同的输入，并报告导致故障的指令。参见 [bindings/python/README.md](/bindings/python/README.md)。
 
 ## 差分测试
 
-`crates/lemu-difftest` 是用于 RISC-V 处理器仿真的参考模型，可替代 NEMU 或 Spike 的动态库。其自有接口将被测设计的设备读取结果和中断作为输入，因此访问设备的指令同样会被检查，而不是被跳过。参见 [crates/lemu-difftest/README.md](crates/lemu-difftest/README.md)。
+`crates/lemu-difftest` 是用于 RISC-V 处理器仿真的参考模型，可替代 NEMU 或 Spike 的动态库。其自有接口将被测设计的设备读取结果和中断作为输入，因此访问设备的指令同样会被检查，而不是被跳过。参见 [crates/lemu-difftest/README.md](/crates/lemu-difftest/README.md)。
 
 ## 库
 
@@ -209,16 +209,16 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 ## 文档
 
-- [架构](docs/architecture.md)
-- [记录与历史](docs/history.md)
-- [使用 GDB 调试 xv6](docs/xv6.md)
-- [在 VS Code 中调试 xv6](docs/vscode.md)
-- [贡献指南](CONTRIBUTING.md)
-- [更新日志](CHANGELOG.md)
+- [架构](/docs/architecture.md)
+- [记录与历史](/docs/history.md)
+- [使用 GDB 调试 xv6](/docs/xv6.md)
+- [在 VS Code 中调试 xv6](/docs/vscode.md)
+- [贡献指南](/CONTRIBUTING.md)
+- [更新日志](/CHANGELOG.md)
 
 ## 许可证
 
-本项目采用 [MIT](LICENSE-MIT) 或 [Apache 2.0](LICENSE-APACHE) 许可证，可任选其一。
+本项目采用 [MIT](/LICENSE-MIT) 或 [Apache 2.0](/LICENSE-APACHE) 许可证，可任选其一。
 
 ## 名称
 
