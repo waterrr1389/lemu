@@ -272,7 +272,7 @@ impl Conditions {
     }
 }
 
-impl Condition for Conditions {
+impl Condition<Machine> for Conditions {
     /// One that holds is enough.
     fn holds(&self, machine: OnHart<Machine>) -> Result<bool, String> {
         for code in &self.0 {

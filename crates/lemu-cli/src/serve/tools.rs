@@ -18,7 +18,7 @@ use lemu::{
     Computer, Inspect, Location, OnHart,
     history::Stepper,
     riscv::{
-        Input, Machine, Turns,
+        Exception, Input, Machine, Turns,
         nemu::{KEYS, key_code},
     },
 };
@@ -427,7 +427,7 @@ pub const TOOLS: &[Tool] = &[
 ];
 
 pub struct Server {
-    session: Session,
+    session: Session<Machine>,
     /// The machine that is meant when none is named.
     current: usize,
     interrupted: Arc<AtomicBool>,
@@ -443,7 +443,7 @@ impl Server {
     }
 
     /// Chooses the machine a call is about.
-    fn choose(&mut self, arguments: &Arguments) -> Result<&mut Subject, String> {
+    fn choose(&mut self, arguments: &Arguments) -> Result<&mut Subject<Machine>, String> {
         if let Some(name) = arguments.text("machine")? {
             self.current = self.session.find(name)?;
         }
@@ -565,7 +565,7 @@ fn run(server: &mut Server, arguments: &Arguments) -> Outcome {
 }
 
 /// Why a movement ended, and what can be done about it.
-fn stopped(reason: &Reason, limit: u64, machine: OnHart<Machine>) -> String {
+fn stopped(reason: &Reason<Exception>, limit: u64, machine: OnHart<Machine>) -> String {
     use lemu::{Stop, Wait};
     match reason {
         Reason::Hit(_) => "at a stop".into(),
@@ -577,7 +577,7 @@ fn stopped(reason: &Reason, limit: u64, machine: OnHart<Machine>) -> String {
             format!(
                 "hart {hart} has not made a step in {}; it {}, and `step` again waits on",
                 describe::steps(*steps),
-                describe::why_idle(&machine, *hart)
+                describe::why_idle(&*machine, *hart)
             )
         }
         Reason::Stopped(stop) => {
@@ -657,7 +657,7 @@ fn step(server: &mut Server, arguments: &Arguments) -> Outcome {
         done.retain(|done| done.step.hart == hart);
         listed = Some(done);
     }
-    if let Some(done) = listed.filter(|done: &Vec<Done>| !done.is_empty()) {
+    if let Some(done) = listed.filter(|done: &Vec<Done<Machine>>| !done.is_empty()) {
         let done = done.iter().map(|done| present::step(subject, done));
         result.insert("steps".into(), done.collect::<Vec<_>>().into());
     }
@@ -877,7 +877,7 @@ fn trace(server: &mut Server, arguments: &Arguments) -> Outcome {
     Ok(Reply::Data(json!({"steps": done.collect::<Vec<_>>()})))
 }
 
-fn located(subject: &Subject, arguments: &Arguments) -> Result<Location, String> {
+fn located(subject: &Subject<Machine>, arguments: &Arguments) -> Result<Location, String> {
     subject.location(arguments.text("location")?.unwrap_or_default())
 }
 

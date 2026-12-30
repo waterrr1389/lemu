@@ -13,10 +13,9 @@ use crate::{
     number,
 };
 use lemu::{
-    Accesses, Computer, Edit, Execution, Flow, Location, OnHart, Program, Scope, Source, Step,
-    Stop, Symbols, Watch, WrittenBy,
+    Accesses, Edit, Execution, Flow, Location, OnHart, Program, Scope, Source, Step, Stop, Symbols,
+    Watch, WrittenBy,
     history::{Frame, Hop, Trace, Via},
-    riscv::Machine,
 };
 use std::{
     path::Path,
@@ -28,11 +27,11 @@ use std::{
 };
 
 /// A machine under a name, with the program it runs.
-pub struct Subject {
+pub struct Subject<C: Target> {
     pub name: String,
     pub source: Arc<Source>,
     pub program: Arc<Program>,
-    pub timeline: Timeline,
+    pub timeline: Timeline<C>,
     /// Where it was forked: the name of the other one, and the position.
     pub parent: Option<(String, u64)>,
 }
@@ -55,35 +54,35 @@ pub struct Call {
 }
 
 /// A step in the recording.
-pub struct Done {
+pub struct Done<C: Target> {
     pub position: u64,
     pub step: Step,
     /// A machine with the address space and in the mode in which it was made.
-    machine: Rc<Machine>,
+    machine: Rc<C>,
 }
 
-impl Done {
+impl<C: Target> Done<C> {
     /// The machine, as the hart saw it that made the step.
-    pub fn machine(&self) -> OnHart<'_, Machine> {
+    pub fn machine(&self) -> OnHart<'_, C> {
         OnHart::new(&self.machine, self.step.hart)
     }
 }
 
 /// A place a value has been, and the step that brought it there.
-pub struct Origins {
+pub struct Origins<C: Target> {
     pub hop: Hop,
-    pub done: Option<Done>,
+    pub done: Option<Done<C>>,
 }
 
 /// Something that gave a value to a location.
-pub struct Writer {
+pub struct Writer<C: Target> {
     pub write: WrittenBy,
     /// The step, if a step it was.
-    pub done: Option<Done>,
+    pub done: Option<Done<C>>,
 }
 
-impl Subject {
-    pub fn new(name: &str, loaded: Loaded<Machine>) -> Result<Self, String> {
+impl<C: Target> Subject<C> {
+    pub fn new(name: &str, loaded: Loaded<C>) -> Result<Self, String> {
         let mut timeline = Timeline::new(loaded.run);
         timeline.go_to(loaded.position)?;
         timeline.look_at(timeline.machine().hart());
@@ -96,7 +95,7 @@ impl Subject {
         })
     }
 
-    pub fn machine(&self) -> OnHart<'_, Machine> {
+    pub fn machine(&self) -> OnHart<'_, C> {
         OnHart::new(self.timeline.machine(), self.timeline.hart())
     }
 
@@ -105,7 +104,7 @@ impl Subject {
     }
 
     /// The names that count at the present position.
-    pub fn scope(&self) -> Scope<'_, Machine> {
+    pub fn scope(&self) -> Scope<'_, C> {
         self.machine().scope(self.symbols())
     }
 
@@ -144,14 +143,14 @@ impl Subject {
                 index: register, ..
             }) if machine.isa().is_float(register) => describe::held(register, value, machine),
             _ => {
-                let bits = if wide { 64 } else { machine.bits() };
+                let bits = if wide { 64 } else { describe::bits(&*machine) };
                 describe::value(value, bits, &self.scope())
             }
         }
     }
 
     /// `PLACE [if CONDITION]`
-    pub fn code_point(&self, text: &str) -> Result<Kind, String> {
+    pub fn code_point(&self, text: &str) -> Result<Kind<C>, String> {
         let names = self.names().anywhere();
         // gdb writes an address as `*0x80000000`.
         let start = text.strip_prefix('*');
@@ -159,7 +158,7 @@ impl Subject {
         let (place, rest) = expr::parse_prefix(start.unwrap_or(text), &names)?;
         let condition = match rest.strip_prefix("if ") {
             Some(condition) => {
-                let condition: Arc<dyn Condition> =
+                let condition: Arc<dyn Condition<C>> =
                     Arc::new(self.condition(condition, place.owner())?);
                 Some(condition)
             }
@@ -206,7 +205,7 @@ impl Subject {
     /// `CONDITION`, to be asked before every step, whatever process or kernel
     /// runs then. So it is about the memory that it uses now: otherwise it would
     /// begin to hold whenever a variable comes back into view.
-    pub fn when_point(&self, text: &str) -> Result<Kind, String> {
+    pub fn when_point(&self, text: &str) -> Result<Kind<C>, String> {
         let expression = self.placed(text, self.condition(text, None)?)?;
         match expression.unplaced(self.machine()) {
             None => Ok(Kind::When {
@@ -221,7 +220,7 @@ impl Subject {
     }
 
     /// An address to run to, or a condition.
-    pub fn until_point(&self, text: &str) -> Result<Kind, String> {
+    pub fn until_point(&self, text: &str) -> Result<Kind<C>, String> {
         match expr::parse(text, &self.names().anywhere())? {
             Expr::Number(_) | Expr::Local(..) => self.code_point(text),
             _ => self.when_point(text),
@@ -229,7 +228,7 @@ impl Subject {
     }
 
     /// A value to follow.
-    pub fn change_point(&self, text: &str) -> Result<Kind, String> {
+    pub fn change_point(&self, text: &str) -> Result<Kind<C>, String> {
         let expression = self.parse(text)?;
         if expression.reads() != Reads::default() {
             return Ok(Kind::Change {
@@ -256,7 +255,7 @@ impl Subject {
 
     /// `ADDRESS [SIZE]`. Without a size, a named object counts as a whole, and
     /// anything else as a word.
-    pub fn access_point(&self, text: &str, accesses: Accesses) -> Result<Kind, String> {
+    pub fn access_point(&self, text: &str, accesses: Accesses) -> Result<Kind<C>, String> {
         let names = self.names();
         let (addr, rest) = expr::parse_prefix(text, &names)?;
         let addr = addr.eval(self.machine())?;
@@ -279,7 +278,7 @@ impl Subject {
     }
 
     /// A stop as the debugger's commands name it: `break main if a0 == 1`.
-    pub fn point(&self, id: u32, text: &str) -> Result<Point, String> {
+    pub fn point(&self, id: u32, text: &str) -> Result<Point<C>, String> {
         let (command, rest) = text.trim().split_once(' ').unwrap_or((text.trim(), ""));
         let rest = rest.trim();
         let kind = match command {
@@ -302,7 +301,7 @@ impl Subject {
     }
 
     /// The step from a position in the recording.
-    pub fn step_at(&self, position: u64) -> Option<Done> {
+    pub fn step_at(&self, position: u64) -> Option<Done<C>> {
         let machine = self.timeline.at(position)?;
         Some(Done {
             position,
@@ -419,7 +418,7 @@ impl Subject {
     }
 
     /// What gave a location its present value. `None` if interrupted.
-    pub fn last_write(&self, location: Location, interrupted: &AtomicBool) -> Option<Writer> {
+    pub fn last_write(&self, location: Location, interrupted: &AtomicBool) -> Option<Writer<C>> {
         let position = self.timeline.position();
         self.timeline.ask(interrupted, |recording| {
             let write = recording.last_write(location, position)?;
@@ -433,7 +432,7 @@ impl Subject {
 
     /// What the program did shortly before a position, indexed. `None` if
     /// interrupted.
-    fn trace(&self, end: u64, steps: u64, interrupted: &AtomicBool) -> Option<Trace<Machine>> {
+    fn trace(&self, end: u64, steps: u64, interrupted: &AtomicBool) -> Option<Trace<C>> {
         let start = self.timeline.recording().start();
         let window = end.saturating_sub(steps).max(start)..end;
         self.timeline.ask(interrupted, |recording| {
@@ -575,9 +574,9 @@ impl Subject {
 
     /// Where the value in a location came from: every place it was copied from,
     /// the latest first, until it was computed or read. `None` if interrupted.
-    pub fn origin(&self, location: Location, interrupted: &AtomicBool) -> Option<Vec<Origins>> {
+    pub fn origin(&self, location: Location, interrupted: &AtomicBool) -> Option<Vec<Origins<C>>> {
         let (mut location, mut position) = (location, self.timeline.position());
-        let mut all: Vec<Origins> = vec![];
+        let mut all: Vec<Origins<C>> = vec![];
         loop {
             let trace = self.trace(position, WINDOW, interrupted)?;
             let mut hops = trace.origin(location, position);
@@ -636,10 +635,10 @@ impl Subject {
 
     /// The steps before the present position, oldest first. `None` if
     /// interrupted.
-    pub fn recent(&self, count: u64, interrupted: &AtomicBool) -> Option<Vec<Done>> {
+    pub fn recent(&self, count: u64, interrupted: &AtomicBool) -> Option<Vec<Done<C>>> {
         let end = self.timeline.position();
         let trace = self.trace(end, count, interrupted)?;
-        let mut all: Vec<Done> = vec![];
+        let mut all: Vec<Done<C>> = vec![];
         for position in trace.begin()..end {
             let Some(step) = trace.step(position) else {
                 continue;
@@ -665,12 +664,12 @@ impl Subject {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let position = self.timeline.position();
         let source = Source::clone(&self.source);
-        let saved = Machine::saved(source, self.timeline.execution(), position);
+        let saved = C::saved(source, self.timeline.execution(), position);
         std::fs::write(path, saved.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Why a movement ended, in words.
-    pub fn explain(&self, reason: &Reason, points: &[Point]) -> String {
+    pub fn explain(&self, reason: &Reason<C::Trap>, points: &[Point<C>]) -> String {
         match reason {
             Reason::Limit => String::new(),
             Reason::Start => "This is the start of the recording.".into(),
@@ -741,12 +740,17 @@ impl Subject {
 }
 
 /// The subjects of one debugger or client.
-#[derive(Default)]
-pub struct Session {
-    pub subjects: Vec<Subject>,
+pub struct Session<C: Target> {
+    pub subjects: Vec<Subject<C>>,
 }
 
-impl Session {
+impl<C: Target> Default for Session<C> {
+    fn default() -> Self {
+        Self { subjects: vec![] }
+    }
+}
+
+impl<C: Target> Session<C> {
     /// Adds the names of another file to a machine and to all that were forked
     /// from it or from the same one. Says what is known now.
     pub fn add_symbols(
@@ -812,7 +816,7 @@ impl Session {
             .as_ref()
             .and_then(|(parent, _)| self.find(parent).ok())
             .or_else(|| {
-                let children = |s: &Subject| s.parent.as_ref().is_some_and(|p| p.0 == this.name);
+                let children = |s: &Subject<C>| s.parent.as_ref().is_some_and(|p| p.0 == this.name);
                 self.subjects.iter().rposition(children)
             });
         match name {
@@ -863,7 +867,7 @@ impl Session {
     pub fn change(
         &mut self,
         index: usize,
-        change: impl FnOnce(&mut Timeline) -> Result<Option<Timeline>, String>,
+        change: impl FnOnce(&mut Timeline<C>) -> Result<Option<Timeline<C>>, String>,
     ) -> Result<Option<String>, String> {
         let position = self.subjects[index].timeline.position();
         let Some(old) = change(&mut self.subjects[index].timeline)? else {
@@ -911,4 +915,4 @@ impl Session {
 }
 
 /// Used where nobody exchanges input and output while a machine runs.
-pub fn unattended(_: &mut Execution<Machine>) {}
+pub fn unattended<C: Target>(_: &mut Execution<C>) {}

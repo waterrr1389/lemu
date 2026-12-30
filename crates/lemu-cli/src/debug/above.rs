@@ -1,7 +1,7 @@
 //! All futures at once, drawn side by side.
 
 use super::session::Subject;
-use crate::number::grouped;
+use crate::{load::Target, number::grouped};
 use std::fmt::Write as _;
 
 /// Columns for the longest future.
@@ -17,7 +17,7 @@ struct Line<'a> {
 }
 
 /// Draws the machines of a debugger, each below the one whose past it shares.
-pub fn draw(subjects: &[Subject], current: usize) -> String {
+pub fn draw<C: Target>(subjects: &[Subject<C>], current: usize) -> String {
     let lines: Vec<_> = subjects
         .iter()
         .map(|subject| Line {

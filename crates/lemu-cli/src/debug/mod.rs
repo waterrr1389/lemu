@@ -11,15 +11,11 @@ pub mod stops;
 pub mod timeline;
 
 use crate::{
-    load::{self, Loaded},
-    run::Run,
+    load::{self, Loaded, Target},
     terminal::{self, Raw, Typed},
 };
 use clap::Args;
-use lemu::{
-    Computer,
-    riscv::{Device, Input, Machine},
-};
+use lemu::Execution;
 use rustyline::{
     Completer, Config, Editor, Helper, Highlighter, Hinter, Validator, completion::Pair,
     error::ReadlineError, history::FileHistory,
@@ -73,17 +69,17 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
 }
 
 /// Opens the debugger on a run that has been made already.
-pub fn open(loaded: Loaded<Machine>) -> Result<ExitCode, String> {
+pub fn open<C: Target>(loaded: Loaded<C>) -> Result<ExitCode, String> {
     let mut debugger = Debugger::new(loaded)?;
     println!("{}", debugger.greeting());
     debugger.converse()
 }
 
-pub struct Debugger {
-    pub session: Session,
+pub struct Debugger<C: Target> {
+    pub session: Session<C>,
     /// Index of the machine that commands are about.
     pub current: usize,
-    points: Vec<Point>,
+    points: Vec<Point<C>>,
     next_point: u32,
     /// Named positions, and the hart that was looked at there.
     marks: BTreeMap<String, (u64, u8)>,
@@ -141,8 +137,8 @@ impl rustyline::completion::Completer for Completion {
     }
 }
 
-impl Debugger {
-    fn new(loaded: Loaded<Machine>) -> Result<Self, String> {
+impl<C: Target> Debugger<C> {
+    fn new(loaded: Loaded<C>) -> Result<Self, String> {
         let mut debugger = Self::with(loaded, terminal::interruption())?;
         // What a run before the debugger printed is on the terminal already.
         debugger.subject_mut().timeline.discard_output();
@@ -151,7 +147,7 @@ impl Debugger {
     }
 
     /// Long commands are given up when `interrupted` becomes true.
-    pub fn with(loaded: Loaded<Machine>, interrupted: Arc<AtomicBool>) -> Result<Self, String> {
+    pub fn with(loaded: Loaded<C>, interrupted: Arc<AtomicBool>) -> Result<Self, String> {
         let subjects = vec![Subject::new("main", loaded)?];
         Ok(Self {
             session: Session { subjects },
@@ -165,11 +161,11 @@ impl Debugger {
         })
     }
 
-    pub fn subject(&self) -> &Subject {
+    pub fn subject(&self) -> &Subject<C> {
         &self.session.subjects[self.current]
     }
 
-    pub fn subject_mut(&mut self) -> &mut Subject {
+    pub fn subject_mut(&mut self) -> &mut Subject<C> {
         &mut self.session.subjects[self.current]
     }
 
@@ -285,7 +281,7 @@ impl Debugger {
         names.extend(machine.isa().registers.iter().map(|name| (*name).into()));
         names.extend(machine.controls().into_iter().map(|control| control.1));
         Completion {
-            commands: commands::names(),
+            commands: commands::names::<C>(),
             names,
         }
     }
@@ -300,11 +296,13 @@ struct Attached {
 }
 
 impl Attached {
-    fn new(run: &Run) -> Self {
-        let mut devices = run.machine().devices();
-        let serial = devices.any(|(_, device)| matches!(device, Device::Uart(_)));
+    fn new<C: Target>(run: &Execution<C>) -> Self {
         Self {
-            raw: if serial { Raw::enter() } else { None },
+            raw: if run.machine().has_serial() {
+                Raw::enter()
+            } else {
+                None
+            },
             open_line: false,
         }
     }
@@ -317,7 +315,7 @@ impl Attached {
         }
     }
 
-    fn exchange(&mut self, run: &mut Run) {
+    fn exchange<C: Target>(&mut self, run: &mut Execution<C>) {
         let output = run.take_output();
         if let Some(last) = output.last() {
             self.open_line = *last != b'\n';
@@ -329,7 +327,7 @@ impl Attached {
             && let Typed::Bytes(bytes) = terminal::typed(0)
         {
             for byte in bytes {
-                let _ = run.send(Input::Serial(byte));
+                let _ = run.send(C::serial(byte));
             }
         }
     }

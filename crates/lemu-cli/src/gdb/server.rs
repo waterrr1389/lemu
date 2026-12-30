@@ -59,7 +59,7 @@ struct Mark {
     places: Vec<(u64, u64)>,
     /// For a breakpoint, what has to hold there. GDB only says it if it could
     /// translate all of it.
-    condition: Option<Arc<dyn Condition>>,
+    condition: Option<Arc<dyn Condition<Machine>>>,
     trust: Trust,
     /// Whether GDB has shown a stop to its user since it said this.
     old: bool,
@@ -118,7 +118,7 @@ impl Mark {
         bytes.collect()
     }
 
-    fn kinds(&self, hidden: bool) -> Vec<Kind> {
+    fn kinds(&self, hidden: bool) -> Vec<Kind<Machine>> {
         let accesses = match self.kind {
             0 | 1 => {
                 return vec![Kind::Code {
@@ -149,7 +149,7 @@ type Failure = String;
 type Send<'a> = &'a mut dyn FnMut(&[u8]);
 
 pub struct Server {
-    debugger: Debugger,
+    debugger: Debugger<Machine>,
     /// The hart that the registers and addresses in packets are about.
     hart: u8,
     /// The only one that goes on, if GDB has named one with `Hc`. Its manual has that
@@ -205,7 +205,7 @@ pub struct Server {
     features: Vec<String>,
 }
 
-impl Live for &mut Console {
+impl Live<Machine> for &mut Console {
     fn exchange(&mut self, run: &mut Run) {
         // GDB goes on without a reader of the console.
         let _ = self.print(run);
@@ -595,7 +595,7 @@ impl Server {
         let conditions = place.iter().position(|byte| *byte == b';' && kind < 2);
         let (place, conditions) = place.split_at(conditions.unwrap_or(place.len()));
         let condition = conditions.strip_prefix(b";").and_then(Conditions::new);
-        let condition = condition.map(|all| Arc::new(all) as Arc<dyn Condition>);
+        let condition = condition.map(|all| Arc::new(all) as Arc<dyn Condition<Machine>>);
         let (addr, size) = range(place)?;
         let name = (kind, addr, size);
         let trust = if self.shown {
@@ -750,7 +750,7 @@ impl Server {
     }
 
     /// What is due before every movement. Returns what to stop at.
-    fn prepare(&mut self, step: bool, send: Send) -> Vec<Point> {
+    fn prepare(&mut self, step: bool, send: Send) -> Vec<Point<Machine>> {
         self.tell_of_future(send);
         // A step may be one over a breakpoint, for which GDB takes others away.
         if !step {
@@ -941,11 +941,11 @@ impl Server {
             Who::Alone => self.hart,
         };
         let here = OnHart::new(timeline.machine(), hart);
-        let at = |point: &&Point| match &point.kind {
+        let at = |point: &&Point<Machine>| match &point.kind {
             Kind::Code {
                 addr, condition, ..
             } => {
-                let holds = |c: &Arc<dyn Condition>| c.holds(here) != Ok(false);
+                let holds = |c: &Arc<dyn Condition<Machine>>| c.holds(here) != Ok(false);
                 *addr == here.pc() && condition.as_ref().is_none_or(holds)
             }
             _ => false,
@@ -976,7 +976,7 @@ impl Server {
         self.report(&reason, send)
     }
 
-    fn report(&mut self, reason: &Reason, send: Send) -> Vec<u8> {
+    fn report(&mut self, reason: &Reason<Exception>, send: Send) -> Vec<u8> {
         // A step may end by itself before anybody looks at the request. GDB may go past
         // a stop of another kind without a word, so the request stays then.
         let interrupted = match reason {

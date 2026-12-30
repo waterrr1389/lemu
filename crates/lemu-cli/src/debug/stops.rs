@@ -1,37 +1,38 @@
 //! Places and events at which the debugger pauses, forwards and backwards.
 
 use super::expr::{Expr, Owner, Reads};
-use lemu::{Access, Accesses, Computer, Observer, OnHart, Watch, riscv::Machine};
-use std::{fmt::Debug, ops::Range, sync::Arc};
+use crate::load::Target;
+use lemu::{Access, Accesses, Observer, OnHart, Watch};
+use std::{ops::Range, sync::Arc};
 
 /// What has to hold at a place, in whichever language it was said.
-pub trait Condition: Debug + Send + Sync {
+pub trait Condition<C: Target>: Send + Sync {
     /// An error says why that cannot be told.
-    fn holds(&self, machine: OnHart<Machine>) -> Result<bool, String>;
+    fn holds(&self, machine: OnHart<C>) -> Result<bool, String>;
 }
 
-impl Condition for Expr {
-    fn holds(&self, machine: OnHart<Machine>) -> Result<bool, String> {
+impl<C: Target> Condition<C> for Expr {
+    fn holds(&self, machine: OnHart<C>) -> Result<bool, String> {
         self.eval(machine).map(|value| value != 0)
     }
 }
 
 /// Something to stop for.
-#[derive(Clone, Debug)]
-pub struct Point {
+#[derive(Clone)]
+pub struct Point<C: Target> {
     pub id: u32,
     /// How it was asked for.
     pub text: String,
-    pub kind: Kind,
+    pub kind: Kind<C>,
 }
 
-#[derive(Clone, Debug)]
-pub enum Kind {
+#[derive(Clone)]
+pub enum Kind<C: Target> {
     /// Before the instruction at an address, if a condition holds. With an
     /// `owner`, only in processes of that program.
     Code {
         addr: u64,
-        condition: Option<Arc<dyn Condition>>,
+        condition: Option<Arc<dyn Condition<C>>>,
         owner: Option<Owner>,
     },
     /// Before a step at which a condition begins to hold. Its registers are those
@@ -86,8 +87,8 @@ struct Followed {
 
 /// Listens to a run for [`Point`]s. One of these may listen to several runs
 /// that continue each other.
-pub struct Lookout<'a> {
-    points: &'a [Point],
+pub struct Lookout<'a, C: Target> {
+    points: &'a [Point<C>],
     wanted: Wanted,
     /// Reaching a place counts at these positions.
     counted: Range<u64>,
@@ -121,8 +122,8 @@ fn hash(addr: u64) -> u64 {
 }
 
 /// The memory whose writes are looked for, if nothing else is.
-pub fn only_writes(points: &[Point]) -> Option<Vec<Watch>> {
-    let watch = |point: &Point| match point.kind {
+pub fn only_writes<C: Target>(points: &[Point<C>]) -> Option<Vec<Watch>> {
+    let watch = |point: &Point<C>| match point.kind {
         Kind::Access(watch) if watch.accesses == Accesses::Writes => Some(watch),
         _ => None,
     };
@@ -130,15 +131,15 @@ pub fn only_writes(points: &[Point]) -> Option<Vec<Watch>> {
 }
 
 /// The place that a hart stands at, if there is one, whichever hart goes on next.
-pub fn place_of(points: &[Point], machine: OnHart<Machine>) -> Option<Hit> {
+pub fn place_of<C: Target>(points: &[Point<C>], machine: OnHart<C>) -> Option<Hit> {
     let mut lookout = Lookout::first(points, machine.position(), 0, vec![]);
     lookout.look_for_places(machine);
     lookout.hit
 }
 
-impl<'a> Lookout<'a> {
+impl<'a, C: Target> Lookout<'a, C> {
     fn new(
-        points: &'a [Point],
+        points: &'a [Point<C>],
         wanted: Wanted,
         counted: Range<u64>,
         passed: (u64, u8),
@@ -186,14 +187,14 @@ impl<'a> Lookout<'a> {
     /// Stops a run at the first hit after `position`, where it starts. The harts
     /// in `passed`, a bit for each, may stand at a place there and go on from it;
     /// another one that is about to go on from there has not been told about.
-    pub fn first(points: &'a [Point], position: u64, passed: u8, edits: Vec<u64>) -> Self {
+    pub fn first(points: &'a [Point<C>], position: u64, passed: u8, edits: Vec<u64>) -> Self {
         let counted = position..u64::MAX;
         Self::new(points, Wanted::First, counted, (position, passed), edits)
     }
 
     /// Finds the last hit before `before` in a stretch of the past that ends
     /// there or earlier.
-    pub fn last(points: &'a [Point], before: u64, edits: Vec<u64>) -> Self {
+    pub fn last(points: &'a [Point<C>], before: u64, edits: Vec<u64>) -> Self {
         Self::new(points, Wanted::Last, 0..before, (0, 0), edits)
     }
 
@@ -219,7 +220,7 @@ impl<'a> Lookout<'a> {
 
     /// Looks at the values that the last step may have changed. That is `None` where
     /// this begins to listen, otherwise its position and hart.
-    fn follow(&mut self, computer: &Machine, last: Option<(u64, u8)>, position: u64) {
+    fn follow(&mut self, computer: &C, last: Option<(u64, u8)>, position: u64) {
         let done = std::mem::take(&mut self.done);
         let edited = self.edits.binary_search(&position).is_ok();
         let mut followed = std::mem::take(&mut self.followed);
@@ -255,7 +256,7 @@ impl<'a> Lookout<'a> {
     }
 
     /// Looks at what the last step did. `last` is as for [`follow`](Self::follow).
-    fn look_at_step(&mut self, computer: &Machine, last: Option<(u64, u8)>) {
+    fn look_at_step(&mut self, computer: &C, last: Option<(u64, u8)>) {
         if let Some((index, access)) = self.access.take()
             && let Some(last) = last
         {
@@ -272,7 +273,7 @@ impl<'a> Lookout<'a> {
     }
 
     /// Looks whether the hart stands at a place.
-    fn look_for_places(&mut self, machine: OnHart<Machine>) {
+    fn look_for_places(&mut self, machine: OnHart<C>) {
         let (at, pc) = ((machine.position(), machine.hart()), machine.pc());
         for (index, point) in self.points.iter().enumerate() {
             if let Kind::Code {
@@ -293,9 +294,9 @@ impl<'a> Lookout<'a> {
     }
 }
 
-impl Observer<Machine> for Lookout<'_> {
+impl<C: Target> Observer<C> for Lookout<'_, C> {
     #[inline]
-    fn stop(&mut self, computer: &Machine) -> bool {
+    fn stop(&mut self, computer: &C) -> bool {
         let (position, hart) = (computer.position(), computer.hart());
         let last = std::mem::replace(&mut self.now, position);
         let made = std::mem::replace(&mut self.hart, hart);

@@ -63,7 +63,7 @@ fn own(name: &str) -> Option<&'static [&'static str]> {
 }
 
 fn help() -> String {
-    let commands = commands::overview(|name| own(name).is_none());
+    let commands = commands::overview::<Machine>(|name| own(name).is_none());
     format!("{HELP}\n\n{commands}")
 }
 
@@ -71,17 +71,17 @@ fn help() -> String {
 pub fn is_quit(packet: &[u8]) -> bool {
     let line = packet.strip_prefix(b"qRcmd,").and_then(unhex);
     let line = line.and_then(|line| String::from_utf8(line).ok());
-    line.is_some_and(|line| commands::name(&line) == Some("quit"))
+    line.is_some_and(|line| commands::name::<Machine>(&line) == Some("quit"))
 }
 
 /// Executes a command and returns what it has to say.
-pub fn execute(debugger: &mut Debugger, line: &str) -> Result<String, String> {
+pub fn execute(debugger: &mut Debugger<Machine>, line: &str) -> Result<String, String> {
     // GDB sends nothing at all for `monitor` alone.
     let line = if line.trim().is_empty() { "help" } else { line };
-    let mut name = commands::name(line);
+    let mut name = commands::name::<Machine>(line);
     if name == Some("help") {
         match line.split_whitespace().nth(1) {
-            Some(about) => name = commands::name(about),
+            Some(about) => name = commands::name::<Machine>(about),
             None => return Ok(help()),
         }
     }
@@ -95,7 +95,7 @@ pub fn execute(debugger: &mut Debugger, line: &str) -> Result<String, String> {
 /// Whether a command does more than look.
 pub fn may_change(line: &str) -> bool {
     matches!(
-        commands::name(line),
+        commands::name::<Machine>(line),
         Some("goto" | "switch" | "fork" | "set" | "send" | "answer" | "key" | "interrupt")
     )
 }
@@ -103,7 +103,7 @@ pub fn may_change(line: &str) -> bool {
 /// Whether a command is about being somewhere. GDB always arrives after such a
 /// one, even where it was before, so that a script can rely on it.
 pub fn names_a_place(line: &str) -> bool {
-    matches!(commands::name(line), Some("goto" | "switch"))
+    matches!(commands::name::<Machine>(line), Some("goto" | "switch"))
 }
 
 /// Whether what GDB has read of the machine `before` may be wrong now.
@@ -138,12 +138,12 @@ mod tests {
             let start = format!("  {name} ");
             help.lines().any(|line| line.starts_with(&start))
         };
-        for name in commands::names() {
+        for name in commands::names::<Machine>() {
             assert_eq!(listed(name), own(name).is_none(), "{name} in:\n{help}");
         }
         let words: Vec<_> = HELP.split([' ', ',', '\n']).collect();
         for (name, own) in OWN {
-            assert_eq!(commands::name(name), Some(*name));
+            assert_eq!(commands::name::<Machine>(name), Some(*name));
             for own in *own {
                 let own: Vec<_> = own.split(' ').collect();
                 assert!(words.windows(own.len()).any(|part| part == own), "{own:?}");

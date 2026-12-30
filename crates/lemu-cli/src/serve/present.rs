@@ -39,7 +39,7 @@ pub fn base64(bytes: &[u8]) -> String {
 }
 
 /// Where a machine is.
-pub fn here(subject: &Subject) -> Map<String, Value> {
+pub fn here(subject: &Subject<Machine>) -> Map<String, Value> {
     let machine = subject.machine();
     let mut here = Map::new();
     here.insert("machine".into(), subject.name.clone().into());
@@ -62,7 +62,7 @@ fn of_hart(to: &mut Map<String, Value>, machine: OnHart<Machine>) {
 }
 
 /// Where each hart of a machine is.
-pub fn harts(subject: &Subject) -> Value {
+pub fn harts(subject: &Subject<Machine>) -> Value {
     let computer = subject.machine().computer();
     let harts = (0..computer.harts()).map(|hart| {
         let machine = OnHart::new(computer, hart);
@@ -131,7 +131,7 @@ fn access(access: &Access, symbols: &Scope<Machine>) -> Value {
 }
 
 /// A step and everything it did.
-pub fn step(subject: &Subject, done: &Done) -> Value {
+pub fn step(subject: &Subject<Machine>, done: &Done<Machine>) -> Value {
     let (step, machine) = (&done.step, done.machine());
     let symbols = machine.scope(subject.symbols());
     let mut result = Map::new();
@@ -196,7 +196,7 @@ pub fn step(subject: &Subject, done: &Done) -> Value {
     result.into()
 }
 
-pub fn writer(subject: &Subject, writer: &Writer) -> Value {
+pub fn writer(subject: &Subject<Machine>, writer: &Writer<Machine>) -> Value {
     match (writer.write, &writer.done) {
         (WrittenBy::Step(_), Some(done)) => json!({"step": step(subject, done)}),
         (WrittenBy::Step(position), None) => json!({"step": {"position": position}}),
@@ -207,7 +207,7 @@ pub fn writer(subject: &Subject, writer: &Writer) -> Value {
     }
 }
 
-pub fn comparison(result: &Comparison, a: &Subject, b: &Subject) -> Value {
+pub fn comparison(result: &Comparison, a: &Subject<Machine>, b: &Subject<Machine>) -> Value {
     let mut out = Map::new();
     out.insert("same".into(), result.end.equal.into());
     if result.end.equal {
@@ -215,7 +215,7 @@ pub fn comparison(result: &Comparison, a: &Subject, b: &Subject) -> Value {
     }
     out.insert("same_until".into(), result.shared.into());
     let both = |position: u64| {
-        let of = |subject: &Subject| {
+        let of = |subject: &Subject<Machine>| {
             let done = subject.step_at(position);
             (
                 subject.name.clone(),
@@ -236,7 +236,7 @@ pub fn comparison(result: &Comparison, a: &Subject, b: &Subject) -> Value {
 }
 
 /// Pairs of values, in the order in which the machines were named.
-fn difference(end: &Difference, a: &Subject, b: &Subject) -> Value {
+fn difference(end: &Difference, a: &Subject<Machine>, b: &Subject<Machine>) -> Value {
     const MOST: usize = 32;
     let (machine, symbols) = (a.machine(), a.scope());
     let mut out = Map::new();

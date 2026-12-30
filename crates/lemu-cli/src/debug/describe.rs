@@ -9,13 +9,12 @@ use crate::{
     number::grouped,
 };
 use lemu::{
-    Access, AccessKind, Computer, DiskTransfer, Location, OnHart, Scope, Step, Stop, Symbols, Wait,
+    Access, AccessKind, DiskTransfer, Location, OnHart, Scope, Step, Stop, Symbols, Wait,
     history::{Comparison, Difference, Via},
-    riscv::{Exception, Machine, disassemble, float, instruction_len},
 };
 
 /// An address with its name, if it has one.
-pub fn place(addr: u64, symbols: &Scope<Machine>) -> String {
+pub fn place<C: Target>(addr: u64, symbols: &Scope<C>) -> String {
     match symbols.label(addr) {
         Some(label) => format!("{addr:#010x} <{label}>"),
         None => format!("{addr:#010x}"),
@@ -24,33 +23,33 @@ pub fn place(addr: u64, symbols: &Scope<Machine>) -> String {
 
 /// First bytes, length and text of the instruction at an address. `None` where
 /// there is no memory.
-pub fn instruction(
-    machine: OnHart<Machine>,
+pub fn instruction<C: Target>(
+    machine: OnHart<C>,
     addr: u64,
-    symbols: &Scope<Machine>,
+    symbols: &Scope<C>,
 ) -> Option<(u32, u8, String)> {
     let mut bytes = [0; 4];
     if !memory::read_code(machine, addr, &mut bytes[..2]) {
         return None;
     }
-    let len = instruction_len(u16::from_le_bytes([bytes[0], bytes[1]]));
+    let len = machine.instruction_len(u16::from_le_bytes([bytes[0], bytes[1]]));
     if len == 4 && !memory::read_code(machine, addr, &mut bytes) {
         return None;
     }
     let raw = u32::from_le_bytes(bytes);
-    let asm = disassemble(raw, addr, machine.xlen(), |to| symbols.label(to));
-    Some((raw, len, asm.to_string()))
+    let asm = machine.disassemble(raw, addr, |to| symbols.label(to));
+    Some((raw, len, asm))
 }
 
 /// `0x80000010 <main+0x4>  addi sp, sp, -16`
-pub fn line(machine: OnHart<Machine>, addr: u64, symbols: &Scope<Machine>) -> String {
+pub fn line<C: Target>(machine: OnHart<C>, addr: u64, symbols: &Scope<C>) -> String {
     let text = instruction(machine, addr, symbols);
     let text = text.map_or("no memory here".into(), |instruction| instruction.2);
     format!("{:<34} {text}", place(addr, symbols))
 }
 
 /// An access, with the names for its address in the state that it was made in.
-pub fn access(access: &Access, symbols: Option<&Scope<Machine>>) -> String {
+pub fn access<C: Target>(access: &Access, symbols: Option<&Scope<C>>) -> String {
     let Access { value, size, .. } = access;
     let label = symbols.and_then(|symbols| symbols.object_at(access.virt));
     let label = label.and_then(|_| symbols?.label(access.virt));
@@ -91,16 +90,16 @@ pub fn other_accesses(step: &Step) -> impl Iterator<Item = &Access> {
 }
 
 /// What a register holds: its bits, and for floating point the number.
-pub fn held(register: u8, value: u64, machine: OnHart<Machine>) -> String {
+pub fn held<C: Target>(register: u8, value: u64, machine: OnHart<C>) -> String {
     if machine.isa().is_float(register) {
-        format!("{value:#x} = {}", float::text(value))
+        format!("{value:#x} = {}", C::float_text(value))
     } else {
         format!("{value:#x}")
     }
 }
 
 /// What a step did: `a0 = 0x5, wrote 0x5 to 0x80000100 (4 bytes)`.
-pub fn effects(step: &Step, machine: OnHart<Machine>, symbols: &Scope<Machine>) -> String {
+pub fn effects<C: Target>(step: &Step, machine: OnHart<C>, symbols: &Scope<C>) -> String {
     let isa = machine.isa();
     let controls = machine.controls();
     let name = |number: u16| {
@@ -134,19 +133,19 @@ pub fn effects(step: &Step, machine: OnHart<Machine>, symbols: &Scope<Machine>) 
         parts.push(if trap.interrupt {
             format!("interrupt {}", trap.cause)
         } else {
-            Exception(trap).to_string()
+            C::fault(trap).to_string()
         });
     }
     parts.join(", ")
 }
 
 /// One line for a step: position, place, instruction and effects.
-pub fn step(done: &Done, symbols: &Symbols) -> String {
+pub fn step<C: Target>(done: &Done<C>, symbols: &Symbols) -> String {
     let Done { position, step, .. } = done;
     let machine = done.machine();
     let symbols = machine.scope(symbols);
     let asm = step.inst.map_or(String::new(), |(raw, _)| {
-        disassemble(raw, step.pc, machine.xlen(), |to| symbols.label(to)).to_string()
+        machine.disassemble(raw, step.pc, |to| symbols.label(to))
     });
     let place = place(step.pc, &symbols);
     let effects = effects(step, machine, &symbols);
@@ -157,7 +156,7 @@ pub fn step(done: &Done, symbols: &Symbols) -> String {
 
 /// Where a value has been, the value, and how it got there, with the names of
 /// the time.
-pub fn origin(origin: &Origins, subject: &Subject) -> (String, String, String) {
+pub fn origin<C: Target>(origin: &Origins<C>, subject: &Subject<C>) -> (String, String, String) {
     let hop = &origin.hop;
     let (machine, step) = match &origin.done {
         Some(done) => (done.machine(), Some(&done.step)),
@@ -171,7 +170,7 @@ pub fn origin(origin: &Origins, subject: &Subject) -> (String, String, String) {
     )
 }
 
-fn held_at(location: Location, value: u64, machine: OnHart<Machine>) -> String {
+fn held_at<C: Target>(location: Location, value: u64, machine: OnHart<C>) -> String {
     match location {
         Location::Register {
             index: register, ..
@@ -189,11 +188,11 @@ fn used_as(step: &Step, addr: u64) -> Option<u64> {
 
 /// A place by its name. Places in memory are physical ones; the address that the
 /// program has for them is known if a `step` is given that used it.
-pub fn location(
+pub fn location<C: Target>(
     location: Location,
     step: Option<&Step>,
-    machine: OnHart<Machine>,
-    symbols: &Scope<Machine>,
+    machine: OnHart<C>,
+    symbols: &Scope<C>,
 ) -> String {
     match location {
         Location::Register { index, .. } => machine.isa().registers[usize::from(index)].into(),
@@ -217,11 +216,11 @@ pub fn location(
 }
 
 /// How a value got to a place.
-fn via(
+fn via<C: Target>(
     via: &Via,
     step: Option<&Step>,
-    machine: OnHart<Machine>,
-    symbols: &Scope<Machine>,
+    machine: OnHart<C>,
+    symbols: &Scope<C>,
 ) -> String {
     match via {
         Via::Copy => "copied from the next".into(),
@@ -248,7 +247,7 @@ fn via(
 }
 
 /// Where two machines parted, and what differs at their ends.
-pub fn comparison(result: &Comparison, (a, b): (&Subject, &Subject)) -> String {
+pub fn comparison<C: Target>(result: &Comparison, (a, b): (&Subject<C>, &Subject<C>)) -> String {
     const MOST: usize = 16;
     let mut text = String::new();
     let mut say = |line: String| text += &(line + "\n");
@@ -259,7 +258,7 @@ pub fn comparison(result: &Comparison, (a, b): (&Subject, &Subject)) -> String {
         Some(position) => say(format!("The same history up to {}.", grouped(position))),
         None => say("They differ from the start.".into()),
     }
-    let step_of = |subject: &Subject, position: u64| {
+    let step_of = |subject: &Subject<C>, position: u64| {
         let line = self::step(&subject.step_at(position)?, subject.symbols());
         Some(format!("  {:<10} {line}", subject.name))
     };
@@ -335,7 +334,7 @@ pub fn elsewhere(end: &Difference) -> Option<&'static str> {
 
 /// What goes before the name of a register to tell whose it is, if there are
 /// several harts.
-pub fn of_hart(hart: u8, machine: OnHart<Machine>) -> String {
+pub fn of_hart<C: Target>(hart: u8, machine: OnHart<C>) -> String {
     match machine.harts() {
         1 => String::new(),
         _ => format!("hart {hart} "),
@@ -343,7 +342,7 @@ pub fn of_hart(hart: u8, machine: OnHart<Machine>) -> String {
 }
 
 /// A place in memory, with a name if the program uses the same address for it.
-fn physical(addr: u64, symbols: &Scope<Machine>, machine: OnHart<Machine>) -> String {
+fn physical<C: Target>(addr: u64, symbols: &Scope<C>, machine: OnHart<C>) -> String {
     if machine.translate(addr) == Some(addr) {
         place(addr, symbols)
     } else {
@@ -352,7 +351,7 @@ fn physical(addr: u64, symbols: &Scope<Machine>, machine: OnHart<Machine>) -> St
 }
 
 /// Why a machine does not go on by itself.
-pub fn stop(stop: &Stop<Exception>, machine: OnHart<Machine>) -> String {
+pub fn stop<C: Target>(stop: &Stop<C::Trap>, machine: OnHart<C>) -> String {
     match stop {
         Stop::Met => "stopped".into(),
         Stop::Limit => "the step limit was reached".into(),
@@ -362,7 +361,7 @@ pub fn stop(stop: &Stop<Exception>, machine: OnHart<Machine>) -> String {
             format!("the program reads a number of {size} bytes from {addr:#x} and waits for it")
         }
         Stop::Fault(trap) => {
-            let hint = match Machine::hint(trap, machine) {
+            let hint = match C::hint(trap, machine) {
                 Some(Hint::Board { name, has }) => format!("; the machine `{name}` has {has}"),
                 Some(Hint::Program(advice)) => format!("; {advice}"),
                 None => String::new(),
@@ -377,12 +376,17 @@ fn bytes(count: u64) -> String {
 }
 
 /// Why a hart makes no step while others do.
-pub fn why_idle(machine: &Machine, hart: u8) -> &'static str {
+pub fn why_idle<C: Target>(machine: &C, hart: u8) -> &'static str {
     if machine.is_asleep(hart) {
         "is asleep and waits for an interrupt"
     } else {
         "gets no turn"
     }
+}
+
+/// How many bits its registers and addresses have.
+pub fn bits<C: Target>(machine: &C) -> u32 {
+    u32::from(machine.isa().word) * 8
 }
 
 pub fn steps(count: u64) -> String {
@@ -391,7 +395,7 @@ pub fn steps(count: u64) -> String {
 }
 
 /// A value of so many bits in the notations people look for.
-pub fn value(value: u64, bits: u32, symbols: &Scope<Machine>) -> String {
+pub fn value<C: Target>(value: u64, bits: u32, symbols: &Scope<C>) -> String {
     let signed = (value << (64 - bits)) as i64 >> (64 - bits);
     let mut text = format!("{value:#x} = {value}");
     if signed < 0 {
@@ -409,7 +413,7 @@ pub fn value(value: u64, bits: u32, symbols: &Scope<Machine>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lemu::riscv::Config;
+    use lemu::riscv::{Config, Machine};
 
     #[test]
     fn what_a_disk_moves_is_told_once() {

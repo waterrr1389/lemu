@@ -10,7 +10,7 @@ use crate::{
 };
 use clap::Args;
 use lemu::{
-    Computer, Execution, Inspect, OnHart, Stop, Wait,
+    Execution, Inspect, OnHart, Stop, Wait,
     riscv::{Device, Exception, Input, Machine, device::STEPS_PER_TICK},
 };
 use std::{
@@ -209,7 +209,7 @@ enum Pace {
 impl Pace {
     /// How much of the machine's clock does not count, because steps moved it.
     #[inline(always)]
-    fn computed(self, machine: &Machine) -> u64 {
+    fn computed<C: Inspect>(self, machine: &C) -> u64 {
         match self {
             Self::Everything => 0,
             Self::Sleep => machine.position() / STEPS_PER_TICK,
@@ -231,13 +231,13 @@ impl Due {
     /// The same with what the machine has computed since. A program may set the
     /// clock to anything, so it is compared as it is and does not wrap around.
     #[inline(always)]
-    fn at(self, machine: &Machine) -> u64 {
+    fn at<C: Inspect>(self, machine: &C) -> u64 {
         let computed = self.pace.computed(machine).saturating_sub(self.computed);
         self.time.saturating_add(computed)
     }
 
     #[inline(always)]
-    pub fn has_passed(self, machine: &Machine) -> bool {
+    pub fn has_passed<C: Inspect>(self, machine: &C) -> bool {
         machine.time() > self.at(machine)
     }
 }
@@ -605,7 +605,10 @@ fn stdin_is_file() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lemu::riscv::{Config, RAM_BASE};
+    use lemu::{
+        Computer,
+        riscv::{Config, RAM_BASE},
+    };
 
     /// The first hart sleeps until its timer rings after 100 ms, again and
     /// again. Others do as `other` says.

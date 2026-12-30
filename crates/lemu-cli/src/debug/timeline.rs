@@ -4,12 +4,11 @@ use super::{
     memory,
     stops::{Detail, Hit, Lookout, Point, only_writes, place_of},
 };
-use crate::run::Due;
+use crate::{load::Target, run::Due};
 use lemu::{
-    Access, Computer, Edit, Event, Execution, Flow, Observer, OnHart, Progress, Recording, Step,
-    Stop, Trap, Wait, Watch,
+    Access, Edit, Event, Execution, Flow, Observer, OnHart, Progress, Recording, Step, Stop, Trap,
+    Wait, Watch,
     history::{Nearby, Stepper},
-    riscv::{Exception, Input, Machine},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -30,13 +29,13 @@ const SLICE: u64 = 1_000_000;
 const PATIENCE: u64 = 100_000_000;
 
 #[derive(Clone)]
-pub struct Timeline {
-    run: Execution<Machine>,
+pub struct Timeline<C: Target> {
+    run: Execution<C>,
     /// The machine at an earlier position than the last one, while that is
     /// looked at.
-    past: Option<Box<Machine>>,
+    past: Option<Box<C>>,
     /// Makes looking around here cheap.
-    nearby: RefCell<Nearby<Machine>>,
+    nearby: RefCell<Nearby<C>>,
     /// The hart that is looked at, which need not make the next step.
     hart: u8,
     /// Where a movement ended at a place, and the hart that stood there.
@@ -46,12 +45,12 @@ pub struct Timeline {
 
 /// How a machine that runs live is connected with the outside, between parts of
 /// its run.
-pub trait Live {
+pub trait Live<C: Target> {
     /// Takes the output of the last part, and may send something.
-    fn exchange(&mut self, run: &mut Execution<Machine>);
+    fn exchange(&mut self, run: &mut Execution<C>);
     /// Called before the machine goes on, and also if it is `waiting` for
     /// something from outside. False if that will not come.
-    fn go_on(&mut self, run: &mut Execution<Machine>, waiting: bool) -> bool {
+    fn go_on(&mut self, run: &mut Execution<C>, waiting: bool) -> bool {
         let _ = run;
         !waiting
     }
@@ -65,8 +64,8 @@ pub trait Live {
 /// Only exchanges input and output.
 struct Exchange<F>(F);
 
-impl<F: FnMut(&mut Execution<Machine>)> Live for Exchange<F> {
-    fn exchange(&mut self, run: &mut Execution<Machine>) {
+impl<C: Target, F: FnMut(&mut Execution<C>)> Live<C> for Exchange<F> {
+    fn exchange(&mut self, run: &mut Execution<C>) {
         (self.0)(run);
     }
 }
@@ -107,7 +106,7 @@ struct Own {
 
 impl Own {
     /// `made` is the hart that made a step since the last question.
-    fn arrived(&mut self, machine: &Machine, made: Option<u8>) -> bool {
+    fn arrived<C: Target>(&mut self, machine: &C, made: Option<u8>) -> bool {
         let position = machine.position();
         if made == Some(self.hart) {
             self.left = self.left.saturating_sub(1);
@@ -145,8 +144,8 @@ impl Count {
     }
 }
 
-impl Observer<Machine> for Count {
-    fn stop(&mut self, machine: &Machine) -> bool {
+impl<C: Target> Observer<C> for Count {
+    fn stop(&mut self, machine: &C) -> bool {
         let position = machine.position();
         self.first.get_or_insert(position);
         let last = self.now.replace((position, machine.hart()));
@@ -175,16 +174,17 @@ struct Context {
     pc: u64,
     stack: u64,
     space: Option<u64>,
-    privilege: u8,
+    /// The level of privilege.
+    level: u8,
 }
 
 impl Context {
-    fn of(machine: OnHart<Machine>) -> Self {
+    fn of<C: Target>(machine: OnHart<C>) -> Self {
         Self {
             pc: machine.pc(),
             stack: machine.register(machine.isa().stack_pointer),
             space: machine.address_space(),
-            privilege: machine.privilege(),
+            level: machine.level_of(machine.hart()),
         }
     }
 
@@ -208,8 +208,8 @@ struct Trapped {
     found: Option<(u64, bool)>,
 }
 
-impl Observer<Machine> for Trapped {
-    fn stop(&mut self, machine: &Machine) -> bool {
+impl<C: Target> Observer<C> for Trapped {
+    fn stop(&mut self, machine: &C) -> bool {
         self.here = Some((Context::of(OnHart::next(machine)), machine.position()));
         false
     }
@@ -235,7 +235,7 @@ impl Leaving {
     }
 
     /// `made` is the hart that made a step since the last question.
-    fn arrived(&mut self, machine: &Machine, made: Option<u8>) -> bool {
+    fn arrived<C: Target>(&mut self, machine: &C, made: Option<u8>) -> bool {
         if self.here.is_some() && made != Some(self.hart) {
             return false;
         }
@@ -263,8 +263,8 @@ impl Leaving {
 }
 
 /// Listens to a run for points, for its goal, and for the time.
-struct Listener<'a> {
-    lookout: Lookout<'a>,
+struct Listener<'a, C: Target> {
+    lookout: Lookout<'a, C>,
     goal: Goal,
     arrived: bool,
     /// The position when asked last, and the hart that was about to go on.
@@ -279,15 +279,15 @@ struct Listener<'a> {
     more: bool,
 }
 
-impl Listener<'_> {
-    fn arrived_or_due(&mut self, machine: &Machine) -> bool {
+impl<C: Target> Listener<'_, C> {
+    fn arrived_or_due(&mut self, machine: &C) -> bool {
         let position = machine.position();
         let last = self.now.replace((position, machine.hart()));
         let made = last.filter(|last| last.0 < position).map(|last| last.1);
         self.made = made.or(self.made);
         self.arrived |= match &mut self.goal {
             Goal::Nothing => false,
-            Goal::Step(stepper) => stepper.stop(machine),
+            Goal::Step(stepper) => Observer::<C>::stop(&mut **stepper, machine),
             Goal::Leave(leaving) => leaving.arrived(machine, made),
             Goal::Own(own) => own.arrived(machine, made),
         };
@@ -305,40 +305,40 @@ impl Listener<'_> {
     }
 }
 
-impl Observer<Machine> for Listener<'_> {
+impl<C: Target> Observer<C> for Listener<'_, C> {
     #[inline]
-    fn stop(&mut self, machine: &Machine) -> bool {
+    fn stop(&mut self, machine: &C) -> bool {
         let more = self.more && self.arrived_or_due(machine);
         self.lookout.stop(machine) || more
     }
     fn hart(&mut self, hart: u8, pc: u64) {
         if let Goal::Step(stepper) = &mut self.goal {
-            Observer::<Machine>::hart(&mut **stepper, hart, pc);
+            Observer::<C>::hart(&mut **stepper, hart, pc);
         }
     }
     #[inline]
     fn fetch(&mut self, pc: u64, raw: u32, len: u8) {
         if let Goal::Step(stepper) = &mut self.goal {
-            Observer::<Machine>::fetch(&mut **stepper, pc, raw, len);
+            Observer::<C>::fetch(&mut **stepper, pc, raw, len);
         }
     }
     #[inline]
     fn register(&mut self, index: u8, value: u64) {
-        Observer::<Machine>::register(&mut self.lookout, index, value);
+        Observer::<C>::register(&mut self.lookout, index, value);
     }
     #[inline]
     fn access(&mut self, access: Access) {
-        Observer::<Machine>::access(&mut self.lookout, access);
+        Observer::<C>::access(&mut self.lookout, access);
     }
     #[inline]
     fn control(&mut self, index: u16, value: u64) {
-        Observer::<Machine>::control(&mut self.lookout, index, value);
+        Observer::<C>::control(&mut self.lookout, index, value);
     }
     #[inline]
     fn trap(&mut self, trap: Trap, to: u64) {
         match &mut self.goal {
             Goal::Nothing | Goal::Own(_) => {}
-            Goal::Step(stepper) => Observer::<Machine>::trap(&mut **stepper, trap, to),
+            Goal::Step(stepper) => Observer::<C>::trap(&mut **stepper, trap, to),
             Goal::Leave(leaving) => {
                 if self.now.is_some_and(|now| now.1 == leaving.hart) {
                     leaving.interrupt = trap.interrupt;
@@ -350,13 +350,13 @@ impl Observer<Machine> for Listener<'_> {
 
 /// Why a movement ended.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Reason {
+pub enum Reason<T> {
     Hit(Hit),
     /// It got where it was meant to: as many steps as were asked for, or over
     /// or out of a call.
     Limit,
     /// The machine cannot go on by itself.
-    Stopped(Stop<Exception>),
+    Stopped(Stop<T>),
     /// The hart that was to make a step has made none for so many steps of the
     /// machine.
     Idle {
@@ -376,16 +376,19 @@ pub enum Reason {
 }
 
 /// Lets the harts take turns again at the end of a run, if one had gone on alone.
-pub fn release(run: &mut Execution<Machine>) {
-    let events = run.recording().events().iter().rev();
-    let mut turns = events.filter_map(|(_, event)| match event {
-        Event::Input(Input::Turn { hart, steps }) => Some((*hart, *steps)),
-        Event::Input(Input::Turns(_)) => Some((0, 0)),
+pub fn release<C: Target>(run: &mut Execution<C>) {
+    let mut events = run.recording().events().iter().rev();
+    // The last input that was about turns.
+    let last = events.find_map(|(_, event)| match event {
+        Event::Input(input) if C::sets_turns(input) => Some(input.clone()),
         _ => None,
     });
-    if let Some((hart, HELD)) = turns.next() {
+    let mut harts = 0..run.machine().harts();
+    if let Some(last) = last
+        && let Some(hart) = harts.find(|&hart| last == C::turn(hart, HELD))
+    {
         // One that sleeps has lost its turn already.
-        let _ = run.send(Input::Turn { hart, steps: 1 });
+        let _ = run.send(C::turn(hart, 1));
     }
 }
 
@@ -413,8 +416,8 @@ fn cancellable<T>(interrupted: &AtomicBool, search: impl FnOnce(Arc<Progress>) -
     })
 }
 
-impl Timeline {
-    pub fn new(run: Execution<Machine>) -> Self {
+impl<C: Target> Timeline<C> {
+    pub fn new(run: Execution<C>) -> Self {
         Self {
             hart: run.machine().hart(),
             run,
@@ -426,7 +429,7 @@ impl Timeline {
     }
 
     /// The machine at the position that is looked at.
-    pub fn machine(&self) -> &Machine {
+    pub fn machine(&self) -> &C {
         self.past.as_deref().unwrap_or_else(|| self.run.machine())
     }
 
@@ -455,11 +458,11 @@ impl Timeline {
         self.past.is_some()
     }
 
-    pub fn recording(&self) -> &Recording<Machine> {
+    pub fn recording(&self) -> &Recording<C> {
         self.run.recording()
     }
 
-    pub fn execution(&self) -> &Execution<Machine> {
+    pub fn execution(&self) -> &Execution<C> {
         &self.run
     }
 
@@ -469,7 +472,7 @@ impl Timeline {
     }
 
     /// The machine as it was at a position. `None` if that has not been executed.
-    pub fn at(&self, position: u64) -> Option<Machine> {
+    pub fn at(&self, position: u64) -> Option<C> {
         self.nearby.borrow_mut().at(self.recording(), position)
     }
 
@@ -502,10 +505,10 @@ impl Timeline {
     pub fn forward(
         &mut self,
         limit: u64,
-        points: &[Point],
+        points: &[Point<C>],
         interrupted: &AtomicBool,
-        live: impl FnMut(&mut Execution<Machine>),
-    ) -> Reason {
+        live: impl FnMut(&mut Execution<C>),
+    ) -> Reason<C::Trap> {
         self.follow(limit, points, Goal::Nothing, interrupted, Exchange(live))
     }
 
@@ -513,11 +516,11 @@ impl Timeline {
     /// is looked at is about to make a step, and so follows the thread there.
     pub fn step(
         &mut self,
-        stepper: impl FnOnce(&Machine) -> Stepper,
-        points: &[Point],
+        stepper: impl FnOnce(&C) -> Stepper,
+        points: &[Point<C>],
         interrupted: &AtomicBool,
-        mut live: impl FnMut(&mut Execution<Machine>),
-    ) -> Reason {
+        mut live: impl FnMut(&mut Execution<C>),
+    ) -> Reason<C::Trap> {
         if self.machine().hart() != self.hart {
             let goal = self.own(0, true);
             let reason = self.follow(u64::MAX, points, goal, interrupted, Exchange(&mut live));
@@ -535,8 +538,8 @@ impl Timeline {
         &mut self,
         count: u64,
         interrupted: &AtomicBool,
-        live: impl FnMut(&mut Execution<Machine>),
-    ) -> Reason {
+        live: impl FnMut(&mut Execution<C>),
+    ) -> Reason<C::Trap> {
         if self.machine().harts() == 1 {
             return self.forward(count, &[], interrupted, live);
         }
@@ -549,8 +552,8 @@ impl Timeline {
         &mut self,
         count: u64,
         interrupted: &AtomicBool,
-        mut live: impl FnMut(&mut Execution<Machine>),
-    ) -> (Reason, Vec<u64>) {
+        mut live: impl FnMut(&mut Execution<C>),
+    ) -> (Reason<C::Trap>, Vec<u64>) {
         let mut made = vec![];
         for _ in 0..count {
             let reason = self.steps(1, interrupted, &mut live);
@@ -586,10 +589,10 @@ impl Timeline {
         &mut self,
         who: Who,
         range: Option<Range<u64>>,
-        points: &[Point],
+        points: &[Point<C>],
         interrupted: &AtomicBool,
-        live: impl Live,
-    ) -> Reason {
+        live: impl Live<C>,
+    ) -> Reason<C::Trap> {
         let leaving = |range| Goal::Leave(Leaving::new(self.hart, range));
         let goal = range.map_or(Goal::Nothing, leaving);
         self.follow_as(who, u64::MAX, points, goal, interrupted, live)
@@ -598,17 +601,17 @@ impl Timeline {
     fn follow(
         &mut self,
         limit: u64,
-        points: &[Point],
+        points: &[Point<C>],
         goal: Goal,
         interrupted: &AtomicBool,
-        live: impl Live,
-    ) -> Reason {
+        live: impl Live<C>,
+    ) -> Reason<C::Trap> {
         self.follow_as(Who::All, limit, points, goal, interrupted, live)
     }
 
     /// Gives the hart that goes on alone the turn that is over. Otherwise tells why
     /// it has to stop.
-    fn keep_turn(&mut self, start: u64, points: &[Point]) -> Result<(), Reason> {
+    fn keep_turn(&mut self, start: u64, points: &[Point<C>]) -> Result<(), Reason<C::Trap>> {
         let hart = self.hart;
         if self.position() > start
             && let Some(hit) = place_of(points, OnHart::new(self.machine(), hart))
@@ -616,7 +619,7 @@ impl Timeline {
             return Err(Reason::Hit(hit));
         }
         if !self.is_past() {
-            let _ = self.run.send(Input::Turn { hart, steps: HELD });
+            let _ = self.run.send(C::turn(hart, HELD));
         }
         if self.machine().hart() == hart {
             Ok(())
@@ -629,11 +632,11 @@ impl Timeline {
         &mut self,
         who: Who,
         limit: u64,
-        points: &[Point],
+        points: &[Point<C>],
         goal: Goal,
         interrupted: &AtomicBool,
-        mut live: impl Live,
-    ) -> Reason {
+        mut live: impl Live<C>,
+    ) -> Reason<C::Trap> {
         let start = self.position();
         let reached = self.reached.filter(|reached| reached.0 == start);
         let passed = 1 << self.hart | reached.map_or(0, |reached| 1 << reached.1);
@@ -675,7 +678,7 @@ impl Timeline {
     }
 
     /// Goes over to the hart that caused a hit, if that is why a movement ended.
-    fn look_at_cause(&mut self, reason: &Reason) {
+    fn look_at_cause(&mut self, reason: &Reason<C::Trap>) {
         if let Reason::Hit(hit) = reason {
             self.hart = hit.hart;
             let is_place = matches!(hit.detail, Detail::Reached | Detail::Unasked(_));
@@ -685,12 +688,12 @@ impl Timeline {
 
     fn follow_with(
         &mut self,
-        listener: &mut Listener,
+        listener: &mut Listener<C>,
         limit: u64,
-        points: &[Point],
+        points: &[Point<C>],
         interrupted: &AtomicBool,
-        live: &mut impl Live,
-    ) -> Reason {
+        live: &mut impl Live<C>,
+    ) -> Reason<C::Trap> {
         let start = self.position();
         let target = start.saturating_add(limit);
         listener.set_due(None);
@@ -756,7 +759,12 @@ impl Timeline {
     /// Goes back to the last point before the present position, but at most
     /// `limit` steps. It ends before the step in question, so that going back
     /// again finds the one before.
-    pub fn back(&mut self, limit: u64, points: &[Point], interrupted: &AtomicBool) -> Reason {
+    pub fn back(
+        &mut self,
+        limit: u64,
+        points: &[Point<C>],
+        interrupted: &AtomicBool,
+    ) -> Reason<C::Trap> {
         self.back_as(Who::All, limit, points, interrupted)
     }
 
@@ -766,9 +774,9 @@ impl Timeline {
         &mut self,
         who: Who,
         limit: u64,
-        points: &[Point],
+        points: &[Point<C>],
         interrupted: &AtomicBool,
-    ) -> Reason {
+    ) -> Reason<C::Trap> {
         let here = self.position();
         let first = self.recording().start();
         let target = here.saturating_sub(limit).max(first);
@@ -805,7 +813,7 @@ impl Timeline {
 
     /// Goes back before the last steps of the hart that is looked at, and of
     /// others in between.
-    pub fn steps_back(&mut self, count: u64, interrupted: &AtomicBool) -> Reason {
+    pub fn steps_back(&mut self, count: u64, interrupted: &AtomicBool) -> Reason<C::Trap> {
         if self.machine().harts() == 1 || count == 0 {
             return self.back(count, &[], interrupted);
         }
@@ -860,7 +868,7 @@ impl Timeline {
         &self,
         who: Who,
         range: Range<u64>,
-        points: &[Point],
+        points: &[Point<C>],
         interrupted: &AtomicBool,
     ) -> Result<Option<Hit>, u64> {
         let (edits, before) = (self.edits(), range.end);
@@ -875,7 +883,7 @@ impl Timeline {
     }
 
     /// As [`Recording::look_back`], until this is interrupted.
-    fn look_back<O: Observer<Machine> + Send, T>(
+    fn look_back<O: Observer<C> + Send, T>(
         &self,
         range: Range<u64>,
         interrupted: &AtomicBool,
@@ -895,7 +903,12 @@ impl Timeline {
     /// forward does with [`go_on`](Self::go_on), it goes past the handlers of
     /// interrupts, of which several may follow each other, but not past points in
     /// them.
-    pub fn step_back(&mut self, who: Who, points: &[Point], interrupted: &AtomicBool) -> Reason {
+    pub fn step_back(
+        &mut self,
+        who: Who,
+        points: &[Point<C>],
+        interrupted: &AtomicBool,
+    ) -> Reason<C::Trap> {
         let hart = self.hart;
         loop {
             let here = self.position();
@@ -925,7 +938,7 @@ impl Timeline {
     /// handler of an interrupt: the position before that interrupt, where the
     /// program was at the same place. Other threads may have run in between, but
     /// not for long. `None` also if this was interrupted.
-    fn before_interrupt(&self, last: &Machine, interrupted: &AtomicBool) -> Option<u64> {
+    fn before_interrupt(&self, last: &C, interrupted: &AtomicBool) -> Option<u64> {
         /// Finding nothing takes as long as executing these, and that happens
         /// where a new process begins.
         const MOST: u64 = 1 << 24;
@@ -958,7 +971,7 @@ impl Timeline {
     pub fn ask<T>(
         &self,
         interrupted: &AtomicBool,
-        question: impl FnOnce(&Recording<Machine>) -> Option<T>,
+        question: impl FnOnce(&Recording<C>) -> Option<T>,
     ) -> Option<T> {
         cancellable(interrupted, |progress| {
             question(&self.recording().with_progress(progress))
@@ -985,7 +998,7 @@ impl Timeline {
     /// Sends something here, which in the past begins another future as well.
     /// That future does not get what had been sent to the old one later on:
     /// whoever sends something now decides what comes.
-    pub fn send(&mut self, inputs: Vec<Input>) -> Result<Option<Self>, String> {
+    pub fn send(&mut self, inputs: Vec<C::Input>) -> Result<Option<Self>, String> {
         self.change_all(vec![], inputs)
     }
 
@@ -993,7 +1006,7 @@ impl Timeline {
     pub fn change_all(
         &mut self,
         edits: Vec<Edit>,
-        inputs: Vec<Input>,
+        inputs: Vec<C::Input>,
     ) -> Result<Option<Self>, String> {
         self.change(|run| {
             for edit in edits {
@@ -1003,8 +1016,8 @@ impl Timeline {
                 run.forget_schedule();
             }
             for input in inputs {
-                if !run.send(input) {
-                    return Err(refused(&input, run.machine().harts()));
+                if !run.send(input.clone()) {
+                    return Err(run.machine().refusal(&input));
                 }
             }
             Ok(())
@@ -1013,7 +1026,7 @@ impl Timeline {
 
     fn change(
         &mut self,
-        change: impl FnOnce(&mut Execution<Machine>) -> Result<(), String>,
+        change: impl FnOnce(&mut Execution<C>) -> Result<(), String>,
     ) -> Result<Option<Self>, String> {
         if !self.is_past() {
             // On a copy, so that a change that fails halfway changes nothing.
@@ -1030,36 +1043,19 @@ impl Timeline {
     }
 }
 
-/// Explains why a machine did not take an input.
-fn refused(input: &Input, harts: u8) -> String {
-    match input {
-        Input::Answer(_) | Input::BusError => "nothing in this machine asks for numbers".into(),
-        Input::Serial(_) => "this machine has no serial line".into(),
-        Input::Key { .. } => "this machine has no keyboard".into(),
-        Input::Interrupt { hart, .. } if *hart >= harts => format!("there is no hart {hart}"),
-        Input::Interrupt { cause, .. } => {
-            format!("interrupt {cause} does not exist; there are 3, 7 and 11")
-        }
-        Input::Turn { .. } | Input::Turns(_) if harts == 1 => {
-            "this machine has only one hart".into()
-        }
-        Input::Turn { hart, .. } => format!("there is no hart {hart}"),
-        Input::Turns(_) => "a turn has at least one step".into(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        super::describe,
-        super::expr,
-        super::stops::{Condition, Kind},
-        *,
-    };
+    use super::{super::describe, super::expr, *};
     use lemu::{
-        Accesses, Program, Step, Symbols,
-        riscv::{Config, Turns, Xlen},
+        Accesses, Computer, Program, Step, Symbols,
+        riscv::{Config, Input, Machine, Turns, Xlen},
     };
+
+    // The machine that all of these are tried on.
+    type Timeline = super::Timeline<Machine>;
+    type Point = super::Point<Machine>;
+    type Kind = super::super::stops::Kind<Machine>;
+    type Condition = dyn super::super::stops::Condition<Machine>;
     use std::sync::Mutex;
 
     const BASE: u64 = 0x8000_0000;
@@ -1122,7 +1118,7 @@ mod tests {
                 Kind::Code {
                     addr, condition, ..
                 } => {
-                    let holds = |c: &Arc<dyn Condition>| c.holds(OnHart::next(machine)).unwrap();
+                    let holds = |c: &Arc<Condition>| c.holds(OnHart::next(machine)).unwrap();
                     machine.pc_of(machine.hart()) == *addr && condition.as_ref().is_none_or(holds)
                 }
                 Kind::When { hart, condition } => {
@@ -1179,7 +1175,7 @@ mod tests {
         hits: &[(u64, u64, u8)],
         (from, hart): (u64, u8),
     ) {
-        let what = format!("{point:?} from {from}, looking at hart {hart}");
+        let what = format!("{} from {from}, looking at hart {hart}", point.text);
         let points = std::slice::from_ref(point);
         let mut looking = timeline.clone();
         looking.reached = None;
@@ -1296,7 +1292,7 @@ mod tests {
         timeline.forward(60, &[], &quiet(), |_| {});
         for point in points(&timeline, 0) {
             let hits = expected(&timeline, &point);
-            assert!(!hits.is_empty(), "{point:?}");
+            assert!(!hits.is_empty(), "{}", point.text);
             for from in 0..=120 {
                 check(&timeline, &point, &hits, from);
             }
@@ -1406,7 +1402,7 @@ mod tests {
         ] {
             let point = point(1, kind);
             let hits = expected(&timeline, &point);
-            assert!(hits.len() >= 7, "{point:?}: {hits:?}");
+            assert!(hits.len() >= 7, "{}: {hits:?}", point.text);
             for from in 0..=40 {
                 check(&timeline, &point, &hits, from);
             }
@@ -1628,7 +1624,7 @@ mod tests {
     /// Only runs.
     struct Alone;
 
-    impl Live for Alone {
+    impl Live<Machine> for Alone {
         fn exchange(&mut self, _: &mut Execution<Machine>) {}
     }
 
@@ -1848,7 +1844,7 @@ mod tests {
             timeline.forward(60, &[], &quiet(), |_| {});
             for point in points(&timeline, 1) {
                 let hits = expected(&timeline, &point);
-                assert!(!hits.is_empty(), "{point:?}");
+                assert!(!hits.is_empty(), "{}", point.text);
                 for from in 0..=120 {
                     check(&timeline, &point, &hits, from);
                 }
@@ -2199,7 +2195,7 @@ mod tests {
 
         // It is asked in between whether to go on, until it has waited for long.
         struct Parts(u32);
-        impl Live for Parts {
+        impl Live<Machine> for Parts {
             fn exchange(&mut self, _: &mut Execution<Machine>) {
                 self.0 += 1;
                 // Each new turn would come here, too, and there would be no end of them.
