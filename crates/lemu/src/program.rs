@@ -1,7 +1,7 @@
 //! Programs as loaded from a file, with their symbols.
 
 use crate::{
-    Computer, Saved, Symbols,
+    Computer, Saved, Source, Symbols,
     elf::{self, Elf},
     riscv::{BuiltFor, Config, Machine, RAM_BASE, Xlen},
 };
@@ -31,6 +31,15 @@ pub enum InstructionSet {
     /// RISC-V, with what the file tells about the hart. An ELF file does; a
     /// flat image does not.
     Riscv(Option<BuiltFor>),
+}
+
+/// A computer that can be made for a program. Code that is written against
+/// this trait makes whichever kind of machine it is used with.
+pub trait Boot: Computer {
+    /// A new computer about to execute `program`, which `source` holds as a
+    /// file. `source` names the board and tells the memory, the disk and the
+    /// harts.
+    fn boot(program: &Program, source: &Source) -> Result<Self, String>;
 }
 
 /// A part of memory that the program fills. Past `data` it is zero.

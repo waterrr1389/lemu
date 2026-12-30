@@ -16,8 +16,8 @@ use super::{
     pmp::Use,
 };
 use crate::{
-    Computer, Explanation, Flow, Inspect, Isa, Observer, OnHart, Page, Screen, Snapshot, Step,
-    Stop, Trap, memory::Ram,
+    Boot, Computer, Explanation, Flow, Inspect, Isa, Observer, OnHart, Page, Program, Screen,
+    Snapshot, Source, Step, Stop, Trap, memory::Ram,
 };
 use std::{
     collections::VecDeque,
@@ -978,6 +978,12 @@ impl Computer for Machine {
         });
         let harts = self.parked.iter().flatten().count() * size_of::<HartState>();
         (size_of::<Self>() + harts) as u64 + self.ram.unshared(&other.ram) + disks.sum::<u64>()
+    }
+}
+
+impl Boot for Machine {
+    fn boot(program: &Program, source: &Source) -> Result<Self, String> {
+        program.machine_with(source.config_for(program)?)
     }
 }
 

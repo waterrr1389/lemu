@@ -10,6 +10,8 @@ may change the interface.
 
 - `Program::instruction_set` tells which instruction set a program is for, and
   for RISC-V what its file says about the hart.
+- The trait `Boot` makes a machine for a program, so that code can be written
+  for whichever kind of machine it is used with.
 - `Computer::resumed_stack_pointer_of`, for machines whose traps change the
   stack pointer: calls are followed by the one that the return from a trap
   restores.
@@ -23,6 +25,9 @@ may change the interface.
   of the library. They are in `lemu::riscv`, where another instruction set will
   not be mistaken for them. `OnHart` has no default machine type: write
   `OnHart<Machine>`.
+- Breaking: `Source::machine` makes the kind of machine that its caller asks
+  for. Where the type does not follow from its use, write
+  `source.machine::<Machine>()`.
 - Breaking: `screen` is a method of the new trait `Inspect` instead of
   `Computer`, which keeps only what the library itself calls. Bring
   `lemu::Inspect` into scope to call it.

@@ -36,7 +36,7 @@
 //! Version 4 has no instruction set: it is `riscv`.
 
 use crate::{
-    Computer, Edit, Event, Execution, Program, Repeat,
+    Boot, Computer, Edit, Event, Execution, Program, Repeat,
     riscv::{Board, Config, Input, Machine, Turns, Xlen},
 };
 
@@ -70,16 +70,24 @@ pub struct Source {
 }
 
 impl Source {
-    /// The program, and a new machine about to execute it.
-    pub fn machine(&self) -> Result<(Program, Machine), String> {
-        let (program, config) = self.config()?;
-        let machine = program.machine_with(config)?;
+    /// The program, and a new machine about to execute it. The caller chooses
+    /// the kind of machine, by the [instruction set](Program::instruction_set)
+    /// of the program.
+    pub fn machine<C: Boot>(&self) -> Result<(Program, C), String> {
+        let program = Program::load(&self.name, &self.file)?;
+        let machine = C::boot(&program, self)?;
         Ok((program, machine))
     }
 
-    /// The program, and what the machine for it is made of.
+    /// The program, and what the RISC-V machine for it is made of.
     pub fn config(&self) -> Result<(Program, Config), String> {
         let program = Program::load(&self.name, &self.file)?;
+        let config = self.config_for(&program)?;
+        Ok((program, config))
+    }
+
+    /// What the RISC-V machine for the program is made of.
+    pub(crate) fn config_for(&self, program: &Program) -> Result<Config, String> {
         let board = Board::find(&self.board)
             .ok_or_else(|| format!("there is no board called {}", self.board))?;
         let mut config = Config {
@@ -101,7 +109,7 @@ impl Source {
         {
             return Err(format!("the board {} has no place for a disk", self.board));
         }
-        Ok((program, config))
+        Ok(config)
     }
 }
 
@@ -798,7 +806,7 @@ mod tests {
     fn a_disk_is_part_of_the_origin() {
         let mut source = example().1.source;
         source.disk = Some(vec![7; 1000]);
-        assert!(source.machine().is_err());
+        assert!(source.machine::<Machine>().is_err());
         source.board = "virt".into();
         source.memory = None;
         let saved = Saved::new(
