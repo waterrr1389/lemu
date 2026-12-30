@@ -1,7 +1,7 @@
 //! One RISC-V computer.
 
 use super::{
-    assembly::{ALL_REGISTERS, REGISTERS},
+    assembly::{ALL_REGISTERS, REGISTERS, disassemble},
     cache::Caches,
     csr::{
         Csrs, MACHINE, MEI, MIE, MPIE, MPP, MSI, MTI, SEI, SIE, SPIE, SPP, SSI, STI, SUPERVISOR,
@@ -9,8 +9,9 @@ use super::{
     },
     device::{Clint, Device, STEPS_PER_TICK},
     device_tree::device_tree,
+    float,
     hart::{HARTS, HartState, Turns},
-    inst::Xlen,
+    inst::{Xlen, instruction_len},
     paging::Mode,
     plic::SOURCES,
     pmp::Use,
@@ -1005,5 +1006,90 @@ impl Inspect for Machine {
                 .collect(),
             frames: display.frames,
         })
+    }
+
+    fn instruction_len(&self, first: u16) -> u8 {
+        instruction_len(first)
+    }
+
+    fn disassemble(&self, raw: u32, pc: u64, name: impl FnOnce(u64) -> Option<String>) -> String {
+        disassemble(raw, pc, self.xlen, name).to_string()
+    }
+
+    fn level_of(&self, hart: u8) -> u8 {
+        self.privilege_of(hart)
+    }
+
+    fn is_asleep(&self, hart: u8) -> bool {
+        Self::is_asleep(self, hart)
+    }
+
+    fn float_text(bits: u64) -> String {
+        float::text(bits)
+    }
+
+    fn fault(trap: Trap) -> Exception {
+        Exception(trap)
+    }
+
+    // Asked at every step of a run that follows the real clock.
+    #[inline]
+    fn time(&self) -> u64 {
+        Self::time(self)
+    }
+
+    fn has_serial(&self) -> bool {
+        let mut devices = self.devices();
+        devices.any(|(_, device)| matches!(device, Device::Uart(_)))
+    }
+
+    fn has_disk(&self) -> bool {
+        let mut devices = self.devices();
+        devices.any(|(_, device)| matches!(device, Device::Disk(disk) if disk.size().is_some()))
+    }
+
+    fn answer(value: u64) -> Input {
+        Input::Answer(value)
+    }
+
+    fn serial(byte: u8) -> Input {
+        Input::Serial(byte)
+    }
+
+    fn key(code: u8, down: bool) -> Input {
+        Input::Key { code, down }
+    }
+
+    fn interrupt(hart: u8, number: u8) -> Input {
+        Input::Interrupt {
+            hart,
+            cause: number,
+        }
+    }
+
+    fn turn(hart: u8, steps: u64) -> Input {
+        Input::Turn { hart, steps }
+    }
+
+    fn sets_turns(input: &Input) -> bool {
+        matches!(input, Input::Turn { .. } | Input::Turns(_))
+    }
+
+    fn refusal(&self, input: &Input) -> String {
+        let harts = self.harts();
+        match input {
+            Input::Answer(_) | Input::BusError => "nothing in this machine asks for numbers".into(),
+            Input::Serial(_) => "this machine has no serial line".into(),
+            Input::Key { .. } => "this machine has no keyboard".into(),
+            Input::Interrupt { hart, .. } if *hart >= harts => format!("there is no hart {hart}"),
+            Input::Interrupt { cause, .. } => {
+                format!("interrupt {cause} does not exist; there are 3, 7 and 11")
+            }
+            Input::Turn { .. } | Input::Turns(_) if harts == 1 => {
+                "this machine has only one hart".into()
+            }
+            Input::Turn { hart, .. } => format!("there is no hart {hart}"),
+            Input::Turns(_) => "a turn has at least one step".into(),
+        }
     }
 }

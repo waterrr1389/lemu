@@ -1,9 +1,9 @@
 //! Properties of the RISC-V machine that conformance programs do not reach.
 
 use lemu::{
-    Access, AccessKind, Computer, Observer, Step, Stop, Trap, Wait,
+    Access, AccessKind, Computer, Inspect, Observer, Step, Stop, Trap, Wait,
     riscv::{
-        Config, Device, Ebreak, Input, Machine, Misaligned, RAM_BASE, Xlen,
+        Config, Device, Ebreak, Exception, Input, Machine, Misaligned, RAM_BASE, Turns, Xlen,
         device::{Clint, ClintHart, STEPS_PER_TICK},
     },
 };
@@ -541,4 +541,108 @@ fn a_machine_answers_for_its_harts_only() {
     assert_eq!((machine.register_of(0, 10), machine.register(10)), (7, 7));
     let asked = std::panic::catch_unwind(|| machine.register_of(1, 10));
     assert!(asked.is_err());
+}
+
+/// What somebody learns who shows a machine without knowing its instruction set.
+fn shown<C: Inspect>(machine: &C) -> (u8, bool, u64, bool, bool, String) {
+    let add = machine.disassemble(0x0015_0513, RAM_BASE, |_| None);
+    (
+        machine.level_of(0),
+        machine.is_asleep(0),
+        machine.time(),
+        machine.has_serial(),
+        machine.has_disk(),
+        add,
+    )
+}
+
+#[test]
+fn a_machine_tells_those_who_show_it_what_its_type_tells() {
+    let mut m = machine(Config::default(), &[NOP, WFI]);
+    assert_eq!(m.run(STEPS_PER_TICK * 30), Stop::Waiting(Wait::Interrupt));
+    let (time, add) = (m.time(), "addi a0, a0, 1".to_string());
+    assert_eq!(shown(&m), (3, true, time, false, false, add.clone()));
+    assert_eq!(
+        (m.instruction_len(0x0001), m.instruction_len(0x0013)),
+        (2, 4)
+    );
+
+    let mut config = Config::virt();
+    assert!(config.insert_disk(&[1; 512]));
+    let m = machine(config, &[]);
+    assert_eq!(shown(&m), (3, false, 0, true, true, add));
+    assert!(!machine(Config::virt(), &[]).has_disk());
+
+    let one = 1.0_f64.to_bits();
+    assert_eq!(Machine::float_text(one), lemu::riscv::float::text(one));
+    let trap = Trap {
+        interrupt: false,
+        cause: 2,
+        value: 7,
+    };
+    assert_eq!(Machine::fault(trap), Exception(trap));
+}
+
+#[test]
+fn inputs_can_be_made_and_explained_without_their_type() {
+    assert_eq!(Machine::answer(7), Input::Answer(7));
+    assert_eq!(Machine::serial(b'a'), Input::Serial(b'a'));
+    let key = Input::Key {
+        code: 3,
+        down: true,
+    };
+    assert_eq!(Machine::key(3, true), key);
+    let interrupt = Input::Interrupt { hart: 1, cause: 7 };
+    assert_eq!(Machine::interrupt(1, 7), interrupt);
+    let turn = Input::Turn { hart: 1, steps: 9 };
+    assert_eq!(Machine::turn(1, 9), turn);
+    let turns = Input::Turns(Turns::default());
+    for (input, sets) in [
+        (turn, true),
+        (turns, true),
+        (interrupt, false),
+        (key, false),
+    ] {
+        assert_eq!(Machine::sets_turns(&input), sets, "{input:?}");
+    }
+
+    let config = Config {
+        devices: vec![],
+        ..Config::default()
+    };
+    let mut m = machine(config, &[]);
+    for (input, reason) in [
+        (Input::Answer(1), "asks for numbers"),
+        (Input::BusError, "asks for numbers"),
+        (Input::Serial(1), "no serial line"),
+        (key, "no keyboard"),
+        (interrupt, "there is no hart 1"),
+        (
+            Input::Interrupt { hart: 0, cause: 5 },
+            "interrupt 5 does not exist",
+        ),
+        (turn, "only one hart"),
+        (turns, "only one hart"),
+    ] {
+        assert!(!m.send(input), "{input:?}");
+        assert!(m.refusal(&input).contains(reason), "{input:?}");
+    }
+    let mut two = machine(
+        Config {
+            harts: 2,
+            ..Config::default()
+        },
+        &[],
+    );
+    let (far, none) = (
+        Input::Turn { hart: 2, steps: 1 },
+        Input::Turns(Turns {
+            mean: 0,
+            seed: None,
+        }),
+    );
+    for (input, reason) in [(far, "there is no hart 2"), (none, "at least one step")] {
+        assert!(!two.send(input), "{input:?}");
+        assert!(two.refusal(&input).contains(reason), "{input:?}");
+    }
 }

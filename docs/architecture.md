@@ -19,8 +19,8 @@ memory       copy-on-write RAM
 Each layer knows only those below it. History is written against `Computer` and
 works for every instruction set; a machine knows nothing about history.
 `Computer` has only what the library itself calls, in history and in views such
-as `OnHart`. What a machine shows to people and the library never asks for, such
-as its screen, is in `Inspect`.
+as `OnHart`. What a machine shows to people or takes from them, and the library
+never asks for, such as its screen or a key, is in `Inspect`.
 
 ## Rules that everything relies on
 

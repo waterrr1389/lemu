@@ -2,11 +2,11 @@
 //!
 //! History, debugging and tools are written against [`Computer`], so they work
 //! for any instruction set. The trait has only what the library itself calls, in
-//! history and in views such as [`OnHart`](crate::OnHart). What only those need
-//! who show a machine to somebody is in [`Inspect`], and a machine's own type
+//! history and in views such as [`OnHart`](crate::OnHart). What a machine shows
+//! to people or takes from them is in [`Inspect`], and a machine's own type
 //! offers more.
 
-use crate::{Observer, Step};
+use crate::{Observer, Step, Trap};
 use std::ops::Range;
 
 /// Why a machine is not running.
@@ -305,12 +305,51 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     }
 }
 
-/// What a computer has to show to people, which its history never asks for.
+/// What a computer has to show to people, and what they send to it, which its
+/// history never asks for. Whoever shows any kind of machine is written against
+/// this.
 pub trait Inspect: Computer {
     /// What the screen shows now, if there is one.
     fn screen(&self) -> Option<Screen> {
         None
     }
+    /// Bytes of the instruction whose lowest 16 bits are `first`. What is no
+    /// instruction has the length of one, too.
+    fn instruction_len(&self, first: u16) -> u8;
+    /// The instruction `raw` at `pc` in assembly. `name` tells what the
+    /// address that it jumps to is called.
+    fn disassemble(&self, raw: u32, pc: u64, name: impl FnOnce(u64) -> Option<String>) -> String;
+    /// The level of privilege that a hart is in. A higher one may do more.
+    fn level_of(&self, hart: u8) -> u8;
+    /// Whether a hart sleeps until an interrupt, so that it makes no step.
+    fn is_asleep(&self, hart: u8) -> bool;
+    /// The number that the bits of a register for floating point stand for.
+    fn float_text(bits: u64) -> String;
+    /// The name for a trap that was no interrupt.
+    fn fault(trap: Trap) -> Self::Trap;
+    /// Value of the machine's clock, which has 10 million ticks in a second
+    /// and follows the step count.
+    fn time(&self) -> u64;
+    /// Whether it has a serial line, which takes characters one by one.
+    fn has_serial(&self) -> bool;
+    /// Whether it has a disk with something on it.
+    fn has_disk(&self) -> bool;
+    /// The input that is the value for a load that waits.
+    fn answer(value: u64) -> Self::Input;
+    /// The input that is a character for the serial line.
+    fn serial(byte: u8) -> Self::Input;
+    /// The input that is a key pressed or released.
+    fn key(code: u8, down: bool) -> Self::Input;
+    /// The input that makes an interrupt pending. What `number` means is up to
+    /// the instruction set.
+    fn interrupt(hart: u8, number: u8) -> Self::Input;
+    /// The input that gives the turn to a hart for so many steps.
+    fn turn(hart: u8, steps: u64) -> Self::Input;
+    /// Whether an input changes how the harts take turns.
+    fn sets_turns(input: &Self::Input) -> bool;
+    /// Why the machine does not take an input that [`send`](Computer::send)
+    /// refused.
+    fn refusal(&self, input: &Self::Input) -> String;
 }
 
 /// A machine set aside, to start any number of others from. It cannot run or

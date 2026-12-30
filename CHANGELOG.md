@@ -12,6 +12,10 @@ may change the interface.
   for RISC-V what its file says about the hart.
 - The trait `Boot` makes a machine for a program, so that code can be written
   for whichever kind of machine it is used with.
+- `Inspect` tells what those need who show and drive any kind of machine: the
+  length and the assembly of an instruction, the level and the sleep of a hart,
+  the clock, whether there is a serial line or a disk, the inputs that every
+  machine takes, and why one was refused.
 - `Computer::resumed_stack_pointer_of`, for machines whose traps change the
   stack pointer: calls are followed by the one that the return from a trap
   restores.
