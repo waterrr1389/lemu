@@ -17,7 +17,7 @@ LeMU 是一个将计算机表示为普通值的库。机器可以在任意指令
 
 支持范围：RV32 与 RV64；IMAFDC、Zicsr 与 Zifencei；机器模式、监管模式与用户模式；Sv32 与 Sv39 地址转换；物理内存保护；异常与中断；最多八个 hart。可运行 xv6、Linux 和 Alpine Linux，单个或多个 hart 均可。
 
-> **状态。** 各组件均已可用。1.0 之前接口可能变更。库和命令行工具已在 Linux、macOS 和 Windows 上经过测试，其他组件仅在 Linux 上经过测试。参见[限制](#限制)。
+> **状态。** 各组件均已可用。1.0 之前接口可能变更。库和命令行工具已在 Linux 和 macOS 上经过测试，其他组件仅在 Linux 上经过测试。参见[限制](#限制)。
 
 ## 快速开始
 
@@ -205,7 +205,7 @@ cargo test --release --test long_run -- --ignored --nocapture
 - 不支持网络设备。
 - 网页只支持一个 hart。
 - 仅支持 RISC-V。计划支持 AArch64。
-- 在 Windows 上，`lemu run` 仅接受来自文件或管道的输入，不支持终端输入。
+- 不支持 Windows。
 
 ## 文档
 

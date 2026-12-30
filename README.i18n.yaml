@@ -6,9 +6,9 @@ lemu:
   ja: 1963f3c1e9d0f9a3
   zh-CN: aa6bdc6184645c1a
 features:
-  en: 067edf4754b54612
-  ja: 36658665970a2aa8
-  zh-CN: 5eb596c2a4e51ad5
+  en: 78aac8ca3f1ef491
+  ja: 6b931615d1b1b266
+  zh-CN: 1aa68431a6fc4e63
 quick-start:
   en: 485520a24e8c37c2
   ja: 462d5e4bbfd533c1
@@ -50,9 +50,9 @@ testing:
   ja: cd8383ace6316b21
   zh-CN: 11645b57aac21f1f
 limitations:
-  en: cc06e2b79de929b6
-  ja: 11c4bc52840424c3
-  zh-CN: 70fbdd59c48276a3
+  en: a5551327776c7063
+  ja: 5f214bb60510eb0d
+  zh-CN: a61228ce41d0d39d
 documentation:
   en: f4602a0001ea65e3
   ja: 9d97955aeebc22d5

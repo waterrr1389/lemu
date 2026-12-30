@@ -33,7 +33,7 @@ and interrupts; up to eight harts. xv6, Linux and Alpine Linux run on it, with o
 hart or several.
 
 > **Status.** All components are usable. Interfaces may change before 1.0. The
-> library and the command line are tested on Linux, macOS and Windows; the other
+> library and the command line are tested on Linux and macOS; the other
 > components on Linux only. See [Limitations](#limitations).
 
 ## Quick start
@@ -259,7 +259,7 @@ cargo test --release --test long_run -- --ignored --nocapture
 - No network device.
 - The web page knows only one hart.
 - RISC-V only. AArch64 is planned.
-- On Windows, `lemu run` takes input from a file or a pipe, not from the terminal.
+- Windows is not supported.
 
 ## Documentation
 
