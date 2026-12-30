@@ -652,7 +652,7 @@ pub struct Inst {
     /// What happens to `rm` before it is used.
     pub modifier: Modifier,
     /// The row of the table.
-    row: u16,
+    pub(super) row: u16,
 }
 
 const fn row(name: &'static str, mask: u32, bits: u32, format: Format, op: Op) -> Encoding {
@@ -769,8 +769,11 @@ const LSE: u32 = 0xffe0_fc00;
 const ALL: u32 = u32::MAX;
 
 /// Every instruction, in groups as the Arm manual has them.
+pub static TABLE: &[Encoding] = ROWS;
+
+/// The same as a constant, from which code can be made for each row.
 #[rustfmt::skip]
-pub static TABLE: &[Encoding] = {
+pub(super) const ROWS: &[Encoding] = {
     use {Alu::*, Format::*, Mode::*, Other::*, Rest::*, Second::*, Shift::*, Width::*};
     const PLAIN: Order = order(false, false);
     const A: Order = order(true, false);
@@ -1050,7 +1053,8 @@ pub static TABLE: &[Encoding] = {
         row("stp",       PAIR, 0xa980_0000, Pair, Op::StorePair { size: 8, mode: Before }),
         row("ldp",       PAIR, 0xa9c0_0000, Pair, Op::LoadPair { size: 8, signed: false, mode: Before }),
 
-        // Ordered and exclusive accesses.
+        // Ordered and exclusive accesses. The rows from here on are executed by
+        // one common piece of code, see `semantics::execute`.
         row("stxrb",     EXCLUSIVE, 0x0800_0000, Status, Op::StoreExclusive { size: 1, pair: false, release: false }),
         row("stlxrb",    EXCLUSIVE, 0x0800_8000, Status, Op::StoreExclusive { size: 1, pair: false, release: true }),
         row("ldxrb",     EXCLUSIVE, 0x0840_0000, Base, Op::LoadExclusive { size: 1, pair: false, acquire: false }),

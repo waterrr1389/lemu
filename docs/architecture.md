@@ -12,7 +12,7 @@ Studio   command line   DiffTest .so   Python   browser
 ------------------------------------------------------- public API
 history      recordings, traces, reverse execution, comparison
 computer     Computer, Inspect, Observer, Snapshot, Stop
-machines     riscv, ...        each with its devices
+machines     riscv, aarch64    each with its devices
 memory       copy-on-write RAM
 ```
 
@@ -67,8 +67,8 @@ stops with `Waiting` and is unchanged until an answer is sent.
 the code that did it. Nothing else decodes an instruction to find out what it
 accessed. Without an observer this costs nothing.
 
-**An instruction is defined once.** Its encoding is a row in
-`riscv/inst.rs`, its meaning an arm in `riscv/semantics.rs`. `execute` is
+**An instruction is defined once.** Its encoding is a row in the `inst.rs` of
+its machine, its meaning an arm in the `semantics.rs` next to it. `execute` is
 generic over what a value is: with numbers it is the interpreter, with other
 values an analysis. Disassembly, dependencies and descriptions derive from the
 same two places.
@@ -99,3 +99,25 @@ an instruction means by default.
   The architecture would trap forever at that point.
 - `EBREAK` as the end of a program, a fault, and a read that waits for an answer
   stop the machine with all its harts.
+
+For AArch64 also:
+
+- An instruction whose behaviour is CONSTRAINED UNPREDICTABLE is UNDEFINED: a load
+  of the same register twice, writeback to a register that is loaded or stored, an
+  exclusive store whose status register is one of its operands. Bits that should
+  be 0 or 1 are ignored instead.
+- `LDXR` and its variants leave a mark, and `STXR` succeeds with the mark of the
+  same address and size. Exceptions, `ERET`, `CLREX`, every `STXR` and a change
+  of memory from outside end it; stores of the same processor do not. An
+  emulator that compares values instead, such as QEMU, differs. `STXR` checks
+  the alignment of the address first, then the mark, and then whether there is
+  memory.
+- A physical address has 40 bits. Without translation, a longer one is an address
+  size fault, and one without memory a synchronous external abort.
+- Data is in Device memory as long as nothing is translated, as the architecture
+  says. So misaligned accesses fault whatever `SCTLR_EL1.A` is, and so does every
+  `DC ZVA`.
+- `WFI`, `WFE`, `SEV` and `YIELD` do nothing.
+- `HVC`, `SMC` and `HLT` are UNDEFINED. So are system registers that the machine
+  does not have, except the free places between the identification registers,
+  which are 0. Reserved bits cannot be written.

@@ -1,0 +1,828 @@
+//! What the instructions mean, stated once.
+//!
+//! [`execute`] is written against [`Hart`], which does not say what a value is.
+//! With numbers it is the interpreter; with values that know their origin it
+//! tells what a result depends on. So analyses cannot disagree with execution
+//! about what an instruction does.
+
+use super::{
+    inst::{
+        Alu, Exception, Inst, Jump, Mode, Modifier, Op, Other, ROWS, Rest, Second, Shift, Update,
+        Width,
+    },
+    sysreg::{DAIF, SPSEL},
+};
+
+/// What an analysis can take a computed value for. It makes no difference to
+/// the value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Made {
+    /// Something new.
+    Computed,
+    /// The first operand, perhaps extended or cut to its low bytes.
+    Copied,
+    /// The first operand with another half of a constant put in. If an
+    /// instruction before made the first half, the whole is a constant.
+    Completed,
+}
+
+/// What instructions act on.
+pub trait Hart {
+    /// The contents of a register, of 64 bits.
+    type Value: Clone;
+    /// Why an instruction did not complete.
+    type Stop;
+
+    /// A number that is part of the instruction.
+    fn constant(&mut self, value: u64) -> Self::Value;
+    /// Number 31 reads as zero.
+    fn register(&mut self, index: u8) -> Self::Value;
+    /// A write to number 31 has no effect.
+    fn set_register(&mut self, index: u8, value: Self::Value);
+    /// The stack pointer in use.
+    fn stack_pointer(&mut self) -> Self::Value;
+    /// Changes the stack pointer in use.
+    fn set_stack_pointer(&mut self, value: Self::Value);
+    /// The same as the base of an access, for which it may have to be aligned.
+    fn stack_base(&mut self) -> Result<Self::Value, Self::Stop>;
+    /// The flags N, Z, C and V in bits 31 to 28.
+    fn flags(&mut self) -> Self::Value;
+    /// Replaces all flags.
+    fn set_flags(&mut self, value: Self::Value);
+    /// `base` plus `offset`, where the base is the address of the instruction, or
+    /// of the 4 KiB that it is in.
+    fn relative(&mut self, page: bool, offset: u64) -> Self::Value;
+
+    /// The result of `f` for the low bits of `a` and `b` that `width` names.
+    fn alu(&mut self, f: Alu, width: Width, a: Self::Value, b: Self::Value) -> Self::Value;
+    /// The result of any other function of values and nothing else.
+    fn compute<const N: usize>(
+        &mut self,
+        made: Made,
+        operands: [Self::Value; N],
+        f: impl FnOnce([u64; N]) -> u64,
+    ) -> Self::Value;
+    /// Where execution goes on: at `offset` from this instruction if `taken` is
+    /// not zero, or behind it.
+    fn branch(&mut self, taken: Self::Value, offset: u64) -> Option<Self::Value>;
+
+    /// Loads `size` bytes, zero-extended. An `ordered` access has to be aligned
+    /// in any memory.
+    fn load(
+        &mut self,
+        addr: Self::Value,
+        size: u8,
+        ordered: bool,
+    ) -> Result<Self::Value, Self::Stop>;
+    /// Stores the low `size` bytes of `value`.
+    fn store(
+        &mut self,
+        addr: Self::Value,
+        size: u8,
+        ordered: bool,
+        value: Self::Value,
+    ) -> Result<(), Self::Stop>;
+    /// Loads two numbers that follow each other. Each has to be aligned only for
+    /// itself.
+    fn load_pair(&mut self, addr: Self::Value, size: u8) -> Result<[Self::Value; 2], Self::Stop>;
+    /// Stores two of them, or nothing.
+    fn store_pair(
+        &mut self,
+        addr: Self::Value,
+        size: u8,
+        values: [Self::Value; 2],
+    ) -> Result<(), Self::Stop>;
+    /// Loads one number, or two that are aligned together, and marks the place.
+    /// Without a second one its value is zero.
+    fn load_exclusive(
+        &mut self,
+        addr: Self::Value,
+        size: u8,
+        pair: bool,
+    ) -> Result<[Self::Value; 2], Self::Stop>;
+    /// Stores if the mark is still there, and removes it. Gives 0 on success,
+    /// else 1.
+    fn store_exclusive(
+        &mut self,
+        addr: Self::Value,
+        size: u8,
+        pair: bool,
+        values: [Self::Value; 2],
+    ) -> Result<Self::Value, Self::Stop>;
+    /// Removes the mark.
+    fn clear_exclusive(&mut self);
+    /// Replaces memory by `f(memory, value)` and gives the old contents.
+    fn atomic(
+        &mut self,
+        f: Update,
+        addr: Self::Value,
+        size: u8,
+        value: Self::Value,
+    ) -> Result<Self::Value, Self::Stop>;
+    /// Replaces one or two numbers in memory by `new` if they are the `expected`
+    /// ones, and gives what was there.
+    fn compare_swap(
+        &mut self,
+        addr: Self::Value,
+        size: u8,
+        pair: bool,
+        expected: [Self::Value; 2],
+        new: [Self::Value; 2],
+    ) -> Result<[Self::Value; 2], Self::Stop>;
+
+    /// Reads a system register, if the program may.
+    fn control(&mut self, number: u16) -> Result<Self::Value, Self::Stop>;
+    /// Changes one, if the program may.
+    fn set_control(&mut self, number: u16, value: Self::Value) -> Result<(), Self::Stop>;
+    /// An operation on caches or translations.
+    fn maintain(&mut self, number: u16, operand: Self::Value) -> Result<(), Self::Stop>;
+    /// An instruction that asks for an exception.
+    fn exception(&mut self, kind: Exception, number: u16) -> Self::Stop;
+    /// What the architecture calls UNDEFINED.
+    fn undefined(&mut self) -> Self::Stop;
+    /// Goes back to where an exception came from, and says where that is.
+    fn exception_return(&mut self) -> Result<Self::Value, Self::Stop>;
+}
+
+/// Executes one instruction. When it stops, no register has been written.
+/// Otherwise it says where to go on, if that is not behind the instruction.
+#[inline(always)]
+pub fn execute<H: Hart>(hart: &mut H, inst: &Inst) -> Result<Option<H::Value>, H::Stop> {
+    /// Compiles [`perform`] for each row, with its operation as a constant.
+    macro_rules! rows {
+        ($($row:literal)*) => {
+            match inst.row {
+                $($row => perform(hart, inst, const { ROWS[$row].op }),)*
+                // Atomic instructions, of which there are many and few are
+                // executed.
+                _ => execute_any(hart, inst),
+            }
+        };
+    }
+    rows!(
+        0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255 256 257 258 259 260
+    )
+}
+
+/// The same for an instruction that is not worth a copy of its own.
+#[inline(never)]
+pub fn execute_any<H: Hart>(hart: &mut H, inst: &Inst) -> Result<Option<H::Value>, H::Stop> {
+    perform(hart, inst, inst.op)
+}
+
+// Without optimization every copy would have its own place on the stack, which
+// takes more than a megabyte.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: Op) -> Result<Option<H::Value>, H::Stop> {
+    let Inst { rd, rn, rm, ra, .. } = *inst;
+    let (imm, amount) = (inst.imm, inst.amount);
+    match op {
+        Op::Adr { page } => {
+            let value = hart.relative(page, imm);
+            hart.set_register(rd, value);
+        }
+        Op::Move(_) => {
+            let value = hart.constant(imm);
+            hart.set_register(rd, value);
+        }
+        Op::MoveKeep(width) => {
+            let old = hart.register(rd);
+            let value = hart.compute(Made::Completed, [old], |[old]| {
+                width.cut(old & !(0xffff << amount) | imm)
+            });
+            hart.set_register(rd, value);
+        }
+        Op::Alu {
+            f,
+            second,
+            flags,
+            width,
+        } => {
+            let a = if op.rn_is_sp() && rn == 31 {
+                hart.stack_pointer()
+            } else {
+                hart.register(rn)
+            };
+            let b = match second {
+                Second::Immediate => hart.constant(imm),
+                Second::Register | Second::Extension => modified(hart, inst, width),
+            };
+            if flags {
+                let operands = [a.clone(), b.clone()];
+                let nzcv = hart.compute(Made::Computed, operands, |[a, b]| f.flags(width, a, b));
+                hart.set_flags(nzcv);
+            }
+            let value = hart.alu(f, width, a, b);
+            if op.rd_is_sp() && rd == 31 {
+                hart.set_stack_pointer(value);
+            } else {
+                hart.set_register(rd, value);
+            }
+        }
+        Op::Carry { sub, flags, width } => {
+            let operands = [hart.register(rn), hart.register(rm), hart.flags()];
+            let add = move |[a, b, nzcv]: [u64; 3]| {
+                let b = if sub { !b } else { b };
+                add_with_carry(width, a, b, nzcv & CARRY != 0)
+            };
+            if flags {
+                let nzcv = hart.compute(Made::Computed, operands.clone(), |all| add(all).1);
+                hart.set_flags(nzcv);
+            }
+            let value = hart.compute(Made::Computed, operands, |all| add(all).0);
+            hart.set_register(rd, value);
+        }
+        Op::CompareIf {
+            sub,
+            immediate,
+            width,
+        } => {
+            let b = match immediate {
+                true => hart.constant(imm),
+                false => hart.register(rm),
+            };
+            let operands = [hart.flags(), hart.register(rn), b];
+            let (f, cond) = (if sub { Alu::Sub } else { Alu::Add }, inst.cond);
+            let nzcv = hart.compute(Made::Computed, operands, |[nzcv, a, b]| {
+                match holds(cond, nzcv) {
+                    true => f.flags(width, a, b),
+                    false => u64::from(amount) << 28,
+                }
+            });
+            hart.set_flags(nzcv);
+        }
+        Op::Select { other, width } => {
+            let operands = [hart.flags(), hart.register(rn), hart.register(rm)];
+            let cond = inst.cond;
+            let value = hart.compute(Made::Computed, operands, |[nzcv, a, b]| {
+                let b = match other {
+                    Other::Same => b,
+                    Other::PlusOne => b.wrapping_add(1),
+                    Other::Inverted => !b,
+                    Other::Negated => b.wrapping_neg(),
+                };
+                width.cut(if holds(cond, nzcv) { a } else { b })
+            });
+            hart.set_register(rd, value);
+        }
+        Op::Bitfield { rest, width } => {
+            let source = hart.register(rn);
+            let (r, s) = (imm as u8, amount);
+            let value = if rest == Rest::Kept {
+                let old = hart.register(rd);
+                hart.compute(Made::Computed, [source, old], |[source, old]| {
+                    let (moved, field) = move_field(width, source, r, s);
+                    old & !field & width.cut(u64::MAX) | moved
+                })
+            } else {
+                let made = match (r, s) {
+                    (0, 7 | 15 | 31 | 63) => Made::Copied,
+                    _ => Made::Computed,
+                };
+                hart.compute(made, [source], |[source]| {
+                    let (moved, field) = move_field(width, source, r, s);
+                    let sign = rest == Rest::Sign && source >> s & 1 == 1;
+                    // Above the highest bit of the field.
+                    let above = !(field | field.wrapping_sub(1));
+                    width.cut(if sign { moved | above } else { moved })
+                })
+            };
+            hart.set_register(rd, value);
+        }
+        Op::Extract(width) => {
+            let operands = [hart.register(rn), hart.register(rm)];
+            let value = hart.compute(Made::Computed, operands, |[high, low]| match width {
+                Width::W => {
+                    let both = high << 32 | low & 0xffff_ffff;
+                    width.cut(both >> amount)
+                }
+                Width::X => {
+                    let both = u128::from(high) << 64 | u128::from(low);
+                    (both >> amount) as u64
+                }
+            });
+            hart.set_register(rd, value);
+        }
+        Op::ShiftBy(shift, width) => {
+            let operands = [hart.register(rn), hart.register(rm)];
+            let value = hart.compute(Made::Computed, operands, |[a, b]| {
+                shift.on(width, a, b as u8 % width.bits())
+            });
+            hart.set_register(rd, value);
+        }
+        Op::Multiply { sub, width } => {
+            let operands = [hart.register(rn), hart.register(rm), hart.register(ra)];
+            let value = hart.compute(Made::Computed, operands, |[a, b, c]| {
+                let product = a.wrapping_mul(b);
+                width.cut(accumulate(sub, c, product))
+            });
+            hart.set_register(rd, value);
+        }
+        Op::MultiplyLong { signed, sub } => {
+            let operands = [hart.register(rn), hart.register(rm), hart.register(ra)];
+            let value = hart.compute(Made::Computed, operands, |[a, b, c]| {
+                let wide = |value| extend(value, 4, signed);
+                accumulate(sub, c, wide(a).wrapping_mul(wide(b)))
+            });
+            hart.set_register(rd, value);
+        }
+        Op::MultiplyHigh { signed } => {
+            let operands = [hart.register(rn), hart.register(rm)];
+            let value = hart.compute(Made::Computed, operands, |[a, b]| match signed {
+                true => ((i128::from(a as i64) * i128::from(b as i64)) >> 64) as u64,
+                false => ((u128::from(a) * u128::from(b)) >> 64) as u64,
+            });
+            hart.set_register(rd, value);
+        }
+        Op::Divide { signed, width } => {
+            let operands = [hart.register(rn), hart.register(rm)];
+            let value = hart.compute(Made::Computed, operands, |[a, b]| {
+                let size = width.bits() / 8;
+                let (a, b) = (extend(a, size, signed), extend(b, size, signed));
+                width.cut(match (b, signed) {
+                    (0, _) => 0,
+                    (_, true) => (a as i64).wrapping_div(b as i64) as u64,
+                    (_, false) => a / b,
+                })
+            });
+            hart.set_register(rd, value);
+        }
+        Op::Crc32 { castagnoli, size } => {
+            let operands = [hart.register(rn), hart.register(rm)];
+            let value = hart.compute(Made::Computed, operands, |[sum, data]| {
+                crc32(castagnoli, sum as u32, data, size).into()
+            });
+            hart.set_register(rd, value);
+        }
+        Op::ReverseBits(width) => {
+            let operand = hart.register(rn);
+            let value = hart.compute(Made::Computed, [operand], |[a]| {
+                a.reverse_bits() >> (64 - width.bits())
+            });
+            hart.set_register(rd, value);
+        }
+        Op::ReverseBytes { size, width } => {
+            let operand = hart.register(rn);
+            let value = hart.compute(Made::Computed, [operand], |[a]| {
+                width.cut(match size {
+                    2 => (a & 0x00ff_00ff_00ff_00ff) << 8 | a >> 8 & 0x00ff_00ff_00ff_00ff,
+                    4 => a.swap_bytes().rotate_left(32),
+                    _ => a.swap_bytes(),
+                })
+            });
+            hart.set_register(rd, value);
+        }
+        Op::CountZeros(width) => {
+            let operand = hart.register(rn);
+            let value = hart.compute(Made::Computed, [operand], |[a]| {
+                let a = width.cut(a);
+                u64::from(a.leading_zeros()) - u64::from(64 - width.bits())
+            });
+            hart.set_register(rd, value);
+        }
+        Op::CountSigns(width) => {
+            let operand = hart.register(rn);
+            let value = hart.compute(Made::Computed, [operand], |[a]| {
+                let a = extend(a, width.bits() / 8, true) as i64;
+                let equal = (a ^ a >> 1).leading_zeros();
+                // The highest bit is always equal to itself.
+                u64::from(equal - 1) - u64::from(64 - width.bits())
+            });
+            hart.set_register(rd, value);
+        }
+
+        Op::Branch { link } => {
+            let target = hart.relative(false, imm);
+            if link {
+                let link = hart.relative(false, 4);
+                hart.set_register(30, link);
+            }
+            return Ok(Some(target));
+        }
+        Op::BranchIf => {
+            let cond = inst.cond;
+            // The last two always hold.
+            let taken = if cond >= 14 {
+                hart.constant(1)
+            } else {
+                let flags = hart.flags();
+                hart.compute(Made::Computed, [flags], |[nzcv]| holds(cond, nzcv).into())
+            };
+            return Ok(hart.branch(taken, imm));
+        }
+        Op::BranchOnZero { zero, width } => {
+            let value = hart.register(rd);
+            let taken = hart.compute(Made::Computed, [value], |[value]| {
+                u64::from((width.cut(value) == 0) == zero)
+            });
+            return Ok(hart.branch(taken, imm));
+        }
+        Op::BranchOnBit { set } => {
+            let value = hart.register(rd);
+            let taken = hart.compute(Made::Computed, [value], |[value]| {
+                u64::from((value >> amount & 1 == 1) == set)
+            });
+            return Ok(hart.branch(taken, imm));
+        }
+        Op::BranchRegister(jump) => {
+            let target = hart.register(rn);
+            if jump == Jump::Call {
+                let link = hart.relative(false, 4);
+                hart.set_register(30, link);
+            }
+            return Ok(Some(target));
+        }
+
+        Op::Exception(kind) => return Err(hart.exception(kind, imm as u16)),
+        Op::ExceptionReturn => return hart.exception_return().map(Some),
+        // One processor that executes instructions one after another needs no
+        // barriers, and may treat every hint as one that has no effect.
+        Op::Hint | Op::Barrier(_) | Op::Prefetch => {}
+        Op::ClearExclusive => hart.clear_exclusive(),
+        Op::SetState => match amount {
+            // SPSel
+            0o05 => {
+                let value = hart.constant(imm);
+                hart.set_control(SPSEL, value)?;
+            }
+            // DAIFSet and DAIFClr
+            0o36 | 0o37 => {
+                let old = hart.control(DAIF)?;
+                let bits = imm << 6;
+                let value = hart.compute(Made::Computed, [old], |[old]| match amount {
+                    0o36 => old | bits,
+                    _ => old & !bits,
+                });
+                hart.set_control(DAIF, value)?;
+            }
+            _ => return Err(hart.undefined()),
+        },
+        Op::System => {
+            let operand = hart.register(rd);
+            hart.maintain(imm as u16, operand)?;
+        }
+        // None of them exists without optional features.
+        Op::SystemResult => return Err(hart.undefined()),
+        Op::ReadControl => {
+            let value = hart.control(imm as u16)?;
+            hart.set_register(rd, value);
+        }
+        Op::WriteControl => {
+            let value = hart.register(rd);
+            hart.set_control(imm as u16, value)?;
+        }
+
+        Op::Load {
+            size,
+            signed,
+            width,
+            mode,
+            ..
+        } => {
+            if mode.writes_back() && rn == rd && rn != 31 {
+                return Err(hart.undefined());
+            }
+            let (addr, base) = address(hart, inst, mode)?;
+            let mut value = hart.load(addr, size, false)?;
+            if signed {
+                value = hart.compute(Made::Copied, [value], |[value]| {
+                    width.cut(extend(value, size, true))
+                });
+            }
+            hart.set_register(rd, value);
+            set_base(hart, rn, base);
+        }
+        Op::Store { size, mode, .. } => {
+            if mode.writes_back() && rn == rd && rn != 31 {
+                return Err(hart.undefined());
+            }
+            let (addr, base) = address(hart, inst, mode)?;
+            let value = hart.register(rd);
+            hart.store(addr, size, false, value)?;
+            set_base(hart, rn, base);
+        }
+        Op::LoadPair { size, signed, mode } => {
+            if rd == ra || mode.writes_back() && (rn == rd || rn == ra) && rn != 31 {
+                return Err(hart.undefined());
+            }
+            let (addr, base) = address(hart, inst, mode)?;
+            let mut values = hart.load_pair(addr, size)?;
+            if signed {
+                values = values.map(|value| {
+                    hart.compute(Made::Copied, [value], |[value]| extend(value, size, true))
+                });
+            }
+            let [first, second] = values;
+            hart.set_register(rd, first);
+            hart.set_register(ra, second);
+            set_base(hart, rn, base);
+        }
+        Op::StorePair { size, mode } => {
+            if mode.writes_back() && (rn == rd || rn == ra) && rn != 31 {
+                return Err(hart.undefined());
+            }
+            let (addr, base) = address(hart, inst, mode)?;
+            let values = [hart.register(rd), hart.register(ra)];
+            hart.store_pair(addr, size, values)?;
+            set_base(hart, rn, base);
+        }
+        Op::LoadAcquire { size } => {
+            let addr = base(hart, rn)?;
+            let value = hart.load(addr, size, true)?;
+            hart.set_register(rd, value);
+        }
+        Op::StoreRelease { size } => {
+            let addr = base(hart, rn)?;
+            let value = hart.register(rd);
+            hart.store(addr, size, true, value)?;
+        }
+        Op::LoadExclusive { size, pair, .. } => {
+            if pair && rd == ra {
+                return Err(hart.undefined());
+            }
+            let addr = base(hart, rn)?;
+            let [first, second] = hart.load_exclusive(addr, size, pair)?;
+            hart.set_register(rd, first);
+            if pair {
+                hart.set_register(ra, second);
+            }
+        }
+        Op::StoreExclusive { size, pair, .. } => {
+            if rm == rd || pair && rm == ra || rm == rn && rn != 31 {
+                return Err(hart.undefined());
+            }
+            let addr = base(hart, rn)?;
+            let values = pair_of(hart, pair, rd, ra);
+            let failed = hart.store_exclusive(addr, size, pair, values)?;
+            hart.set_register(rm, failed);
+        }
+        Op::CompareSwap { size, pair, .. } => {
+            let addr = base(hart, rn)?;
+            let expected = pair_of(hart, pair, rm, rm + 1);
+            let new = pair_of(hart, pair, rd, rd + 1);
+            let [first, second] = hart.compare_swap(addr, size, pair, expected, new)?;
+            hart.set_register(rm, first);
+            if pair {
+                hart.set_register(rm + 1, second);
+            }
+        }
+        Op::Atomic { f, size, .. } => {
+            let addr = base(hart, rn)?;
+            let value = hart.register(rm);
+            let old = hart.atomic(f, addr, size, value)?;
+            hart.set_register(rd, old);
+        }
+    }
+    Ok(None)
+}
+
+/// One register, or two for an instruction that has a `pair`.
+#[inline(always)]
+fn pair_of<H: Hart>(hart: &mut H, pair: bool, first: u8, second: u8) -> [H::Value; 2] {
+    let value = hart.register(first);
+    let second = match pair {
+        true => hart.register(second),
+        false => hart.constant(0),
+    };
+    [value, second]
+}
+
+/// The register that an address begins with.
+#[inline(always)]
+fn base<H: Hart>(hart: &mut H, rn: u8) -> Result<H::Value, H::Stop> {
+    match rn {
+        31 => hart.stack_base(),
+        _ => Ok(hart.register(rn)),
+    }
+}
+
+/// An address, and what the base register gets after the access.
+type Address<V> = (V, Option<V>);
+
+/// The address of a load or store.
+#[inline(always)]
+fn address<H: Hart>(hart: &mut H, inst: &Inst, mode: Mode) -> Result<Address<H::Value>, H::Stop> {
+    if mode == Mode::Literal {
+        return Ok((hart.relative(false, inst.imm), None));
+    }
+    let base = base(hart, inst.rn)?;
+    let offset = match mode {
+        Mode::Indexed => modified(hart, inst, Width::X),
+        _ => hart.constant(inst.imm),
+    };
+    let sum = hart.alu(Alu::Add, Width::X, base.clone(), offset);
+    Ok(match mode {
+        Mode::Before => (sum.clone(), Some(sum)),
+        Mode::After => (base, Some(sum)),
+        _ => (sum, None),
+    })
+}
+
+#[inline(always)]
+fn set_base<H: Hart>(hart: &mut H, rn: u8, value: Option<H::Value>) {
+    match value {
+        Some(value) if rn == 31 => hart.set_stack_pointer(value),
+        Some(value) => hart.set_register(rn, value),
+        None => {}
+    }
+}
+
+/// `rm`, shifted or extended as the instruction says.
+#[inline(always)]
+fn modified<H: Hart>(hart: &mut H, inst: &Inst, width: Width) -> H::Value {
+    let value = hart.register(inst.rm);
+    let (modifier, amount) = (inst.modifier, inst.amount);
+    if amount == 0 && matches!(modifier, Modifier::Shift(_)) {
+        return value;
+    }
+    let made = match amount {
+        0 => Made::Copied,
+        _ => Made::Computed,
+    };
+    hart.compute(made, [value], |[value]| match modifier {
+        Modifier::Shift(shift) => shift.on(width, value, amount),
+        Modifier::Extend { size, signed } => width.cut(extend(value, size, signed) << amount),
+    })
+}
+
+/// Fills a number of `size` bytes up to 64 bits with its sign or with zeros.
+#[inline(always)]
+pub fn extend(value: u64, size: u8, signed: bool) -> u64 {
+    match (size, signed) {
+        (1, true) => value as i8 as u64,
+        (1, false) => value as u8 as u64,
+        (2, true) => value as i16 as u64,
+        (2, false) => value as u16 as u64,
+        (4, true) => value as i32 as u64,
+        (4, false) => value as u32 as u64,
+        _ => value,
+    }
+}
+
+/// `c` plus or minus a product.
+#[inline(always)]
+fn accumulate(sub: bool, c: u64, product: u64) -> u64 {
+    match sub {
+        true => c.wrapping_sub(product),
+        false => c.wrapping_add(product),
+    }
+}
+
+/// The part of a bit field move that takes bits from the source: these bits in
+/// their new places, and which places these are.
+#[inline(always)]
+fn move_field(width: Width, source: u64, r: u8, s: u8) -> (u64, u64) {
+    let ones = |count: u8| u64::MAX >> (64 - count);
+    if s >= r {
+        let field = ones(s - r + 1);
+        (source >> r & field, field)
+    } else {
+        let up = width.bits() - r;
+        let field = ones(s + 1);
+        ((source & field) << up, field << up)
+    }
+}
+
+/// Continues a checksum with the low `size` bytes of `data`, the lowest first.
+fn crc32(castagnoli: bool, sum: u32, data: u64, size: u8) -> u32 {
+    // The polynomials with the highest power in the lowest bit.
+    let polynomial = if castagnoli { 0x82f6_3b78 } else { 0xedb8_8320 };
+    let mut rest = u64::from(sum) ^ extend(data, size, false);
+    for _ in 0..8 * size {
+        let low = rest & 1;
+        rest = rest >> 1 ^ (polynomial * low);
+    }
+    rest as u32
+}
+
+/// Flag C.
+const CARRY: u64 = 1 << 29;
+
+/// The flags for a result, of which only N and Z follow from it.
+#[inline(always)]
+fn nzcv(width: Width, result: u64, carry: bool, overflow: bool) -> u64 {
+    let negative = result >> (width.bits() - 1) & 1;
+    let zero = u64::from(width.cut(result) == 0);
+    (negative << 3 | zero << 2 | u64::from(carry) << 1 | u64::from(overflow)) << 28
+}
+
+/// The sum and its flags.
+#[inline(always)]
+fn add_with_carry(width: Width, a: u64, b: u64, carry: bool) -> (u64, u64) {
+    let (sum, over) = match width {
+        Width::W => {
+            let sum = (a & 0xffff_ffff) + (b & 0xffff_ffff) + u64::from(carry);
+            (sum & 0xffff_ffff, sum >> 32 != 0)
+        }
+        Width::X => {
+            let (sum, first) = a.overflowing_add(b);
+            let (sum, second) = sum.overflowing_add(carry.into());
+            (sum, first || second)
+        }
+    };
+    let overflow = ((a ^ sum) & (b ^ sum)) >> (width.bits() - 1) & 1 == 1;
+    (sum, nzcv(width, sum, over, overflow))
+}
+
+/// Whether a condition holds for the flags.
+#[inline(always)]
+pub fn holds(cond: u8, flags: u64) -> bool {
+    let flag = |bit: u32| flags >> bit & 1 == 1;
+    let (n, z, c, v) = (flag(31), flag(30), flag(29), flag(28));
+    let holds = match cond >> 1 {
+        0 => z,
+        1 => c,
+        2 => n,
+        3 => v,
+        4 => c && !z,
+        5 => n == v,
+        6 => n == v && !z,
+        _ => return true,
+    };
+    holds != (cond & 1 == 1)
+}
+
+impl Width {
+    /// The value without the bits that a register of this width does not have.
+    #[inline(always)]
+    pub(super) fn cut(self, value: u64) -> u64 {
+        match self {
+            Self::W => value & 0xffff_ffff,
+            Self::X => value,
+        }
+    }
+}
+
+impl Mode {
+    /// Whether the base register changes.
+    #[inline(always)]
+    fn writes_back(self) -> bool {
+        matches!(self, Self::Before | Self::After)
+    }
+}
+
+impl Alu {
+    /// The result for numbers of this width.
+    #[inline(always)]
+    pub fn on(self, width: Width, a: u64, b: u64) -> u64 {
+        width.cut(match self {
+            Self::Add => a.wrapping_add(b),
+            Self::Sub => a.wrapping_sub(b),
+            Self::And => a & b,
+            Self::Or => a | b,
+            Self::Xor => a ^ b,
+            Self::AndNot => a & !b,
+            Self::OrNot => a | !b,
+            Self::XorNot => a ^ !b,
+        })
+    }
+
+    /// The flags that belong to it, as `NZCV` has them.
+    #[inline(always)]
+    pub fn flags(self, width: Width, a: u64, b: u64) -> u64 {
+        match self {
+            Self::Add => add_with_carry(width, a, b, false).1,
+            Self::Sub => add_with_carry(width, a, !b, true).1,
+            _ => nzcv(width, self.on(width, a, b), false, false),
+        }
+    }
+}
+
+impl Shift {
+    /// The value shifted by less than the width.
+    #[inline(always)]
+    pub fn on(self, width: Width, value: u64, amount: u8) -> u64 {
+        let amount = u32::from(amount);
+        match (width, self) {
+            (Width::W, Self::Lsl) => ((value as u32) << amount).into(),
+            (Width::W, Self::Lsr) => (value as u32 >> amount).into(),
+            (Width::W, Self::Asr) => (value as i32 >> amount) as u32 as u64,
+            (Width::W, Self::Ror) => (value as u32).rotate_right(amount).into(),
+            (Width::X, Self::Lsl) => value << amount,
+            (Width::X, Self::Lsr) => value >> amount,
+            (Width::X, Self::Asr) => (value as i64 >> amount) as u64,
+            (Width::X, Self::Ror) => value.rotate_right(amount),
+        }
+    }
+}
+
+impl Update {
+    /// What memory gets, for numbers of `size` bytes. Bits above them are not
+    /// defined.
+    #[inline(always)]
+    pub fn on(self, size: u8, old: u64, value: u64) -> u64 {
+        let signed = |value| extend(value, size, true) as i64;
+        let unsigned = |value| extend(value, size, false);
+        match self {
+            Self::Add => old.wrapping_add(value),
+            Self::Clear => old & !value,
+            Self::Xor => old ^ value,
+            Self::Set => old | value,
+            Self::Smax => signed(old).max(signed(value)) as u64,
+            Self::Smin => signed(old).min(signed(value)) as u64,
+            Self::Umax => unsigned(old).max(unsigned(value)),
+            Self::Umin => unsigned(old).min(unsigned(value)),
+            Self::Swap => value,
+        }
+    }
+}

@@ -1,8 +1,12 @@
 //! Instructions as assembly text, with the aliases that the Arm manual prefers.
 //! Numbers look as GNU objdump writes them.
 
-use super::inst::{
-    Alu, Barrier, Format, Inst, Jump, Mode, Modifier, Op, Other, Rest, Second, Shift, Update, Width,
+use super::{
+    inst::{
+        Alu, Barrier, Format, Inst, Jump, Mode, Modifier, Op, Other, Rest, Second, Shift, Update,
+        Width,
+    },
+    sysreg,
 };
 
 /// The instruction `raw` at address `pc`, or its bytes as data if there is no
@@ -97,57 +101,11 @@ const fn number(op0: u64, op1: u64, crn: u64, crm: u64, op2: u64) -> u64 {
     op0 << 14 | op1 << 11 | crn << 7 | crm << 3 | op2
 }
 
-/// Names of system registers.
+/// Names of system registers that the machine does not have.
 #[rustfmt::skip]
-const CONTROLS: &[(u64, &str)] = &[
-    (number(2, 0, 0, 2, 2), "mdscr_el1"),
-    (number(2, 0, 1, 0, 4), "oslar_el1"),
-    (number(2, 0, 1, 1, 4), "oslsr_el1"),
-    (number(2, 0, 1, 3, 4), "osdlr_el1"),
-    (number(3, 0, 0, 0, 0), "midr_el1"),
-    (number(3, 0, 0, 0, 5), "mpidr_el1"),
-    (number(3, 0, 0, 0, 6), "revidr_el1"),
-    (number(3, 0, 0, 4, 0), "id_aa64pfr0_el1"),
-    (number(3, 0, 0, 4, 1), "id_aa64pfr1_el1"),
-    (number(3, 0, 0, 5, 0), "id_aa64dfr0_el1"),
-    (number(3, 0, 0, 6, 0), "id_aa64isar0_el1"),
-    (number(3, 0, 0, 6, 1), "id_aa64isar1_el1"),
-    (number(3, 0, 0, 6, 2), "id_aa64isar2_el1"),
-    (number(3, 0, 0, 7, 0), "id_aa64mmfr0_el1"),
-    (number(3, 0, 0, 7, 1), "id_aa64mmfr1_el1"),
-    (number(3, 0, 0, 7, 2), "id_aa64mmfr2_el1"),
-    (number(3, 0, 1, 0, 0), "sctlr_el1"),
-    (number(3, 0, 1, 0, 1), "actlr_el1"),
-    (number(3, 0, 1, 0, 2), "cpacr_el1"),
-    (number(3, 0, 2, 0, 0), "ttbr0_el1"),
-    (number(3, 0, 2, 0, 1), "ttbr1_el1"),
-    (number(3, 0, 2, 0, 2), "tcr_el1"),
-    (number(3, 0, 4, 0, 0), "spsr_el1"),
-    (number(3, 0, 4, 0, 1), "elr_el1"),
-    (number(3, 0, 4, 1, 0), "sp_el0"),
-    (number(3, 0, 4, 2, 0), "spsel"),
-    (number(3, 0, 4, 2, 2), "currentel"),
-    (number(3, 0, 5, 1, 0), "afsr0_el1"),
-    (number(3, 0, 5, 1, 1), "afsr1_el1"),
-    (number(3, 0, 5, 2, 0), "esr_el1"),
-    (number(3, 0, 6, 0, 0), "far_el1"),
-    (number(3, 0, 7, 4, 0), "par_el1"),
-    (number(3, 0, 10, 2, 0), "mair_el1"),
-    (number(3, 0, 10, 3, 0), "amair_el1"),
-    (number(3, 0, 12, 0, 0), "vbar_el1"),
+const ABSENT_CONTROLS: &[(u64, &str)] = &[
     (number(3, 0, 12, 1, 0), "isr_el1"),
-    (number(3, 0, 13, 0, 1), "contextidr_el1"),
-    (number(3, 0, 13, 0, 4), "tpidr_el1"),
     (number(3, 0, 14, 1, 0), "cntkctl_el1"),
-    (number(3, 1, 0, 0, 0), "ccsidr_el1"),
-    (number(3, 1, 0, 0, 1), "clidr_el1"),
-    (number(3, 2, 0, 0, 0), "csselr_el1"),
-    (number(3, 3, 0, 0, 1), "ctr_el0"),
-    (number(3, 3, 0, 0, 7), "dczid_el0"),
-    (number(3, 3, 4, 2, 0), "nzcv"),
-    (number(3, 3, 4, 2, 1), "daif"),
-    (number(3, 3, 13, 0, 2), "tpidr_el0"),
-    (number(3, 3, 13, 0, 3), "tpidrro_el0"),
     (number(3, 3, 14, 0, 0), "cntfrq_el0"),
     (number(3, 3, 14, 0, 1), "cntpct_el0"),
     (number(3, 3, 14, 0, 2), "cntvct_el0"),
@@ -240,8 +198,9 @@ fn operation(number: u64) -> String {
 
 /// The name of a system register, or its number in the form of one.
 fn control(number: u64) -> String {
-    if let Some((_, name)) = CONTROLS.iter().find(|row| row.0 == number) {
-        return (*name).into();
+    let absent = ABSENT_CONTROLS.iter().find(|row| row.0 == number);
+    if let Some(name) = sysreg::name(number as u16).or(absent.map(|row| row.1)) {
+        return name.into();
     }
     let [op1, crn, crm, op2] = parts(number);
     format!("s{}_{op1}_c{crn}_c{crm}_{op2}", number >> 14)

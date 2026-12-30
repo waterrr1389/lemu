@@ -56,6 +56,7 @@
 //! need to know about a machine. That trait has to be in scope to read registers
 //! and memory. `Machine` is the one for RISC-V, with 32 or 64 bits. [`Inspect`]
 //! adds what only those need who show a machine, such as its screen.
+//! [`aarch64::Machine`] executes AArch64 instructions, and has no devices.
 //!
 //! The directory `examples` has a short program for each of these uses.
 #![forbid(unsafe_code)]

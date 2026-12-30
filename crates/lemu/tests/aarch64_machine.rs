@@ -1,0 +1,535 @@
+//! What the AArch64 machine does where the comparison with QEMU cannot judge it,
+//! and what each kind of exception leaves behind. Expected values come from the
+//! Arm Architecture Reference Manual (DDI 0487) and its pseudocode.
+
+use lemu::{
+    Computer, Execution, Location, Stop, Trace, Trap,
+    aarch64::{Config, Exception, Machine, RAM_BASE},
+};
+use std::sync::Arc;
+
+const RAM_SIZE: u64 = 0x1_0000;
+const CODE: u64 = RAM_BASE + 0x1000;
+const VECTORS: u64 = RAM_BASE + 0x2000;
+const DATA: u64 = RAM_BASE + 0x4000;
+
+const ERET: u32 = 0xd69f_03e0;
+const NOP: u32 = 0xd503_201f;
+
+// Bits of SCTLR_EL1.
+const A: u64 = 1 << 1;
+const SA: u64 = 1 << 3;
+const SA0: u64 = 1 << 4;
+const DZE: u64 = 1 << 14;
+
+/// The flags N and C, to see that they stay.
+const FLAGS: u64 = 0b1010 << 28;
+const MASKS: u64 = 0xf << 6;
+
+/// Where the processor is: its level, and whether it uses `SP_EL1`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    El0 = 0b0000,
+    El1t = 0b0100,
+    El1h = 0b0101,
+}
+use Mode::{El0, El1h, El1t};
+
+/// Registers by name.
+trait Named {
+    fn number(&self, name: &str) -> u16;
+    fn get(&self, name: &str) -> u64;
+    fn set(&mut self, name: &str, value: u64);
+}
+
+impl Named for Machine {
+    fn number(&self, name: &str) -> u16 {
+        let controls = self.controls();
+        controls.iter().find(|control| control.1 == name).unwrap().0
+    }
+    fn get(&self, name: &str) -> u64 {
+        self.control(self.number(name)).unwrap()
+    }
+    fn set(&mut self, name: &str, value: u64) {
+        assert!(self.set_control(self.number(name), value));
+    }
+}
+
+/// A machine that is about to execute these instructions, with [`FLAGS`] and no
+/// interrupt masked. `x0` and `x1` point to memory, and so do the stack pointers.
+fn machine(mode: Mode, program: &[u32]) -> Machine {
+    let mut machine = Machine::new(Config {
+        ram: vec![(RAM_BASE, RAM_SIZE)],
+    })
+    .unwrap();
+    let image: Vec<u8> = program.iter().flat_map(|raw| raw.to_le_bytes()).collect();
+    assert!(machine.write(CODE, &image));
+    machine.set("vbar_el1", VECTORS);
+    machine.set("sp_el0", DATA + 0x100);
+    machine.set("sp_el1", DATA + 0x200);
+    machine.set("nzcv", FLAGS);
+    machine.set("daif", 0);
+    machine.set("currentel", if mode == El0 { 0 } else { 1 << 2 });
+    machine.set("spsel", mode as u64 & 1);
+    machine.set_register(0, DATA);
+    machine.set_register(1, DATA + 0x80);
+    machine.set_pc(CODE);
+    machine
+}
+
+/// Takes one step, which has to be an exception, and returns `ESR_EL1`.
+fn syndrome(machine: &mut Machine) -> u64 {
+    machine.set("esr_el1", 0xffff_ffff);
+    machine.step().unwrap();
+    let handler = machine.pc();
+    assert!(
+        (VECTORS..VECTORS + 0x800).contains(&handler),
+        "{handler:#x}"
+    );
+    machine.get("esr_el1")
+}
+
+/// Whether an instruction is UNDEFINED at EL1.
+fn is_undefined(raw: u32) -> bool {
+    let mut machine = machine(El1h, &[raw]);
+    machine.step().unwrap();
+    machine.pc() == VECTORS + 0x200 && machine.get("esr_el1") == 1 << 25
+}
+
+#[test]
+fn an_exception_tells_its_handler_what_happened() {
+    const NOWHERE: u64 = 0x1000_0000;
+    const TOO_LONG: u64 = 1 << 40;
+    // The mode, the instruction, x0, ESR_EL1, and FAR_EL1 if it is defined. The
+    // handler returns to the instruction unless it is a system call.
+    let rows: &[(Mode, u32, u64, u64, Option<u64>)] = &[
+        // EC 0x00: UNDEFINED.
+        (El1h, 0x0000_0000, 0, 0x0200_0000, None), // udf #0
+        (El0, 0xd538_4000, 0, 0x0200_0000, None),  // mrs x0, spsr_el1
+        (El0, ERET, 0, 0x0200_0000, None),         // eret
+        (El1h, 0xd400_0002, 0, 0x0200_0000, None), // hvc #0
+        (El1h, 0xd400_0003, 0, 0x0200_0000, None), // smc #0
+        (El1h, 0xd440_0000, 0, 0x0200_0000, None), // hlt #0
+        (El1h, 0xd508_7800, DATA, 0x0200_0000, None), // at s1e1r, x0
+        // 0x15: SVC.
+        (El1h, 0xd402_4681, 0, 0x5600_1234, None), // svc #0x1234
+        (El0, 0xd41f_ffe1, 0, 0x5600_ffff, None),  // svc #0xffff
+        // 0x18: a system register or operation that EL0 may not use now.
+        (El0, 0xd53b_4220, 0, 0x6232_d005, None), // mrs x0, daif
+        (El0, 0xd51b_4223, 0, 0x6232_d064, None), // msr daif, x3
+        (El0, 0xd503_42df, 0, 0x620c_d3e4, None), // msr daifset, #2
+        (El0, 0xd53b_0020, 0, 0x6232_c001, None), // mrs x0, ctr_el0
+        (El0, 0xd50b_7420, DATA, 0x6212_dc08, None), // dc zva, x0
+        (El0, 0xd50b_7e20, DATA, 0x6212_dc1c, None), // dc civac, x0
+        // 0x24 at EL0 and 0x25 at EL1: data aborts. Nothing is there, the address
+        // is too long for a physical one, or it is not aligned.
+        (El0, 0xf940_0001, NOWHERE, 0x9200_0010, Some(NOWHERE)), // ldr x1, [x0]
+        (El1h, 0xf940_0001, NOWHERE, 0x9600_0010, Some(NOWHERE)), // ldr x1, [x0]
+        (El1h, 0xf900_0001, NOWHERE, 0x9600_0050, Some(NOWHERE)), // str x1, [x0]
+        (El1h, 0xf940_0001, TOO_LONG, 0x9600_0000, Some(TOO_LONG)), // ldr x1, [x0]
+        (El1h, 0xf900_0001, TOO_LONG, 0x9600_0040, Some(TOO_LONG)), // str x1, [x0]
+        (El1h, 0xb940_0001, DATA + 2, 0x9600_0021, Some(DATA + 2)), // ldr w1, [x0]
+        (El0, 0xb900_0001, DATA + 2, 0x9200_0061, Some(DATA + 2)), // str w1, [x0]
+        (El1h, 0xf821_0002, DATA + 4, 0x9600_0021, Some(DATA + 4)), // ldadd x1, x2, [x0]
+        (El1h, 0xc802_7c01, DATA + 4, 0x9600_0061, Some(DATA + 4)), // stxr w2, x1, [x0]
+        (El1h, 0xc85f_7c01, DATA + 4, 0x9600_0021, Some(DATA + 4)), // ldxr x1, [x0]
+        (El1h, 0xd50b_7e20, TOO_LONG, 0x9600_0140, Some(TOO_LONG)), // dc civac, x0
+        // 0x3c: BRK.
+        (El1h, 0xd420_0840, 0, 0xf200_0042, None), // brk #0x42
+    ];
+    for &(mode, raw, x0, esr, far) in rows {
+        let mut machine = machine(mode, &[raw]);
+        machine.set_register(0, x0);
+        machine.set("far_el1", 0x1234);
+        let handler = match mode {
+            El1t => VECTORS,
+            El1h => VECTORS + 0x200,
+            El0 => VECTORS + 0x400,
+        };
+        assert_eq!(syndrome(&mut machine), esr, "{raw:#x} at {mode:?}");
+        let is_call = esr >> 26 == 0x15;
+        let expected = [
+            (machine.pc(), handler),
+            (machine.get("far_el1"), far.unwrap_or(0x1234)),
+            (machine.get("elr_el1"), CODE + if is_call { 4 } else { 0 }),
+            (machine.get("spsr_el1"), FLAGS | mode as u64),
+            // EL1 with its own stack pointer and everything masked. The flags stay.
+            (machine.get("currentel"), 1 << 2),
+            (machine.get("spsel"), 1),
+            (machine.register(31), DATA + 0x200),
+            (machine.get("daif"), MASKS),
+            (machine.get("nzcv"), FLAGS),
+        ];
+        for (i, (found, expected)) in expected.into_iter().enumerate() {
+            assert_eq!(found, expected, "{raw:#x} at {mode:?}, value {i}");
+        }
+    }
+}
+
+#[test]
+fn instructions_cannot_be_fetched_from_everywhere() {
+    // Classes 0x20 at EL0, 0x21 at EL1, and 0x22 for a misaligned address, which
+    // comes first.
+    for (mode, target, esr) in [
+        (El0, 0x1000_0000, 0x8200_0010),
+        (El1h, 0x1000_0000, 0x8600_0010),
+        (El1t, 1 << 40, 0x8600_0000),
+        (El1h, DATA + 2, 0x8a00_0000),
+        (El0, 1 << 40 | 1, 0x8a00_0000),
+        // In the first page, after code has been executed elsewhere.
+        (El1h, 0x001, 0x8a00_0000),
+    ] {
+        let mut machine = machine(mode, &[0xd61f_0000]); // br x0
+        machine.set_register(0, target);
+        machine.step().unwrap();
+        assert_eq!(machine.pc(), target);
+        assert_eq!(syndrome(&mut machine), esr, "{target:#x}");
+        assert_eq!(machine.get("far_el1"), target);
+        assert_eq!(machine.get("elr_el1"), target);
+    }
+}
+
+#[test]
+fn el0_may_do_what_its_own_bit_of_sctlr_allows() {
+    const UMA: u64 = 1 << 9;
+    const UCT: u64 = 1 << 15;
+    const UCI: u64 = 1 << 26;
+    const ALL: u64 = UMA | DZE | UCT | UCI;
+    for (raw, bit) in [
+        (0xd53b_4222u32, UMA), // mrs x2, daif
+        (0xd51b_4222, UMA),    // msr daif, x2
+        (0xd503_42df, UMA),    // msr daifset, #2
+        (0xd50b_7420, DZE),    // dc zva, x0
+        (0xd53b_0022, UCT),    // mrs x2, ctr_el0
+        (0xd50b_7520, UCI),    // ic ivau, x0
+        (0xd50b_7a20, UCI),    // dc cvac, x0
+        (0xd50b_7b20, UCI),    // dc cvau, x0
+        (0xd50b_7e20, UCI),    // dc civac, x0
+    ] {
+        for (sctlr, allowed) in [(bit, true), (ALL & !bit, false)] {
+            let mut machine = machine(El0, &[raw]);
+            machine.set("sctlr_el1", sctlr);
+            machine.step().unwrap();
+            // EC 0x18 is the trap. `DC ZVA` that is allowed has an alignment fault.
+            let trapped = machine.exception_level() == 1 && machine.get("esr_el1") >> 26 == 0x18;
+            assert_eq!(trapped, !allowed, "{raw:#x} with {sctlr:#x}");
+        }
+    }
+}
+
+#[test]
+fn an_illegal_return_makes_the_next_instruction_an_exception() {
+    // All modes but EL0, and EL1 with either stack pointer. Those with bit 4 are
+    // of AArch32, and those from 0b01000 on of EL2 and EL3. EL0 with a stack
+    // pointer of its own, and bit 1, do not exist.
+    for mode in (0..32).filter(|mode| ![0b0000, 0b0100, 0b0101].contains(mode)) {
+        for from in [El1t, El1h] {
+            let mut machine = machine(from, &[ERET]);
+            let sp = machine.register(31);
+            let state = 0b0110 << 28 | 0b0101 << 6;
+            machine.set("spsr_el1", state | mode);
+            machine.set("elr_el1", CODE + 0x100);
+            machine.step().unwrap();
+            // The rest is restored. Level and stack pointer stay what they are.
+            assert_eq!(machine.pc(), CODE + 0x100);
+            assert_eq!(machine.get("nzcv"), 0b0110 << 28);
+            assert_eq!(machine.get("daif"), 0b0101 << 6);
+            assert_eq!(machine.exception_level(), 1);
+            assert_eq!(machine.get("spsel"), from as u64 & 1);
+            assert_eq!(machine.register(31), sp);
+            // EC 0x0e, with PSTATE.IL saved.
+            assert_eq!(syndrome(&mut machine), 0x3a00_0000, "{mode:#b}");
+            assert_eq!(machine.get("elr_el1"), CODE + 0x100);
+            let saved = state | 1 << 20 | from as u64;
+            assert_eq!(machine.get("spsr_el1"), saved);
+            assert_eq!(machine.get("il"), 0);
+        }
+    }
+}
+
+#[test]
+fn a_return_can_restore_the_illegal_state() {
+    let mut machine = machine(El1h, &[ERET, NOP]);
+    machine.set("spsr_el1", 1 << 20);
+    machine.set("elr_el1", CODE + 4);
+    machine.step().unwrap();
+    assert_eq!(machine.exception_level(), 0);
+    assert_eq!(syndrome(&mut machine), 0x3a00_0000);
+    assert_eq!(machine.get("spsr_el1"), 1 << 20);
+}
+
+#[test]
+fn a_misaligned_stack_pointer_is_no_base_if_that_is_checked() {
+    // `CheckSPAlignment`: SCTLR_EL1.SA is for EL1, with either stack
+    // pointer, and SA0 for EL0.
+    for (mode, checked) in [(El0, SA0), (El1t, SA), (El1h, SA)] {
+        for raw in [
+            0xf940_03e1u32, // ldr x1, [sp]
+            0xf900_07e1,    // str x1, [sp, #8]
+            0xa9bf_07e0,    // stp x0, x1, [sp, #-16]!
+            0xc85f_7fe1,    // ldxr x1, [sp]
+        ] {
+            for sctlr in [0, SA, SA0, SA | SA0] {
+                let mut machine = machine(mode, &[raw]);
+                let sp = machine.register(31) + 8;
+                machine.set_register(31, sp);
+                machine.set("sctlr_el1", sctlr);
+                machine.step().unwrap();
+                if sctlr & checked == 0 {
+                    assert_eq!(machine.pc(), CODE + 4, "{raw:#x} at {mode:?}");
+                    continue;
+                }
+                // EC 0x26. Nothing has been written.
+                assert_eq!(machine.get("esr_el1"), 0x9a00_0000);
+                assert_eq!(machine.get("elr_el1"), CODE);
+                let own = if mode == El1h { "sp_el1" } else { "sp_el0" };
+                assert_eq!(machine.get(own), sp);
+            }
+        }
+    }
+    // Arithmetic does not care: add sp, sp, #8.
+    let mut machine = machine(El1h, &[0x9100_23ff, 0x9100_23ff]);
+    machine.set("sctlr_el1", SA);
+    machine.run(2);
+    assert_eq!(machine.pc(), CODE + 8);
+}
+
+#[test]
+fn unpredictable_instructions_are_undefined() {
+    for raw in [
+        0xa940_0020, // ldp x0, x0, [x1]
+        0x6940_0020, // ldpsw x0, x0, [x1]
+        0xa840_0020, // ldnp x0, x0, [x1]
+        0xc87f_0020, // ldxp x0, x0, [x1]
+        // Writeback to a register that is loaded or stored.
+        0xf840_8421, // ldr x1, [x1], #8
+        0xf840_8c21, // ldr x1, [x1, #8]!
+        0xf800_8421, // str x1, [x1], #8
+        0xa8c1_0821, // ldp x1, x2, [x1], #16
+        0xa9c1_0422, // ldp x2, x1, [x1, #16]!
+        0xa881_0821, // stp x1, x2, [x1], #16
+        // The status goes to another operand.
+        0xc801_7c01, // stxr w1, x1, [x0]
+        0xc800_7c01, // stxr w0, x1, [x0]
+        0xc822_0801, // stxp w2, x1, x2, [x0]
+        // Free places between system registers and operations.
+        0xd538_0020, // mrs x0, s3_0_c0_c0_1
+        0xd538_10e0, // mrs x0, s3_0_c1_c0_7
+        0xd518_0000, // msr midr_el1, x0
+        0xd508_7000, // sys #0, c7, c0, #0, x0
+    ] {
+        assert!(is_undefined(raw), "{raw:#x}");
+    }
+    // The stack pointer is not the register with the same number.
+    for raw in [
+        0xf840_87ff, // ldr xzr, [sp], #8
+        0xf800_87ff, // str xzr, [sp], #8
+        0xa8c1_7fe1, // ldp x1, xzr, [sp], #16
+        0xc81f_7fe1, // stxr wzr, x1, [sp]
+    ] {
+        assert!(!is_undefined(raw), "{raw:#x}");
+    }
+}
+
+#[test]
+fn bits_that_should_be_one_make_no_difference() {
+    for (raw, odd) in [
+        (0xc8df_fc02, 0xc8c0_8002), // ldar x2, [x0]
+        (0xc85f_7c02, 0xc840_0002), // ldxr x2, [x0]
+        (0x9bc1_7c02, 0x9bc1_0002), // umulh x2, x0, x1
+    ] {
+        let run = |raw| {
+            let mut machine = machine(El1h, &[raw]);
+            assert!(machine.write(DATA, &[7; 8]));
+            machine.step().unwrap();
+            (machine.pc(), machine.register(2))
+        };
+        assert_eq!(run(raw), run(odd), "{raw:#x}");
+        assert_eq!(run(raw).0, CODE + 4);
+    }
+}
+
+#[test]
+fn unused_identification_registers_are_zero() {
+    // `AArch64.UnallocatedSysRegAccess` has them from CRm 2 on, and AArch32 has
+    // those with CRm 1.
+    for raw in [0xd538_0100u32, 0xd538_02e0, 0xd538_0760] {
+        let mut machine = machine(El1h, &[raw]);
+        machine.step().unwrap();
+        assert_eq!((machine.pc(), machine.register(0)), (CODE + 4, 0));
+    }
+}
+
+#[test]
+fn an_instruction_with_an_exception_writes_no_register() {
+    let end = RAM_BASE + RAM_SIZE;
+    for raw in [
+        0xa9c0_8c02u32, // ldp x2, x3, [x0, #8]!
+        0xa980_8c02,    // stp x2, x3, [x0, #8]!
+        0xf841_0c02,    // ldr x2, [x0, #16]!
+        0xf801_0402,    // str x2, [x0], #16: the first one below is the end
+    ] {
+        let mut machine = machine(El1h, &[raw]);
+        // The second register of a pair is beyond the memory.
+        let base = if raw == 0xf801_0402 { end } else { end - 16 };
+        machine.set_register(0, base);
+        let before = machine.clone();
+        assert_eq!(syndrome(&mut machine) & !0x40, 0x9600_0010, "{raw:#x}");
+        assert_eq!(machine.get("far_el1"), end);
+        for index in 0..31 {
+            assert_eq!(machine.register(index), before.register(index));
+        }
+        assert_eq!(machine.differing(&before), []);
+    }
+}
+
+#[test]
+fn zeroing_a_block_of_device_memory_is_an_alignment_fault() {
+    // Without translation all data is in Device memory. "If the memory region
+    // being zeroed is any type of Device memory, this instruction generates an
+    // Alignment fault" (DDI 0601, DC ZVA). The address is the one in the register.
+    let mut machine = machine(El1h, &[0xd50b_7420]); // dc zva, x0
+    machine.set_register(0, DATA + 0x44);
+    assert_eq!(syndrome(&mut machine), 0x9600_0061);
+    assert_eq!(machine.get("far_el1"), DATA + 0x44);
+    let mut machine = self::machine(El0, &[0xd50b_7420]);
+    machine.set("sctlr_el1", DZE);
+    assert_eq!(syndrome(&mut machine), 0x9200_0061);
+}
+
+#[test]
+fn the_size_of_an_address_counts_before_the_alignment_of_device_memory() {
+    // `AArch64.S1DisabledOutput`. What has to be aligned in any memory, because of
+    // SCTLR_EL1.A or the kind of the access, is checked before: `AArch64.MemSingle`
+    // and `AArch64.UnalignedAccessFaults`.
+    for (raw, sctlr, esr) in [
+        (0xf940_0001, 0, 0x9600_0000), // ldr x1, [x0]
+        (0xf940_0001, A, 0x9600_0021), // ldr x1, [x0]
+        (0xc8df_fc01, 0, 0x9600_0021), // ldar x1, [x0]
+        (0xc89f_fc01, 0, 0x9600_0061), // stlr x1, [x0]
+        (0xc85f_7c01, 0, 0x9600_0021), // ldxr x1, [x0]
+        (0xf821_0001, 0, 0x9600_0021), // ldadd x1, x1, [x0]
+    ] {
+        let mut machine = machine(El1h, &[raw]);
+        machine.set_register(0, 1 << 40 | 1);
+        machine.set("sctlr_el1", sctlr);
+        assert_eq!(syndrome(&mut machine), esr, "{raw:#x}, {sctlr:#x}");
+    }
+}
+
+#[test]
+fn an_exclusive_store_needs_the_mark_of_its_load() {
+    const LDXR: u32 = 0xc85f_7c02; // ldxr x2, [x0]
+    const STXR: u32 = 0xc803_7c01; // stxr w3, x1, [x0]
+    const SVC: u32 = 0xd400_0001;
+    // What is executed in between, and whether the store succeeds.
+    for (between, succeeds) in [
+        (vec![], true),
+        // The processor's own stores do not end a mark, even at the same place.
+        (vec![0xf900_0001], true),  // str x1, [x0]
+        (vec![0xd503_3f5f], false), // clrex
+        (vec![STXR], false),
+        (vec![0xc85f_7c24], false), // ldxr x4, [x1]: another address
+        (vec![0x885f_7c04], false), // ldxr w4, [x0]: another size
+        (vec![0xc87f_1404], false), // ldxp x4, x5, [x0]
+    ] {
+        let program = [&[LDXR][..], &between, &[STXR]].concat();
+        let mut machine = machine(El1h, &program);
+        machine.run(program.len() as u64);
+        assert_eq!(machine.register(3), u64::from(!succeeds), "{between:x?}");
+    }
+    // Neither does one outlive an exception.
+    let mut machine = machine(El1h, &[LDXR, SVC, STXR]);
+    assert!(machine.write(VECTORS + 0x200, &ERET.to_le_bytes()));
+    machine.run(4);
+    assert_eq!((machine.pc(), machine.register(3)), (CODE + 12, 1));
+    // One that fails for this reason does not look for memory.
+    let mut machine = self::machine(El1h, &[STXR]);
+    machine.set_register(0, 1 << 50);
+    machine.step().unwrap();
+    assert_eq!((machine.pc(), machine.register(3)), (CODE + 4, 1));
+}
+
+#[test]
+fn reserved_bits_of_system_registers_cannot_change() {
+    for (name, ones) in [
+        // Those of features that are absent, too.
+        ("sctlr_el1", 0x34dd_db9e),
+        ("spsr_el1", 0xf030_03df),
+        ("cpacr_el1", 0x0030_0000),
+        ("esr_el1", 0xffff_ffff),
+        ("contextidr_el1", 0xffff_ffff),
+        ("vbar_el1", 0xffff_ffff_ffff_f800),
+        ("nzcv", 0xf000_0000),
+        ("daif", 0x3c0),
+    ] {
+        let mut machine = machine(El1h, &[]);
+        machine.set(name, u64::MAX);
+        assert_eq!(machine.get(name), ones, "{name}");
+        machine.set(name, 0);
+        let always = if name == "sctlr_el1" { 0x30d0_0980 } else { 0 };
+        assert_eq!(machine.get(name), always, "{name}");
+    }
+}
+
+#[test]
+fn code_that_changes_is_executed_as_it_is_now() {
+    let mut machine = machine(
+        El1h,
+        &[
+            0x9100_0442, // add x2, x2, #1
+            0xb900_0083, // str w3, [x4]
+            0x17ff_fffe, // b add
+        ],
+    );
+    machine.set_register(3, 0x9100_4042); // add x2, x2, #16
+    machine.set_register(4, CODE);
+    machine.run(4);
+    assert_eq!(machine.register(2), 17);
+    // From outside: add x2, x2, #256.
+    machine.run(2);
+    assert!(machine.write(CODE, &0x9104_0042_u32.to_le_bytes()));
+    machine.step().unwrap();
+    assert_eq!(machine.register(2), 273);
+}
+
+#[test]
+fn the_past_can_be_asked_about_a_system_call() {
+    let program = [
+        0xd280_00e2, // mov x2, #7
+        0xd400_0001, // svc #0
+        0xf900_0002, // str x2, [x0]
+    ];
+    let mut start = machine(El0, &program);
+    let handler = [0x9100_0442, ERET]; // add x2, x2, #1
+    let handler: Vec<u8> = handler.iter().flat_map(|raw| raw.to_le_bytes()).collect();
+    assert!(start.write(VECTORS + 0x400, &handler));
+    let first = start.clone();
+    let mut run = Execution::new(start);
+    assert_eq!(run.run(5), Stop::Limit);
+    assert!(run.recording().at(0).unwrap() == first);
+    let trace = Trace::new(run.recording(), 0..5, Arc::default()).unwrap();
+    let stored = Location::Memory {
+        addr: DATA,
+        size: 8,
+    };
+    let path = trace.origin(stored, trace.end());
+    let path: Vec<_> = path.iter().map(|hop| (hop.position, hop.value)).collect();
+    // The store, and the third step, in the handler, that computed the value.
+    assert_eq!(path, [(5, 8), (3, 8)]);
+}
+
+#[test]
+fn a_machine_stops_where_no_handler_can_run() {
+    let mut machine = machine(El1h, &[0xd420_0000]); // brk #0
+    machine.set("vbar_el1", 0);
+    let before = machine.clone();
+    let trap = Trap {
+        interrupt: false,
+        cause: 0xf200_0000,
+        value: 0,
+    };
+    assert_eq!(machine.run(10), Stop::Fault(Exception(trap)));
+    assert_eq!(Exception(trap).to_string(), "breakpoint 0");
+    assert!(machine == before);
+}

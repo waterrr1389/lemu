@@ -8,6 +8,11 @@ may change the interface.
 
 ### Added
 
+- `lemu::aarch64` has a machine for AArch64: the integer instructions of
+  Armv8.0 with FEAT_CRC32 and FEAT_LSE, at EL0 and EL1, with exceptions and
+  system registers. `Computer` and everything written against it, such as
+  history, work with it. It has RAM, but no address translation, interrupts or
+  devices, and `Program` and the `lemu` command do not make one.
 - `Program::instruction_set` tells which instruction set a program is for, and
   for RISC-V what its file says about the hart.
 - The trait `Boot` makes a machine for a program, so that code can be written
