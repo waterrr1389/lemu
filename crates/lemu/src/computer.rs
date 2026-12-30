@@ -1,8 +1,10 @@
 //! What every kind of machine has in common.
 //!
 //! History, debugging and tools are written against [`Computer`], so they work
-//! for any instruction set. The trait has only what they need; a machine's own
-//! type offers more.
+//! for any instruction set. The trait has only what the library itself calls, in
+//! history and in views such as [`OnHart`](crate::OnHart). What only those need
+//! who show a machine to somebody is in [`Inspect`], and a machine's own type
+//! offers more.
 
 use crate::{Observer, Step};
 use std::ops::Range;
@@ -278,10 +280,6 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     fn run_with<O: Observer<Self>>(&mut self, limit: u64, observer: &mut O) -> Stop<Self::Trap>;
     /// Takes what was printed since the last call.
     fn take_output(&mut self) -> Vec<u8>;
-    /// What the screen shows now, if there is one.
-    fn screen(&self) -> Option<Screen> {
-        None
-    }
     /// Makes the following clones cheap by sharing memory with them.
     fn freeze(&mut self);
     /// Addresses, in ascending ranges, outside of which the memory of both is
@@ -304,6 +302,14 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     fn unshared(&self, other: &Self) -> u64 {
         let _ = other;
         size_of::<Self>() as u64
+    }
+}
+
+/// What a computer has to show to people, which its history never asks for.
+pub trait Inspect: Computer {
+    /// What the screen shows now, if there is one.
+    fn screen(&self) -> Option<Screen> {
+        None
     }
 }
 

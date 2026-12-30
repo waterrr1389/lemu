@@ -73,7 +73,7 @@ mod tests {
     use super::*;
     use crate::engine::keys::machine_key;
     use lemu::{
-        Computer, Program, Stop,
+        Computer, Inspect, Program, Stop,
         history::Execution,
         riscv::{Board, Input, Machine},
     };

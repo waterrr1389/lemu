@@ -5,8 +5,8 @@ use crate::{
     results::{Difference, Instruction, Screen, Step, Stop, Stopped, Write},
 };
 use lemu::{
-    Breakpoints, Computer, Edit, Execution, Location, Lookout, Observer, OnHart, Program, Saved,
-    Source,
+    Breakpoints, Computer, Edit, Execution, Inspect, Location, Lookout, Observer, OnHart, Program,
+    Saved, Source,
     riscv::{Input, Turns, csr_number, disassemble, instruction_len, nemu::key_code},
 };
 use pyo3::{

@@ -11,13 +11,16 @@ none of them has access that the others lack.
 Studio   command line   DiffTest .so   Python   browser
 ------------------------------------------------------- public API
 history      recordings, traces, reverse execution, comparison
-computer     Computer, Observer, Snapshot, Stop
+computer     Computer, Inspect, Observer, Snapshot, Stop
 machines     riscv, ...        each with its devices
 memory       copy-on-write RAM
 ```
 
 Each layer knows only those below it. History is written against `Computer` and
 works for every instruction set; a machine knows nothing about history.
+`Computer` has only what the library itself calls, in history and in views such
+as `OnHart`. What a machine shows to people and the library never asks for, such
+as its screen, is in `Inspect`.
 
 ## Rules that everything relies on
 

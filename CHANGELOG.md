@@ -21,6 +21,9 @@ may change the interface.
   of the library. They are in `lemu::riscv`, where another instruction set will
   not be mistaken for them. `OnHart` has no default machine type: write
   `OnHart<Machine>`.
+- Breaking: `screen` is a method of the new trait `Inspect` instead of
+  `Computer`, which keeps only what the library itself calls. Bring
+  `lemu::Inspect` into scope to call it.
 
 ## 0.2.1 - 2026-12-30
 

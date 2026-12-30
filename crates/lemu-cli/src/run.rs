@@ -9,7 +9,7 @@ use crate::{
 };
 use clap::Args;
 use lemu::{
-    Computer, Execution, OnHart, Saved, Stop, Wait,
+    Computer, Execution, Inspect, OnHart, Saved, Stop, Wait,
     riscv::{Device, Exception, Input, Machine, device::STEPS_PER_TICK},
 };
 use std::{

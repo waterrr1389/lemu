@@ -13,7 +13,7 @@ use super::{
     stops::Stops,
 };
 use lemu::{
-    Access, Computer, Observer, OnHart, Snapshot, Stop, Symbols, Trap, Wait,
+    Access, Computer, Inspect, Observer, OnHart, Snapshot, Stop, Symbols, Trap, Wait,
     history::{Edit, Event, Execution, Lookout, Recording},
     riscv::{Input, Machine},
 };

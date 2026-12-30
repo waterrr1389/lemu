@@ -77,7 +77,7 @@ impl Config {
 mod tests {
     use super::*;
     use crate::{
-        Access, AccessKind, Computer, Observer, Stop,
+        Access, AccessKind, Computer, Inspect, Observer, Stop,
         riscv::{Input, Machine},
     };
 

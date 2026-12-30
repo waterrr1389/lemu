@@ -15,7 +15,7 @@ use crate::{
     run::Run,
 };
 use lemu::{
-    Computer, Location, OnHart,
+    Computer, Inspect, Location, OnHart,
     history::Stepper,
     riscv::{
         Input, Machine, Turns,

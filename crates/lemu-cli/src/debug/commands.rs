@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{load::SymbolFile, number, picture};
 use lemu::{
-    Accesses, Computer, Location, OnHart, Symbols, WrittenBy,
+    Accesses, Computer, Inspect, Location, OnHart, Symbols, WrittenBy,
     history::Stepper,
     riscv::{Input, Machine, float, nemu::key_code},
 };

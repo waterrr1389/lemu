@@ -54,7 +54,8 @@
 //!
 //! All of this but `Program` is written against [`Computer`], which is what tools
 //! need to know about a machine. That trait has to be in scope to read registers
-//! and memory. `Machine` is the one for RISC-V, with 32 or 64 bits.
+//! and memory. `Machine` is the one for RISC-V, with 32 or 64 bits. [`Inspect`]
+//! adds what only those need who show a machine, such as its screen.
 //!
 //! The directory `examples` has a short program for each of these uses.
 #![forbid(unsafe_code)]
@@ -72,7 +73,8 @@ mod saved;
 mod symbols;
 
 pub use computer::{
-    Computer, Derivation, Explanation, Flow, Isa, Location, Page, Screen, Snapshot, Stop, Wait,
+    Computer, Derivation, Explanation, Flow, Inspect, Isa, Location, Page, Screen, Snapshot, Stop,
+    Wait,
 };
 pub use history::{
     Accesses, Breakpoints, CallSearch, Comparison, Difference, Edit, Event, Execution, Frame,

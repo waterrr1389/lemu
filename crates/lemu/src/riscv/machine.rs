@@ -16,8 +16,8 @@ use super::{
     pmp::Use,
 };
 use crate::{
-    Computer, Explanation, Flow, Isa, Observer, OnHart, Page, Screen, Snapshot, Step, Stop, Trap,
-    memory::Ram,
+    Computer, Explanation, Flow, Inspect, Isa, Observer, OnHart, Page, Screen, Snapshot, Step,
+    Stop, Trap, memory::Ram,
 };
 use std::{
     collections::VecDeque,
@@ -921,24 +921,6 @@ impl Computer for Machine {
     fn take_output(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.output)
     }
-    fn screen(&self) -> Option<Screen> {
-        let display = self.devices.iter().find_map(|(_, device)| match device {
-            Device::Display(display) => Some(display),
-            _ => None,
-        })?;
-        let mut bytes = vec![0; display.bytes() as usize];
-        self.read(display.pixels, &mut bytes).then(|| Screen {
-            width: display.width.into(),
-            height: display.height.into(),
-            pixels: bytes
-                .as_chunks()
-                .0
-                .iter()
-                .map(|&[a, b, c, _]| u32::from_le_bytes([a, b, c, 0]))
-                .collect(),
-            frames: display.frames,
-        })
-    }
     fn freeze(&mut self) {
         self.ram.freeze();
         // Translations know where the machine's own pages were.
@@ -985,5 +967,26 @@ impl Computer for Machine {
         });
         let harts = self.parked.iter().flatten().count() * size_of::<HartState>();
         (size_of::<Self>() + harts) as u64 + self.ram.unshared(&other.ram) + disks.sum::<u64>()
+    }
+}
+
+impl Inspect for Machine {
+    fn screen(&self) -> Option<Screen> {
+        let display = self.devices.iter().find_map(|(_, device)| match device {
+            Device::Display(display) => Some(display),
+            _ => None,
+        })?;
+        let mut bytes = vec![0; display.bytes() as usize];
+        self.read(display.pixels, &mut bytes).then(|| Screen {
+            width: display.width.into(),
+            height: display.height.into(),
+            pixels: bytes
+                .as_chunks()
+                .0
+                .iter()
+                .map(|&[a, b, c, _]| u32::from_le_bytes([a, b, c, 0]))
+                .collect(),
+            frames: display.frames,
+        })
     }
 }
