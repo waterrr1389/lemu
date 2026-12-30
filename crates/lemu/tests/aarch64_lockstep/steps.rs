@@ -1,8 +1,8 @@
 //! What steps of random programs tell about themselves is complete and right.
 
 use crate::{
-    Model, begin,
-    program::{BASE, CODE, CODE_SIZE, SIZE, some_code},
+    Model, begin, is_in_code, physical,
+    program::{BASE, CODE, DATA, Program, SIZE, TABLES, TRANSLATION},
     random::Random,
 };
 use lemu::{
@@ -14,27 +14,38 @@ use lemu::{
 };
 
 const PROGRAMS: u64 = 60;
+/// For what a machine remembers, which takes a while to matter.
+const MORE_PROGRAMS: u64 = 400;
 const STEPS: usize = 200;
 
 /// Calls `check` with a machine before each step of random programs, one after
 /// it, and what the step reported.
-fn every_step(mut check: impl FnMut(&mut Random, &Machine, &Machine, &Step)) {
-    for seed in 0..PROGRAMS {
+fn every_step(programs: u64, mut check: impl FnMut(&mut Random, &Machine, &Machine, &Step)) {
+    for seed in 0..programs {
         let mut random = Random(seed);
-        let (mut machine, _) = begin(Model::A76, &mut random);
+        let (mut machine, Program { space, .. }) = begin(Model::A76, &mut random);
         for _ in 0..STEPS {
             // Beyond the code are exceptions, of which one is enough.
-            let code = BASE + CODE..BASE + CODE + CODE_SIZE;
-            if !code.contains(&machine.pc()) && !random.one_in(4) {
-                machine.set_pc(some_code(&mut random));
+            if !is_in_code(&machine, machine.pc()) && !random.one_in(4) {
+                machine.set_pc(space.some_code(&mut random));
+            }
+            // As a snapshot does, after which the memory is in another place.
+            if random.one_in(50) {
+                machine.freeze();
             }
             let before = machine.clone();
             match Step::take(&mut machine) {
-                Ok(step) => check(&mut random, &before, &machine, &step),
+                Ok(step) => {
+                    check(&mut random, &before, &machine, &step);
+                    // Handlers are random, too, and often end with the same exception.
+                    if step.trap.is_some() && random.one_in(4) {
+                        machine.set_pc(space.some_code(&mut random));
+                    }
+                }
                 // There is no handler for its exception.
                 Err(_) => {
                     assert!(machine == before);
-                    machine.set_pc(some_code(&mut random));
+                    machine.set_pc(space.some_code(&mut random));
                 }
             }
         }
@@ -57,7 +68,7 @@ fn assert_same(one: &Machine, other: &Machine, step: &Step) {
 
 #[test]
 fn a_step_reports_everything_that_it_changes() {
-    every_step(|_, before, after, step| {
+    every_step(PROGRAMS, |_, before, after, step| {
         // `SPSel` selects the stack pointer in a copy as well, so that only this
         // shows whether another one was reported.
         for index in 0..32 {
@@ -83,13 +94,23 @@ fn a_step_reports_everything_that_it_changes() {
 }
 
 #[test]
-fn a_copy_that_has_nothing_decoded_takes_the_same_steps() {
-    every_step(|_, before, after, step| {
-        // What is decoded is not copied.
+fn a_copy_that_remembers_nothing_takes_the_same_steps() {
+    // How often there was a change of code, page tables, and other parts of a
+    // translation.
+    let mut changes = [0; 3];
+    every_step(MORE_PROGRAMS, |_, before, after, step| {
+        // What is decoded or translated is not copied.
         let mut copy = before.clone();
         copy.step().unwrap();
         assert!(copy == *after, "{step:x?}");
+        for access in step.accesses.iter().filter(|a| a.kind.writes()) {
+            changes[0] += usize::from((CODE..DATA).contains(&(access.addr - BASE)));
+            changes[1] += usize::from(access.addr >= BASE + TABLES);
+        }
+        let mut controls = step.controls.iter();
+        changes[2] += usize::from(controls.any(|(number, _)| TRANSLATION.contains(number)));
     });
+    assert!(changes.iter().all(|&count| count > 300), "{changes:?}");
 }
 
 fn value(machine: &Machine, location: Location) -> u64 {
@@ -159,20 +180,26 @@ fn overlap(one: Location, other: Location) -> bool {
 #[test]
 fn a_location_that_is_not_named_has_no_influence() {
     let mut compared = 0;
-    every_step(|random, before, after, step| {
+    every_step(PROGRAMS, |random, before, after, step| {
         let Some((raw, _)) = step.inst.filter(|_| step.trap.is_none()) else {
             return;
         };
         let explanation = before.explain(step, &|_| None);
         let is_exclusive = matches!(Inst::decode(raw).unwrap().op, Op::StoreExclusive { .. });
         let code = Location::Memory {
-            addr: step.pc,
+            addr: physical(before, step.pc).unwrap(),
             size: 4,
         };
         for _ in 0..8 {
             let place = somewhere(random, before, step);
-            // Whoever changes memory near a mark ends it. This has no name.
-            if is_exclusive && matches!(place, Location::Memory { .. }) {
+            // Whoever changes memory near a mark ends it. This has no name, and what
+            // addresses mean has none.
+            let decides = match place {
+                Location::Memory { addr, .. } => is_exclusive || addr >= BASE + TABLES,
+                Location::Control { index, .. } => TRANSLATION.contains(&index),
+                Location::Register { .. } => false,
+            };
+            if decides {
                 continue;
             }
             let named = || explanation.reads.iter().chain([&code]);
@@ -212,7 +239,7 @@ fn a_copy_has_the_value_of_its_source() {
         ((value << unused) as i64 >> unused) as u64
     };
     let mut copies = 0;
-    every_step(|_, before, after, step| {
+    every_step(PROGRAMS, |_, before, after, step| {
         for (result, origin) in before.explain(step, &|_| None).results {
             let Derivation::Copy(from) = origin else {
                 continue;

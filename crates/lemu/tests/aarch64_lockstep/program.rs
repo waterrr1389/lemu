@@ -1,6 +1,10 @@
 //! Random programs, made so that most of their instructions complete.
 
-use crate::{Model, random::Random};
+use crate::{
+    Model,
+    random::Random,
+    space::{Space, translated},
+};
 use lemu::aarch64::inst::{Exception, Inst, Mode, Op, TABLE};
 
 /// Where a program is loaded, out of the way of what QEMU puts into RAM.
@@ -11,9 +15,11 @@ const POOL: u64 = 0x800;
 const POOL_SIZE: u64 = 0x800;
 pub const CODE: u64 = 0x1000;
 pub const CODE_SIZE: u64 = 0x2000;
-const DATA: u64 = 0x3000;
-const DATA_SIZE: u64 = 0x2000;
-pub const SIZE: usize = 0x5000;
+pub const DATA: u64 = 0x3000;
+pub const DATA_SIZE: u64 = 0x2000;
+/// Page tables, one page behind the data.
+pub const TABLES: u64 = 0x6000;
+pub const SIZE: usize = 0x10000;
 
 /// Registers that usually point into the data. Number 31 is the stack pointer.
 const POINTERS: [u32; 5] = [19, 20, 21, 22, 31];
@@ -37,7 +43,17 @@ pub const CURRENT_EL: u16 = number(3, 0, 4, 2, 2);
 pub const SCTLR: u16 = number(3, 0, 1, 0, 0);
 /// An operation, not a register.
 pub const DC_ZVA: u16 = number(1, 3, 7, 4, 1);
-const ELR: u16 = number(3, 0, 4, 0, 1);
+/// `AT S1E1R`, before `S1E1W`, `S1E0R` and `S1E0W`.
+pub const AT: u16 = number(1, 0, 7, 8, 0);
+pub const PAR: u16 = number(3, 0, 7, 4, 0);
+pub const TTBR0: u16 = number(3, 0, 2, 0, 0);
+pub const TTBR1: u16 = number(3, 0, 2, 0, 1);
+pub const TCR: u16 = number(3, 0, 2, 0, 2);
+const MAIR: u16 = number(3, 0, 10, 2, 0);
+/// What a translation depends on besides the tables.
+pub const TRANSLATION: [u16; 5] = [TTBR0, TTBR1, TCR, MAIR, SCTLR];
+const SP_EL0: u16 = number(3, 0, 4, 1, 0);
+pub const ELR: u16 = number(3, 0, 4, 0, 1);
 const ESR: u16 = number(3, 0, 5, 2, 0);
 
 /// A system register that programs use.
@@ -46,27 +62,27 @@ pub struct Control {
     /// The bits that do not depend on the model of the processor.
     pub comparable: u64,
     /// Whether both machines do the same with a value.
-    pub valid: fn(u64) -> bool,
+    pub valid: fn(&Space, u64) -> bool,
     /// A random valid value, if programs write the register.
-    value: Option<fn(&mut Random) -> u64>,
+    value: Option<fn(&Space, &mut Random) -> u64>,
 }
 
 /// Bits of `SCTLR_EL1`: those that have an effect or are kept, and those that are
 /// always 1.
-const SCTLR_BITS: u64 = 1 << 26 | 0xd << 16 | 0x3 << 14 | 1 << 12 | 1 << 9 | 0x1e;
+const SCTLR_BITS: u64 = 1 << 26 | 0xd << 16 | 0x3 << 14 | 1 << 12 | 1 << 9 | 0x1f;
 const SCTLR_ONES: u64 = 0x30d0_0980;
 const SPSR_BITS: u64 = 0xf030_03cf;
-/// Without those that take the top byte out of an address, TBI0 and TBI1. They
-/// would have an effect although nothing is translated, and our machine only
-/// stores this register.
-const TCR_BITS: u64 = 0x17_ffff_ffbf;
+const TCR_BITS: u64 = 0x77_ffff_ffbf;
+/// `PAR_EL1` without NS, which is UNKNOWN in Non-secure state, and a bit that is
+/// IMPLEMENTATION DEFINED.
+const PAR_BITS: u64 = !(3 << 9);
 
 const fn storage(number: u16) -> Control {
     Control {
         number,
         comparable: u64::MAX,
-        valid: |_| true,
-        value: Some(|random| random.value()),
+        valid: |_, _| true,
+        value: Some(|_, random| random.value()),
     }
 }
 
@@ -75,7 +91,7 @@ const fn identity(number: u16) -> Control {
     Control {
         number,
         comparable: 0,
-        valid: |_| true,
+        valid: |_, _| true,
         value: None,
     }
 }
@@ -85,74 +101,89 @@ const CONTROLS: &[Control] = &[
         number: SPSR,
         comparable: SPSR_BITS,
         // A return to EL0 in AArch32 is legal for QEMU.
-        valid: |value| value & !SPSR_BITS == 0,
-        value: Some(random_state),
+        valid: |_, value| value & !SPSR_BITS == 0,
+        value: Some(|_, random| random_state(random)),
     },
     Control {
         number: VBAR,
         comparable: u64::MAX,
-        valid: |value| {
-            let offset = value.wrapping_sub(BASE + CODE);
-            offset < CODE_SIZE && offset % 0x800 == 0
-        },
-        value: Some(|random| BASE + CODE + 0x800 * random.below(CODE_SIZE / 0x800)),
+        valid: Space::has_vectors,
+        value: Some(Space::vectors),
     },
     Control {
         number: SCTLR,
         comparable: SCTLR_BITS,
-        valid: |value| value & !SCTLR_BITS == SCTLR_ONES,
-        value: Some(|random| {
+        valid: |_, value| value & !SCTLR_BITS == SCTLR_ONES,
+        value: Some(|space, random| {
             // Alignment is seldom checked where that is a choice.
             let checks = if random.one_in(4) { 0x1a } else { 0 };
-            random.next() & (SCTLR_BITS & !0x1a | checks) | SCTLR_ONES
+            let others = SCTLR_BITS & !(1 << 19 | 0x1b);
+            random.next() & (others | checks) | SCTLR_ONES | space.translation_bits(random)
         }),
     },
     Control {
         number: number(3, 0, 1, 0, 2), // CPACR_EL1
         comparable: 3 << 20,
-        valid: |value| value & !(3 << 20) == 0,
-        value: Some(|random| random.below(4) << 20),
+        valid: |_, value| value & !(3 << 20) == 0,
+        value: Some(|_, random| random.below(4) << 20),
     },
     Control {
-        number: number(3, 0, 2, 0, 0), // TTBR0_EL1
+        number: TTBR0,
         comparable: u64::MAX,
-        valid: |value| value & 1 == 0,
-        value: Some(|random| random.value() & !1),
+        valid: Space::has_root,
+        value: Some(|space, random| {
+            let root = space.root(0, random);
+            root.unwrap_or_else(|| random.value() & !1)
+        }),
     },
     Control {
-        number: number(3, 0, 2, 0, 1), // TTBR1_EL1
+        number: TTBR1,
         comparable: u64::MAX,
-        valid: |value| value & 1 == 0,
-        value: Some(|random| random.value() & !1),
+        valid: Space::has_root,
+        value: Some(|space, random| {
+            let root = space.root(1, random);
+            root.unwrap_or_else(|| random.value() & !1)
+        }),
     },
     Control {
-        number: number(3, 0, 2, 0, 2), // TCR_EL1
+        number: TCR,
         comparable: u64::MAX,
-        valid: |value| value & !TCR_BITS == 0,
-        value: Some(|random| random.next() & TCR_BITS),
+        valid: |space, value| value & !TCR_BITS == 0 && space.has_sizes(value),
+        value: Some(|space, random| {
+            let sizes = space.sizes(random);
+            sizes.unwrap_or_else(|| random.next() & TCR_BITS)
+        }),
     },
     Control {
         number: ELR,
         comparable: u64::MAX,
-        valid: |_| true,
-        value: Some(some_code),
+        valid: |_, _| true,
+        value: Some(Space::some_code),
     },
     Control {
         number: ESR,
         comparable: u64::MAX,
-        valid: |value| value >> 32 == 0,
-        value: Some(|random| random.next() & 0xffff_ffff),
+        valid: |_, value| value >> 32 == 0,
+        value: Some(|_, random| random.next() & 0xffff_ffff),
     },
     Control {
         number: number(3, 0, 13, 0, 1), // CONTEXTIDR_EL1
         comparable: u64::MAX,
-        valid: |value| value >> 32 == 0,
-        value: Some(|random| random.next() & 0xffff_ffff),
+        valid: |_, value| value >> 32 == 0,
+        value: Some(|_, random| random.next() & 0xffff_ffff),
     },
-    storage(number(3, 0, 4, 1, 0)),  // SP_EL0
+    Control {
+        number: PAR,
+        comparable: PAR_BITS,
+        ..storage(0)
+    },
+    Control {
+        number: MAIR,
+        value: Some(Space::kinds),
+        ..storage(0)
+    },
+    storage(SP_EL0),
     storage(number(3, 0, 6, 0, 0)),  // FAR_EL1
-    storage(number(3, 0, 7, 4, 0)),  // PAR_EL1
-    storage(number(3, 0, 10, 2, 0)), // MAIR_EL1
     storage(number(3, 0, 13, 0, 4)), // TPIDR_EL1
     storage(number(3, 3, 13, 0, 2)), // TPIDR_EL0
     storage(number(3, 3, 13, 0, 3)), // TPIDRRO_EL0
@@ -173,8 +204,8 @@ const CONTROLS: &[Control] = &[
     Control {
         number: number(3, 2, 0, 0, 0), // CSSELR_EL1
         comparable: u64::MAX,
-        valid: |value| value < 16,
-        value: Some(|random| random.below(16)),
+        valid: |_, value| value < 16,
+        value: Some(|_, random| random.below(16)),
     },
     identity(number(3, 0, 1, 0, 1)), // ACTLR_EL1
     identity(number(3, 1, 0, 0, 0)), // CCSIDR_EL1
@@ -190,7 +221,7 @@ pub fn control(wanted: u16) -> Option<&'static Control> {
     known.or(identifies.then_some(&IDENTIFICATION))
 }
 
-/// Operations of `SYS`, among them some of EL2 and EL3. `AT` is not there.
+/// Operations of `SYS`, among them some of EL2 and EL3.
 const OPERATIONS: &[u16] = &[
     number(1, 0, 7, 1, 0),  // IC IALLUIS
     number(1, 0, 7, 5, 0),  // IC IALLU
@@ -203,7 +234,12 @@ const OPERATIONS: &[u16] = &[
     number(1, 3, 7, 10, 1), // DC CVAC
     number(1, 3, 7, 11, 1), // DC CVAU
     number(1, 3, 7, 14, 1), // DC CIVAC
-    number(1, 0, 8, 3, 0),  // TLBI VMALLE1IS
+    AT,
+    AT + 1,
+    AT + 2,
+    AT + 3,
+    number(1, 4, 7, 8, 0), // AT S1E2R
+    number(1, 0, 8, 3, 0), // TLBI VMALLE1IS
     number(1, 0, 8, 3, 1),
     number(1, 0, 8, 3, 2),
     number(1, 0, 8, 3, 3),
@@ -223,14 +259,6 @@ const OPERATIONS: &[u16] = &[
 
 /// Parts of PSTATE that `MSR` with an immediate can write, or that do not exist.
 const STATES: &[u32] = &[0o05, 0o36, 0o37, 0o06, 0o30];
-
-pub fn some_code(random: &mut Random) -> u64 {
-    BASE + CODE + (random.below(CODE_SIZE - 0x100) & !3)
-}
-
-fn some_data(random: &mut Random) -> u64 {
-    BASE + DATA + 0x400 + (random.below(DATA_SIZE - 0x800) & !15)
-}
 
 /// A value for `SPSR_EL1`, mostly one that a return can use.
 fn random_state(random: &mut Random) -> u64 {
@@ -294,13 +322,16 @@ pub fn is_comparable(model: Model, raw: u32) -> bool {
 /// `SP_EL1`, the system registers that begin with random values, `SPSR_EL1` and
 /// `ELR_EL1`, and `ERET`.
 pub const WORDS_OF_SETUP: usize = 2 + 2 * STARTING.len() + 1;
-const STARTING: [u16; 8] = [
+const STARTING: [u16; 11] = [
+    TTBR0,
+    TTBR1,
+    TCR,
+    MAIR,
     SCTLR,
     VBAR,
-    number(3, 0, 4, 1, 0),
+    SP_EL0,
     number(3, 0, 13, 0, 4),
     number(3, 3, 13, 0, 2),
-    number(3, 0, 2, 0, 0),
     SPSR,
     ELR,
 ];
@@ -309,11 +340,13 @@ pub struct Program {
     pub image: Vec<u8>,
     /// What the registers have after the start of the program.
     pub general: [u64; 32],
+    pub space: Space,
 }
 
 struct Writer<'a> {
     model: Model,
     random: &'a mut Random,
+    space: Space,
     image: Vec<u8>,
     /// Bytes of the pool that are taken.
     pool: u64,
@@ -496,7 +529,9 @@ impl Writer<'_> {
                 let control = random.pick(&CONTROLS.iter().collect::<Vec<_>>());
                 let other = number(3, 0, 0, random.below(8) as u16, random.below(8) as u16);
                 let writes = row.op == Op::WriteControl;
-                let number = if random.one_in(6) {
+                // A random value would leave nothing of the address space.
+                let decides = writes && TRANSLATION.contains(&control.number);
+                let number = if random.one_in(6) || decides && self.space.is_translated() {
                     other
                 } else {
                     control.number
@@ -514,29 +549,31 @@ impl Writer<'_> {
     /// Instructions for `at` that do something together which random ones seldom
     /// do.
     fn group(&mut self, at: u64) -> Vec<u32> {
-        let random = &mut *self.random;
+        let (random, space) = (&mut *self.random, &mut self.space);
         let pointer = random.pick(&POINTERS);
         let register = |random: &mut Random| random.below(16) as u32;
-        match random.below(6) {
+        match random.below(if space.is_translated() { 12 } else { 6 }) {
             // Change what the processor does.
             0 | 1 => {
                 let writable = CONTROLS.iter().filter(|control| control.value.is_some());
                 let control = random.pick(&writable.collect::<Vec<_>>());
                 let control = if random.one_in(3) {
                     super::control(random.pick(&[SCTLR, VBAR, SPSR])).unwrap()
+                } else if space.is_translated() && random.one_in(2) {
+                    super::control(random.pick(&TRANSLATION)).unwrap()
                 } else {
                     control
                 };
-                let value = control.value.unwrap()(random);
+                let value = control.value.unwrap()(space, random);
                 self.write_control(at, control.number, value).to_vec()
             }
             // Return from an exception, usually to another level.
             2 | 3 => {
-                let (state, target) = (random_state(random), some_code(random));
+                let (state, target) = (random_state(random), space.some_code(random));
                 let target = if random.one_in(16) {
                     target | 2
                 } else {
-                    target
+                    space.tagged(random, target)
                 };
                 let mut code = self.write_control(at, SPSR, state).to_vec();
                 code.extend(self.write_control(at + 8, ELR, target));
@@ -564,6 +601,40 @@ impl Writer<'_> {
                 code.push(store);
                 code
             }
+            // Change an entry of a page table.
+            6 | 7 => {
+                let Some((addr, value)) = space.change(random) else {
+                    return vec![self.instruction()];
+                };
+                let mut code = [(17, value), (18, addr)]
+                    .into_iter()
+                    .zip([at, at + 4])
+                    .map(|((register, value), at)| ldr_literal(register, at, self.literal(value)))
+                    .collect::<Vec<_>>();
+                code.push(0xf900_0251); // str x17, [x18]
+                code
+            }
+            // Go on elsewhere, or with other data.
+            8 | 9 => {
+                let register = random.pick(&[19, 20, 21, 22, 25, 26, 30, 31]);
+                let addr = match register {
+                    31 => space.some_data(random),
+                    25 | 26 | 30 => space.some_code(random),
+                    _ => space.odd_data(random),
+                };
+                let from = self.literal(addr);
+                match register {
+                    // mov sp, x17
+                    31 => vec![ldr_literal(17, at, from), 0x9100_023f],
+                    _ => vec![ldr_literal(register, at, from)],
+                }
+            }
+            // Ask what an address stands for.
+            10 => {
+                let operation = AT + random.below(4) as u16;
+                let asked = random.pick(&POINTERS[..4]);
+                vec![msr(operation, asked), msr(PAR, register(random)) | 1 << 21]
+            }
             // Change an instruction, and execute it again. Before it was changed it
             // has usually been executed.
             _ => {
@@ -589,24 +660,34 @@ impl Program {
     /// A program for a machine after a reset. It starts at its first word, sets up
     /// system registers, and enters random code at EL0 or EL1.
     pub fn new(model: Model, random: &mut Random) -> Self {
+        let mut image = vec![0; SIZE];
+        let space = match random.one_in(4) {
+            true => Space::physical(),
+            false => translated(model, random, &mut image),
+        };
         let mut writer = Writer {
             model,
             random,
-            image: vec![0; SIZE],
+            space,
+            image,
             pool: 0,
         };
         let mut start = vec![
             ldr_literal(1, 0, 0x100),
             0x9100_003f, // mov sp, x1
         ];
-        let stack = some_data(writer.random);
+        let stack = writer.space.some_data(writer.random);
         writer.put(0x100, &stack.to_le_bytes());
         for (i, number) in (1..).zip(STARTING) {
             let control = control(number).unwrap();
-            let mut value = control.value.unwrap()(writer.random);
+            let (space, random) = (&writer.space, &mut *writer.random);
+            let mut value = control.value.unwrap()(space, random);
             match number {
-                SPSR => value = value & !0x10_000f | writer.random.pick(&[0, 0, 4, 5, 5]),
-                _ if number == self::number(3, 0, 4, 1, 0) => value = some_data(writer.random),
+                SPSR => value = value & !0x10_000f | random.pick(&[0, 0, 4, 5, 5]),
+                SP_EL0 => value = space.some_data(random),
+                // The start needs the physical address, where all may be writable.
+                TCR => value = space.first_sizes(random).unwrap_or(value),
+                SCTLR if space.is_translated() => value = value & !(1 << 19) | 1,
                 _ => {}
             }
             let slot = 0x100 + 8 * i;
@@ -621,7 +702,9 @@ impl Program {
 
         let mut at = CODE;
         while at < CODE + CODE_SIZE {
-            let code = if writer.random.one_in(16) && at + 24 <= CODE + CODE_SIZE {
+            // Page tables need more changes until everything about them was seen.
+            let rate = if writer.space.is_translated() { 8 } else { 16 };
+            let code = if writer.random.one_in(rate) && at + 24 <= CODE + CODE_SIZE {
                 writer.group(at)
             } else {
                 vec![writer.instruction()]
@@ -635,17 +718,31 @@ impl Program {
             let value = writer.random.value();
             writer.put(DATA + at, &value.to_le_bytes());
         }
-        let Writer { random, image, .. } = writer;
+        let Writer {
+            random,
+            space,
+            image,
+            ..
+        } = writer;
         let general = std::array::from_fn(|i| match i as u32 {
-            19..=22 | 31 if !random.one_in(32) => some_data(random),
+            31 => space.some_data(random),
+            19..=22 if !random.one_in(32) => space.odd_data(random),
             23 | 24 => (16 * random.below(32)).wrapping_sub(256),
-            25 | 26 | 30 => some_code(random) | if random.one_in(12) { 2 } else { 0 },
+            25 | 26 | 30 if random.one_in(12) => space.some_code(random) | 2,
+            25 | 26 | 30 => {
+                let addr = space.some_code(random);
+                space.tagged(random, addr)
+            }
             _ => match random.below(8) {
-                0 => some_data(random),
-                1 => some_code(random),
+                0 => space.some_data(random),
+                1 => space.some_code(random),
                 _ => random.value(),
             },
         });
-        Self { image, general }
+        Self {
+            image,
+            general,
+            space,
+        }
     }
 }

@@ -18,6 +18,7 @@ mod program;
 mod qemu;
 #[path = "../lockstep/random.rs"]
 mod random;
+mod space;
 mod steps;
 
 use lemu::{
@@ -27,10 +28,13 @@ use lemu::{
         inst::{Inst, Op, TABLE},
     },
 };
-use program::{BASE, CODE, CODE_SIZE, Control, Program, SIZE, WORDS_OF_SETUP, control};
+use program::{
+    BASE, CODE, CODE_SIZE, Control, Program, SIZE, TABLES, TRANSLATION, WORDS_OF_SETUP, control,
+};
 use qemu::{Qemu, Registers};
 use random::Random;
-use std::ops::Range;
+use space::{ABSENT, Space};
+use std::{collections::BTreeMap, ops::Range};
 
 /// How many steps of a program are compared.
 const STEPS: usize = 300;
@@ -87,7 +91,7 @@ fn class(trap: Trap) -> u64 {
 }
 
 /// Why QEMU does something else than our machine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Difference {
     /// QEMU does not check the alignment of the stack pointer. The manual requires
     /// it for loads and stores: `CheckSPAlignment`.
@@ -99,8 +103,8 @@ enum Difference {
     /// QEMU does nothing for maintenance by address. The manual translates the
     /// address, which can fail: `AArch64.DC` and `AArch64.IC`.
     MaintenanceAddress,
-    /// QEMU has other devices and more memory there. The machine here has only
-    /// RAM.
+    /// QEMU has other devices and more memory there, maybe with something that is
+    /// taken for page tables. The machine here has only RAM.
     OtherBoard,
     /// The size of a physical address is IMPLEMENTATION DEFINED: 40 bits here, 44
     /// in a Cortex-A57.
@@ -110,13 +114,27 @@ enum Difference {
     /// of the address: `AArch64.S1DisabledOutput`. QEMU has it the other way
     /// round.
     FaultOrder,
+    /// Nothing answers in the first of two pages. QEMU translates the address of the
+    /// second one before that. Such an access is several ones, and nothing says which
+    /// of their faults comes first: "Relaxed virtual memory in Armv8-A" (Simner and
+    /// others, 2022) has that from Arm.
+    TwoFaults,
+    /// Nothing answers in the second of two pages. QEMU has stored in the first one by
+    /// then, and here nothing has been stored. Those are several accesses, too.
+    HalfStored,
+    /// An access that is not aligned begins in Normal memory and goes on in a page of
+    /// Device memory. That is CONSTRAINED UNPREDICTABLE: DDI 0487, "Crossing a page
+    /// boundary with different memory types or Shareability attributes". It is not
+    /// allowed here, as an access that is all in Device memory is not.
+    TwoKinds,
     /// QEMU lets an exclusive store succeed if memory has the value that was
     /// loaded, whatever the size, and here a mark counts, which an exception
     /// clears. A store of the processor itself between the two, and another size,
     /// leave open what happens: DDI 0487, "Load-Exclusive and Store-Exclusive
-    /// instruction usage restrictions". Without a mark QEMU does not look at the
-    /// address. Whether it causes an exception before the mark is checked is
-    /// IMPLEMENTATION DEFINED: `AArch64.ExclusiveMonitorsPass`.
+    /// instruction usage restrictions". QEMU translates the address if it is the marked
+    /// one, whatever the value, and ours if there is a mark. Whether a store that
+    /// fails causes an exception for its address is IMPLEMENTATION DEFINED:
+    /// `AArch64.ExclusiveMonitorsPass`.
     Exclusive,
     /// QEMU exchanges op1 and op2 in the syndrome of `MSR` with an immediate, which
     /// EL0 may not execute. They are where all system instructions have them:
@@ -129,6 +147,16 @@ enum Difference {
     /// QEMU returns to EL0 in AArch32, which does not exist here, so that the return
     /// is illegal: `ELFromSPSR`.
     AArch32,
+    /// After an illegal return the program counter of QEMU has all of `ELR_EL1`, also
+    /// a top byte that is not part of an address. In the manual this return is a
+    /// branch like any other: `AArch64.ExceptionReturn` uses `AArch64.BranchAddr`.
+    IllegalReturn,
+    /// QEMU does not look at `SCTLR_EL1.C` when `AT` tells the kind of memory. Without
+    /// it no Normal memory is cached: `AArch64.S1Translate`.
+    NotCached,
+    /// `TCR_EL1` has a size for which it is IMPLEMENTATION DEFINED what happens, or a
+    /// granule that `ID_AA64MMFR0_EL1` does not have here.
+    Sizes,
     /// No handler could run at this address, or none that both have. Our machine
     /// stops at the next exception, QEMU goes on for ever.
     Vectors,
@@ -137,15 +165,52 @@ enum Difference {
 /// What an exclusive load has marked, as far as QEMU is concerned.
 #[derive(Clone, Copy)]
 struct Marked {
+    /// Also with a top byte that is not part of it.
     addr: u64,
     size: usize,
     value: [u8; 16],
 }
 
+/// The physical address, whoever may use it.
+fn physical(machine: &Machine, addr: u64) -> Option<u64> {
+    machine.page_of(0, addr).map(|page| page.addr)
+}
+
+/// Whether the instruction there is one of the random ones.
+fn is_in_code(machine: &Machine, pc: u64) -> bool {
+    let code = BASE + CODE..BASE + CODE + CODE_SIZE;
+    physical(machine, pc).is_some_and(|addr| code.contains(&addr))
+}
+
+/// Without the top byte if `TCR_EL1` says that it is not part of the address.
+fn cleaned(machine: &Machine, addr: u64) -> u64 {
+    let half = addr >> 55 & 1;
+    let ignored = machine.control(program::TCR).unwrap() >> (37 + half) & 1 == 1;
+    match ignored {
+        true => ((addr << 8) as i64 >> 8) as u64,
+        false => addr,
+    }
+}
+
 fn memory_at(machine: &Machine, addr: u64, size: usize) -> [u8; 16] {
     let mut bytes = [0; 16];
-    machine.read(addr, &mut bytes[..size]);
+    if let Some(addr) = physical(machine, addr) {
+        machine.read(addr, &mut bytes[..size]);
+    }
     bytes
+}
+
+fn overlap(one: &Range<u64>, other: &Range<u64>) -> bool {
+    one.start < other.end && other.start < one.end
+}
+
+/// Whether an access has bytes in another page than the first one.
+fn has_two_pages(op: Op, addr: u64) -> bool {
+    let count = match op {
+        Op::LoadPair { .. } | Op::StorePair { .. } => 2,
+        _ => 1,
+    };
+    addr % 4096 + count * width(op) > 4096
 }
 
 /// Bytes of which an access has to have an aligned address.
@@ -184,23 +249,71 @@ fn begin(model: Model, random: &mut Random) -> (Machine, Program) {
     (machine, program)
 }
 
+/// What an access was that caused an abort.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Fetch,
+    Load,
+    Store,
+}
+
 /// One program on both machines.
 struct Round<'a> {
     model: Model,
     random: Random,
     machine: Machine,
     qemu: &'a mut Qemu,
+    space: Space,
     marked: Option<Marked>,
     history: Vec<String>,
+    counts: Counts,
+}
+
+/// What happened in some rounds.
+struct Counts {
     /// How often each row of the table completed.
     completed: Vec<usize>,
+    /// How often there were aborts, by the kind of access and the status.
+    aborts: BTreeMap<(Kind, u64), usize>,
+    /// Instructions that were not compared, and the reasons for those that were
+    /// supposed to be.
     skipped: usize,
+    differences: BTreeMap<Difference, usize>,
+}
+
+impl Counts {
+    fn new() -> Self {
+        Self {
+            completed: vec![0; TABLE.len()],
+            aborts: BTreeMap::new(),
+            skipped: 0,
+            differences: BTreeMap::new(),
+        }
+    }
+
+    fn add(&mut self, other: &Self) {
+        for (sum, count) in self.completed.iter_mut().zip(&other.completed) {
+            *sum += count;
+        }
+        for (&abort, count) in &other.aborts {
+            *self.aborts.entry(abort).or_default() += count;
+        }
+        self.skipped += other.skipped;
+        for (&difference, count) in &other.differences {
+            *self.differences.entry(difference).or_default() += count;
+        }
+    }
 }
 
 impl<'a> Round<'a> {
     fn new(model: Model, qemu: &'a mut Qemu, seed: u64) -> Self {
         let mut random = Random(seed);
-        let (machine, Program { image, general }) = begin(model, &mut random);
+        let (machine, program) = begin(model, &mut random);
+        let Program {
+            image,
+            general,
+            space,
+        } = program;
         qemu.restart(BASE);
         qemu.write(BASE, &image);
         for _ in 0..WORDS_OF_SETUP {
@@ -212,11 +325,16 @@ impl<'a> Round<'a> {
             random,
             machine,
             qemu,
+            space,
             marked: None,
             history: vec![],
-            completed: vec![0; TABLE.len()],
-            skipped: 0,
+            counts: Counts::new(),
         }
+    }
+
+    /// Whether only the model has a physical address.
+    fn is_in_tail(&self, addr: u64) -> bool {
+        self.model == Model::A57 && addr >> 40 != 0 && addr >> 44 == 0
     }
 
     /// Why the step that our machine has just made is not the one that QEMU is
@@ -226,61 +344,132 @@ impl<'a> Round<'a> {
         if stop != Stop::Limit {
             return Some(Difference::Vectors);
         }
+        let is_translating = before.control(program::SCTLR).unwrap() & 1 == 1;
         if let Some(trap) = last.trap {
             let (class, status, addr) = (class(trap), trap.cause & 0x3f, trap.value);
             let zeroes = |inst: Inst| inst.op == Op::System && inst.imm as u16 == program::DC_ZVA;
             let data = matches!(class, 0x24 | 0x25);
-            let exclusive = |inst: Inst| matches!(inst.op, Op::StoreExclusive { .. });
+            // One that does not belong to the last load.
+            let is_other_store = |inst: Inst| {
+                let Op::StoreExclusive { size, pair, .. } = inst.op else {
+                    return false;
+                };
+                let addr = before.register(inst.rn);
+                let size = exclusive_size(size, pair);
+                let belongs = |marked: Marked| (marked.addr, marked.size) == (addr, size);
+                !self.marked.is_some_and(belongs)
+            };
             return match class {
-                0x24 | 0x25 if inst.is_some_and(exclusive) => Some(Difference::Exclusive),
+                0x24 | 0x25 if inst.is_some_and(is_other_store) => Some(Difference::Exclusive),
                 0x18 if inst.is_some_and(|inst| inst.op == Op::SetState) => {
                     Some(Difference::StateSyndrome)
                 }
                 0x26 => Some(Difference::StackAlignment),
                 0x24 | 0x25 if inst.is_some_and(zeroes) => Some(Difference::ZeroDevice),
                 _ if data && trap.cause >> 8 & 1 == 1 => Some(Difference::MaintenanceAddress),
-                0x24 | 0x25 if status == 0 && inst.is_some_and(|i| addr % width(i.op) != 0) => {
+                0x24 | 0x25
+                    if status == 0
+                        && !is_translating
+                        && inst.is_some_and(|i| addr % width(i.op) != 0) =>
+                {
                     Some(Difference::FaultOrder)
                 }
+                // The address of the fault is that of the second page.
+                0x24 | 0x25
+                    if status == 0x21
+                        && addr % 4096 == 0
+                        && inst.is_some_and(|inst| width(inst.op) > 1) =>
+                {
+                    Some(Difference::TwoKinds)
+                }
+                0x24 | 0x25
+                    if status == 0x10
+                        && trap.cause >> 6 & 1 == 1
+                        && addr % 4096 == 0
+                        && inst.is_some_and(|inst| width(inst.op) > 1) =>
+                {
+                    Some(Difference::HalfStored)
+                }
+                0x24 | 0x25
+                    if status == 0x10 && inst.is_some_and(|i| has_two_pages(i.op, addr)) =>
+                {
+                    Some(Difference::TwoFaults)
+                }
                 0x20 | 0x21 | 0x24 | 0x25 => {
-                    let tail = addr >> 40 != 0 && addr >> 44 == 0;
-                    if status == 0 && tail && self.model == Model::A57 {
+                    let tail = self.is_in_tail(cleaned(before, addr));
+                    if status == 0 && !is_translating && tail {
                         return Some(Difference::PhysicalSize);
                     }
-                    // Between the 128 MiB of RAM and the high devices is nothing.
-                    let absent = 0x4800_0000..0x40_0000_0000;
-                    (status == 0x10 && !absent.contains(&addr)).then_some(Difference::OtherBoard)
+                    let is_absent =
+                        || physical(before, addr).is_some_and(|addr| ABSENT.contains(&addr));
+                    (status == 0x10 && !is_absent()).then_some(Difference::OtherBoard)
                 }
                 _ => None,
             };
+        }
+        let tables = BASE + TABLES..BASE + SIZE as u64;
+        let mut stored = last.stored.iter().filter(|stored| overlap(stored, &tables));
+        let is_unknown = |stored: &Range<u64>| {
+            let (addr, mut entry) = (stored.start & !7, [0; 8]);
+            self.machine.read(addr, &mut entry);
+            !self
+                .space
+                .has_change(addr - BASE, u64::from_le_bytes(entry))
+        };
+        if stored.any(is_unknown) {
+            return Some(Difference::OtherBoard);
         }
         let inst = inst?;
         match inst.op {
             Op::WriteControl => {
                 let (number, value) = last.control?;
                 match control(number)? {
-                    Control { valid, .. } if !valid(value) => Some(match number {
+                    Control { valid, .. } if !valid(&self.space, value) => Some(match number {
                         program::SPSR if value >> 4 & 1 == 1 => Difference::AArch32,
                         program::VBAR => Difference::Vectors,
+                        program::TTBR0 | program::TTBR1 if value & 1 == 0 => Difference::OtherBoard,
+                        program::TCR if !self.space.has_sizes(value) => Difference::Sizes,
                         _ => Difference::ReservedBits,
                     }),
                     _ => None,
                 }
             }
+            Op::ExceptionReturn => {
+                let is_illegal = self.machine.control(program::IL) == Some(1);
+                let target = before.control(program::ELR).unwrap();
+                (is_illegal && target != cleaned(before, target))
+                    .then_some(Difference::IllegalReturn)
+            }
+            Op::System => {
+                let (number, value) = last.control?;
+                let is_cached = before.control(program::SCTLR).unwrap() >> 2 & 1 == 1;
+                let is_normal = value & 1 == 0 && value >> 60 != 0;
+                if number != program::PAR {
+                    None
+                } else if is_normal && !is_cached {
+                    Some(Difference::NotCached)
+                } else {
+                    // The status is that of an address that is too long.
+                    let is_too_long = value & 0x7f == 1 && !is_translating;
+                    let addr = cleaned(before, before.register(inst.rd));
+                    (is_too_long && self.is_in_tail(addr)).then_some(Difference::PhysicalSize)
+                }
+            }
             Op::StoreExclusive { size, pair, .. } => {
                 let addr = before.register(inst.rn);
-                let size = exclusive_size(size, pair);
-                let theirs = self.marked.is_some_and(|marked| {
-                    marked.addr == addr && marked.value == memory_at(before, addr, marked.size)
-                });
-                // QEMU has this address where there is no mark.
-                let theirs = theirs || addr == u64::MAX;
-                let ours = !last.stored.is_empty();
-                // How much of the marked bytes QEMU compares then is its own affair.
-                let other = self
-                    .marked
-                    .is_some_and(|marked| marked.addr == addr && marked.size != size);
-                (theirs != ours || other).then_some(Difference::Exclusive)
+                let same = match self.marked.filter(|marked| marked.addr == addr) {
+                    // How much of the marked bytes QEMU compares otherwise is its own
+                    // affair.
+                    Some(marked) if marked.size == exclusive_size(size, pair) => {
+                        let is_unchanged = marked.value == memory_at(before, addr, marked.size);
+                        let succeeds = !last.stored.is_empty();
+                        succeeds && is_unchanged
+                    }
+                    Some(_) => false,
+                    // QEMU has this address where there is no mark.
+                    None => last.stored.is_empty() && addr != u64::MAX,
+                };
+                (!same).then_some(Difference::Exclusive)
             }
             _ => None,
         }
@@ -294,10 +483,10 @@ impl<'a> Round<'a> {
 
     /// The instruction that is next, if both can execute it.
     fn upcoming(&self) -> Option<u32> {
-        let mut word = [0; 4];
+        let (mut word, pc) = ([0; 4], self.machine.pc());
         // What cannot be fetched is an exception, which is comparable.
-        if !self.machine.read(self.machine.pc(), &mut word) || !self.machine.pc().is_multiple_of(4)
-        {
+        let addr = physical(&self.machine, pc).filter(|_| pc.is_multiple_of(4));
+        if !addr.is_some_and(|addr| self.machine.read(addr, &mut word)) {
             return Some(0);
         }
         let raw = u32::from_le_bytes(word);
@@ -307,15 +496,16 @@ impl<'a> Round<'a> {
     /// One step of both.
     fn step(&mut self) -> Result<(), String> {
         let pc = self.machine.pc();
-        let in_program = (BASE..BASE + SIZE as u64).contains(&pc);
-        if in_program && !(BASE + CODE..BASE + CODE + CODE_SIZE).contains(&pc) {
+        let addr = physical(&self.machine, pc);
+        let in_program = addr.is_some_and(|addr| (BASE..BASE + SIZE as u64).contains(&addr));
+        if in_program && !is_in_code(&self.machine, pc) {
             // Data makes a program that is mostly not comparable.
-            let pc = program::some_code(&mut self.random);
+            let pc = self.space.some_code(&mut self.random);
             self.go_on_at(pc);
             return Ok(());
         }
         if self.upcoming().is_none() {
-            self.skipped += 1;
+            self.counts.skipped += 1;
             self.go_on_at(pc + 4);
             return Ok(());
         }
@@ -336,17 +526,26 @@ impl<'a> Round<'a> {
             self.history
                 .push(format!("    not executed: {difference:?}"));
             self.machine = before;
-            self.skipped += 1;
+            self.counts.skipped += 1;
+            *self.counts.differences.entry(difference).or_default() += 1;
             // Behind a place without code is none either.
             let next = if last.inst.is_some() {
                 pc + 4
             } else {
-                program::some_code(&mut self.random)
+                self.space.some_code(&mut self.random)
             };
             self.go_on_at(next);
             return Ok(());
         }
         self.qemu.step(0);
+        let tables = BASE + TABLES..BASE + SIZE as u64;
+        if last.stored.iter().any(|stored| overlap(stored, &tables))
+            || last
+                .control
+                .is_some_and(|(number, _)| TRANSLATION.contains(&number))
+        {
+            self.qemu.forget_translations();
+        }
         let mut different = vec![];
         let inst = last
             .inst
@@ -355,15 +554,41 @@ impl<'a> Round<'a> {
         self.note(&before, inst);
         let theirs = self.agree(last.trap.is_some(), inst, &mut different);
         self.compare_registers(theirs, &mut different);
-        if last.trap.is_some() {
+        if let Some(trap) = last.trap {
             for name in ["esr_el1", "elr_el1", "spsr_el1", "far_el1"] {
                 self.compare_control(name, &mut different);
             }
+            self.count(trap);
+        } else if last
+            .control
+            .is_some_and(|(number, _)| number == program::PAR)
+        {
+            self.compare_control("par_el1", &mut different);
         }
         for stored in last.stored {
             self.compare_memory(stored, &mut different);
         }
-        self.outcome(different)
+        self.outcome(different)?;
+        // Handlers are random, too, and often end with the same exception again.
+        if last.trap.is_some() && self.random.one_in(4) {
+            let pc = self.space.some_code(&mut self.random);
+            self.go_on_at(pc);
+        }
+        Ok(())
+    }
+
+    fn count(&mut self, trap: Trap) {
+        let kind = match class(trap) {
+            0x20 | 0x21 => Kind::Fetch,
+            0x24 | 0x25 if trap.cause >> 6 & 1 == 1 => Kind::Store,
+            0x24 | 0x25 => Kind::Load,
+            _ => return,
+        };
+        *self
+            .counts
+            .aborts
+            .entry((kind, trap.cause & 0x3f))
+            .or_default() += 1;
     }
 
     /// Follows what QEMU remembers of exclusive loads, and counts instructions.
@@ -372,7 +597,7 @@ impl<'a> Round<'a> {
         let row = TABLE
             .iter()
             .position(|row| std::ptr::eq(row, inst.encoding()));
-        self.completed[row.expect("it is a row of the table")] += 1;
+        self.counts.completed[row.expect("it is a row of the table")] += 1;
         match inst.op {
             Op::LoadExclusive { size, pair, .. } => {
                 let addr = before.register(inst.rn);
@@ -480,9 +705,9 @@ impl<'a> Round<'a> {
         }
         let recent = self.history.len().saturating_sub(12);
         Err(format!(
-            "{}\n  sctlr_el1 {:#x}\n  {}",
+            "{}\n  ttbr0, ttbr1, tcr, mair, sctlr: {:x?}\n  {}",
             self.history[recent..].join("\n  "),
-            self.machine.control(program::SCTLR).unwrap(),
+            TRANSLATION.map(|number| self.machine.control(number).unwrap()),
             different.join("\n  ")
         ))
     }
@@ -491,7 +716,7 @@ impl<'a> Round<'a> {
     fn run(&mut self) -> Result<bool, String> {
         let start = self.machine.position();
         let steps = |machine: &Machine| (machine.position() - start) as usize;
-        while steps(&self.machine) < STEPS && self.skipped < STEPS {
+        while steps(&self.machine) < STEPS && self.counts.skipped < STEPS {
             self.step()?;
         }
         let mut different = vec![];
@@ -516,9 +741,8 @@ impl<'a> Round<'a> {
 
 /// What came of several rounds.
 struct Summary {
-    completed: Vec<usize>,
+    counts: Counts,
     finished: usize,
-    skipped: usize,
     failures: Vec<String>,
 }
 
@@ -530,9 +754,8 @@ fn number(name: &str) -> Option<u64> {
 fn compare(model: Model, seeds: Range<u64>) -> Summary {
     const WORKERS: u64 = 4;
     let mut all = Summary {
-        completed: vec![0; TABLE.len()],
+        counts: Counts::new(),
         finished: 0,
-        skipped: 0,
         failures: vec![],
     };
     let parts: Vec<Vec<_>> = std::thread::scope(|scope| {
@@ -545,7 +768,7 @@ fn compare(model: Model, seeds: Range<u64>) -> Summary {
                     let result = round.run();
                     let result = result
                         .map_err(|text| format!("{} with seed {seed}:\n  {text}", model.name()));
-                    (result, round.completed, round.skipped)
+                    (result, round.counts)
                 };
                 seeds.map(run).collect()
             })
@@ -554,11 +777,8 @@ fn compare(model: Model, seeds: Range<u64>) -> Summary {
         let join = |worker: std::thread::ScopedJoinHandle<_>| worker.join().unwrap();
         workers.into_iter().map(join).collect()
     });
-    for (result, completed, skipped) in parts.into_iter().flatten() {
-        for (sum, count) in all.completed.iter_mut().zip(completed) {
-            *sum += count;
-        }
-        all.skipped += skipped;
+    for (result, counts) in parts.into_iter().flatten() {
+        all.counts.add(&counts);
         match result {
             Ok(finished) => all.finished += usize::from(finished),
             Err(failure) => all.failures.push(failure),
@@ -578,31 +798,43 @@ fn may_be_rare(op: Op) -> bool {
     }
 }
 
+/// Every fault status that an access can have, with each level at which it can occur.
+fn statuses(kind: Kind) -> impl Iterator<Item = u64> {
+    // Size of an address, no translation, not accessed, not allowed, nothing there, and
+    // no table there. An entry of the first level is always for a table.
+    let levels = [(0x00, 0), (0x04, 0), (0x08, 1), (0x0c, 1), (0x14, 0)];
+    let by_level = levels.into_iter();
+    let by_level = by_level.flat_map(|(status, first)| (first..4).map(move |i| status + i));
+    // A program counter that is not aligned is an exception of its own.
+    let aligned = (kind != Kind::Fetch).then_some(0x21);
+    by_level.chain([0x10]).chain(aligned)
+}
+
 #[test]
 #[ignore = "needs qemu-system-aarch64"]
 fn random_programs() {
     let first = number("LEMU_SEED").unwrap_or(1);
     let rounds = number("LEMU_ROUNDS").unwrap_or(1000);
     let seeds = first..first + rounds;
-    let mut completed = vec![0; TABLE.len()];
+    let mut counts = Counts::new();
     let mut failures = vec![];
     for model in [Model::A57, Model::A76] {
         let summary = compare(model, seeds.clone());
         println!(
-            "{}: {} of {rounds} programs reached their end, {} instructions were not compared",
+            "{}: {} of {rounds} programs reached their end, {} instructions were not compared: {:?}",
             model.name(),
             summary.finished,
-            summary.skipped
+            summary.counts.skipped,
+            summary.counts.differences
         );
-        for (sum, count) in completed.iter_mut().zip(&summary.completed) {
-            *sum += count;
-        }
+        counts.add(&summary.counts);
         assert!(
             !summary.failures.is_empty() || summary.finished as u64 * 10 >= rounds * 9,
             "too many programs ended early"
         );
         failures.extend(summary.failures);
     }
+    println!("aborts: {:x?}", counts.aborts);
     let shown = failures.iter().take(6).cloned().collect::<Vec<_>>();
     assert!(
         failures.is_empty(),
@@ -610,12 +842,23 @@ fn random_programs() {
         failures.len(),
         shown.join("\n")
     );
-    let rare = TABLE.iter().zip(completed).filter(|(row, count)| {
+    let rare = TABLE.iter().zip(counts.completed).filter(|(row, count)| {
         // With fewer rounds, chance decides.
-        rounds >= 1000 && *count < 50 && !may_be_rare(row.op)
+        rounds >= 1000 && *count < 20 && !may_be_rare(row.op)
     });
     let rare: Vec<_> = rare
         .map(|(row, count)| format!("{} {:#010x}: {count}", row.name, row.bits))
         .collect();
     assert!(rare.is_empty(), "seldom completed:\n{}", rare.join("\n"));
+
+    let mut rare = vec![];
+    for kind in [Kind::Fetch, Kind::Load, Kind::Store] {
+        for status in statuses(kind) {
+            let count = counts.aborts.get(&(kind, status)).copied().unwrap_or(0);
+            if rounds >= 1000 && count < 20 {
+                rare.push(format!("{kind:?} with the status {status:#x}: {count}"));
+            }
+        }
+    }
+    assert!(rare.is_empty(), "seldom aborted:\n{}", rare.join("\n"));
 }

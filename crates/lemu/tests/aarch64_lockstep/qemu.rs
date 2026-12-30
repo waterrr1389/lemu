@@ -127,6 +127,16 @@ impl Qemu {
         self.gdb.set_register(0, 33, &pstate.to_le_bytes());
     }
 
+    /// Forgets what it remembers of page tables. A program would have to ask for that by
+    /// `TLBI` after each change: until then the architecture allows a processor to use
+    /// the old tables as well as the new ones.
+    pub fn forget_translations(&mut self) {
+        // It does so when somebody watches bytes in two pages.
+        for command in ["Z2,ff8,10", "z2,ff8,10"] {
+            assert_eq!(self.gdb.ask(command), "OK");
+        }
+    }
+
     /// A system register. `None` if QEMU does not show it.
     pub fn control(&mut self, name: &str) -> Option<u64> {
         let index = *self.controls.get(&name.to_uppercase())?;
