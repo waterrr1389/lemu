@@ -6,7 +6,9 @@ may change the interface.
 
 ## Unreleased
 
-Version 0.2.0, the first to be published, will be called *Infinity*.
+## 0.2.0 *Infinity* - 2026-12-30
+
+The first version to be published.
 
 ### Added
 
