@@ -34,9 +34,9 @@ use actions::Action;
 use gpui::{prelude::*, *};
 use layout::{Layout, Panel, Split};
 use lemu::{
-    AccessKind, Computer, Location, Machine, OnHart, Program, Step, Symbols, Wait,
+    AccessKind, Computer, Location, OnHart, Program, Step, Symbols, Wait,
     history::{Accesses, Edit, Execution, Progress, Watch},
-    riscv::Board,
+    riscv::{Board, Machine},
 };
 use lemu_studio::engine::examples::EXAMPLES;
 use lemu_studio::engine::{
@@ -1289,7 +1289,7 @@ impl Studio {
             Purpose::Interrupt => {
                 let cause = u8::try_from(parse_value(text, 8)?).map_err(|e| e.to_string())?;
                 let hart = w.on_hart().hart();
-                w.send(Command::Send(lemu::Input::Interrupt { hart, cause }));
+                w.send(Command::Send(lemu::riscv::Input::Interrupt { hart, cause }));
             }
             Purpose::Step => {
                 let digits = text.chars().filter(|c| !matches!(c, ',' | '_' | ' '));

@@ -15,10 +15,10 @@ use crate::{
     run::Run,
 };
 use lemu::{
-    Computer, Input, Location, Machine, OnHart,
+    Computer, Location, OnHart,
     history::Stepper,
     riscv::{
-        Turns,
+        Input, Machine, Turns,
         nemu::{KEYS, key_code},
     },
 };
@@ -565,7 +565,7 @@ fn run(server: &mut Server, arguments: &Arguments) -> Outcome {
 }
 
 /// Why a movement ended, and what can be done about it.
-fn stopped(reason: &Reason, limit: u64, machine: OnHart) -> String {
+fn stopped(reason: &Reason, limit: u64, machine: OnHart<Machine>) -> String {
     use lemu::{Stop, Wait};
     match reason {
         Reason::Hit(_) => "at a stop".into(),

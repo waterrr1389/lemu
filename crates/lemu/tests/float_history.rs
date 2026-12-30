@@ -1,9 +1,8 @@
 //! What the past says about a program that calculates with floating point.
 
 use lemu::{
-    Computer, Config, Edit, Execution, Location, Machine, Program, Stop, Trace, Via, WrittenBy,
-    compare,
-    riscv::{Ebreak, RAM_BASE, Xlen},
+    Computer, Edit, Execution, Location, Program, Stop, Trace, Via, WrittenBy, compare,
+    riscv::{Config, Ebreak, Machine, RAM_BASE, Xlen},
 };
 
 /// A register of the only hart.

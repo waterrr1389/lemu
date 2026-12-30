@@ -2,8 +2,8 @@
 //! it, and run on.
 
 use lemu::{
-    Computer, Config, Edit, Execution, Location, Program, Stop, WrittenBy,
-    riscv::{Ebreak, RAM_BASE},
+    Computer, Edit, Execution, Location, Program, Stop, WrittenBy,
+    riscv::{Config, Ebreak, RAM_BASE},
 };
 use std::time::Instant;
 

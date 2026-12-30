@@ -4,8 +4,8 @@
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
 use lemu::{
-    Computer, Config, Machine, Stop,
-    riscv::{RAM_BASE, Xlen, float},
+    Computer, Stop,
+    riscv::{Config, Machine, RAM_BASE, Xlen, float},
 };
 use std::{arch::asm, hint::black_box};
 

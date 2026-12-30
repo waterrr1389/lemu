@@ -1,6 +1,6 @@
 //! Where a run was, taken now and then: enough to draw billions of steps.
 
-use lemu::{Computer, Machine, history::Recording};
+use lemu::{Computer, history::Recording, riscv::Machine};
 
 /// Samples kept at most.
 const MOST: usize = 4096;

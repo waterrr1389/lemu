@@ -2,8 +2,8 @@
 
 use crate::{Cause, Claim, Field, Mismatch, Reference};
 use lemu::{
-    Access, AccessKind, Computer, Config, Machine, Step,
-    riscv::{Device, Ebreak, Misaligned, Xlen},
+    Access, AccessKind, Computer, Step,
+    riscv::{Config, Device, Ebreak, Machine, Misaligned, Xlen},
 };
 use std::ffi::{CString, c_char};
 

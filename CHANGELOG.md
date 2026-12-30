@@ -11,6 +11,10 @@ may change the interface.
 - Saved executions record their instruction set, which is `riscv`, in format 5.
   Files of earlier formats still open; earlier versions of LeMU refuse the new
   ones as newer.
+- Breaking: `Machine`, `Config` and `Input` are no longer re-exported at the top
+  of the library. They are in `lemu::riscv`, where another instruction set will
+  not be mistaken for them. `OnHart` has no default machine type: write
+  `OnHart<Machine>`.
 
 ## 0.2.1 - 2026-12-30
 

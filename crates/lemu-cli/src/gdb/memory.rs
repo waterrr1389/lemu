@@ -1,7 +1,7 @@
 //! Memory at the addresses that the program uses, for somebody who may look at
 //! more of it than the program can at the moment.
 
-use lemu::{Computer, Edit, OnHart};
+use lemu::{Computer, Edit, OnHart, riscv::Machine};
 
 const PAGE: u64 = 4096;
 /// The most that is looked at in one request.
@@ -9,7 +9,7 @@ const LARGEST: u64 = 1 << 30;
 
 /// Where the bytes from `addr` on are in memory, up to the first page that is
 /// not there: physical addresses, and how many bytes lie together from each.
-pub fn places(machine: OnHart, addr: u64, size: u64) -> Vec<(u64, u64)> {
+pub fn places(machine: OnHart<Machine>, addr: u64, size: u64) -> Vec<(u64, u64)> {
     let size = size.min(LARGEST);
     let mut places: Vec<(u64, u64)> = vec![];
     let mut done = 0;
@@ -31,14 +31,14 @@ pub fn places(machine: OnHart, addr: u64, size: u64) -> Vec<(u64, u64)> {
 }
 
 /// The same if all of the bytes are there.
-pub fn whole(machine: OnHart, addr: u64, size: u64) -> Option<Vec<(u64, u64)>> {
+pub fn whole(machine: OnHart<Machine>, addr: u64, size: u64) -> Option<Vec<(u64, u64)>> {
     let places = places(machine, addr, size);
     let found: u64 = places.iter().map(|place| place.1).sum();
     (found == size).then_some(places)
 }
 
 /// The bytes from `addr` on, as many as there are. Devices have none.
-pub fn read(machine: OnHart, addr: u64, size: u64) -> Vec<u8> {
+pub fn read(machine: OnHart<Machine>, addr: u64, size: u64) -> Vec<u8> {
     let mut bytes = vec![];
     for (mut place, mut size) in places(machine, addr, size) {
         // Memory may end within what lies together, which it does with a page.
@@ -58,7 +58,7 @@ pub fn read(machine: OnHart, addr: u64, size: u64) -> Vec<u8> {
 }
 
 /// The edits that put bytes to `addr`; none if they are there already.
-pub fn write(machine: OnHart, addr: u64, bytes: &[u8]) -> Result<Vec<Edit>, String> {
+pub fn write(machine: OnHart<Machine>, addr: u64, bytes: &[u8]) -> Result<Vec<Edit>, String> {
     let places = whole(machine, addr, bytes.len() as u64)
         .ok_or_else(|| format!("there is no memory at all of the addresses from {addr:x}"))?;
     if read(machine, addr, bytes.len() as u64) == bytes {

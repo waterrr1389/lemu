@@ -15,9 +15,9 @@ mod qemu;
 mod shared;
 
 use lemu::{
-    Access, AccessKind, Computer, Config, Input, Machine, Observer, Stop, Trap,
+    Access, AccessKind, Computer, Observer, Stop, Trap,
     riscv::{
-        RAM_BASE, Turns, Xlen, csr_name, disassemble,
+        Config, Input, Machine, RAM_BASE, Turns, Xlen, csr_name, disassemble,
         float::Format,
         inst::{Inst, Op, System, TABLE},
     },

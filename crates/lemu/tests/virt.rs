@@ -1,10 +1,12 @@
 //! The machine for operating systems: devices, hart and memory together.
 
 use lemu::{
-    Computer, Config, DiskTransfer, Edit, Event, Execution, Input, Location, Machine, Observer,
-    Program, Sought, Step, Stop, Trap, Wait, WrittenBy,
+    Computer, DiskTransfer, Edit, Event, Execution, Location, Observer, Program, Sought, Step,
+    Stop, Trap, Wait, WrittenBy,
     history::{Trace, Via},
-    riscv::{Device, Ebreak, RAM_BASE, Turns, Xlen, csr_number, device::Disk},
+    riscv::{
+        Config, Device, Ebreak, Input, Machine, RAM_BASE, Turns, Xlen, csr_number, device::Disk,
+    },
 };
 
 const PLIC: u64 = 0xc00_0000;

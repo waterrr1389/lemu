@@ -1,9 +1,9 @@
 //! What the past says about a program that translates its addresses.
 
 use lemu::{
-    AccessKind, Accesses, Breakpoints, Computer, Config, Edit, Execution, Location, Machine,
-    Program, Stop, Trace, Via, Watch, WrittenBy,
-    riscv::{Ebreak, RAM_BASE, Xlen},
+    AccessKind, Accesses, Breakpoints, Computer, Edit, Execution, Location, Program, Stop, Trace,
+    Via, Watch, WrittenBy,
+    riscv::{Config, Ebreak, Machine, RAM_BASE, Xlen},
 };
 
 /// A register of the only hart.

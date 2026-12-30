@@ -1,6 +1,6 @@
 //! Moving one hart while the others take their turns.
 
-use lemu::{Computer, Machine, Observer, Symbols, Trap, history::Stepper};
+use lemu::{Computer, Observer, Symbols, Trap, history::Stepper, riscv::Machine};
 use std::sync::Arc;
 
 /// Steps after which a hart that makes none is given up. That is a second of the

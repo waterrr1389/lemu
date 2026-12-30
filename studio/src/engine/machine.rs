@@ -1,8 +1,8 @@
 //! Questions a window asks a RISC-V machine.
 
 use lemu::{
-    Computer, Machine, OnHart,
-    riscv::{self, Asm, Board, Device},
+    Computer, OnHart,
+    riscv::{self, Asm, Board, Device, Machine},
 };
 use std::time::Duration;
 
@@ -63,7 +63,7 @@ pub fn board_with(addr: u64, this: &Board) -> Option<&'static Board> {
 
 /// Reads code as the present address space has it at `addr`. What is not in it
 /// is taken from memory at the same address.
-fn read_code(machine: OnHart, addr: u64, buf: &mut [u8]) -> bool {
+fn read_code(machine: OnHart<Machine>, addr: u64, buf: &mut [u8]) -> bool {
     // An instruction may lie on two pages.
     buf.chunks_mut(2).zip(0..).all(|(half, i)| {
         let addr = addr.wrapping_add(2 * i);
@@ -74,13 +74,17 @@ fn read_code(machine: OnHart, addr: u64, buf: &mut [u8]) -> bool {
 }
 
 /// Length of the instruction at `addr`, if there is memory.
-pub fn instruction_len(machine: OnHart, addr: u64) -> Option<u8> {
+pub fn instruction_len(machine: OnHart<Machine>, addr: u64) -> Option<u8> {
     let mut first = [0; 2];
     read_code(machine, addr, &mut first).then(|| riscv::instruction_len(u16::from_le_bytes(first)))
 }
 
 /// The instruction at `addr`. `label` names the places it leads to.
-pub fn line(machine: OnHart, addr: u64, label: impl Fn(u64) -> Option<String>) -> Option<Line> {
+pub fn line(
+    machine: OnHart<Machine>,
+    addr: u64,
+    label: impl Fn(u64) -> Option<String>,
+) -> Option<Line> {
     let len = instruction_len(machine, addr)?;
     let mut bytes = [0; 4];
     if !read_code(machine, addr, &mut bytes[..usize::from(len)]) {
@@ -95,7 +99,7 @@ pub fn line(machine: OnHart, addr: u64, label: impl Fn(u64) -> Option<String>) -
 #[allow(clippy::disallowed_methods, reason = "there is one hart")]
 mod tests {
     use super::*;
-    use lemu::{Config, Program};
+    use lemu::{Program, riscv::Config};
 
     #[test]
     fn an_address_leads_to_the_machine_that_has_it() {

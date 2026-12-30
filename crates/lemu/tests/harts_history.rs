@@ -1,10 +1,9 @@
 //! What the past says about several harts that call functions.
 
 use lemu::{
-    Breakpoints, Computer, Config, Edit, Execution, Frame, HartDifference, Input, Location,
-    Machine, Recording, Stepper, Stop, Symbol, SymbolKind, Symbols, Trace, Via, compare,
-    compare_machines,
-    riscv::{Ebreak, RAM_BASE, Turns, Xlen},
+    Breakpoints, Computer, Edit, Execution, Frame, HartDifference, Location, Recording, Stepper,
+    Stop, Symbol, SymbolKind, Symbols, Trace, Via, compare, compare_machines,
+    riscv::{Config, Ebreak, Input, Machine, RAM_BASE, Turns, Xlen},
 };
 use std::sync::Arc;
 

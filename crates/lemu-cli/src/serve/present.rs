@@ -6,9 +6,9 @@ use crate::debug::{
     session::{Done, Subject, Writer},
 };
 use lemu::{
-    Access, AccessKind, Computer, Location, Machine, OnHart, Scope, WrittenBy,
+    Access, AccessKind, Computer, Location, OnHart, Scope, WrittenBy,
     history::{Comparison, Difference},
-    riscv::{Exception, disassemble},
+    riscv::{Exception, Machine, disassemble},
 };
 use serde_json::{Map, Value, json};
 
@@ -55,7 +55,7 @@ pub fn here(subject: &Subject) -> Map<String, Value> {
 }
 
 /// Says which hart it is, if there are several.
-fn of_hart(to: &mut Map<String, Value>, machine: OnHart) {
+fn of_hart(to: &mut Map<String, Value>, machine: OnHart<Machine>) {
     if machine.harts() > 1 {
         to.insert("hart".into(), machine.hart().into());
     }

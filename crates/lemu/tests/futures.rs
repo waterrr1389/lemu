@@ -1,6 +1,9 @@
 //! One past, several futures: the experiment this library exists for.
 
-use lemu::{Computer, Config, Input, Machine, Stop, riscv::Ebreak};
+use lemu::{
+    Computer, Stop,
+    riscv::{Config, Ebreak, Input, Machine},
+};
 
 /// Waits in a loop. The interrupt handler ends the run with its cause.
 const WAITING: [u32; 9] = [

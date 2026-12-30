@@ -7,7 +7,10 @@
 
 use super::{memory, packet::unhex, registers};
 use crate::debug::stops::Condition;
-use lemu::{OnHart, riscv::Xlen};
+use lemu::{
+    OnHart,
+    riscv::{Machine, Xlen},
+};
 
 /// The bits of what these compute with, whatever the machine has.
 const BITS: u32 = 64;
@@ -132,7 +135,7 @@ impl Code {
         Some(Self(ops))
     }
 
-    fn value(&self, machine: OnHart) -> Result<u64, String> {
+    fn value(&self, machine: OnHart<Machine>) -> Result<u64, String> {
         const EMPTY: &str = "the condition uses a value that it has not computed";
         let mut stack: Vec<u64> = vec![];
         let mut next = 0;
@@ -233,7 +236,7 @@ fn little(bytes: &[u8]) -> u64 {
 }
 
 /// What GDB would get if it asked for this memory.
-fn load(machine: OnHart, addr: u64, size: u8) -> Result<u64, String> {
+fn load(machine: OnHart<Machine>, addr: u64, size: u8) -> Result<u64, String> {
     let addr = match machine.xlen() {
         // What was computed with more bits may have left the address space.
         Xlen::Rv32 => u64::from(addr as u32),
@@ -271,7 +274,7 @@ impl Conditions {
 
 impl Condition for Conditions {
     /// One that holds is enough.
-    fn holds(&self, machine: OnHart) -> Result<bool, String> {
+    fn holds(&self, machine: OnHart<Machine>) -> Result<bool, String> {
         for code in &self.0 {
             if code.value(machine)? != 0 {
                 return Ok(true);
@@ -284,7 +287,7 @@ impl Condition for Conditions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lemu::{Config, Edit, Execution, Machine, Program};
+    use lemu::{Edit, Execution, Program, riscv::Config};
 
     const MINUS_ONE: u64 = u64::MAX;
     const LOWEST: u64 = 1 << 63;

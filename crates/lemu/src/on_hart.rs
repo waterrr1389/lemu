@@ -1,16 +1,16 @@
 //! A computer as one of its harts sees it.
 
-use crate::{Computer, Machine, Page, Scope, Symbols};
+use crate::{Computer, Page, Scope, Symbols};
 use std::ops::Deref;
 
 /// A computer, and the hart that is meant by its registers and addresses.
 ///
-/// [`Machine`] has the same short names for the hart that makes the next step. That
+/// [`Machine`](crate::riscv::Machine) has the same short names for the hart that makes the next step. That
 /// is another one after every turn, so a tool that shows or examines one hart is
 /// better off with this. What belongs to all harts is there, too.
 ///
 /// ```
-/// use lemu::{Computer, Config, Machine, OnHart};
+/// use lemu::{Computer, OnHart, riscv::{Config, Machine}};
 ///
 /// let mut machine = Machine::new(Config { harts: 2, ..Config::default() })?;
 /// machine.set_register_of(1, 10, 42);
@@ -22,7 +22,7 @@ use std::ops::Deref;
 /// assert_eq!(on.position(), machine.position());
 /// # Ok::<(), String>(())
 /// ```
-pub struct OnHart<'a, C = Machine> {
+pub struct OnHart<'a, C> {
     computer: &'a C,
     hart: u8,
 }

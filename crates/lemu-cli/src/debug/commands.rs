@@ -10,9 +10,9 @@ use super::{
 };
 use crate::{load::SymbolFile, number, picture};
 use lemu::{
-    Accesses, Computer, Input, Location, Machine, OnHart, Symbols, WrittenBy,
+    Accesses, Computer, Location, OnHart, Symbols, WrittenBy,
     history::Stepper,
-    riscv::{float, nemu::key_code},
+    riscv::{Input, Machine, float, nemu::key_code},
 };
 use std::{fmt::Write as _, path::Path, sync::Arc};
 

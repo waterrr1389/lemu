@@ -11,7 +11,7 @@ mod session;
 
 pub use session::{Place, Reopening, Session};
 
-use lemu::{Computer, Edit, Input, Location};
+use lemu::{Computer, Edit, Location, riscv::Input};
 use std::cell::RefCell;
 
 #[derive(Default)]

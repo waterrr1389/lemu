@@ -2,8 +2,8 @@
 #![allow(clippy::single_range_in_vec_init)]
 
 use lemu::{
-    Computer, Config, Edit, Execution, HartDifference, Input, Machine, Program, Stop, compare,
-    compare_machines, riscv::Ebreak,
+    Computer, Edit, Execution, HartDifference, Program, Stop, compare, compare_machines,
+    riscv::{Config, Ebreak, Input, Machine},
 };
 
 const DATA: u64 = 0x8000_1000;

@@ -9,8 +9,8 @@ use crate::{
 };
 use clap::Args;
 use lemu::{
-    Computer, Execution, Input, Machine, OnHart, Saved, Stop, Wait,
-    riscv::{Device, Exception, device::STEPS_PER_TICK},
+    Computer, Execution, OnHart, Saved, Stop, Wait,
+    riscv::{Device, Exception, Input, Machine, device::STEPS_PER_TICK},
 };
 use std::{
     fs,
@@ -603,7 +603,7 @@ fn stdin_is_file() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lemu::{Config, riscv::RAM_BASE};
+    use lemu::riscv::{Config, RAM_BASE};
 
     /// The first hart sleeps until its timer rings after 100 ms, again and
     /// again. Others do as `other` says.

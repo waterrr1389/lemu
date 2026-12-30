@@ -6,8 +6,8 @@
 //! Run with `cargo run --example experiment`.
 
 use lemu::{
-    Computer, Config, Edit, Execution, Input, Location, Machine, Program, Stop, Trace, Via,
-    WrittenBy, compare, riscv::Ebreak,
+    Computer, Edit, Execution, Location, Program, Stop, Trace, Via, WrittenBy, compare,
+    riscv::{Config, Ebreak, Input, Machine},
 };
 
 /// Source in `studio/demo/monitor.c`.

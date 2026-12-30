@@ -1,7 +1,7 @@
 use lemu::{
-    Access, AccessKind, Computer, Config, Input, Machine, Step, Stop, Trap, Wait,
+    Access, AccessKind, Computer, Step, Stop, Trap, Wait,
     riscv::{
-        Exception, Xlen, float,
+        Config, Exception, Input, Machine, Xlen, float,
         inst::{Inst, Op},
         instruction_len,
     },

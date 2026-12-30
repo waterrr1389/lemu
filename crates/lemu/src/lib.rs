@@ -21,7 +21,7 @@
 //!
 //! # What it means that a computer is a value
 //!
-//! A [`Machine`] holds everything that decides what happens next: registers,
+//! A [`Machine`](riscv::Machine) holds everything that decides what happens next: registers,
 //! memory, devices, its clock, and input that has arrived but was not read yet.
 //! `clone` gives a second computer, and neither ever notices the other. `==`
 //! tells whether two of them will do the same from here on.
@@ -39,8 +39,8 @@
 //!
 //! - [`Program`] loads an ELF file or a flat image and makes the machine it was
 //!   built for. [`Board`](riscv::Board) lists the machines that are ready, and
-//!   [`Config`] describes any other.
-//! - [`Machine`] runs, and its [`Snapshot`] starts any number of futures from one
+//!   [`Config`](riscv::Config) describes any other.
+//! - [`Machine`](riscv::Machine) runs, and its [`Snapshot`] starts any number of futures from one
 //!   instant. A copy shares memory until one side writes to it.
 //! - [`Execution`] is a machine that remembers its past. Its [`Recording`] gives
 //!   back every position, finds the [last write](Recording::last_write) to a
@@ -82,7 +82,6 @@ pub use history::{
 pub use observe::{Access, AccessKind, DiskTransfer, Observer, Step, Trap};
 pub use on_hart::OnHart;
 pub use program::{Program, Segment};
-pub use riscv::{Config, Input, Machine};
 pub use saved::{Opening, Saved, Source};
 pub use symbols::{Scope, Symbol, SymbolKind, Symbols, UserProgram};
 

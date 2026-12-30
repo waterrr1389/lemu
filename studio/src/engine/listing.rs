@@ -1,7 +1,7 @@
 //! The program as rows of instructions.
 
 use super::machine::instruction_len;
-use lemu::{Machine, OnHart, Scope, Symbols};
+use lemu::{OnHart, Scope, Symbols, riscv::Machine};
 use std::{collections::BTreeSet, ops::Range};
 
 /// Instructions added around code that the program did not declare.
@@ -22,7 +22,7 @@ pub struct Listing {
 }
 
 impl Listing {
-    pub fn new(state: OnHart, symbols: &Symbols) -> Self {
+    pub fn new(state: OnHart<Machine>, symbols: &Symbols) -> Self {
         let mut listing = Self::default();
         let names = state.scope(symbols);
         for range in symbols.code() {
@@ -71,7 +71,7 @@ impl Listing {
     /// Whether the rows from `addr` on are the instructions that are there now.
     /// Programs also execute what they were not declared to contain, and one
     /// address can be different code in every process.
-    pub fn fits(&self, addr: u64, state: OnHart, symbols: &Symbols) -> bool {
+    pub fn fits(&self, addr: u64, state: OnHart<Machine>, symbols: &Symbols) -> bool {
         let (found, end) = Self::found(addr, state, symbols);
         let rows = &self.rows[self.between(addr, end)];
         // Only declared code may end earlier.
@@ -81,7 +81,7 @@ impl Listing {
     }
 
     /// Replaces the rows from `addr` on by the instructions that are there now.
-    pub fn include(&mut self, addr: u64, state: OnHart, symbols: &Symbols) {
+    pub fn include(&mut self, addr: u64, state: OnHart<Machine>, symbols: &Symbols) {
         let (found, end) = Self::found(addr, state, symbols);
         let old = self.between(addr, end);
         self.rows.splice(old, found.rows);
@@ -93,7 +93,7 @@ impl Listing {
     }
 
     /// Some instructions from `addr` on, and where they end.
-    fn found(addr: u64, state: OnHart, symbols: &Symbols) -> (Self, u64) {
+    fn found(addr: u64, state: OnHart<Machine>, symbols: &Symbols) -> (Self, u64) {
         let mut found = Self::default();
         let names = state.scope(symbols);
         // As in the whole listing, a function begins where it says.

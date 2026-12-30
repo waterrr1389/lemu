@@ -1,10 +1,10 @@
 //! Going back, trying something else from there, and finding who did it.
 
 use lemu::{
-    Accesses, Breakpoints, Computer, Config, Edit, Execution, Input, Location, Machine, Observer,
-    Program, Progress, Recording, Stop, Trace, Wait, Watch, WrittenBy,
+    Accesses, Breakpoints, Computer, Edit, Execution, Location, Observer, Program, Progress,
+    Recording, Stop, Trace, Wait, Watch, WrittenBy,
     history::Nearby,
-    riscv::{Device, Ebreak, RAM_BASE},
+    riscv::{Config, Device, Ebreak, Input, Machine, RAM_BASE},
 };
 use std::sync::Arc;
 

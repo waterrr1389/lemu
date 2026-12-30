@@ -11,9 +11,9 @@
 
 use crate::ffi::copy_out;
 use lemu::{
-    Computer, Config, Input, Machine, Step, Stop, Wait,
+    Computer, Step, Stop, Wait,
     riscv::{
-        Ebreak, Exception, RAM_BASE, Xlen,
+        Config, Ebreak, Exception, Input, Machine, RAM_BASE, Xlen,
         inst::{Inst, Op},
     },
 };

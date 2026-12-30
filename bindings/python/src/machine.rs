@@ -5,9 +5,9 @@ use crate::{
     results::{Difference, Instruction, Screen, Step, Stop, Stopped, Write},
 };
 use lemu::{
-    Breakpoints, Computer, Edit, Execution, Input, Location, Lookout, Observer, OnHart, Program,
-    Saved, Source,
-    riscv::{Turns, csr_number, disassemble, instruction_len, nemu::key_code},
+    Breakpoints, Computer, Edit, Execution, Location, Lookout, Observer, OnHart, Program, Saved,
+    Source,
+    riscv::{Input, Turns, csr_number, disassemble, instruction_len, nemu::key_code},
 };
 use pyo3::{
     exceptions::{PyIndexError, PyKeyError, PyValueError},
@@ -24,7 +24,7 @@ const SLICE: u64 = 1 << 25;
 pub struct Machine {
     source: Arc<Source>,
     program: Arc<Program>,
-    run: Execution<lemu::Machine>,
+    run: Execution<lemu::riscv::Machine>,
     /// Where a run with these breakpoints ended because the machine waits. What comes
     /// next may wake a hart that stands at one of them, which only this lookout counts.
     waited: Option<(u64, Breakpoints, Lookout)>,
@@ -41,11 +41,11 @@ fn refuse(error: String) -> PyErr {
 }
 
 impl Machine {
-    fn machine(&self) -> &lemu::Machine {
+    fn machine(&self) -> &lemu::riscv::Machine {
         self.run.machine()
     }
 
-    fn on(&self, hart: u8) -> OnHart<'_> {
+    fn on(&self, hart: u8) -> OnHart<'_, lemu::riscv::Machine> {
         OnHart::new(self.machine(), hart)
     }
 
@@ -89,7 +89,7 @@ impl Machine {
         self.run.edit(edit).map_err(refuse)
     }
 
-    fn place(&self, on: &OnHart) -> String {
+    fn place(&self, on: &OnHart<lemu::riscv::Machine>) -> String {
         let label = self.program.symbols.label(on.pc());
         label.unwrap_or_else(|| format!("{:#x}", on.pc()))
     }
@@ -100,7 +100,7 @@ impl Machine {
         &mut self,
         py: Python<'_>,
         limit: Option<u64>,
-        observer: &mut (impl Observer<lemu::Machine> + Send),
+        observer: &mut (impl Observer<lemu::riscv::Machine> + Send),
     ) -> PyResult<lemu::Stop<lemu::riscv::Exception>> {
         let end = limit.map_or(u64::MAX, |limit| self.run.position().saturating_add(limit));
         loop {

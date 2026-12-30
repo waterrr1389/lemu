@@ -4,7 +4,7 @@
 //!
 //! `cargo run --example last_write`
 
-use lemu::{Edit, Execution, Input, Location, Program, Step, Stop, WrittenBy};
+use lemu::{Edit, Execution, Location, Program, Step, Stop, WrittenBy, riscv::Input};
 
 /// Its source is `web/programs/system-nemu.c`.
 const SYSTEM: &[u8] = include_bytes!("../../../web/programs/system-nemu.elf");

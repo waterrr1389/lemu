@@ -12,9 +12,9 @@ use super::{
     stops::Stops,
 };
 use lemu::{
-    Access, AccessKind, Computer, Location, Machine, Observer, OnHart, Snapshot, Step, Symbols,
-    Trap,
+    Access, AccessKind, Computer, Location, Observer, OnHart, Snapshot, Step, Symbols, Trap,
     history::{Edit, Event, Hit, Progress, Recording, Trace, WrittenBy},
+    riscv::Machine,
 };
 use std::{
     ops::Range,
@@ -697,7 +697,7 @@ fn moment(recording: &Recording<Machine>, position: u64) -> Option<Moment> {
 mod tests {
     use super::*;
     use lemu::history::Breakpoints;
-    use lemu::{Input, Program, history::Execution};
+    use lemu::{Program, history::Execution, riscv::Input};
     use std::{
         sync::mpsc::{Receiver, channel},
         time::Duration,
@@ -1034,7 +1034,7 @@ mod tests {
         fn three_harts(steps: u64) -> (Execution<Machine>, Vec<Step>) {
             let bytes: Vec<u8> = CALLERS.iter().flat_map(|i| i.to_le_bytes()).collect();
             let program = Program::flat("test", &bytes, BASE).unwrap();
-            let config = lemu::Config {
+            let config = lemu::riscv::Config {
                 harts: 3,
                 turns: lemu::riscv::Turns {
                     mean: 4,
@@ -1149,7 +1149,7 @@ mod tests {
             let bytes: Vec<u8> = code.iter().flat_map(|i| i.to_le_bytes()).collect();
             let program = Program::flat("test", &bytes, BASE).unwrap();
             for hart in 0..3 {
-                let config = lemu::Config {
+                let config = lemu::riscv::Config {
                     harts: 3,
                     ..Default::default()
                 };

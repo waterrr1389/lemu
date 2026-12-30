@@ -14,7 +14,7 @@ const ON_DEMAND: u64 = u64::MAX;
 /// is always complete. It costs a few percent of speed.
 ///
 /// ```
-/// use lemu::{Execution, Input, Program, Stop};
+/// use lemu::{Execution, Program, Stop, riscv::Input};
 ///
 /// let code: [u32; 4] = [
 ///     0x100002b7, // lui t0, 0x10000

@@ -5,7 +5,10 @@
 
 #![cfg(unix)]
 
-use lemu::{Computer, Config, Machine, riscv::RAM_BASE};
+use lemu::{
+    Computer,
+    riscv::{Config, Machine, RAM_BASE},
+};
 use std::{
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixStream,

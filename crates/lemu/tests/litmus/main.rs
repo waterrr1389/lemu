@@ -15,8 +15,8 @@
 //! `LEMU_LITMUS` names a checkout of the commit for the test that runs them all.
 
 use lemu::{
-    Computer, Config, Input, Machine, Stop,
-    riscv::{RAM_BASE, REGISTERS, Xlen},
+    Computer, Stop,
+    riscv::{Config, Input, Machine, RAM_BASE, REGISTERS, Xlen},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},

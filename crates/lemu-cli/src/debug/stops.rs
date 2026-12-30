@@ -1,17 +1,17 @@
 //! Places and events at which the debugger pauses, forwards and backwards.
 
 use super::expr::{Expr, Owner, Reads};
-use lemu::{Access, Accesses, Computer, Machine, Observer, OnHart, Watch};
+use lemu::{Access, Accesses, Computer, Observer, OnHart, Watch, riscv::Machine};
 use std::{fmt::Debug, ops::Range, sync::Arc};
 
 /// What has to hold at a place, in whichever language it was said.
 pub trait Condition: Debug + Send + Sync {
     /// An error says why that cannot be told.
-    fn holds(&self, machine: OnHart) -> Result<bool, String>;
+    fn holds(&self, machine: OnHart<Machine>) -> Result<bool, String>;
 }
 
 impl Condition for Expr {
-    fn holds(&self, machine: OnHart) -> Result<bool, String> {
+    fn holds(&self, machine: OnHart<Machine>) -> Result<bool, String> {
         self.eval(machine).map(|value| value != 0)
     }
 }
@@ -130,7 +130,7 @@ pub fn only_writes(points: &[Point]) -> Option<Vec<Watch>> {
 }
 
 /// The place that a hart stands at, if there is one, whichever hart goes on next.
-pub fn place_of(points: &[Point], machine: OnHart) -> Option<Hit> {
+pub fn place_of(points: &[Point], machine: OnHart<Machine>) -> Option<Hit> {
     let mut lookout = Lookout::first(points, machine.position(), 0, vec![]);
     lookout.look_for_places(machine);
     lookout.hit
@@ -272,7 +272,7 @@ impl<'a> Lookout<'a> {
     }
 
     /// Looks whether the hart stands at a place.
-    fn look_for_places(&mut self, machine: OnHart) {
+    fn look_for_places(&mut self, machine: OnHart<Machine>) {
         let (at, pc) = ((machine.position(), machine.hart()), machine.pc());
         for (index, point) in self.points.iter().enumerate() {
             if let Kind::Code {

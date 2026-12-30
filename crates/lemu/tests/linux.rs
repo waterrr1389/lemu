@@ -1,8 +1,8 @@
 //! Linux behind OpenSBI, with a disk. `linux/README.md` says how to build it.
 
 use lemu::{
-    Access, AccessKind, Computer, Execution, Input, Location, Machine, Observer, Source, Stop,
-    WrittenBy, riscv::Turns,
+    Access, AccessKind, Computer, Execution, Location, Observer, Source, Stop, WrittenBy,
+    riscv::{Input, Machine, Turns},
 };
 
 /// Lets the shell carry out a line, or start if there is none, and gives what

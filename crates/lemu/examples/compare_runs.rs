@@ -4,7 +4,10 @@
 //!
 //! `cargo run --example compare_runs`
 
-use lemu::{Execution, Input, Machine, Program, Recording, Stop, compare};
+use lemu::{
+    Execution, Program, Recording, Stop, compare,
+    riscv::{Input, Machine},
+};
 
 /// Its source is `studio/demo/monitor.c`.
 const MONITOR: &[u8] = include_bytes!("../../../studio/demo/monitor.elf");

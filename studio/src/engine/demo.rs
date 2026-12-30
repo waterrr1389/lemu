@@ -42,9 +42,9 @@ pub fn faulty_inputs() -> Vec<u64> {
 mod tests {
     use super::*;
     use lemu::{
-        Computer, Input, Location, Machine, Program, Stop, Symbols,
+        Computer, Location, Program, Stop, Symbols,
         history::{Execution, WrittenBy},
-        riscv::Board,
+        riscv::{Board, Input, Machine},
     };
 
     /// Runs the example to its end, which has to come with this exit code.

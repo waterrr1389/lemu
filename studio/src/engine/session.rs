@@ -13,8 +13,9 @@ use super::{
     stops::Stops,
 };
 use lemu::{
-    Access, Computer, Input, Machine, Observer, OnHart, Snapshot, Stop, Symbols, Trap, Wait,
+    Access, Computer, Observer, OnHart, Snapshot, Stop, Symbols, Trap, Wait,
     history::{Edit, Event, Execution, Lookout, Recording},
+    riscv::{Input, Machine},
 };
 use std::{
     collections::BTreeSet,

@@ -1,9 +1,9 @@
 //! Who wrote a value, from what, and inside which call.
 
 use lemu::{
-    AccessKind, Computer, Config, Edit, Execution, Flow, Frame, Input, Location, Machine, Program,
-    Step, Stop, Symbol, SymbolKind, Symbols, Trace, Via, Wait, WrittenBy,
-    riscv::{Ebreak, RAM_BASE, Xlen},
+    AccessKind, Computer, Edit, Execution, Flow, Frame, Location, Program, Step, Stop, Symbol,
+    SymbolKind, Symbols, Trace, Via, Wait, WrittenBy,
+    riscv::{Config, Ebreak, Input, Machine, RAM_BASE, Xlen},
 };
 use std::sync::Arc;
 

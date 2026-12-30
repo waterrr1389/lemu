@@ -2,7 +2,7 @@
 
 use super::packet::{LARGEST, hex, unhex};
 use crate::debug::{Debugger, commands};
-use lemu::{Machine, history::compare_machines};
+use lemu::{history::compare_machines, riscv::Machine};
 
 /// What to do after a command that has led elsewhere.
 pub const ARRIVAL: &str = "GDB follows with its next movement: `stepi` ends right there.";

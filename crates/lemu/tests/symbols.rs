@@ -1,8 +1,8 @@
 //! Which names count where programs share addresses.
 
 use lemu::{
-    Computer, Config, Machine, Program, Symbols,
-    riscv::{RAM_BASE, Xlen},
+    Computer, Program, Symbols,
+    riscv::{Config, Machine, RAM_BASE, Xlen},
 };
 
 /// Linked for the start of RAM, with less than a page of code.

@@ -1,9 +1,9 @@
 //! RISC-V programs as loaded from a file, with their symbols.
 
 use crate::{
-    Computer, Config, Machine, Saved, Symbols,
+    Computer, Saved, Symbols,
     elf::{self, Elf},
-    riscv::{RAM_BASE, Xlen},
+    riscv::{Config, Machine, RAM_BASE, Xlen},
 };
 use std::{ops::Range, sync::Arc};
 

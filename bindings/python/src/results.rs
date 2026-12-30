@@ -143,7 +143,7 @@ impl Step {
         step: lemu::Step,
         position: u64,
         text: Option<String>,
-        machine: &lemu::Machine,
+        machine: &lemu::riscv::Machine,
     ) -> Self {
         let names = machine.isa().registers;
         let registers = step.registers.iter();
@@ -254,14 +254,14 @@ pub struct HartDifference {
 }
 
 impl HartDifference {
-    fn between(a: OnHart, b: OnHart) -> Self {
+    fn between(a: OnHart<lemu::riscv::Machine>, b: OnHart<lemu::riscv::Machine>) -> Self {
         type Values = Vec<(String, u64)>;
-        let registers = |on: OnHart| -> Values {
+        let registers = |on: OnHart<lemu::riscv::Machine>| -> Values {
             let names = on.isa().registers.iter().map(|&name| name.into());
             let named = names.zip((0..).map(|index| on.register(index)));
             named.chain([("pc".into(), on.pc())]).collect()
         };
-        let controls = |on: OnHart| -> Values {
+        let controls = |on: OnHart<lemu::riscv::Machine>| -> Values {
             let all = on.controls().into_iter();
             all.filter_map(|(index, name)| Some((name, on.control(index)?)))
                 .collect()
@@ -309,7 +309,7 @@ pub struct Difference {
 
 impl Difference {
     /// Of two machines with the same number of harts.
-    pub fn between(a: &lemu::Machine, b: &lemu::Machine) -> Self {
+    pub fn between(a: &lemu::riscv::Machine, b: &lemu::riscv::Machine) -> Self {
         let harts = (0..a.harts())
             .map(|hart| HartDifference::between(OnHart::new(a, hart), OnHart::new(b, hart)));
         let harts: Vec<_> = harts.collect();
@@ -340,8 +340,8 @@ impl Difference {
 /// Narrows a range in which two machines differ down to the bytes that do.
 /// Memory that only one of them has differs as a whole.
 fn differing_bytes(
-    a: &lemu::Machine,
-    b: &lemu::Machine,
+    a: &lemu::riscv::Machine,
+    b: &lemu::riscv::Machine,
     range: std::ops::Range<u64>,
 ) -> Vec<(u64, u64)> {
     const PART: u64 = 1 << 16;

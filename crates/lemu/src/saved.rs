@@ -36,8 +36,8 @@
 //! Version 4 has no instruction set: it is `riscv`.
 
 use crate::{
-    Computer, Config, Edit, Event, Execution, Input, Machine, Program, Repeat,
-    riscv::{Board, Turns, Xlen},
+    Computer, Edit, Event, Execution, Program, Repeat,
+    riscv::{Board, Config, Input, Machine, Turns, Xlen},
 };
 
 const MAGIC: &[u8] = b"LEMU";

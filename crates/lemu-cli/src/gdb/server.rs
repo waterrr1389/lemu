@@ -17,8 +17,8 @@ use crate::{
     run::{BURST, Console, Due, Run},
 };
 use lemu::{
-    Accesses, Computer, Edit, Machine, OnHart, Stop, Watch,
-    riscv::{Exception, instruction_len},
+    Accesses, Computer, Edit, OnHart, Stop, Watch,
+    riscv::{Exception, Machine, instruction_len},
 };
 use std::{
     ops::Range,
@@ -108,7 +108,7 @@ impl Mark {
     }
 
     /// What a machine has in the watched places.
-    fn bytes(&self, machine: OnHart) -> Vec<u8> {
+    fn bytes(&self, machine: OnHart<Machine>) -> Vec<u8> {
         let places = self.places.iter();
         let bytes = places.flat_map(|&(addr, size)| {
             let mut bytes = vec![0; size as usize];
@@ -248,7 +248,7 @@ fn movement(range: Option<&Range<u64>>) -> Movement {
 }
 
 /// Whether the instruction at `next` is the one behind that at `addr`.
-fn follows(machine: OnHart, addr: u64, next: u64) -> bool {
+fn follows(machine: OnHart<Machine>, addr: u64, next: u64) -> bool {
     let size = match memory::read(machine, addr, 2)[..] {
         [low, high] => instruction_len(u16::from_le_bytes([low, high])),
         _ => return false,
@@ -300,7 +300,7 @@ impl Server {
     }
 
     /// The machine that GDB sees.
-    fn machine(&self) -> OnHart<'_> {
+    fn machine(&self) -> OnHart<'_, Machine> {
         let here = || self.debugger.subject().timeline.machine();
         OnHart::new(self.left.as_deref().unwrap_or_else(here), self.hart)
     }

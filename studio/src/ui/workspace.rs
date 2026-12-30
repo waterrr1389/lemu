@@ -2,7 +2,9 @@
 
 use super::{screen::ScreenView, text_input::TextInput, viewport::Viewport, *};
 use lemu::{
-    Computer, Config, Input, Isa, OnHart, Saved, Snapshot, Symbols, history::Event, riscv::Board,
+    Computer, Isa, OnHart, Saved, Snapshot, Symbols,
+    history::Event,
+    riscv::{Board, Config, Input},
 };
 use lemu_studio::engine::{
     harts::Move,
@@ -576,7 +578,7 @@ impl Workspace {
     }
 
     /// The state, as the hart sees it that is looked at.
-    pub fn on_hart(&self) -> OnHart<'_> {
+    pub fn on_hart(&self) -> OnHart<'_, Machine> {
         OnHart::new(self.state(), self.hart)
     }
 

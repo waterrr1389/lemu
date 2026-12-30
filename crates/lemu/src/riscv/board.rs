@@ -116,7 +116,7 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Machine, Symbol, SymbolKind, Symbols};
+    use crate::{Symbol, SymbolKind, Symbols, riscv::Machine};
     use std::sync::Arc;
 
     #[test]

@@ -5,8 +5,8 @@
 //! `cargo run --example device`
 
 use lemu::{
-    Access, AccessKind, Computer, Config, Input, Machine, Observer, Program, Stop, Wait,
-    riscv::{Device, Ebreak},
+    Access, AccessKind, Computer, Observer, Program, Stop, Wait,
+    riscv::{Config, Device, Ebreak, Input, Machine},
 };
 
 /// Its source is `studio/demo/monitor.c`.

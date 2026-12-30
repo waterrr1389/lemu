@@ -649,7 +649,10 @@ impl Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lemu::{Config, Edit, Execution, Machine, Program, Symbol, SymbolKind};
+    use lemu::{
+        Edit, Execution, Program, Symbol, SymbolKind,
+        riscv::{Config, Machine},
+    };
 
     fn symbols() -> Symbols {
         let object = |name: &str, addr| Symbol {

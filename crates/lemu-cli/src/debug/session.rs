@@ -13,9 +13,10 @@ use crate::{
     number,
 };
 use lemu::{
-    Accesses, Computer, Edit, Execution, Flow, Location, Machine, OnHart, Program, Scope, Source,
-    Step, Stop, Symbols, Watch, WrittenBy,
+    Accesses, Computer, Edit, Execution, Flow, Location, OnHart, Program, Scope, Source, Step,
+    Stop, Symbols, Watch, WrittenBy,
     history::{Frame, Hop, Trace, Via},
+    riscv::Machine,
 };
 use std::{
     path::Path,
@@ -63,7 +64,7 @@ pub struct Done {
 
 impl Done {
     /// The machine, as the hart saw it that made the step.
-    pub fn machine(&self) -> OnHart<'_> {
+    pub fn machine(&self) -> OnHart<'_, Machine> {
         OnHart::new(&self.machine, self.step.hart)
     }
 }
@@ -95,7 +96,7 @@ impl Subject {
         })
     }
 
-    pub fn machine(&self) -> OnHart<'_> {
+    pub fn machine(&self) -> OnHart<'_, Machine> {
         OnHart::new(self.timeline.machine(), self.timeline.hart())
     }
 

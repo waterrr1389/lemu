@@ -4,7 +4,7 @@ use super::*;
 use core::prelude::v1::test;
 use gpui::TestAppContext;
 use layout::Group;
-use lemu::{Input, history::Event};
+use lemu::{history::Event, riscv::Input};
 use lemu_studio::engine::{examples::EXAMPLES, session::Cause};
 use std::time::{Duration, Instant};
 

@@ -6,10 +6,10 @@ use super::{
 };
 use crate::run::Due;
 use lemu::{
-    Access, Computer, Edit, Event, Execution, Flow, Input, Machine, Observer, OnHart, Progress,
-    Recording, Step, Stop, Trap, Wait, Watch,
+    Access, Computer, Edit, Event, Execution, Flow, Observer, OnHart, Progress, Recording, Step,
+    Stop, Trap, Wait, Watch,
     history::{Nearby, Stepper},
-    riscv::Exception,
+    riscv::{Exception, Input, Machine},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -179,7 +179,7 @@ struct Context {
 }
 
 impl Context {
-    fn of(machine: OnHart) -> Self {
+    fn of(machine: OnHart<Machine>) -> Self {
         Self {
             pc: machine.pc(),
             stack: machine.register(machine.isa().stack_pointer),
@@ -1057,8 +1057,8 @@ mod tests {
         *,
     };
     use lemu::{
-        Accesses, Config, Program, Step, Symbols,
-        riscv::{Turns, Xlen},
+        Accesses, Program, Step, Symbols,
+        riscv::{Config, Turns, Xlen},
     };
     use std::sync::Mutex;
 

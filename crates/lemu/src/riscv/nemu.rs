@@ -76,7 +76,10 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Access, AccessKind, Computer, Input, Machine, Observer, Stop};
+    use crate::{
+        Access, AccessKind, Computer, Observer, Stop,
+        riscv::{Input, Machine},
+    };
 
     /// Runs instructions on the NEMU machine and lists the accesses to devices.
     fn accesses(program: &[u32], inputs: &[Input]) -> (Machine, Vec<Access>) {

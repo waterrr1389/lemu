@@ -686,7 +686,7 @@ mod tests {
     #[test]
     fn the_end_of_the_output_does_not_depend_on_the_parts_of_a_run() {
         let recording = |parts: &[usize]| {
-            let mut machine = crate::Machine::new(crate::Config::default()).unwrap();
+            let mut machine = crate::riscv::Machine::new(crate::riscv::Config::default()).unwrap();
             let mut recording = Recording::new(&mut machine);
             let mut bytes = (0..).map(|i: u32| (i % 251) as u8);
             for &part in parts {
@@ -697,7 +697,7 @@ mod tests {
         };
         let once = recording(&[2 * OUTPUT + 9]);
         let parts = recording(&[OUTPUT + 7, OUTPUT, 2]);
-        let kept = |recording: &Recording<crate::Machine>| recording.output().len();
+        let kept = |recording: &Recording<crate::riscv::Machine>| recording.output().len();
         assert_ne!(kept(&once), kept(&parts));
         assert_eq!(once.output_tail(), parts.output_tail());
     }

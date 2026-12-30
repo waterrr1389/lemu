@@ -1,6 +1,6 @@
 //! Where machines stop, also in programs that share their addresses.
 
-use lemu::{OnHart, Symbols, history::Breakpoints};
+use lemu::{OnHart, Symbols, history::Breakpoints, riscv::Machine};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Breakpoints and watches. A breakpoint may belong to programs that an
@@ -56,7 +56,7 @@ impl Stops {
 
     /// Whether there is a breakpoint at `addr` that counts in the process that
     /// the hart is in.
-    pub fn stops_at(&self, addr: u64, machine: OnHart, symbols: &Symbols) -> bool {
+    pub fn stops_at(&self, addr: u64, machine: OnHart<Machine>, symbols: &Symbols) -> bool {
         if !self.places.code.contains(&addr) {
             return false;
         }
@@ -70,7 +70,7 @@ impl Stops {
     }
 
     /// Whether a breakpoint that the hart arrived at is one of another process.
-    pub fn is_foreign(&self, machine: OnHart, symbols: &Symbols) -> bool {
+    pub fn is_foreign(&self, machine: OnHart<Machine>, symbols: &Symbols) -> bool {
         let pc = machine.pc();
         self.places.code.contains(&pc) && !self.stops_at(pc, machine, symbols)
     }

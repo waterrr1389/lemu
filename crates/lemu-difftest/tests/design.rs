@@ -2,8 +2,8 @@
 //! seen through the older interface, where such instructions are skipped.
 
 use lemu::{
-    Access, AccessKind, Computer, Config, Input, Machine, Step,
-    riscv::{Device, Ebreak, Misaligned, RAM_BASE},
+    Access, AccessKind, Computer, Step,
+    riscv::{Config, Device, Ebreak, Input, Machine, Misaligned, RAM_BASE},
 };
 use lemu_difftest::{
     Cause, Claim, Field, Reference,

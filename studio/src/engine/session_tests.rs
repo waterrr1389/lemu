@@ -1,8 +1,8 @@
 use super::*;
 use lemu::{
-    Config, Program,
+    Program,
     history::{Accesses, Breakpoints, Watch},
-    riscv::{Board, RAM_BASE},
+    riscv::{Board, Config, RAM_BASE},
 };
 
 const PORT: u32 = 0x1000_02b7; // lui t0, 0x10000

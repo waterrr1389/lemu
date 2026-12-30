@@ -4,7 +4,7 @@
 //!
 //! `cargo run --example count`
 
-use lemu::{Computer, Machine, Observer, Program, Stop, Symbols, Trap};
+use lemu::{Computer, Observer, Program, Stop, Symbols, Trap, riscv::Machine};
 use std::collections::BTreeMap;
 
 /// Its source is `studio/demo/race.c`.

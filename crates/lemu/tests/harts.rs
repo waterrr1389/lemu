@@ -1,10 +1,10 @@
 //! Several harts in one machine.
 
 use lemu::{
-    Access, Computer, Config, Edit, Execution, Input, Location, Machine, Observer, OnHart, Page,
-    Sought, Step, Stop, Trap, Wait, WrittenBy,
+    Access, Computer, Edit, Execution, Location, Observer, OnHart, Page, Sought, Step, Stop, Trap,
+    Wait, WrittenBy,
     history::Nearby,
-    riscv::{Ebreak, RAM_BASE, Turns, Xlen},
+    riscv::{Config, Ebreak, Input, Machine, RAM_BASE, Turns, Xlen},
 };
 
 const DATA: u64 = RAM_BASE + 0x1000;

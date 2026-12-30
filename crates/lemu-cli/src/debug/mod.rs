@@ -16,7 +16,10 @@ use crate::{
     terminal::{self, Raw, Typed},
 };
 use clap::Args;
-use lemu::{Computer, Input, riscv::Device};
+use lemu::{
+    Computer,
+    riscv::{Device, Input},
+};
 use rustyline::{
     Completer, Config, Editor, Helper, Highlighter, Hinter, Validator, completion::Pair,
     error::ReadlineError, history::FileHistory,

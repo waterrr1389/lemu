@@ -645,7 +645,7 @@ impl Machine {
     }
 }
 
-impl<'a> OnHart<'a> {
+impl<'a> OnHart<'a, Machine> {
     /// The integer registers, as [`Machine::registers`] has them for the hart that
     /// makes the next step.
     pub fn registers(&self) -> &'a [u64; 32] {

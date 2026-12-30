@@ -4,7 +4,7 @@
 //!
 //! `cargo run --example futures`
 
-use lemu::{Computer, Input, Program, Stop};
+use lemu::{Computer, Program, Stop, riscv::Input};
 
 /// Its source is `web/programs/system-nemu.c`.
 const SYSTEM: &[u8] = include_bytes!("../../../web/programs/system-nemu.elf");

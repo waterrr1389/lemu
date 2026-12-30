@@ -2,8 +2,8 @@
 //! virtual memory. See `riscv-tests/README.md`.
 
 use lemu::{
-    Access, Computer, Config, Machine, Observer,
-    riscv::{RAM_BASE, Xlen},
+    Access, Computer, Observer,
+    riscv::{Config, Machine, RAM_BASE, Xlen},
 };
 use std::path::Path;
 

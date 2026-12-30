@@ -72,7 +72,11 @@ pub const EXAMPLES: &[Example] = &[
 mod tests {
     use super::*;
     use crate::engine::keys::machine_key;
-    use lemu::{Computer, Input, Machine, Program, Stop, history::Execution, riscv::Board};
+    use lemu::{
+        Computer, Program, Stop,
+        history::Execution,
+        riscv::{Board, Input, Machine},
+    };
 
     fn open(name: &str) -> (Execution<Machine>, Program) {
         let example = EXAMPLES.iter().find(|e| e.name == name).unwrap();

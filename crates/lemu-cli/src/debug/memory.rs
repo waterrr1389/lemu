@@ -60,10 +60,7 @@ fn read_from<C: Computer>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lemu::{
-        Config, Machine,
-        riscv::{RAM_BASE, Xlen},
-    };
+    use lemu::riscv::{Config, Machine, RAM_BASE, Xlen};
 
     const SATP: u16 = 0x180;
     const MSTATUS: u16 = 0x300;

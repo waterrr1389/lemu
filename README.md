@@ -195,7 +195,7 @@ devices are checked instead of skipped. See
 ## Library
 
 ```rust,no_run
-use lemu::{Computer, Input, Program, Stop};
+use lemu::{Computer, Program, Stop, riscv::Input};
 
 let program = Program::load("kernel.elf", &std::fs::read("kernel.elf")?)?;
 let schedule = program.symbols.find("schedule").ok_or("no such symbol")?.addr;

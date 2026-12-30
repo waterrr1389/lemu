@@ -326,7 +326,7 @@ fn others(w: &View) -> Vec<(u64, u8)> {
     }
     let harts = (0..w.state().harts()).filter(|&hart| hart != w.hart());
     let harts = harts.map(|hart| OnHart::new(w.state(), hart));
-    let same = |on: &OnHart| on.translate(on.pc()) == w.on_hart().translate(on.pc());
+    let same = |on: &OnHart<Machine>| on.translate(on.pc()) == w.on_hart().translate(on.pc());
     harts.filter(same).map(|on| (on.pc(), on.hart())).collect()
 }
 
