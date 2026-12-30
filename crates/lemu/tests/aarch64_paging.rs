@@ -3,8 +3,8 @@
 //! Architecture Reference Manual (DDI 0487) and its pseudocode.
 
 use lemu::{
-    Accesses, Breakpoints, Computer, Edit, Execution, Location, Step, Stop, Symbols, Trace, Via,
-    Wait, Watch, WrittenBy,
+    Accesses, Breakpoints, Computer, Edit, Execution, Location, Program, Step, Stop, Symbols,
+    Trace, Via, Wait, Watch, WrittenBy,
     aarch64::{Config, Device, Input, Machine, RAM_BASE},
 };
 use std::sync::Arc;
@@ -804,4 +804,44 @@ fn an_address_is_what_it_is_for_who_is_running() {
     set(&mut machine, "sctlr_el1", 0);
     assert_eq!(machine.address_space_of(0), None);
     assert_eq!(page(&machine, DATA), Some((DATA, false)));
+}
+
+#[test]
+fn a_program_has_names_only_in_its_own_address_space() {
+    const FILE: &[u8] = include_bytes!("aarch64-programs/calls.elf");
+    let program = Program::load("calls", FILE).unwrap();
+    let start = program.symbols.find("_start").unwrap().addr;
+    let base = start & !0xfff;
+    let offset = PROGRAM.wrapping_sub(base);
+    let mut machine = machine(&[]);
+    for segment in &program.segments {
+        for (addr, byte) in (segment.addr..).zip(&segment.data) {
+            assert!(machine.write(CODE + 0x1_8000 + addr - base, &[*byte]));
+        }
+    }
+    let other = TABLES + 0x6000;
+    for page in (0..0x4000).step_by(PAGE as usize) {
+        let copy = CODE + 0x1_8000 + page;
+        map(&mut machine, TABLES, PROGRAM + page, copy | FOR_EL0 | GOOD);
+        map(&mut machine, other, PROGRAM + page, OTHER | FOR_EL0 | GOOD);
+    }
+    let mut symbols = Symbols::clone(&program.symbols);
+    symbols.add_program("calls", FILE, offset).unwrap();
+    // Names for a computer that this one is not.
+    let monitor = include_bytes!("../../../studio/demo/monitor.elf");
+    assert!(symbols.add_program("monitor", monitor, 0).is_err());
+    assert!(symbols.add(monitor, 0).is_err());
+    let start = start.wrapping_add(offset);
+    for (space, el, name) in [
+        (TABLES, 0, Some("_start")),
+        (TABLES, 1, Some("_start")),
+        (other, 0, None),
+        (other, 1, None),
+        (TABLES, 0, Some("_start")),
+    ] {
+        set(&mut machine, "ttbr0_el1", space);
+        set(&mut machine, "currentel", el << 2);
+        let scope = symbols.scope(&machine, 0);
+        assert_eq!(scope.label(start).as_deref(), name, "{space:#x} EL{el}");
+    }
 }

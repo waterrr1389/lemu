@@ -22,6 +22,8 @@ may change the interface.
   of them that were saved. `--machine` names a board of the instruction set of the
   program; for AArch64 there is `virt`. `lemu serve` keeps machines of both kinds at
   the same time, and `load` says of which kind one is in `isa`.
+- `Symbols::add` and `add_program` take files for AArch64. A file for another
+  instruction set than the program is refused.
 - `Program::instruction_set` tells which instruction set a program is for, and
   for RISC-V what its file says about the hart.
 - The trait `Boot` makes a machine for a program, so that code can be written

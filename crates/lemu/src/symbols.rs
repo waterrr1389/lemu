@@ -42,6 +42,8 @@ pub struct Symbol {
 /// only where its program is; a [`Scope`] knows both.
 #[derive(Clone, Debug, Default)]
 pub struct Symbols {
+    /// The architecture that a file with some of the names is for, as in its header.
+    machine: Option<u16>,
     code: Vec<Range<u64>>,
     /// What the file has at addresses of code, as far as it is known.
     contents: Vec<(u64, Arc<[u8]>)>,
@@ -228,15 +230,23 @@ impl Symbols {
             },
         });
         Ok(Self {
+            machine: Some(elf.machine),
             contents,
             ..Self::new(symbols, code)
         })
     }
 
-    fn from_file(file: &[u8], offset: u64) -> Result<Self, String> {
+    /// The names in another file, which has to be for the same architecture.
+    fn read(&self, file: &[u8], offset: u64) -> Result<Self, String> {
         let elf = Elf::parse(file)?;
-        if elf.machine != elf::RISCV {
-            return Err(format!("not a RISC-V file (ELF machine {})", elf.machine));
+        let machine = elf.machine;
+        if !matches!(machine, elf::RISCV | elf::AARCH64) {
+            return Err(format!(
+                "not a file for RISC-V or AArch64 (ELF machine {machine})"
+            ));
+        }
+        if self.machine.is_some_and(|known| known != machine) {
+            return Err("the file is for another instruction set than the program".into());
         }
         if elf.symbols.is_empty() {
             return Err("the file has no symbols; it was stripped of them".into());
@@ -248,7 +258,8 @@ impl Symbols {
     /// firmware that another file loads. `offset` is added to every address in
     /// the file; it is 0 unless the code runs elsewhere than it was linked for.
     pub fn add(&mut self, file: &[u8], offset: u64) -> Result<(), String> {
-        let added = Self::from_file(file, offset)?;
+        let added = self.read(file, offset)?;
+        let machine = added.machine;
         let old = std::mem::take(self);
         let (mut symbols, mut code) = (vec![], vec![]);
         for part in [old, added] {
@@ -260,6 +271,7 @@ impl Symbols {
             self.programs.extend(part.programs);
         }
         *self = Self {
+            machine,
             contents: std::mem::take(&mut self.contents),
             programs: std::mem::take(&mut self.programs),
             ..Self::new(symbols, code)
@@ -273,7 +285,7 @@ impl Symbols {
     pub fn add_program(&mut self, name: &str, file: &[u8], offset: u64) -> Result<(), String> {
         let program = Arc::new(UserProgram {
             name: name.into(),
-            symbols: Self::from_file(file, offset)?,
+            symbols: self.read(file, offset)?,
         });
         self.programs.retain(|old| old.name != name);
         self.programs.push(program);
