@@ -353,7 +353,7 @@ impl<O: Observer<Machine>> Active<'_, O> {
             Use::Store => &self.tables.store,
             _ => &self.tables.load,
         };
-        if (aligned || mode.on)
+        if (aligned || find(&self.tables.normal, tag, virt).is_some())
             && let Some(found) = find(table, tag, virt)
         {
             let at = virt as usize % PAGE;
@@ -396,12 +396,15 @@ impl<O: Observer<Machine>> Active<'_, O> {
         };
         let page = at / PAGE;
         let ram = &self.machine.ram;
-        if ram.is_whole(page) && !(mode.on && leaf.is_device()) {
+        if ram.is_whole(page) {
             let (table, own) = match usage {
                 Use::Store => (&mut self.tables.store, ram.free_place(page)),
                 _ => (&mut self.tables.load, ram.own_place(page)),
             };
             remember(table, tag, virt, phys, page, own);
+            if !leaf.is_device() {
+                remember(&mut self.tables.normal, tag, virt, phys, page, NOT_OWN);
+            }
         }
         Ok(Spot {
             virt,

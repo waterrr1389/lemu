@@ -71,6 +71,7 @@ impl Caches {
                 translation::clear(&mut tables.fetch);
                 translation::clear(&mut tables.load);
                 translation::clear(&mut tables.store);
+                translation::clear(&mut tables.normal);
             }
             let tag = self.modes.tag(mode);
             tag.unwrap_or_else(|_| unreachable!("all were forgotten"))
@@ -104,11 +105,13 @@ impl Code {
 }
 
 pub(super) struct Tables {
-    /// These have Device memory only while nothing is translated: then all data is
-    /// in it, and only aligned accesses may look here.
     pub fetch: Table,
+    /// These have Device memory, too, in which every access has to be aligned.
     pub load: Table,
     pub store: Table,
+    /// The pages of these two that are Normal memory. An access that is not aligned
+    /// has to find its page here first.
+    pub normal: Table,
     /// The page that is being executed. It is outside of `code`, where another
     /// box keeps its place, so that it is found without a look at the list.
     pub current: Box<Code>,
@@ -128,6 +131,7 @@ impl Tables {
             fetch: EMPTY,
             load: EMPTY,
             store: EMPTY,
+            normal: EMPTY,
             current: Code::new(usize::MAX),
             here: None,
             code: vec![],
