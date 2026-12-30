@@ -2,14 +2,15 @@
 
 use crate::{
     debug::{self, timeline},
-    exit, load,
+    exit,
+    load::{self, Hint, Target},
     number::{self, grouped},
     picture,
     terminal::{self, Raw, Typed},
 };
 use clap::Args;
 use lemu::{
-    Computer, Execution, Inspect, OnHart, Saved, Stop, Wait,
+    Computer, Execution, Inspect, OnHart, Stop, Wait,
     riscv::{Device, Exception, Input, Machine, device::STEPS_PER_TICK},
 };
 use std::{
@@ -108,7 +109,7 @@ const KEY_HELD: Duration = Duration::from_millis(80);
 
 pub fn run(options: &Options) -> Result<ExitCode, String> {
     let harts = options.harts.get()?;
-    let mut loaded = load::load(&options.load, harts, None)?;
+    let load::Any::Riscv(mut loaded) = load::load(&options.load, harts, None)?;
     let run = &mut loaded.run;
     if !options.debug {
         forget_snapshots(run);
@@ -131,7 +132,7 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
         eprintln!("lemu: {seconds:.3} s, {speed:.0} million steps per second");
     }
     if let Some(path) = &options.save {
-        let saved = Saved::new(loaded.source.clone(), run, run.position());
+        let saved = Machine::saved(loaded.source.clone(), run, run.position());
         fs::write(path, saved.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     if options.debug {
@@ -300,11 +301,12 @@ fn describe(stop: Option<Stop<Exception>>, machine: &Machine) -> (u8, String) {
             format!("the input ended, and the program reads from {addr:#x}"),
         ),
         Some(Stop::Fault(trap)) => {
-            let hint = load::board_for(&trap, OnHart::next(machine))
-                .map(|(other, what)| format!(" (--machine {other} has {what})"));
-            let off = load::float_is_off(&trap, OnHart::next(machine));
-            let hint = hint.or_else(|| off.then(|| format!(" ({})", load::FLOAT_IS_OFF)));
-            (exit::FAULT, format!("{trap}{}", hint.unwrap_or_default()))
+            let hint = match Machine::hint(&trap, OnHart::next(machine)) {
+                Some(Hint::Board { name, has }) => format!(" (--machine {name} has {has})"),
+                Some(Hint::Program(advice)) => format!(" ({advice})"),
+                None => String::new(),
+            };
+            (exit::FAULT, format!("{trap}{hint}"))
         }
         Some(Stop::Met) | None => (exit::INTERRUPTED, "interrupted".into()),
     }

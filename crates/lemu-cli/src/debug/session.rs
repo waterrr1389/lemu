@@ -9,7 +9,7 @@ use super::{
     timeline::{Reason, Timeline},
 };
 use crate::{
-    load::{Loaded, SymbolFile},
+    load::{Loaded, SymbolFile, Target},
     number,
 };
 use lemu::{
@@ -83,7 +83,7 @@ pub struct Writer {
 }
 
 impl Subject {
-    pub fn new(name: &str, loaded: Loaded) -> Result<Self, String> {
+    pub fn new(name: &str, loaded: Loaded<Machine>) -> Result<Self, String> {
         let mut timeline = Timeline::new(loaded.run);
         timeline.go_to(loaded.position)?;
         timeline.look_at(timeline.machine().hart());
@@ -665,7 +665,7 @@ impl Subject {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let position = self.timeline.position();
         let source = Source::clone(&self.source);
-        let saved = lemu::Saved::new(source, self.timeline.execution(), position);
+        let saved = Machine::saved(source, self.timeline.execution(), position);
         std::fs::write(path, saved.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))
     }
 

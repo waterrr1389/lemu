@@ -270,7 +270,7 @@ fn console_output(text: &str) -> Vec<u8> {
 
 impl Server {
     pub fn new(
-        loaded: Loaded,
+        loaded: Loaded<Machine>,
         console: Console,
         interrupted: Arc<AtomicBool>,
     ) -> Result<Self, String> {

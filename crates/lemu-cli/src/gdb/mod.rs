@@ -55,7 +55,7 @@ pub struct Options {
 const GLANCE: Duration = Duration::from_millis(50);
 
 pub fn run(options: &Options) -> Result<ExitCode, String> {
-    let mut loaded = load::load(&options.load, options.harts.get()?, None)?;
+    let load::Any::Riscv(mut loaded) = load::load(&options.load, options.harts.get()?, None)?;
     // What a saved execution has printed is not news.
     loaded.run.take_output();
     let console = Console::new(&ConsoleOptions::default(), &mut loaded.run)?;

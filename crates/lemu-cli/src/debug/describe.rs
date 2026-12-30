@@ -4,7 +4,10 @@ use super::{
     memory,
     session::{Done, Origins, Subject},
 };
-use crate::{load, number::grouped};
+use crate::{
+    load::{Hint, Target},
+    number::grouped,
+};
 use lemu::{
     Access, AccessKind, Computer, DiskTransfer, Location, OnHart, Scope, Step, Stop, Symbols, Wait,
     history::{Comparison, Difference, Via},
@@ -359,14 +362,12 @@ pub fn stop(stop: &Stop<Exception>, machine: OnHart<Machine>) -> String {
             format!("the program reads a number of {size} bytes from {addr:#x} and waits for it")
         }
         Stop::Fault(trap) => {
-            let board = load::board_for(trap, machine);
-            let hint = board.map(|(board, what)| format!("; the machine `{board}` has {what}"));
-            let off = load::float_is_off(trap, machine);
-            let hint = hint.or_else(|| off.then(|| format!("; {}", load::FLOAT_IS_OFF)));
-            format!(
-                "{trap}, and there is no handler{}",
-                hint.unwrap_or_default()
-            )
+            let hint = match Machine::hint(trap, machine) {
+                Some(Hint::Board { name, has }) => format!("; the machine `{name}` has {has}"),
+                Some(Hint::Program(advice)) => format!("; {advice}"),
+                None => String::new(),
+            };
+            format!("{trap}, and there is no handler{hint}")
         }
     }
 }

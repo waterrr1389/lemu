@@ -7,9 +7,10 @@ use crate::{
 };
 use clap::Args;
 use lemu::{
-    Computer, Edit, Execution, OnHart, Opening, Program, Saved, Source, Symbols,
+    Boot, Computer, Edit, Execution, Inspect, InstructionSet, OnHart, Opening, Program, Saved,
+    Source, Symbols,
     riscv::{
-        Board, Exception, Machine, Turns, Xlen,
+        self, Board, Exception, Turns, Xlen,
         inst::{Inst, Op, System},
     },
 };
@@ -147,10 +148,42 @@ pub fn boards() -> String {
     format!("Machines:\n{}", lines.collect::<String>())
 }
 
+/// A kind of machine that the commands serve. Next to what the library tells
+/// about any machine, this is what only they know about each kind.
+pub trait Target: Inspect + Boot {
+    /// What may help after a fault that no handler took.
+    fn hint(trap: &Self::Trap, machine: OnHart<Self>) -> Option<Hint>;
+    /// An execution and a position in it, to be kept in a file. `run` must
+    /// have started with a new machine of `source`.
+    fn saved(source: Source, run: &Execution<Self>, position: u64) -> Saved;
+}
+
+/// Advice for somebody whose program could not go on.
+pub enum Hint {
+    /// Another board has what the program did not find.
+    Board {
+        name: &'static str,
+        has: &'static str,
+    },
+    /// Something that the program has to do first.
+    Program(&'static str),
+}
+
+impl Target for riscv::Machine {
+    fn hint(trap: &Exception, machine: OnHart<Self>) -> Option<Hint> {
+        let board = board_for(trap, machine).map(|(name, has)| Hint::Board { name, has });
+        board.or_else(|| float_is_off(trap, machine).then_some(Hint::Program(FLOAT_IS_OFF)))
+    }
+
+    fn saved(source: Source, run: &Execution<Self>, position: u64) -> Saved {
+        Saved::new(source, run, position)
+    }
+}
+
 /// Names a board that has what a program did not find, and says what that is.
-pub fn board_for(
+fn board_for(
     trap: &Exception,
-    machine: OnHart<Machine>,
+    machine: OnHart<riscv::Machine>,
 ) -> Option<(&'static str, &'static str)> {
     match trap.0.cause {
         2 if needs_supervisor(trap.0.value as u32, machine.xlen()) => {
@@ -172,7 +205,7 @@ pub fn board_for(
 
 /// Whether an instruction failed because the program has not turned floating
 /// point on.
-pub fn float_is_off(trap: &Exception, machine: OnHart<Machine>) -> bool {
+fn float_is_off(trap: &Exception, machine: OnHart<riscv::Machine>) -> bool {
     const FS: u64 = 3 << 13;
     let raw = trap.0.value as u32;
     let uses = || {
@@ -194,7 +227,7 @@ pub fn float_is_off(trap: &Exception, machine: OnHart<Machine>) -> bool {
 }
 
 /// What to do then.
-pub const FLOAT_IS_OFF: &str = "floating point is off until the program sets FS in mstatus, as with `csrs mstatus, t0` \
+const FLOAT_IS_OFF: &str = "floating point is off until the program sets FS in mstatus, as with `csrs mstatus, t0` \
      and 0x2000 in t0";
 
 /// Whether an instruction exists only on a hart with supervisor mode.
@@ -239,12 +272,26 @@ fn set_args(program: &Program, args: Option<&str>) -> Result<Option<Edit>, Strin
 }
 
 /// A machine about to run a program, or in the middle of a saved execution.
-pub struct Loaded {
+pub struct Loaded<C: Computer> {
     pub source: Source,
     pub program: Program,
-    pub run: Execution<Machine>,
+    pub run: Execution<C>,
     /// The position somebody wanted to look at.
     pub position: u64,
+}
+
+/// What was loaded, with the kind of machine that its instruction set asks
+/// for. Everything after this is written for any kind.
+pub enum Any {
+    Riscv(Loaded<riscv::Machine>),
+}
+
+impl Any {
+    fn program(&mut self) -> &mut Program {
+        match self {
+            Self::Riscv(loaded) => &mut loaded.program,
+        }
+    }
 }
 
 /// Repeats a saved execution, which takes as long as it did the first time. A file
@@ -254,7 +301,7 @@ pub struct Loaded {
 fn open(
     saved: &Saved,
     interrupted: Option<&AtomicBool>,
-) -> Result<(Program, Execution<Machine>), String> {
+) -> Result<(Program, Execution<riscv::Machine>), String> {
     let mut opening = saved.opening(u64::MAX)?;
     let pressed = interrupted.is_none().then(terminal::interruption);
     let interrupted = interrupted.or(pressed.as_deref()).expect("one of them");
@@ -309,7 +356,7 @@ pub fn load(
     options: &Options,
     harts: (u8, Turns),
     interrupted: Option<&AtomicBool>,
-) -> Result<Loaded, String> {
+) -> Result<Any, String> {
     let path = options.program.display();
     let file = std::fs::read(&options.program).map_err(|e| format!("{path}: {e}"))?;
     let disk = options.disk.as_ref();
@@ -326,7 +373,7 @@ pub fn load(
     .map_err(|e| format!("{path}: {e}"))?;
     let files = options.symbols.iter().map(|file| (file, false));
     for (file, user) in files.chain(options.user_symbols.iter().map(|file| (file, true))) {
-        file.add_to(Arc::make_mut(&mut loaded.program.symbols), user)?;
+        file.add_to(Arc::make_mut(&mut loaded.program().symbols), user)?;
     }
     Ok(loaded)
 }
@@ -338,7 +385,7 @@ fn read(
     options: &Options,
     (harts, turns): (u8, Turns),
     interrupted: Option<&AtomicBool>,
-) -> Result<Loaded, String> {
+) -> Result<Any, String> {
     if Saved::is_saved(&file) {
         let saved = Saved::from_bytes(&file)?;
         if options.machine.is_some()
@@ -349,24 +396,21 @@ fn read(
         {
             return Err("a saved execution has its machine and arguments already".into());
         }
+        // Its format has no other instruction set yet.
         let (program, run) = open(&saved, interrupted)?;
-        return Ok(Loaded {
+        return Ok(Any::Riscv(Loaded {
             source: saved.source,
             program,
             run,
             position: saved.position,
-        });
+        }));
     }
     if options.rv64 && Program::is_elf(&file) {
         return Err("--rv64 is for flat images; an ELF file says its width itself".into());
     }
-    let board = match options.machine {
-        Some(board) => board,
-        // Only one machine has a disk.
-        None if disk.is_some() => board("virt")?,
-        None => Program::load(name, &file)?.board(),
-    };
-    let source = Source {
+    let program = Program::load(name, &file)?;
+    let has_disk = disk.is_some();
+    let source = |board: &Board| Source {
         name: name.into(),
         file,
         board: board.name.into(),
@@ -376,7 +420,23 @@ fn read(
         harts,
         turns,
     };
-    let (program, machine) = source.machine()?;
+    // The one place that chooses the kind of machine.
+    match program.instruction_set() {
+        InstructionSet::Riscv(_) => {
+            let board = match options.machine {
+                Some(board) => board,
+                // Only one machine has a disk.
+                None if has_disk => board("virt")?,
+                None => program.board(),
+            };
+            made(source(board), options).map(Any::Riscv)
+        }
+    }
+}
+
+/// A new machine of the kind that the caller chose, about to run its program.
+fn made<C: Target>(source: Source, options: &Options) -> Result<Loaded<C>, String> {
+    let (program, machine) = source.machine::<C>()?;
     let mut run = Execution::new(machine);
     if let Some(edit) = set_args(&program, options.args.as_deref())? {
         run.edit(edit)?;

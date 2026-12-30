@@ -18,7 +18,7 @@ use crate::{
 use clap::Args;
 use lemu::{
     Computer,
-    riscv::{Device, Input},
+    riscv::{Device, Input, Machine},
 };
 use rustyline::{
     Completer, Config, Editor, Helper, Highlighter, Hinter, Validator, completion::Pair,
@@ -57,7 +57,8 @@ pub struct Options {
 }
 
 pub fn run(options: &Options) -> Result<ExitCode, String> {
-    let mut debugger = Debugger::new(load::load(&options.load, options.harts.get()?, None)?)?;
+    let load::Any::Riscv(loaded) = load::load(&options.load, options.harts.get()?, None)?;
+    let mut debugger = Debugger::new(loaded)?;
     println!("{}", debugger.greeting());
     for command in &options.commands {
         println!("> {command}");
@@ -72,7 +73,7 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
 }
 
 /// Opens the debugger on a run that has been made already.
-pub fn open(loaded: Loaded) -> Result<ExitCode, String> {
+pub fn open(loaded: Loaded<Machine>) -> Result<ExitCode, String> {
     let mut debugger = Debugger::new(loaded)?;
     println!("{}", debugger.greeting());
     debugger.converse()
@@ -141,7 +142,7 @@ impl rustyline::completion::Completer for Completion {
 }
 
 impl Debugger {
-    fn new(loaded: Loaded) -> Result<Self, String> {
+    fn new(loaded: Loaded<Machine>) -> Result<Self, String> {
         let mut debugger = Self::with(loaded, terminal::interruption())?;
         // What a run before the debugger printed is on the terminal already.
         debugger.subject_mut().timeline.discard_output();
@@ -150,7 +151,7 @@ impl Debugger {
     }
 
     /// Long commands are given up when `interrupted` becomes true.
-    pub fn with(loaded: Loaded, interrupted: Arc<AtomicBool>) -> Result<Self, String> {
+    pub fn with(loaded: Loaded<Machine>, interrupted: Arc<AtomicBool>) -> Result<Self, String> {
         let subjects = vec![Subject::new("main", loaded)?];
         Ok(Self {
             session: Session { subjects },

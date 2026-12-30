@@ -500,7 +500,7 @@ fn load_program(server: &mut Server, arguments: &Arguments) -> Outcome {
         args: arguments.text("args")?.map(Into::into),
     };
     let harts = harts(arguments)?;
-    let loaded = load::load(&options, harts, Some(&server.interrupted))?;
+    let load::Any::Riscv(loaded) = load::load(&options, harts, Some(&server.interrupted))?;
     let subject = Subject::new(&name, loaded)?;
     let mut result = present::here(&subject);
     result.insert("board".into(), subject.source.board.clone().into());

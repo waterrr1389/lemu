@@ -108,7 +108,7 @@ fn read(path: &Path) -> Result<(String, Vec<u8>, Program), String> {
     .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn load(options: &Options) -> Result<Loaded, String> {
+fn load(options: &Options) -> Result<Loaded<Machine>, String> {
     // The image runs, because AM puts the arguments only there; what a flat
     // image does not tell comes from the ELF file it was made from.
     let (name, file, image) = read(&options.image)?;
