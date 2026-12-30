@@ -67,6 +67,7 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
     }
     let started = Instant::now();
     let Loaded { program, run, .. } = &mut loaded;
+    run::forget_snapshots(run);
     let ended = run::follow(run, &options.console, |run| {
         let Some(path) = &options.log else {
             return Ok(());

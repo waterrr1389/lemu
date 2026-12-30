@@ -110,6 +110,9 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
     let harts = options.harts.get()?;
     let mut loaded = load::load(&options.load, harts, None)?;
     let run = &mut loaded.run;
+    if !options.debug {
+        forget_snapshots(run);
+    }
     // It may have been saved in `lemu gdb` while one hart went on alone.
     timeline::release(run);
     let start = run.position();
@@ -136,6 +139,13 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
         return debug::open(loaded);
     }
     Ok(ExitCode::from(ended.status))
+}
+
+/// For a run in which nobody will go back: lets its recording keep no snapshots
+/// but the first and the last one, which it always has. The events stay, and
+/// they are all that saving needs.
+pub fn forget_snapshots(run: &mut Run) {
+    run.set_memory(0);
 }
 
 /// Runs a machine with the terminal as its console until it ends. `begin` may
@@ -673,6 +683,28 @@ mod tests {
         console.clock.as_mut().unwrap().since -= Duration::from_secs(1);
         assert!(console.listen_or_rest(&mut run, false));
         assert!(first_sleep_waits(&console, &mut run));
+    }
+
+    #[test]
+    fn a_run_that_nobody_goes_back_in_keeps_no_snapshots_between_its_ends() {
+        // Enough steps for several snapshots.
+        const STEPS: u64 = 20_000_000;
+        let snapshots = |run: &Run| run.recording().snapshots().count();
+        let mut kept = sleeper(2, NOP);
+        kept.run(STEPS);
+        assert!(snapshots(&kept) > 3);
+        let mut run = sleeper(2, NOP);
+        forget_snapshots(&mut run);
+        run.run(STEPS);
+        assert_eq!(snapshots(&run), 2);
+        // What saving takes, and the state, are those of any run.
+        assert!(run.send(Input::Turn { hart: 1, steps: 1 }));
+        assert!(kept.send(Input::Turn { hart: 1, steps: 1 }));
+        assert_eq!(run.recording().events(), kept.recording().events());
+        assert!(run.machine() == kept.machine());
+        // Snapshots that were there already go as well.
+        forget_snapshots(&mut kept);
+        assert_eq!(snapshots(&kept), 2);
     }
 
     #[test]

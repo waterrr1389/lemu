@@ -61,6 +61,10 @@ the replay it would cause, in proportion to how far back it is. So a step back
 from the present takes milliseconds after any number of steps, and a position
 long ago takes longer the longer ago it is.
 
+The first and the last snapshot always stay. `lemu run` without `--debug` and
+`lemu nemu --batch` keep only these two, with a limit of nothing, because nobody
+goes back in such a run and `--save` writes the events alone.
+
 Going back step by step would take that time again and again. `Nearby` is for
 questions about places that are close to each other: on the way to a position it
 leaves copies, each at half of the distance that remained. The next questions
