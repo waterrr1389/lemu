@@ -9,7 +9,7 @@
 //! have their length in front:
 //!
 //! ```text
-//! name  file  board  rv64 (0 or 1)  memory (0: the board's)
+//! instruction set  name  file  board  rv64 (0 or 1)  memory (0: the board's)
 //! disk (0: none, 1: its contents follow)
 //! number of harts  turns
 //! number of events, then for each:
@@ -27,10 +27,13 @@
 //! digest (8 bytes, little-endian)
 //! ```
 //!
-//! Turns are their mean, then 0 if all are as long, or 1 and the seed.
+//! The instruction set is a name, `riscv` in every file so far. A file that
+//! names one this version does not run is refused. Turns are their mean, then 0
+//! if all are as long, or 1 and the seed.
 //!
 //! Version 1 has no inputs that had not arrived, version 2 no disk, and version 3
 //! no harts: there is one, no event names it, and nothing is said about turns.
+//! Version 4 has no instruction set: it is `riscv`.
 
 use crate::{
     Computer, Config, Edit, Event, Execution, Input, Machine, Program, Repeat,
@@ -38,7 +41,9 @@ use crate::{
 };
 
 const MAGIC: &[u8] = b"LEMU";
-const VERSION: u64 = 4;
+const VERSION: u64 = 5;
+/// The instruction set of every machine that can be saved.
+const INSTRUCTION_SET: &str = "riscv";
 /// The most RAM a machine is given. Even untouched memory costs a little.
 const MEMORY_LIMIT: u64 = 64 << 30;
 
@@ -162,6 +167,7 @@ impl Saved {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Writer(MAGIC.to_vec());
         out.number(VERSION);
+        out.bytes(INSTRUCTION_SET.as_bytes());
         out.bytes(self.source.name.as_bytes());
         out.bytes(&self.source.file);
         out.bytes(self.source.board.as_bytes());
@@ -201,6 +207,14 @@ impl Saved {
             return Err(format!("format {version} is newer than this version"));
         }
         from.version = version;
+        if version >= 5 {
+            let instruction_set = from.text().ok_or(DAMAGED)?;
+            if instruction_set != INSTRUCTION_SET {
+                return Err(format!(
+                    "this version runs no instruction set called {instruction_set}"
+                ));
+            }
+        }
         from.saved().ok_or_else(|| DAMAGED.into())
     }
 }
@@ -679,6 +693,60 @@ mod tests {
         }
     }
 
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_instruction_set_follows_the_version() {
+        for saved in [example().1, several().1] {
+            let bytes = saved.to_bytes();
+            let name = MAGIC.len() + 1;
+            assert_eq!(bytes[..name], *b"LEMU\x05");
+            assert_eq!(bytes[name..name + 6], *b"\x05riscv");
+            assert_eq!(Saved::from_bytes(&bytes).unwrap(), saved);
+
+            // Another one of the same length, and a longer one.
+            let mut other = bytes.clone();
+            other[name + 1..name + 6].copy_from_slice(b"mips ");
+            let error = Saved::from_bytes(&other).unwrap_err();
+            assert!(error.contains("instruction set called mips "), "{error}");
+            let rest = &bytes[name + 6..];
+            let other = [&bytes[..name], b"\x07aarch64", rest].concat();
+            let error = Saved::from_bytes(&other).unwrap_err();
+            assert!(error.contains("instruction set called aarch64"), "{error}");
+            // Not a text.
+            let other = [&bytes[..name], b"\x01\xff", rest].concat();
+            assert_eq!(Saved::from_bytes(&other).unwrap_err(), DAMAGED);
+        }
+    }
+
+    #[test]
+    fn version_four_names_no_instruction_set() {
+        // Written by the version that had format 4, from `several`.
+        const FOUR: &str = "\
+        4c454d55040373756d18b702001003a3020083a30200330573002380a200730010000562\
+        6173696301808040000302018080808080200b000a02020004010701001402001501050\
+        109ac02000602c006050007008480808008000b03000100160100170100180a05020c0a\
+        0101f3ffffffffffffffff010019b7964e16d951471a";
+        let bytes = hex(FOUR);
+        assert_eq!(bytes[MAGIC.len()], 4);
+        let (mut run, saved) = several();
+        let read = Saved::from_bytes(&bytes).unwrap();
+        assert_eq!(read, saved);
+        let (_, mut opened) = read.open(1000).unwrap();
+        assert!(opened.machine() == run.machine());
+        assert_eq!(opened.run(100), run.run(100));
+        assert!(opened.machine() == run.machine());
+
+        // The present format differs by the name alone.
+        let rest = &bytes[MAGIC.len() + 1..];
+        assert_eq!(saved.to_bytes(), [b"LEMU\x05\x05riscv", rest].concat());
+    }
+
     #[test]
     fn earlier_versions_are_still_read() {
         // Written by the version that had format 3. It has an interrupt, three
@@ -688,10 +756,7 @@ mod tests {
         617369630180804000070004070100280100ffffffffffffffffff010105079e80808080\
         200006c006ac0200078c80808008000880a08080080301020304030109040315cd8c6b08\
         9e9225";
-        let bytes: Vec<u8> = (0..THREE.len())
-            .step_by(2)
-            .map(|at| u8::from_str_radix(&THREE[at..at + 2], 16).unwrap())
-            .collect();
+        let bytes = hex(THREE);
         assert_eq!(bytes[MAGIC.len()], 3);
         let saved = Saved::from_bytes(&bytes).unwrap();
         assert_eq!((saved.source.harts, saved.events.len()), (1, 7));

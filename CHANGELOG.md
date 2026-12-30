@@ -6,6 +6,12 @@ may change the interface.
 
 ## Unreleased
 
+### Changed
+
+- Saved executions record their instruction set, which is `riscv`, in format 5.
+  Files of earlier formats still open; earlier versions of LeMU refuse the new
+  ones as newer.
+
 ## 0.2.1 - 2026-12-30
 
 ### Added
