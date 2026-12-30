@@ -2,9 +2,9 @@
 //!
 //! Calls nest on a stack, and an operating system has one for each thread. A
 //! trap adds the handler to the stack it interrupted. If the handler then
-//! returns with another stack pointer than it was entered with, it has switched
-//! threads: the interrupted stack is set aside under its stack pointer, and
-//! returning with that one brings it back.
+//! returns with another stack pointer than what it interrupted had, it has
+//! switched threads: the interrupted stack is set aside under its stack
+//! pointer, and returning with that one brings it back.
 //!
 //! A kernel also switches threads without a trap: a function saves the return
 //! address and the stack pointer, loads those of another thread, and returns
@@ -66,8 +66,9 @@ struct Open {
     returns_to: Option<u64>,
     /// The stack pointer when it was called, `None` for other frames.
     called_with: Option<u64>,
-    /// The stack pointer when a trap entered it, and the address space that was
-    /// in use. `None` for other frames.
+    /// The stack pointer that a return from the trap that entered it leads to
+    /// if the thread stays the same, and the address space that was in use.
+    /// `None` for other frames.
     trapped_at: Option<(u64, Option<u64>)>,
     partial: bool,
 }
@@ -333,7 +334,10 @@ impl Calls {
                 call: Some(position),
                 returns_to: Some(jump.pc),
                 called_with: None,
-                trapped_at: Some((stack_pointer, computer.address_space_of(hart))),
+                trapped_at: Some((
+                    computer.resumed_stack_pointer_of(hart),
+                    computer.address_space_of(hart),
+                )),
                 partial: false,
             };
             return self.push(frame);

@@ -63,7 +63,7 @@ pub struct Isa {
     /// The first of them that is for floating point, or their number if there
     /// is none. See [`is_float`](Self::is_float).
     pub first_float: u8,
-    /// Number of the register that calls and traps leave as they found it.
+    /// Number of the register that calls leave as they found it.
     pub stack_pointer: u8,
 }
 
@@ -201,6 +201,13 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
     /// Changes a register. Bits it does not have are dropped, and one that is
     /// always zero stays so. Panics as [`register_of`](Self::register_of) does.
     fn set_register_of(&mut self, hart: u8, index: u8, value: u64);
+    /// The stack pointer that a hart has once it returns from the trap it has
+    /// just taken. A machine whose traps leave the stack pointer alone has
+    /// nothing to do here; one that gives the handler another stack pointer
+    /// tells that of what was interrupted.
+    fn resumed_stack_pointer_of(&self, hart: u8) -> u64 {
+        self.register_of(hart, self.isa().stack_pointer)
+    }
     /// A register that controls a hart. `None` if there is none with this
     /// number.
     fn control_of(&self, hart: u8, index: u16) -> Option<u64>;

@@ -6,6 +6,12 @@ may change the interface.
 
 ## Unreleased
 
+### Added
+
+- `Computer::resumed_stack_pointer_of`, for machines whose traps change the
+  stack pointer: calls are followed by the one that the return from a trap
+  restores.
+
 ### Changed
 
 - Saved executions record their instruction set, which is `riscv`, in format 5.

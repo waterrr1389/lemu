@@ -193,8 +193,8 @@ halves of an address, are recognized where that happens.
 **Calls.** The call structure is recovered from the jumps that were made, by the
 conventions of the ABI. Tail calls follow at the same depth, and `longjmp`
 unwinds to where it lands. A trap adds its handler to the stack it interrupted.
-If the handler returns with another stack pointer than it was entered with, it
-has switched threads: the interrupted stack is set aside under its stack
+If the handler returns with another stack pointer than what it interrupted had,
+it has switched threads: the interrupted stack is set aside under its stack
 pointer, and returning with that one brings it back. This follows the threads of
 AM's yield-os and of RT-Thread.
 
