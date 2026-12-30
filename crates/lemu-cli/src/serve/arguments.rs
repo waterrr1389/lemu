@@ -1,6 +1,7 @@
 //! The parameters of a call, checked while they are read.
 
 use super::tools::Tool;
+use crate::load::Target;
 use crate::number;
 use serde_json::{Map, Value};
 
@@ -9,7 +10,7 @@ pub struct Arguments(Map<String, Value>);
 impl Arguments {
     /// Refuses names that the tool does not know: something would be left out
     /// without the caller noticing.
-    pub fn new(tool: &Tool, given: Map<String, Value>) -> Result<Self, String> {
+    pub fn new<C: Target>(tool: &Tool<C>, given: Map<String, Value>) -> Result<Self, String> {
         let known = (tool.parameters)();
         for name in given.keys() {
             if known.get(name).is_none() {

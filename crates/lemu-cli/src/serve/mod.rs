@@ -21,7 +21,7 @@ use std::{
         mpsc,
     },
 };
-use tools::{Reply, Server, TOOLS, Tool};
+use tools::{Listed, Reply, Server, TOOLS};
 
 /// Let a program or an agent work with machines
 ///
@@ -250,7 +250,7 @@ fn answer(
         }
         "ping" => Ok(json!({})),
         "tools/list" => {
-            let tools: Vec<_> = TOOLS.iter().map(Tool::describe).collect();
+            let tools: Vec<_> = TOOLS.iter().map(Listed::describe).collect();
             Ok(lasting(json!({"tools": tools})))
         }
         "tools/call" => {
@@ -303,7 +303,7 @@ fn answer(
     }
 }
 
-fn find(name: &str) -> Result<&'static Tool, Failure> {
+fn find(name: &str) -> Result<&'static Listed, Failure> {
     TOOLS.iter().find(|tool| tool.name == name).ok_or_else(|| {
         let names: Vec<_> = TOOLS.iter().map(|tool| tool.name).collect();
         let message = format!("there is no `{name}`; there are {}", names.join(", "));
@@ -311,7 +311,7 @@ fn find(name: &str) -> Result<&'static Tool, Failure> {
     })
 }
 
-fn call(server: &mut Server, tool: &Tool, given: Map<String, Value>) -> Result<Reply, String> {
+fn call(server: &mut Server, tool: &Listed, given: Map<String, Value>) -> Result<Reply, String> {
     let arguments = Arguments::new(tool, given)?;
-    (tool.run)(server, &arguments)
+    server.call(tool, &arguments)
 }

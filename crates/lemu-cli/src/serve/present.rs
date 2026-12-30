@@ -1,14 +1,16 @@
 //! Machines and steps as JSON. Addresses and values are hexadecimal strings,
 //! since JSON numbers lose the low bits of large ones; counts are numbers.
 
-use crate::debug::{
-    describe,
-    session::{Done, Subject, Writer},
+use crate::{
+    debug::{
+        describe,
+        session::{Done, Subject, Writer},
+    },
+    load::Target,
 };
 use lemu::{
-    Access, AccessKind, Computer, Location, OnHart, Scope, WrittenBy,
+    Access, AccessKind, Location, OnHart, Scope, WrittenBy,
     history::{Comparison, Difference},
-    riscv::{Exception, Machine, disassemble},
 };
 use serde_json::{Map, Value, json};
 
@@ -39,7 +41,7 @@ pub fn base64(bytes: &[u8]) -> String {
 }
 
 /// Where a machine is.
-pub fn here(subject: &Subject<Machine>) -> Map<String, Value> {
+pub fn here<C: Target>(subject: &Subject<C>) -> Map<String, Value> {
     let machine = subject.machine();
     let mut here = Map::new();
     here.insert("machine".into(), subject.name.clone().into());
@@ -55,14 +57,14 @@ pub fn here(subject: &Subject<Machine>) -> Map<String, Value> {
 }
 
 /// Says which hart it is, if there are several.
-fn of_hart(to: &mut Map<String, Value>, machine: OnHart<Machine>) {
+fn of_hart<C: Target>(to: &mut Map<String, Value>, machine: OnHart<C>) {
     if machine.harts() > 1 {
         to.insert("hart".into(), machine.hart().into());
     }
 }
 
 /// Where each hart of a machine is.
-pub fn harts(subject: &Subject<Machine>) -> Value {
+pub fn harts<C: Target>(subject: &Subject<C>) -> Value {
     let computer = subject.machine().computer();
     let harts = (0..computer.harts()).map(|hart| {
         let machine = OnHart::new(computer, hart);
@@ -82,7 +84,7 @@ pub fn harts(subject: &Subject<Machine>) -> Value {
     harts.collect::<Vec<_>>().into()
 }
 
-fn place(pc: u64, symbols: &Scope<Machine>) -> Map<String, Value> {
+fn place<C: Target>(pc: u64, symbols: &Scope<C>) -> Map<String, Value> {
     let mut place = Map::new();
     place.insert("pc".into(), hex(pc));
     if let Some(label) = symbols.label(pc) {
@@ -108,7 +110,7 @@ pub fn output(to: &mut Map<String, Value>, output: &[u8]) {
     to.insert("output".into(), tail.into());
 }
 
-fn access(access: &Access, symbols: &Scope<Machine>) -> Value {
+fn access<C: Target>(access: &Access, symbols: &Scope<C>) -> Value {
     let what = match access.kind {
         AccessKind::Load => "read",
         AccessKind::Store => "wrote",
@@ -131,7 +133,7 @@ fn access(access: &Access, symbols: &Scope<Machine>) -> Value {
 }
 
 /// A step and everything it did.
-pub fn step(subject: &Subject<Machine>, done: &Done<Machine>) -> Value {
+pub fn step<C: Target>(subject: &Subject<C>, done: &Done<C>) -> Value {
     let (step, machine) = (&done.step, done.machine());
     let symbols = machine.scope(subject.symbols());
     let mut result = Map::new();
@@ -140,7 +142,7 @@ pub fn step(subject: &Subject<Machine>, done: &Done<Machine>) -> Value {
     result.extend(place(step.pc, &symbols));
     if let Some((raw, _)) = step.inst {
         let label = |to| symbols.label(to);
-        let text = disassemble(raw, step.pc, machine.xlen(), label).to_string();
+        let text = machine.disassemble(raw, step.pc, label);
         result.insert("instruction".into(), text.into());
     }
     let values = |values: Vec<(String, u64)>| -> Value {
@@ -188,7 +190,7 @@ pub fn step(subject: &Subject<Machine>, done: &Done<Machine>) -> Value {
         let text = if trap.interrupt {
             format!("interrupt {}", trap.cause)
         } else {
-            Exception(trap).to_string()
+            C::fault(trap).to_string()
         };
         result.insert("trap".into(), text.into());
         result.insert("continues_at".into(), hex(step.next));
@@ -196,7 +198,7 @@ pub fn step(subject: &Subject<Machine>, done: &Done<Machine>) -> Value {
     result.into()
 }
 
-pub fn writer(subject: &Subject<Machine>, writer: &Writer<Machine>) -> Value {
+pub fn writer<C: Target>(subject: &Subject<C>, writer: &Writer<C>) -> Value {
     match (writer.write, &writer.done) {
         (WrittenBy::Step(_), Some(done)) => json!({"step": step(subject, done)}),
         (WrittenBy::Step(position), None) => json!({"step": {"position": position}}),
@@ -207,7 +209,7 @@ pub fn writer(subject: &Subject<Machine>, writer: &Writer<Machine>) -> Value {
     }
 }
 
-pub fn comparison(result: &Comparison, a: &Subject<Machine>, b: &Subject<Machine>) -> Value {
+pub fn comparison<C: Target>(result: &Comparison, a: &Subject<C>, b: &Subject<C>) -> Value {
     let mut out = Map::new();
     out.insert("same".into(), result.end.equal.into());
     if result.end.equal {
@@ -215,7 +217,7 @@ pub fn comparison(result: &Comparison, a: &Subject<Machine>, b: &Subject<Machine
     }
     out.insert("same_until".into(), result.shared.into());
     let both = |position: u64| {
-        let of = |subject: &Subject<Machine>| {
+        let of = |subject: &Subject<C>| {
             let done = subject.step_at(position);
             (
                 subject.name.clone(),
@@ -236,7 +238,7 @@ pub fn comparison(result: &Comparison, a: &Subject<Machine>, b: &Subject<Machine
 }
 
 /// Pairs of values, in the order in which the machines were named.
-fn difference(end: &Difference, a: &Subject<Machine>, b: &Subject<Machine>) -> Value {
+fn difference<C: Target>(end: &Difference, a: &Subject<C>, b: &Subject<C>) -> Value {
     const MOST: usize = 32;
     let (machine, symbols) = (a.machine(), a.scope());
     let mut out = Map::new();
