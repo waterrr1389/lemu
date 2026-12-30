@@ -182,6 +182,9 @@ What the board `virt` for AArch64 does:
 
 - The interrupts of the timers are 30 for the physical and 27 for the virtual one.
   The PL011 has SPI 1.
+- There are eight places for disks of virtio-mmio version 2, with the SPIs from 16
+  on. The first ones are filled first. A disk has done everything it is asked for
+  in the step that asks, as that of the RISC-V board.
 - Every `HVC` at EL1 calls the firmware by PSCI 1.1, whatever its immediate. A
   function it does not have gives -1. `HLT #0xF000` at EL1 calls a debugger by
   semihosting; an operation that LeMU does not have gives -1, and one that gives

@@ -109,6 +109,12 @@ pub(super) fn device_tree(config: &Config) -> Vec<u8> {
                     tree.property("interrupt-controller", &[]);
                     tree.numbers("phandle", &[GIC]);
                 }),
+                Device::Disk(_) => tree.node(&format!("virtio_mmio@{addr:x}"), |tree| {
+                    tree.texts("compatible", &["virtio,mmio"]);
+                    tree.range(addr, size);
+                    interrupt(tree, addr);
+                    tree.property("dma-coherent", &[]);
+                }),
             }
         }
     });
@@ -159,11 +165,17 @@ mod tests {
                 "/timer/interrupts",
                 numbers(&[1, 13, 0x104, 1, 14, 0x104, 1, 11, 0x104, 1, 10, 0x104]),
             ),
+            (
+                "/virtio_mmio@a000200/reg",
+                numbers(&[0, 0xa00_0200, 0, 0x200]),
+            ),
+            ("/virtio_mmio@a000200/interrupts", numbers(&[0, 17, 4])),
         ] {
             assert_eq!(found.get(path), Some(&value), "{path}");
         }
-        // Nothing that is not there, such as a disk.
-        assert!(!found.keys().any(|path| path.starts_with("/virtio")));
+        let places = found.keys().filter(|path| path.starts_with("/virtio_mmio"));
+        let places = places.filter(|path| path.ends_with("/reg"));
+        assert_eq!(places.count(), 8);
 
         config.devices.clear();
         config.psci = false;

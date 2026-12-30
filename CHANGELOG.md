@@ -13,10 +13,10 @@ may change the interface.
   system registers, and with addresses that are translated by tables of 4 KiB
   pages, and with the Generic Timer and interrupts. `Computer` and everything
   written against it, such as history, work with it.
-- Its board `virt` has a GICv2 interrupt controller, a PL011 serial line, a
-  devicetree, PSCI over `HVC`, and semihosting, by which a program can print and end
-  with an exit code. The addresses and interrupts are those of the `virt` machine of
-  QEMU.
+- Its board `virt` has a GICv2 interrupt controller, a PL011 serial line, places for
+  virtio disks, a devicetree, PSCI over `HVC`, and semihosting, by which a program
+  can print and end with an exit code. The addresses and interrupts are those of the
+  `virt` machine of QEMU.
 - `Program` loads ELF files for AArch64, and `Boot`, `Inspect` and saved
   executions work with their machine.
 - `lemu run`, `debug`, `serve` and `gdb` take programs for AArch64 and executions

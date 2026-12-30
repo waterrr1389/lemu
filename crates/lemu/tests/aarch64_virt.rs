@@ -404,8 +404,6 @@ fn a_board_refuses_what_it_does_not_have() {
         },
         "only one hart",
     );
-    let disk = Some(vec![0; 512]);
-    refused(Source { disk, ..program() }, "no place for a disk");
     let memory = Some(u64::MAX);
     refused(
         Source {

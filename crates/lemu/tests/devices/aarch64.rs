@@ -1,4 +1,4 @@
-//! The interrupt controller of the `virt` machine for AArch64.
+//! The disk and the interrupt controller of the `virt` machine for AArch64.
 //!
 //! Where QEMU differs from the specification of the GICv2 (IHI 0048B), or the two
 //! have made another choice where that leaves one, the unit tests of the
@@ -26,7 +26,7 @@
 //! - The registers of the CPU interface for group 1 other than GICC_ABPR are not
 //!   in QEMU.
 
-use crate::{Both, Bus, Random, image, qemu, setting};
+use crate::{Both, Bus, Random, compare_disks, image, qemu, setting};
 use lemu::{
     Computer,
     aarch64::{Config, Machine, RAM_BASE},
@@ -35,6 +35,7 @@ use lemu::{
 const GICD: u64 = 0x800_0000;
 const GICC: u64 = 0x801_0000;
 const UART: u64 = 0x900_0000;
+const DISK: u64 = 0xa00_0000;
 
 // Registers of the distributor.
 const CTLR: u64 = GICD;
@@ -121,9 +122,17 @@ impl Bus for Here {
 }
 
 fn both() -> Both<Here> {
+    let mut config = Config::virt();
+    assert!(config.insert_disk(&image()));
     let args = ["-cpu", "cortex-a57", "-nodefaults"];
     let qemu = qemu("qemu-system-aarch64", &args, &image());
-    Both::of(Here::new(Config::virt()), qemu)
+    Both::of(Here::new(config), qemu)
+}
+
+#[test]
+#[ignore = "needs QEMU"]
+fn the_disk_of_the_board_for_aarch64_is_that_of_qemu() {
+    compare_disks(both(), DISK, RAM_BASE, GICD + 0x204);
 }
 
 /// Uses the distributor as a program could, with the serial line as a device that

@@ -1,9 +1,14 @@
 //! Machines that are ready to use, by name.
 
 use super::{Config, Device, Gic, RAM_BASE, gic};
+use crate::Disk;
 
 const GIC: u64 = 0x800_0000;
 const UART: u64 = 0x900_0000;
+/// The first place for a disk, how many there are, and the bytes of each.
+const DISKS: u64 = 0xa00_0000;
+const PLACES: u64 = 8;
+const PLACE: u64 = 0x200;
 
 /// A machine that programs are commonly built for.
 #[derive(Debug)]
@@ -20,8 +25,8 @@ impl Board {
     pub const ALL: &[Self] = &[Self {
         name: "virt",
         about: "like QEMU's virt, for operating systems: GICv2 interrupt controller at \
-                0x08000000, serial line at 0x09000000, and calls to the firmware (PSCI) and to \
-                a debugger (semihosting), which can end the program",
+                0x08000000, serial line at 0x09000000, disks from 0x0a000000 on, and calls to \
+                the firmware (PSCI) and to a debugger (semihosting), which can end the program",
         config: Config::virt,
     }];
 
@@ -37,15 +42,19 @@ impl Board {
 }
 
 impl Config {
-    /// 128 MiB of RAM, a GICv2, a serial line, a devicetree that
-    /// describes them, PSCI and semihosting. The addresses and interrupts are those of the `virt` machine of
+    /// 128 MiB of RAM, a GICv2, a serial line, eight places for
+    /// [disks](Self::insert_disk), a devicetree that describes them, PSCI and
+    /// semihosting. The addresses and interrupts are those of the `virt` machine of
     /// QEMU.
     pub fn virt() -> Self {
-        let gic = Gic::new(vec![(1, UART)]);
-        let devices = vec![
+        let places = (0..PLACES).map(|i| (DISKS + PLACE * i, 16 + i as u8));
+        let wires = places.clone().map(|(addr, spi)| (spi, addr));
+        let gic = Gic::new([(1, UART)].into_iter().chain(wires).collect());
+        let mut devices = vec![
             (GIC, gic::SIZE, Device::Gic(gic)),
             (UART, 0x1000, Device::Uart(Default::default())),
         ];
+        devices.extend(places.map(|(addr, _)| (addr, PLACE, Device::Disk(Disk::default()))));
         Self {
             ram: vec![(RAM_BASE, 128 << 20)],
             devices,
@@ -53,5 +62,17 @@ impl Config {
             psci: true,
             semihosting: true,
         }
+    }
+
+    /// Puts a disk with these contents into the first place that has none. False
+    /// if there is no such place.
+    #[must_use]
+    pub fn insert_disk(&mut self, image: &[u8]) -> bool {
+        let mut devices = self.devices.iter_mut();
+        let place = devices.find_map(|(_, _, device)| match device {
+            Device::Disk(disk) if disk.size().is_none() => Some(disk),
+            _ => None,
+        });
+        place.map(|place| *place = Disk::new(image)).is_some()
     }
 }

@@ -465,7 +465,6 @@ fn a_program_for_aarch64_uses_the_terminal_and_can_be_saved() {
     for (options, reason) in [
         (["--machine", "nemu"], "no board for AArch64 called nemu"),
         (["--harts", "2"], "only one hart"),
-        (["--disk", "/dev/null"], "no place for a disk"),
         (["--memory", "2T"], "too many"),
         (["--args", "x"], "not an AM program"),
     ] {

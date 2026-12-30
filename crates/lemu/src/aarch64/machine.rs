@@ -910,6 +910,11 @@ impl Computer for Machine {
         self.ram.freeze();
         // Translations know where the machine's own pages were.
         self.caches.forget_translations();
+        for (_, device) in &mut self.devices {
+            if let Device::Disk(disk) = device {
+                disk.freeze();
+            }
+        }
     }
     fn differing(&self, other: &Self) -> Vec<Range<u64>> {
         let mut found: Vec<Range<u64>> = if self.memory().eq(other.memory()) {
@@ -931,9 +936,24 @@ impl Computer for Machine {
         let place = self.ram.offset(addr, len as usize);
         place.is_some_and(|place| self.ram.unwritten_since(&earlier.ram, place, len as usize))
     }
+    fn disk_unwritten_since(&self, earlier: &Self, offset: u64, len: u64) -> bool {
+        self.devices.iter().zip(&earlier.devices).all(|devices| {
+            match (&devices.0.1, &devices.1.1) {
+                (Device::Disk(now), Device::Disk(then)) if now.size().is_some() => {
+                    now.unwritten_since(then, offset, len)
+                }
+                _ => true,
+            }
+        })
+    }
     fn unshared(&self, other: &Self) -> u64 {
+        let devices = self.devices.iter().zip(&other.devices);
+        let disks = devices.map(|devices| match (&devices.0.1, &devices.1.1) {
+            (Device::Disk(a), Device::Disk(b)) => a.unshared(b),
+            _ => 0,
+        });
         let own = size_of::<Self>() + self.devices.len() * size_of::<(Range<u64>, Device)>();
-        own as u64 + self.ram.unshared(&other.ram)
+        own as u64 + self.ram.unshared(&other.ram) + disks.sum::<u64>()
     }
 }
 
@@ -981,7 +1001,9 @@ impl Boot for Machine {
         if source.harts != 1 {
             return Err(format!("the board {name} has only one hart"));
         }
-        if source.disk.is_some() {
+        if let Some(disk) = &source.disk
+            && !config.insert_disk(disk)
+        {
             return Err(format!("the board {name} has no place for a disk"));
         }
         if let Some(memory) = source.checked_memory()? {
@@ -1030,7 +1052,8 @@ impl Inspect for Machine {
     }
 
     fn has_disk(&self) -> bool {
-        false
+        let mut devices = self.devices();
+        devices.any(|(_, device)| matches!(device, Device::Disk(disk) if disk.size().is_some()))
     }
 
     fn answer(value: u64) -> Input {

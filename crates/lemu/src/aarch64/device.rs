@@ -2,7 +2,10 @@
 //! from outside comes through [`Input`](super::Input).
 
 pub use super::{gic::Gic, pl011::Pl011};
-use crate::device::{Loaded, Stored};
+use crate::{
+    Disk,
+    device::{Loaded, Stored},
+};
 
 /// What answers at a range of addresses that is not RAM.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,6 +18,8 @@ pub enum Device {
     /// Brings the interrupts of other devices and of the timers to the processor.
     /// A machine has one or none.
     Gic(Gic),
+    /// A virtio block device, connected by virtio-mmio.
+    Disk(Disk),
 }
 
 /// Who makes an access, for a device to which that matters.
@@ -30,6 +35,7 @@ impl Device {
     pub(super) fn interrupt(&self) -> bool {
         match self {
             Self::Uart(uart) => uart.interrupt(),
+            Self::Disk(disk) => disk.interrupt(),
             Self::External | Self::Gic(_) => false,
         }
     }
@@ -40,6 +46,7 @@ impl Device {
             Self::External => true,
             Self::Uart(_) => Pl011::answers(offset, size),
             Self::Gic(_) => Gic::answers(offset, size),
+            Self::Disk(disk) => !matches!(disk.load(offset, size), Loaded::Fault),
         }
     }
 
@@ -49,6 +56,7 @@ impl Device {
             Self::External => Loaded::Ask,
             Self::Uart(uart) => uart.load(offset, size),
             Self::Gic(gic) => gic.load(by.core, offset, size, by.timers),
+            Self::Disk(disk) => disk.load(offset, size),
         }
     }
 
@@ -57,6 +65,8 @@ impl Device {
             Self::External => Stored::Done,
             Self::Uart(uart) => uart.store(offset, size, value),
             Self::Gic(gic) => gic.store(by.core, offset, size, value),
+            Self::Disk(disk) if size == 4 => disk.store(offset, value as u32),
+            Self::Disk(_) => Stored::Fault,
         }
     }
 }

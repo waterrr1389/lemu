@@ -17,6 +17,7 @@ use crate::{
     device::{Loaded, Stored},
     memory::{NOT_OWN, PAGE},
     translation::{Translation, find, remember, slot},
+    virtio::QUEUE,
 };
 
 /// Why an instruction did not complete normally.
@@ -601,20 +602,56 @@ impl<O: Observer<Machine>> Active<'_, O> {
         } = spot;
         let accessor = self.machine.accessor();
         let (device, offset) = self.machine.device(phys, size).expect("it was located");
-        let kind = match device.store(offset, size, low(value, size), accessor) {
-            Stored::Done => AccessKind::DeviceStore,
+        let stored = device.store(offset, size, low(value, size), accessor);
+        let kind = match stored {
+            Stored::Done | Stored::Notify => AccessKind::DeviceStore,
             Stored::Print(byte) => {
                 self.machine.output.push(byte);
                 AccessKind::Output
             }
             Stored::Fault => return Err(self.abort(virt, EXTERNAL, true, false)),
-            Stored::Halt(_) | Stored::SetTime(_) | Stored::Notify => {
+            Stored::Halt(_) | Stored::SetTime(_) => {
                 unreachable!("no device of this machine does that")
             }
         };
         self.report(phys, virt, size, value, kind);
+        if matches!(stored, Stored::Notify) {
+            self.serve(phys);
+        }
         self.machine.devices_changed();
         Ok(())
+    }
+
+    /// Lets the disk at `phys` do everything it has been asked for.
+    fn serve(&mut self, phys: u64) {
+        for _ in 0..QUEUE {
+            let Machine {
+                core,
+                ram,
+                caches,
+                devices,
+                ..
+            } = &mut *self.machine;
+            let served = devices.iter_mut().find_map(|(range, device)| match device {
+                Device::Disk(disk) if range.contains(&phys) => disk.serve(ram),
+                _ => None,
+            });
+            let Some(served) = served else { break };
+            for (addr, bytes) in &served.writes {
+                let place = ram.offset(*addr, bytes.len());
+                let place = place.expect("the disk checks this");
+                core.mark.take_if(|mark| mark.is_near(place, bytes.len()));
+                if ram.write(place, bytes) {
+                    self.tables.changed(place, bytes.len(), ram, caches);
+                }
+            }
+            for &moved in &served.moved {
+                self.observer.disk(moved);
+            }
+            for part in served.accesses() {
+                self.observer.access(part);
+            }
+        }
     }
 
     /// Loads one or more numbers. Whatever can go wrong with a later one is found out

@@ -234,21 +234,26 @@ fn serial_line_and_interrupt_controller_are_those_of_qemu() {
     }
 }
 
-/// Requests of all kinds, with the parts divided at random.
 #[test]
 #[ignore = "needs QEMU"]
 fn the_disk_is_that_of_qemu() {
-    const TABLE: u64 = RAM_BASE + 0x1_0000;
-    const AVAILABLE: u64 = RAM_BASE + 0x1_1000;
-    const USED: u64 = RAM_BASE + 0x1_2000;
-    const HEADER: u64 = RAM_BASE + 0x1_3000;
-    const STATUS: u64 = RAM_BASE + 0x1_3100;
-    const DATA: u64 = RAM_BASE + 0x1_4000;
+    // The word with the pending bit of its interrupt.
+    compare_disks(Both::new(), DISK, RAM_BASE, PLIC + 0x1000);
+}
+
+/// Requests of all kinds, with the parts divided at random. `pending` is a
+/// register that shows whether the disk at `disk` asks for an interrupt.
+fn compare_disks(mut both: Both<impl Bus>, disk: u64, ram: u64, pending: u64) {
     const ENTRIES: u64 = 16;
+    let table = ram + 0x1_0000;
+    let available = ram + 0x1_1000;
+    let used = ram + 0x1_2000;
+    let header = ram + 0x1_3000;
+    let status = ram + 0x1_3100;
+    let data = ram + 0x1_4000;
     let mut random = Random(setting("LEMU_SEED", 1) << 20);
-    let mut both = Both::new();
     for offset in [0, 4, 8, 0xc, 0x44, 0x60, 0x70, 0xfc, 0x100, 0x104] {
-        both.load(DISK + offset, 4);
+        both.load(disk + offset, 4);
     }
     for (offset, value) in [
         (0x70, 1),
@@ -258,28 +263,28 @@ fn the_disk_is_that_of_qemu() {
         (0x20, 1),
         (0x70, 11),
         (0x38, ENTRIES),
-        (0x80, TABLE),
-        (0x90, AVAILABLE),
-        (0xa0, USED),
+        (0x80, table),
+        (0x90, available),
+        (0xa0, used),
         (0x44, 1),
         (0x70, 15),
     ] {
-        both.store(DISK + offset, 4, value);
+        both.store(disk + offset, 4, value);
     }
     for request in 0..setting("LEMU_ROUNDS", 50) * 20 {
         let kind = random.pick(&[0, 0, 0, 1, 1, 1, 4, 77]);
         let sector = random.below(SECTORS + 2);
         for (i, word) in (0..).zip([kind, 0, sector, 0]) {
-            both.store(HEADER + 4 * i, 4, word);
+            both.store(header + 4 * i, 4, word);
         }
         let mut left = 512 * random.below(5);
         if kind == 1 {
             for at in (0..left).step_by(4) {
-                both.store(DATA + at, 4, random.next() as u32 as u64);
+                both.store(data + at, 4, random.next() as u32 as u64);
             }
         }
-        let mut parts = vec![(HEADER, 16, 0)];
-        let mut at = DATA;
+        let mut parts = vec![(header, 16, 0)];
+        let mut at = data;
         while left > 0 {
             let len = match parts.len() {
                 1..8 => 1 + random.below(left),
@@ -289,37 +294,37 @@ fn the_disk_is_that_of_qemu() {
             at += len;
             left -= len;
         }
-        parts.push((STATUS, 1, 2));
-        both.store(STATUS, 1, 0xff);
+        parts.push((status, 1, 2));
+        both.store(status, 1, 0xff);
         let head = random.below(ENTRIES);
         for (i, &(addr, len, flags)) in (0..).zip(&parts) {
             let more = u64::from(i + 1 < parts.len() as u64);
-            let entry = TABLE + 16 * ((head + i) % ENTRIES);
+            let entry = table + 16 * ((head + i) % ENTRIES);
             let next = (head + i + 1) % ENTRIES;
             for (at, word) in (0..).zip([addr, 0, len, flags | more | next << 16]) {
                 both.store(entry + 4 * at, 4, word);
             }
         }
-        let slot = AVAILABLE + 4 + 2 * (request % ENTRIES);
+        let slot = available + 4 + 2 * (request % ENTRIES);
         both.store(slot, 1, head);
         both.store(slot + 1, 1, 0);
         let count = (request + 1) & 0xffff;
-        both.store(AVAILABLE, 4, count << 16);
-        both.store(DISK + 0x50, 4, 0);
+        both.store(available, 4, count << 16);
+        both.store(disk + 0x50, 4, 0);
         // QEMU needs a moment.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while both.qemu.load(USED, 4) >> 16 != count {
+        while both.qemu.load(used, 4) >> 16 != count {
             assert!(Instant::now() < deadline, "QEMU does not serve {parts:x?}");
         }
-        both.load(USED, 4);
-        both.load(USED + 4 + 8 * (request % ENTRIES), 4);
-        both.load(STATUS, 1);
+        both.load(used, 4);
+        both.load(used + 4 + 8 * (request % ENTRIES), 4);
+        both.load(status, 1);
         for at in (0..2048).step_by(4) {
-            both.load(DATA + at, 4);
+            both.load(data + at, 4);
         }
-        both.load(PLIC + 0x1000, 4);
-        both.load(DISK + 0x60, 4);
-        both.store(DISK + 0x64, 4, random.pick(&[0, 1, 1, 1]));
-        both.load(DISK + 0x60, 4);
+        both.load(pending, 4);
+        both.load(disk + 0x60, 4);
+        both.store(disk + 0x64, 4, random.pick(&[0, 1, 1, 1]));
+        both.load(disk + 0x60, 4);
     }
 }
