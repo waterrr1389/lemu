@@ -20,7 +20,6 @@ mod pmp;
 mod semantics;
 mod uart;
 mod virt;
-mod virtio;
 
 pub use assembly::{Asm, FLOAT_REGISTERS, REGISTERS, disassemble};
 pub use board::Board;

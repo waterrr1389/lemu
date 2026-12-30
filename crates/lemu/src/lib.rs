@@ -79,6 +79,7 @@ pub mod riscv;
 mod saved;
 mod symbols;
 mod translation;
+mod virtio;
 
 pub use computer::{
     Computer, Derivation, Explanation, Flow, Inspect, Isa, Location, Page, Screen, Snapshot, Stop,
@@ -95,6 +96,7 @@ pub use on_hart::OnHart;
 pub use program::{Boot, InstructionSet, Program, Segment};
 pub use saved::{Opening, Saved, SavedInput, Source};
 pub use symbols::{Scope, Symbol, SymbolKind, Symbols, UserProgram};
+pub use virtio::Disk;
 
 /// Compiles the example in the README. The path is a symbolic link to the README of
 /// the repository, which `cargo package` replaces by the file, so that it is the same

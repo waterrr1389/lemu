@@ -3,8 +3,9 @@
 
 use super::{
     Config, Device, Ebreak, RAM_BASE, Xlen,
-    device::{Clint, Disk, Plic},
+    device::{Clint, Plic},
 };
+use crate::Disk;
 
 const FINISHER: u64 = 0x10_0000;
 const CLINT: u64 = 0x200_0000;

@@ -50,6 +50,8 @@ may change the interface.
   `source.machine::<Machine>()`.
 - Breaking: `riscv::device::STEPS_PER_TICK` is `lemu::STEPS_PER_TICK`, since the
   clock is the same for every kind of machine.
+- Breaking: `riscv::device::Disk` is `lemu::Disk`, since machines of both kinds
+  have disks.
 - Breaking: `Saved::new`, `open` and `opening` work for any kind of machine, which
   `Opening` has as a parameter. The inputs in `Saved::events` and
   `Saved::scheduled` are of the type `SavedInput`, which is the same for all.

@@ -19,7 +19,16 @@ pub(crate) enum Stored {
     Halt(u64),
     SetTime(u64),
     /// The device now reads and writes memory by itself, see
-    /// [`Disk::serve`](crate::riscv::device::Disk::serve).
+    /// [`Disk::serve`](crate::Disk::serve).
     Notify,
     Fault,
+}
+
+/// `size` bytes at `offset` of a 64-bit register, if they lie inside it.
+pub(crate) fn part(register: u64, offset: u64, size: u8) -> Loaded {
+    if offset + u64::from(size) > 8 {
+        return Loaded::Fault;
+    }
+    let mask = u64::MAX >> (64 - 8 * u32::from(size));
+    Loaded::Value(register >> (8 * offset) & mask)
 }

@@ -15,13 +15,13 @@ use super::{
     paging::Mode,
     pmp::Use,
     semantics::{Hart, execute, execute_any},
-    virtio::QUEUE,
 };
 use crate::{
     Access, AccessKind, Observer, Stop, Trap, Wait,
     device::{Loaded, Stored},
     memory::PAGE,
     translation::{Translation, find, remember, slot},
+    virtio::QUEUE,
 };
 
 /// Why an instruction did not complete normally.
@@ -811,27 +811,19 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
                 _ => None,
             });
             let Some(served) = served else { break };
-            for moved in served.moved {
-                self.observer.disk(moved);
-            }
-            for (addr, bytes) in served.writes {
-                let place = ram.offset(addr, bytes.len()).expect("the disk checks this");
-                if ram.write(place, &bytes) {
+            for (addr, bytes) in &served.writes {
+                let place = ram.offset(*addr, bytes.len());
+                let place = place.expect("the disk checks this");
+                if ram.write(place, bytes) {
                     self.tables.changed(place, bytes.len(), ram, caches);
                 }
-                for (i, part) in (0..).zip(bytes.chunks(8)) {
-                    let mut value = [0; 8];
-                    value[..part.len()].copy_from_slice(part);
-                    let addr = addr + 8 * i;
-                    self.observer.access(Access {
-                        addr,
-                        virt: addr,
-                        value: u64::from_le_bytes(value),
-                        size: part.len() as u8,
-                        kind: AccessKind::Transfer,
-                    });
-                }
             }
+            for &moved in &served.moved {
+                self.observer.disk(moved);
+            }
+            served
+                .accesses()
+                .for_each(|part| self.observer.access(part));
             // It may have written what a hart has reserved.
             self.machine.hart.reservation = None;
             for hart in self.machine.parked.iter_mut().flatten() {

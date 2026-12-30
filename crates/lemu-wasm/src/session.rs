@@ -3,13 +3,11 @@
 
 use crate::json::{Json, array, hex, quote};
 use lemu::{
-    Access, AccessKind, CallSearch, Computer, DiskTransfer, Edit, Event, Execution, Frame,
+    Access, AccessKind, CallSearch, Computer, Disk, DiskTransfer, Edit, Event, Execution, Frame,
     Location, Opening, Program, Recording, Saved, Scope, Search, Sought, Source, Step, Stop, Trap,
     UserProgram, Wait, WrittenBy,
     riscv::{
-        Device, Input, Machine, Turns,
-        device::Disk,
-        disassemble, float,
+        Device, Input, Machine, Turns, disassemble, float,
         inst::{Inst, Op},
         instruction_len,
     },

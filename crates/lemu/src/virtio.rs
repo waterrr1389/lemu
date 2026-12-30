@@ -1,15 +1,16 @@
 //! A disk by the virtio specification, version 1: the block device (5.2),
 //! connected by memory-mapped registers (4.2) and one split queue (2.7).
 
-use super::device::part;
-use crate::DiskTransfer;
-use crate::device::{Loaded, Stored};
-use crate::memory::{PAGE, Ram};
+use crate::{
+    Access, AccessKind, DiskTransfer,
+    device::{Loaded, Stored, part},
+    memory::{PAGE, Ram},
+};
 use std::fmt;
 
 const SECTOR: u64 = 512;
 /// Most requests that wait at a time, and most parts that one can have.
-pub(super) const QUEUE: u16 = 256;
+pub(crate) const QUEUE: u16 = 256;
 
 /// Features: how many parts the data of a request can have, that there is a
 /// request to flush, and version 1 of the specification.
@@ -93,11 +94,32 @@ struct Broken;
 type Writes = Vec<(u64, Vec<u8>)>;
 
 /// What serving a request amounts to.
-pub(super) struct Served {
+pub(crate) struct Served {
     /// What has to be written to memory.
     pub writes: Writes,
     /// What moved between the disk and memory.
     pub moved: Vec<DiskTransfer>,
+}
+
+impl Served {
+    /// The writes as an observer hears of them: in parts of eight bytes, with
+    /// physical addresses.
+    pub fn accesses(&self) -> impl Iterator<Item = Access> {
+        self.writes.iter().flat_map(|(addr, bytes)| {
+            let addrs = (*addr..).step_by(8);
+            addrs.zip(bytes.chunks(8)).map(|(addr, part)| {
+                let mut value = [0; 8];
+                value[..part.len()].copy_from_slice(part);
+                Access {
+                    addr,
+                    virt: addr,
+                    value: u64::from_le_bytes(value),
+                    size: part.len() as u8,
+                    kind: AccessKind::Transfer,
+                }
+            })
+        })
+    }
 }
 
 /// The parts of a request: address and length.
@@ -216,14 +238,14 @@ impl Disk {
         place.map(|place| ram.read(place, bytes)).is_some()
     }
 
-    pub(super) fn freeze(&mut self) {
+    pub(crate) fn freeze(&mut self) {
         if let Some(contents) = &mut self.contents {
             contents.0.freeze();
         }
     }
 
     /// Bytes this disk needs beyond what it shares with `other`.
-    pub(super) fn unshared(&self, other: &Self) -> u64 {
+    pub(crate) fn unshared(&self, other: &Self) -> u64 {
         match (&self.contents, &other.contents) {
             (Some(a), Some(b)) => a.0.unshared(&b.0),
             _ => 0,
@@ -231,7 +253,7 @@ impl Disk {
     }
 
     /// Whether nothing was written to these bytes of the disk since `earlier`.
-    pub(super) fn unwritten_since(&self, earlier: &Self, offset: u64, len: u64) -> bool {
+    pub(crate) fn unwritten_since(&self, earlier: &Self, offset: u64, len: u64) -> bool {
         let (Some(a), Some(b)) = (&self.contents, &earlier.contents) else {
             return false;
         };
@@ -240,11 +262,11 @@ impl Disk {
     }
 
     /// Whether it asks for an interrupt.
-    pub(super) fn interrupt(&self) -> bool {
+    pub(crate) fn interrupt(&self) -> bool {
         self.interrupts != 0
     }
 
-    pub(super) fn load(&self, offset: u64, size: u8) -> Loaded {
+    pub(crate) fn load(&self, offset: u64, size: u8) -> Loaded {
         if offset >= 0x100 {
             // The capacity in sectors, and the most parts that data can have.
             let sectors = self.size().unwrap_or(0) / SECTOR;
@@ -280,7 +302,7 @@ impl Disk {
     }
 
     /// Writes four bytes at `offset`.
-    pub(super) fn store(&mut self, offset: u64, value: u32) -> Stored {
+    pub(crate) fn store(&mut self, offset: u64, value: u32) -> Stored {
         if !offset.is_multiple_of(4) {
             return Stored::Fault;
         }
@@ -340,7 +362,7 @@ impl Disk {
     /// Serves the next request, if one waits, and gives what has to be written
     /// to `ram` before it is called again. A driver makes at most [`QUEUE`] wait,
     /// but a request can overwrite the queue and so make another one, forever.
-    pub(super) fn serve(&mut self, ram: &Ram) -> Option<Served> {
+    pub(crate) fn serve(&mut self, ram: &Ram) -> Option<Served> {
         let running = self.status & (DRIVER_OK | NEEDS_RESET) == DRIVER_OK;
         if !running || !self.queue.ready {
             return None;
