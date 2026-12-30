@@ -4,20 +4,19 @@ use super::{
     Device,
     cache::{Decoded, Tables},
     inst::{Alu, Exception as Call, Inst, Update, Width},
-    machine::{
-        ADDRESS_SIZE, ALIGNMENT, EXTERNAL, Exception, Machine, Mark, ONE_WORD, PHYSICAL_BITS, SP,
-        Syndrome,
-    },
-    semantics::{Hart, Made, execute, execute_any, extend},
+    machine::{Exception, Machine, Mark, ONE_WORD, SP, Syndrome},
+    paging::{ALIGNMENT, EXTERNAL, EXTERNAL_ON_WALK, Leaf, Use, failed_par},
+    semantics::{Hart, Made, Way, execute, execute_any, extend},
     sysreg::{
-        self, CURRENT_EL, DAIF, ELR, ESR, FAR, IL, NZCV, Operation, Refusal, SCTLR, SCTLR_A,
-        SCTLR_SA, SCTLR_SA0, SPSEL, SPSR,
+        self, CURRENT_EL, DAIF, ELR, ESR, FAR, IL, NZCV, Operation, PAR, Refusal, SCTLR, SCTLR_A,
+        SCTLR_C, SCTLR_SA, SCTLR_SA0, SPSEL, SPSR,
     },
 };
 use crate::{
     Access, AccessKind, Observer, Stop, Wait,
     device::{Loaded, Stored},
-    memory::PAGE,
+    memory::{NOT_OWN, PAGE},
+    translation::{Translation, find, remember, slot},
 };
 
 /// Why an instruction did not complete normally.
@@ -67,6 +66,29 @@ const APPLICATION_EXIT: u64 = 0x20026;
 
 /// What a call returns that fails or is not supported.
 const FAILURE: u64 = u64::MAX;
+
+/// The bytes of an access that are in one page.
+#[derive(Clone, Copy)]
+struct Spot {
+    virt: u64,
+    phys: u64,
+    size: u8,
+    /// Their place in RAM. If it is not RAM, a device has them.
+    place: Option<usize>,
+}
+
+/// A number that is in one page, or in two that are RAM.
+#[derive(Clone, Copy)]
+struct Number {
+    first: Spot,
+    rest: Option<Spot>,
+}
+
+/// Why an access fails: the status and the address that `ESR_EL1` and `FAR_EL1` get.
+struct Fault {
+    status: u64,
+    virt: u64,
+}
 
 struct Active<'a, O> {
     machine: &'a mut Machine,
@@ -129,6 +151,14 @@ fn low(value: u64, size: u8) -> u64 {
     extend(value, size, false)
 }
 
+/// Whether aligned numbers of this size from `at` on are all in one page.
+#[inline(always)]
+fn is_within(at: usize, size: u8, count: usize) -> bool {
+    let size = usize::from(size);
+    // One that is aligned always is.
+    at & (size - 1) == 0 && (count == 1 || at + count * size <= PAGE)
+}
+
 impl<O: Observer<Machine>> Active<'_, O> {
     /// Executes the instruction at `pc`, and says where to go on.
     #[inline(always)]
@@ -139,7 +169,7 @@ impl<O: Observer<Machine>> Active<'_, O> {
         self.observer.fetch(pc, raw, 4);
         match execute(self, &inst) {
             Ok(None) => Ok(pc.wrapping_add(4)),
-            Ok(Some(next)) => Ok(next),
+            Ok(Some(next)) => Ok(self.machine.core.branch_target(next)),
             Err(stop) => self.end(*stop),
         }
     }
@@ -157,7 +187,7 @@ impl<O: Observer<Machine>> Active<'_, O> {
     /// The same for one that is not. Remembers it if the page is all RAM.
     #[inline(never)]
     fn advance_slowly(&mut self, pc: u64) -> Result<u64, Ended> {
-        let place = match self.machine.fetch_place(pc) {
+        let place = match self.fetch_place(pc) {
             Ok(place) => place,
             Err(syndrome) => return self.raise(syndrome),
         };
@@ -166,24 +196,45 @@ impl<O: Observer<Machine>> Active<'_, O> {
         }
         let Machine { ram, caches, .. } = &mut *self.machine;
         let (page, at) = (place / PAGE, place % PAGE / 4);
-        if ram.is_whole(page) {
+        let is_whole = ram.is_whole(page);
+        if is_whole {
             self.tables.enter(page);
             caches.here = pc & !(PAGE as u64 - 1);
         }
+        let known = self.decoded(pc);
+        let ram = &mut self.machine.ram;
         let raw = u32::from_le_bytes(ram.get(place));
-        let Some(inst) = Inst::decode(raw) else {
+        let Some(inst) = known.map(|known| known.inst).or_else(|| Inst::decode(raw)) else {
             return self.raise(syndrome(0, 0, None));
         };
-        if ram.is_whole(page) {
+        if is_whole && known.is_none() {
             self.tables.insert(at, Decoded { inst, raw }, ram);
         }
         self.raw = raw;
         self.observer.fetch(pc, raw, 4);
         match execute_any(self, &inst) {
             Ok(None) => Ok(pc.wrapping_add(4)),
-            Ok(Some(next)) => Ok(next),
+            Ok(Some(next)) => Ok(self.machine.core.branch_target(next)),
             Err(stop) => self.end(*stop),
         }
+    }
+
+    /// Where in RAM the instruction at `pc` is, or why it cannot be fetched.
+    fn fetch_place(&mut self, pc: u64) -> Result<usize, Syndrome> {
+        let el = self.machine.core.el;
+        let tag = self.tag(el);
+        if pc.is_multiple_of(4)
+            && let Some(found) = find(&self.tables.fetch, tag, pc)
+        {
+            return Ok(found.page as usize * PAGE + pc as usize % PAGE);
+        }
+        let (place, leaf) = self.machine.fetch_place(pc, el)?;
+        self.depend_on(&leaf);
+        let page = place / PAGE;
+        if self.machine.ram.is_whole(page) {
+            remember(&mut self.tables.fetch, tag, pc, leaf.phys, page, NOT_OWN);
+        }
+        Ok(place)
     }
 
     /// Ends an instruction that did not complete normally, and says where to go
@@ -247,114 +298,240 @@ impl<O: Observer<Machine>> Active<'_, O> {
     }
 
     #[inline(always)]
-    fn report(&mut self, addr: u64, size: u8, value: u64, kind: AccessKind) {
+    fn report(&mut self, addr: u64, virt: u64, size: u8, value: u64, kind: AccessKind) {
         self.observer.access(Access {
             addr,
-            virt: addr,
+            virt,
             value: low(value, size),
             size,
             kind,
         });
     }
 
-    /// Where in RAM the bytes of an access are. If it is `strict`, it has to be
-    /// aligned in any memory, and that comes before everything else.
+    /// The tag of translations for an exception level, whose rights count.
     #[inline(always)]
-    fn locate(&self, addr: u64, size: u8, strict: bool, writes: bool) -> Result<usize, Stopped> {
-        match self.place(addr, size) {
-            Some(place) => Ok(place),
-            None => Err(self.data_abort(addr, size, strict, writes)),
-        }
+    fn tag(&mut self, el: u8) -> u64 {
+        let caches = &self.machine.caches;
+        let known = match el == self.machine.core.el {
+            true => caches.tag,
+            false => caches.unprivileged,
+        };
+        if known == 0 { self.new_tag(el) } else { known }
     }
 
-    /// The same if nothing is wrong with the access.
-    #[inline(always)]
-    fn place(&self, addr: u64, size: u8) -> Option<usize> {
-        if addr & (u64::from(size) - 1) != 0 {
-            return None;
-        }
-        self.machine.ram.offset(addr, size.into())
-    }
-
-    /// Why an access to an address that is not RAM fails. Without translation
-    /// all data is in Device memory, where everything has to be aligned.
-    #[cold]
     #[inline(never)]
-    fn data_abort(&self, addr: u64, size: u8, strict: bool, writes: bool) -> Stopped {
-        let status = self.misplaced(addr, size, strict).unwrap_or(EXTERNAL);
-        self.abort(addr, status, writes, false)
+    fn new_tag(&mut self, el: u8) -> u64 {
+        let Machine { core, caches, .. } = &mut *self.machine;
+        let tag = caches.tag_of(core.mode(el), self.tables);
+        match el == core.el {
+            true => caches.tag = tag,
+            false => caches.unprivileged = tag,
+        }
+        tag
     }
 
-    /// What is wrong with an address, whatever answers there.
-    fn misplaced(&self, addr: u64, size: u8, strict: bool) -> Option<u64> {
+    /// Notes which table entries something remembered was made from.
+    fn depend_on(&mut self, leaf: &Leaf) {
+        for place in leaf.entries.into_iter().flatten() {
+            self.tables.walked(place, &mut self.machine.ram);
+        }
+    }
+
+    /// Where an access within one page goes. `aligned` tells whether the whole
+    /// access is.
+    fn resolve(
+        &mut self,
+        virt: u64,
+        size: u8,
+        usage: Use,
+        el: u8,
+        aligned: bool,
+    ) -> Result<Spot, Fault> {
+        let tag = self.tag(el);
+        let mode = self.machine.core.mode(el);
+        let table = match usage {
+            Use::Store => &self.tables.store,
+            _ => &self.tables.load,
+        };
+        if (aligned || mode.on)
+            && let Some(found) = find(table, tag, virt)
+        {
+            let at = virt as usize % PAGE;
+            return Ok(Spot {
+                virt,
+                phys: found.phys + at as u64,
+                size,
+                place: Some(found.page as usize * PAGE + at),
+            });
+        }
+        let fault = |status| Fault { status, virt };
+        let leaf = self.machine.translate(virt, &mode).map_err(fault)?;
+        if leaf.is_device() && !aligned {
+            return Err(fault(ALIGNMENT));
+        }
+        leaf.check(usage, el).map_err(fault)?;
+        self.depend_on(&leaf);
+        let phys = leaf.phys;
+        let place = self.machine.ram.offset(phys, size.into());
+        let Some(at) = place else {
+            return match self.answers(phys, size) && aligned {
+                true => Ok(Spot {
+                    virt,
+                    phys,
+                    size,
+                    place,
+                }),
+                false => {
+                    // The bytes of an unaligned access are accessed one by one.
+                    let ram = &self.machine.ram;
+                    let absent = |i: &u64| ram.offset(phys + i, 1).is_none();
+                    let mut bytes = 0..if aligned { 1 } else { u64::from(size) };
+                    let first = bytes.find(absent).unwrap_or(0);
+                    Err(Fault {
+                        status: EXTERNAL,
+                        virt: virt.wrapping_add(first),
+                    })
+                }
+            };
+        };
+        let page = at / PAGE;
+        let ram = &self.machine.ram;
+        if ram.is_whole(page) && !(mode.on && leaf.is_device()) {
+            let (table, own) = match usage {
+                Use::Store => (&mut self.tables.store, ram.free_place(page)),
+                _ => (&mut self.tables.load, ram.own_place(page)),
+            };
+            remember(table, tag, virt, phys, page, own);
+        }
+        Ok(Spot {
+            virt,
+            phys,
+            size,
+            place,
+        })
+    }
+
+    /// Whether a device has what an access asks for.
+    fn answers(&mut self, phys: u64, size: u8) -> bool {
+        let device = self.machine.device(phys, size);
+        device.is_some_and(|(device, offset)| device.answers(offset, size))
+    }
+
+    /// Where a number is, or why it cannot be accessed.
+    fn locate(&mut self, virt: u64, size: u8, way: Way, usage: Use) -> Result<Number, Stopped> {
         let core = &self.machine.core;
-        let aligned = addr & (u64::from(size) - 1) == 0;
-        let enforced = strict || core.control::<SCTLR>() & SCTLR_A != 0;
-        if !aligned && enforced {
-            Some(ALIGNMENT)
-        } else if addr >> PHYSICAL_BITS != 0 {
-            Some(ADDRESS_SIZE)
-        } else if !aligned {
-            Some(ALIGNMENT)
-        } else {
-            None
+        let aligned = virt & (u64::from(size) - 1) == 0;
+        let writes = usage == Use::Store;
+        // This comes before everything else.
+        if !aligned && (way == Way::Ordered || core.control::<SCTLR>() & SCTLR_A != 0) {
+            return Err(self.abort(virt, ALIGNMENT, writes, false));
+        }
+        let el = if way == Way::Unprivileged { 0 } else { core.el };
+        let left = PAGE as u64 - virt % PAGE as u64;
+        let part = left.min(size.into()) as u8;
+        let mut parts = || {
+            let first = self.resolve(virt, part, usage, el, aligned)?;
+            let rest = match part < size {
+                true => {
+                    let second = virt.wrapping_add(part.into());
+                    Some(self.resolve(second, size - part, usage, el, aligned)?)
+                }
+                false => None,
+            };
+            Ok(Number { first, rest })
+        };
+        parts().map_err(|fault: Fault| self.abort(fault.virt, fault.status, writes, false))
+    }
+
+    /// The same for numbers that are read and written at once. A fault is that of a
+    /// load, if a load would have it, too. They have to be writable even if
+    /// nothing is written.
+    fn locate_atomic(&mut self, virt: u64, size: u8) -> Result<(u64, usize), Stopped> {
+        self.locate_in_ram(virt, size, Use::Load)?;
+        self.locate_in_ram(virt, size, Use::Store)
+    }
+
+    /// The same for numbers that have to be in RAM and aligned.
+    fn locate_in_ram(&mut self, virt: u64, size: u8, usage: Use) -> Result<(u64, usize), Stopped> {
+        let Spot { phys, place, .. } = self.locate(virt, size, Way::Ordered, usage)?.first;
+        match place {
+            Some(place) => Ok((phys, place)),
+            None => Err(self.abort(virt, EXTERNAL, usage == Use::Store, false)),
         }
     }
 
     /// A data abort. `maintains` says that an instruction for caches or
     /// translations caused it.
-    fn abort(&self, addr: u64, status: u64, writes: bool, maintains: bool) -> Stopped {
+    fn abort(&self, virt: u64, status: u64, writes: bool, maintains: bool) -> Stopped {
         Box::new(Break::Exception(
-            self.abort_syndrome(addr, status, writes, maintains),
+            self.abort_syndrome(virt, status, writes, maintains),
         ))
     }
 
-    fn abort_syndrome(&self, addr: u64, status: u64, writes: bool, maintains: bool) -> Syndrome {
+    fn abort_syndrome(&self, virt: u64, status: u64, writes: bool, maintains: bool) -> Syndrome {
         // An abort at EL1 has a class of its own.
         let class = 0x24 | u64::from(self.machine.core.el);
         let iss = u64::from(maintains) << 8 | u64::from(writes) << 6 | status;
-        syndrome(class, iss, Some(addr))
+        syndrome(class, iss, Some(virt))
     }
 
-    /// Whether a device has what an access that is not to RAM asks for, or why
-    /// that fails.
-    fn check_device(
-        &mut self,
-        addr: u64,
-        size: u8,
-        ordered: bool,
-        writes: bool,
-    ) -> Result<(), Stopped> {
-        let is_there = self.misplaced(addr, size, ordered).is_none()
-            && self
-                .machine
-                .device(addr, size)
-                .is_some_and(|(device, offset)| device.answers(offset, size));
-        if is_there {
-            Ok(())
-        } else {
-            Err(self.data_abort(addr, size, ordered, writes))
-        }
-    }
-
-    /// Whether the outside answers at an address.
-    fn is_external(&mut self, addr: u64, size: u8) -> bool {
-        matches!(self.machine.device(addr, size), Some((Device::External, _)))
+    /// Whether the outside answers for a number.
+    fn is_external(&mut self, number: &Number) -> bool {
+        let Spot {
+            phys, size, place, ..
+        } = number.first;
+        place.is_none() && matches!(self.machine.device(phys, size), Some((Device::External, _)))
     }
 
     /// What becomes of an access that the outside refuses with the answer after
     /// so many others.
-    fn bus_error(&mut self, addr: u64, writes: bool, others: usize) -> Stopped {
+    fn bus_error(&mut self, virt: u64, writes: bool, others: usize) -> Stopped {
         let taken = self.machine.answers.drain(..=others).collect();
-        let syndrome = self.abort_syndrome(addr, EXTERNAL, writes, false);
+        let syndrome = self.abort_syndrome(virt, EXTERNAL, writes, false);
         Box::new(Break::BusError(syndrome, taken))
     }
 
-    #[cold]
-    #[inline(never)]
-    fn load_device(&mut self, addr: u64, size: u8, ordered: bool) -> Result<u64, Stopped> {
-        self.check_device(addr, size, ordered, false)?;
-        let (device, offset) = self.machine.device(addr, size).expect("it was checked");
+    /// The bytes of a number that has been located.
+    fn read(&mut self, number: &Number) -> Result<u64, Stopped> {
+        let (mut value, mut bits) = (0, 0);
+        for spot in [Some(number.first), number.rest].into_iter().flatten() {
+            let Some(place) = spot.place else {
+                return self.read_device(spot);
+            };
+            let mut bytes = [0; 8];
+            self.machine
+                .ram
+                .read(place, &mut bytes[..usize::from(spot.size)]);
+            let part = u64::from_le_bytes(bytes);
+            self.report(spot.phys, spot.virt, spot.size, part, AccessKind::Load);
+            value |= part << bits;
+            bits += 8 * u32::from(spot.size);
+        }
+        Ok(value)
+    }
+
+    fn write(&mut self, number: &Number, mut value: u64) -> Result<(), Stopped> {
+        for spot in [Some(number.first), number.rest].into_iter().flatten() {
+            let Some(place) = spot.place else {
+                return self.write_device(spot, value);
+            };
+            let len = usize::from(spot.size);
+            let Machine { ram, caches, .. } = &mut *self.machine;
+            if ram.write(place, &value.to_le_bytes()[..len]) {
+                self.tables.changed(place, len, ram, caches);
+            }
+            self.report(spot.phys, spot.virt, spot.size, value, AccessKind::Store);
+            // There is a rest only if this was not all of 8 bytes.
+            value = value.unbounded_shr(8 * u32::from(spot.size));
+        }
+        Ok(())
+    }
+
+    fn read_device(&mut self, spot: Spot) -> Result<u64, Stopped> {
+        let Spot {
+            virt, phys, size, ..
+        } = spot;
+        let (device, offset) = self.machine.device(phys, size).expect("it was located");
         let (value, kind) = match device.load(offset, size) {
             Loaded::Value(value) => (value, AccessKind::DeviceLoad),
             Loaded::Ask => match self.machine.answers.front() {
@@ -362,95 +539,178 @@ impl<O: Observer<Machine>> Active<'_, O> {
                     self.machine.answers.pop_front();
                     (low(value, size), AccessKind::Input)
                 }
-                Some(None) => return Err(self.bus_error(addr, false, 0)),
-                None => return Err(Box::new(Break::Wait(Wait::Answer { addr, size }))),
+                Some(None) => return Err(self.bus_error(virt, false, 0)),
+                None => return Err(Box::new(Break::Wait(Wait::Answer { addr: phys, size }))),
             },
-            Loaded::Fault => return Err(self.data_abort(addr, size, ordered, false)),
+            Loaded::Fault => return Err(self.abort(virt, EXTERNAL, false, false)),
         };
-        self.report(addr, size, value, kind);
+        self.report(phys, virt, size, value, kind);
         Ok(value)
     }
 
-    #[cold]
-    #[inline(never)]
-    fn store_device(
-        &mut self,
-        addr: u64,
-        size: u8,
-        ordered: bool,
-        value: u64,
-    ) -> Result<(), Stopped> {
-        self.check_device(addr, size, ordered, true)?;
-        if self.machine.answers.front() == Some(&None) && self.is_external(addr, size) {
-            return Err(self.bus_error(addr, true, 0));
-        }
-        let (device, offset) = self.machine.device(addr, size).expect("it was checked");
+    fn write_device(&mut self, spot: Spot, value: u64) -> Result<(), Stopped> {
+        let Spot {
+            virt, phys, size, ..
+        } = spot;
+        let (device, offset) = self.machine.device(phys, size).expect("it was located");
         let kind = match device.store(offset, size, low(value, size)) {
             Stored::Done => AccessKind::DeviceStore,
             Stored::Print(byte) => {
                 self.machine.output.push(byte);
                 AccessKind::Output
             }
-            Stored::Fault => return Err(self.data_abort(addr, size, ordered, true)),
+            Stored::Fault => return Err(self.abort(virt, EXTERNAL, true, false)),
             Stored::Halt(_) | Stored::SetTime(_) | Stored::Notify => {
                 unreachable!("no device of this machine does that")
             }
         };
-        self.report(addr, size, value, kind);
+        self.report(phys, virt, size, value, kind);
         Ok(())
     }
 
-    /// Loads two numbers that are not both in RAM. Whatever can go wrong with
-    /// the second one is found out before the first one is loaded, because a
-    /// device may notice that.
-    #[cold]
+    /// Loads one or more numbers. Whatever can go wrong with a later one is found out
+    /// before the first one is loaded, because a device may notice that.
     #[inline(never)]
-    fn load_device_pair(&mut self, addrs: [u64; 2], size: u8) -> Result<[u64; 2], Stopped> {
-        for addr in addrs {
-            if self.place(addr, size).is_none() {
-                self.check_device(addr, size, false, false)?;
-            }
-        }
+    fn load_slowly<const N: usize>(
+        &mut self,
+        virt: u64,
+        size: u8,
+        way: Way,
+    ) -> Result<[u64; N], Stopped> {
+        let numbers = self.locate_all::<N>(virt, size, way, Use::Load)?;
         let mut answers = 0;
-        for addr in addrs {
-            if self.is_external(addr, size) {
+        for number in &numbers {
+            if self.is_external(number) {
+                let Spot { virt, phys, .. } = number.first;
                 match self.machine.answers.get(answers) {
                     Some(Some(_)) => answers += 1,
-                    Some(None) => return Err(self.bus_error(addr, false, answers)),
-                    None => return Err(Box::new(Break::Wait(Wait::Answer { addr, size }))),
+                    Some(None) => return Err(self.bus_error(virt, false, answers)),
+                    None => return Err(Box::new(Break::Wait(Wait::Answer { addr: phys, size }))),
                 }
             }
         }
-        let [first, second] = addrs;
-        Ok([
-            self.load(first, size, false)?,
-            self.load(second, size, false)?,
-        ])
+        let mut values = [0; N];
+        for (value, number) in values.iter_mut().zip(&numbers) {
+            *value = self.read(number)?;
+        }
+        Ok(values)
     }
 
     /// The same for a store.
-    #[cold]
     #[inline(never)]
-    fn store_device_pair(
+    fn store_slowly<const N: usize>(
         &mut self,
-        addrs: [u64; 2],
+        virt: u64,
         size: u8,
-        values: [u64; 2],
+        way: Way,
+        values: [u64; N],
     ) -> Result<(), Stopped> {
-        for addr in addrs {
-            if self.place(addr, size).is_none() {
-                self.check_device(addr, size, false, true)?;
-            }
-        }
+        let numbers = self.locate_all::<N>(virt, size, way, Use::Store)?;
         if self.machine.answers.front() == Some(&None)
-            && let Some(addr) = addrs.into_iter().find(|&addr| self.is_external(addr, size))
+            && let Some(number) = numbers.iter().find(|number| self.is_external(number))
         {
-            return Err(self.bus_error(addr, true, 0));
+            return Err(self.bus_error(number.first.virt, true, 0));
         }
-        for (addr, value) in addrs.into_iter().zip(values) {
-            self.store(addr, size, false, value)?;
+        for (number, value) in numbers.iter().zip(values) {
+            self.write(number, value)?;
         }
         Ok(())
+    }
+
+    fn locate_all<const N: usize>(
+        &mut self,
+        virt: u64,
+        size: u8,
+        way: Way,
+        usage: Use,
+    ) -> Result<[Number; N], Stopped> {
+        let mut numbers = [None; N];
+        for (i, number) in (0..).zip(&mut numbers) {
+            let virt = virt.wrapping_add(i * u64::from(size));
+            *number = Some(self.locate(virt, size, way, usage)?);
+        }
+        Ok(numbers.map(|number| number.expect("each was located")))
+    }
+
+    /// Loads aligned numbers from a page whose translation is remembered.
+    #[inline(always)]
+    fn load_known<const N: usize>(&mut self, virt: u64, size: u8) -> Option<[u64; N]> {
+        let at = virt as usize % PAGE;
+        if !is_within(at, size, N) {
+            return None;
+        }
+        let tag = self.machine.caches.tag;
+        let &Translation { phys, own, .. } = find(&self.tables.load, tag, virt)?;
+        let mut values = [0; N];
+        for (i, value) in values.iter_mut().enumerate() {
+            let at = at + i * usize::from(size);
+            let ram = &self.machine.ram;
+            let read = match size {
+                1 => ram.get_own::<1>(own, at).map(|bytes| bytes[0].into()),
+                2 => ram
+                    .get_own(own, at)
+                    .map(|bytes| u16::from_le_bytes(bytes).into()),
+                4 => ram
+                    .get_own(own, at)
+                    .map(|bytes| u32::from_le_bytes(bytes).into()),
+                _ => ram.get_own(own, at).map(u64::from_le_bytes),
+            };
+            *value = read.unwrap_or_else(|| self.get_shared(virt, at, size));
+            let offset = (i * usize::from(size)) as u64;
+            let (addr, virt) = (phys + at as u64, virt.wrapping_add(offset));
+            self.report(addr, virt, size, *value, AccessKind::Load);
+        }
+        Some(values)
+    }
+
+    /// Stores them. False if it is not remembered.
+    #[inline(always)]
+    fn store_known<const N: usize>(&mut self, virt: u64, size: u8, values: [u64; N]) -> bool {
+        let at = virt as usize % PAGE;
+        if !is_within(at, size, N) {
+            return false;
+        }
+        let tag = self.machine.caches.tag;
+        let Some(&Translation {
+            phys, own, page, ..
+        }) = find(&self.tables.store, tag, virt)
+        else {
+            return false;
+        };
+        for (i, value) in values.into_iter().enumerate() {
+            let at = at + i * usize::from(size);
+            let ram = &mut self.machine.ram;
+            let done = match size {
+                1 => ram.set_own(own, at, [value as u8]),
+                2 => ram.set_own(own, at, (value as u16).to_le_bytes()),
+                4 => ram.set_own(own, at, (value as u32).to_le_bytes()),
+                _ => ram.set_own(own, at, value.to_le_bytes()),
+            };
+            if !done {
+                self.put_shared(virt, page as usize * PAGE + at, size, value);
+            }
+            let offset = (i * usize::from(size)) as u64;
+            let (addr, virt) = (phys + at as u64, virt.wrapping_add(offset));
+            self.report(addr, virt, size, value, AccessKind::Store);
+        }
+        true
+    }
+
+    /// Reads from a page with a translation that was not the machine's own when
+    /// it was translated.
+    #[inline(never)]
+    fn get_shared(&mut self, virt: u64, at: usize, size: u8) -> u64 {
+        let entry = slot(&mut self.tables.load, virt);
+        let page = entry.page as usize;
+        entry.own = self.machine.ram.own_place(page);
+        self.get(page * PAGE + at, size)
+    }
+
+    /// The same for a store, or if the page is guarded.
+    #[inline(never)]
+    fn put_shared(&mut self, virt: u64, place: usize, size: u8, value: u64) {
+        self.put(place, size, value);
+        slot(&mut self.tables.store, virt).own = self.machine.ram.free_place(place / PAGE);
     }
 
     /// Carries out a call to the firmware. Its arguments are 32 bits wide.
@@ -483,7 +743,7 @@ impl<O: Observer<Machine>> Active<'_, O> {
             SYS_WRITE0 => {
                 let addrs = (0..).map(|i| argument.wrapping_add(i));
                 let bytes = addrs.map(|addr| {
-                    let place = self.machine.ram.offset(addr, 1)?;
+                    let (_, place) = self.find_byte(addr)?;
                     Some(self.machine.ram.get::<1>(place)[0])
                 });
                 let text: Option<Vec<u8>> = bytes.take_while(|&byte| byte != Some(0)).collect();
@@ -512,14 +772,35 @@ impl<O: Observer<Machine>> Active<'_, O> {
     }
 
     /// Reads a number for a debugger, which need not be aligned.
-    fn get_bytes(&mut self, addr: u64, size: u8) -> Option<u64> {
-        let place = self.machine.ram.offset(addr, size.into())?;
-        let mut bytes = [0; 8];
-        let read = &mut bytes[..size.into()];
-        self.machine.ram.read(place, read);
-        let value = u64::from_le_bytes(bytes);
-        self.report(addr, size, value, AccessKind::Load);
-        Some(value)
+    fn get_bytes(&mut self, virt: u64, size: u8) -> Option<u64> {
+        let left = PAGE as u64 - virt % PAGE as u64;
+        let part = left.min(size.into()) as u8;
+        let spot = |virt, size| {
+            let (phys, place) = self.find_byte(virt)?;
+            // A RAM may end within a page.
+            self.machine.ram.offset(phys, usize::from(size))?;
+            Some(Spot {
+                virt,
+                phys,
+                size,
+                place: Some(place),
+            })
+        };
+        let first = spot(virt, part)?;
+        let rest = match part < size {
+            true => Some(spot(virt.wrapping_add(part.into()), size - part)?),
+            false => None,
+        };
+        self.read(&Number { first, rest }).ok()
+    }
+
+    /// The physical address of a byte in RAM that this exception level may read, and
+    /// its place.
+    fn find_byte(&self, virt: u64) -> Option<(u64, usize)> {
+        let core = &self.machine.core;
+        let mode = core.mode(core.el);
+        let phys = self.machine.physical(virt, Use::Load, &mode).ok()?;
+        Some((phys, self.machine.ram.offset(phys, 1)?))
     }
 
     /// Prints a character without any device.
@@ -549,7 +830,7 @@ impl<O: Observer<Machine>> Active<'_, O> {
     /// Writes an aligned number.
     #[inline(always)]
     fn put(&mut self, place: usize, size: u8, value: u64) {
-        let ram = &mut self.machine.ram;
+        let Machine { ram, caches, .. } = &mut *self.machine;
         let guarded = match size {
             1 => ram.set(place, [value as u8]),
             2 => ram.set(place, (value as u16).to_le_bytes()),
@@ -557,33 +838,81 @@ impl<O: Observer<Machine>> Active<'_, O> {
             _ => ram.set(place, value.to_le_bytes()),
         };
         if guarded {
-            self.tables.changed(place, size.into(), ram);
+            self.tables.changed(place, size.into(), ram, caches);
         }
     }
 
-    /// The numbers of an atomic access with their places.
-    fn numbers(place: usize, size: u8, pair: bool) -> impl Iterator<Item = (usize, usize)> {
-        (0..=usize::from(pair)).map(move |i| (i, place + i * usize::from(size)))
-    }
-
     /// Loads one or two numbers that are aligned together.
-    fn get_numbers(&mut self, addr: u64, place: usize, size: u8, pair: bool) -> [u64; 2] {
+    fn get_numbers(
+        &mut self,
+        virt: u64,
+        (phys, place): (u64, usize),
+        size: u8,
+        pair: bool,
+    ) -> [u64; 2] {
         let mut values = [0; 2];
-        for (i, at) in Self::numbers(place, size, pair) {
-            values[i] = self.get(at, size);
-            let addr = addr + i as u64 * u64::from(size);
-            self.report(addr, size, values[i], AccessKind::Load);
+        for (i, value) in values.iter_mut().enumerate().take(1 + usize::from(pair)) {
+            let offset = i * usize::from(size);
+            *value = self.get(place + offset, size);
+            let (addr, virt) = (phys + offset as u64, virt + offset as u64);
+            self.report(addr, virt, size, *value, AccessKind::Load);
         }
         values
     }
 
     /// Stores them.
-    fn put_numbers(&mut self, addr: u64, place: usize, size: u8, pair: bool, values: [u64; 2]) {
-        for (i, at) in Self::numbers(place, size, pair) {
-            self.put(at, size, values[i]);
-            let addr = addr + i as u64 * u64::from(size);
-            self.report(addr, size, values[i], AccessKind::Store);
+    fn put_numbers(
+        &mut self,
+        virt: u64,
+        (phys, place): (u64, usize),
+        size: u8,
+        pair: bool,
+        values: [u64; 2],
+    ) {
+        for (i, value) in values.into_iter().enumerate().take(1 + usize::from(pair)) {
+            let offset = i * usize::from(size);
+            self.put(place + offset, size, value);
+            let (addr, virt) = (phys + offset as u64, virt + offset as u64);
+            self.report(addr, virt, size, value, AccessKind::Store);
         }
+    }
+
+    /// Fills the block of 64 bytes around an address with zeros.
+    fn clear_block(&mut self, virt: u64) -> Result<(), Stopped> {
+        const BLOCK: u8 = 64;
+        let el = self.machine.core.el;
+        // "If the memory region being zeroed is any type of Device memory, this
+        // instruction generates an Alignment fault" (DDI 0601, DC ZVA), as an
+        // access does there that is not aligned.
+        let start = virt & !(u64::from(BLOCK) - 1);
+        let spot = self.resolve(start, BLOCK, Use::Store, el, false);
+        let spot = spot.map_err(|fault| self.abort(virt, fault.status, true, false))?;
+        let place = spot.place.expect("no device has unaligned bytes");
+        for at in (0..usize::from(BLOCK)).step_by(8) {
+            self.put(place + at, 8, 0);
+            let (addr, virt) = (spot.phys + at as u64, start + at as u64);
+            self.report(addr, virt, 8, 0, AccessKind::Store);
+        }
+        Ok(())
+    }
+
+    /// Tells in `PAR_EL1` what an address stands for.
+    fn translate(&mut self, virt: u64, usage: Use, el: u8) -> Result<(), Stopped> {
+        let mode = self.machine.core.mode(el);
+        let leaf = self.machine.translate(virt, &mode);
+        let found = leaf.and_then(|leaf| leaf.check(usage, el).map(|()| leaf));
+        let result = match found {
+            Ok(leaf) => leaf.as_par(self.machine.core.control::<SCTLR>() & SCTLR_C != 0),
+            // A table that is not there is no answer, but an abort of this
+            // instruction.
+            Err(status) if status & !3 == EXTERNAL_ON_WALK => {
+                return Err(self.abort(virt, status, true, true));
+            }
+            Err(status) => failed_par(status),
+        };
+        self.machine.core.write(PAR, result);
+        self.report_control(PAR);
+        Ok(())
     }
 
     /// The encoding of the instruction that is being executed.
@@ -696,58 +1025,51 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
     }
 
     #[inline(always)]
-    fn load(&mut self, addr: u64, size: u8, ordered: bool) -> Result<u64, Stopped> {
-        let Some(place) = self.place(addr, size) else {
-            return self.load_device(addr, size, ordered);
-        };
-        let value = self.get(place, size);
-        self.report(addr, size, value, AccessKind::Load);
-        Ok(value)
+    fn load(&mut self, addr: u64, size: u8, way: Way) -> Result<u64, Stopped> {
+        if way != Way::Unprivileged
+            && let Some([value]) = self.load_known(addr, size)
+        {
+            return Ok(value);
+        }
+        self.load_slowly(addr, size, way).map(|[value]| value)
     }
     #[inline(always)]
-    fn store(&mut self, addr: u64, size: u8, ordered: bool, value: u64) -> Result<(), Stopped> {
-        let Some(place) = self.place(addr, size) else {
-            return self.store_device(addr, size, ordered, value);
-        };
-        self.put(place, size, value);
-        self.report(addr, size, value, AccessKind::Store);
-        Ok(())
+    fn store(&mut self, addr: u64, size: u8, way: Way, value: u64) -> Result<(), Stopped> {
+        if way != Way::Unprivileged && self.store_known(addr, size, [value]) {
+            return Ok(());
+        }
+        self.store_slowly(addr, size, way, [value])
     }
     #[inline(always)]
     fn load_pair(&mut self, addr: u64, size: u8) -> Result<[u64; 2], Stopped> {
-        let second = addr.wrapping_add(size.into());
-        let (Some(place), Some(other)) = (self.place(addr, size), self.place(second, size)) else {
-            return self.load_device_pair([addr, second], size);
-        };
-        let values = [self.get(place, size), self.get(other, size)];
-        self.report(addr, size, values[0], AccessKind::Load);
-        self.report(second, size, values[1], AccessKind::Load);
-        Ok(values)
+        match self.load_known(addr, size) {
+            Some(values) => Ok(values),
+            None => self.load_slowly(addr, size, Way::Plain),
+        }
     }
     #[inline(always)]
     fn store_pair(&mut self, addr: u64, size: u8, values: [u64; 2]) -> Result<(), Stopped> {
-        let second = addr.wrapping_add(size.into());
-        let (Some(place), Some(other)) = (self.place(addr, size), self.place(second, size)) else {
-            return self.store_device_pair([addr, second], size, values);
-        };
-        self.put(place, size, values[0]);
-        self.put(other, size, values[1]);
-        self.report(addr, size, values[0], AccessKind::Store);
-        self.report(second, size, values[1], AccessKind::Store);
-        Ok(())
+        if self.store_known(addr, size, values) {
+            return Ok(());
+        }
+        self.store_slowly(addr, size, Way::Plain, values)
     }
 
     fn load_exclusive(&mut self, addr: u64, size: u8, pair: bool) -> Result<[u64; 2], Stopped> {
         let all = size << u8::from(pair);
-        let place = self.locate(addr, all, true, false)?;
-        let values = self.get_numbers(addr, place, size, pair);
-        self.machine.core.mark = Some(Mark { place, size: all });
+        let found = self.locate_in_ram(addr, all, Use::Load)?;
+        let values = self.get_numbers(addr, found, size, pair);
+        self.machine.core.mark = Some(Mark {
+            virt: addr,
+            place: found.1,
+            size: all,
+        });
         Ok(values)
     }
-    /// A mark that is missing is found before the address is translated, so that
-    /// a store which fails causes only alignment faults. The architecture allows
+    /// A store that finds no mark for this address fails before the address is
+    /// translated, so it causes only alignment faults. The architecture allows
     /// that, and leaves open what becomes of a mark for the same bytes with
-    /// another size: it does not count.
+    /// another size or by another address: it does not count.
     fn store_exclusive(
         &mut self,
         addr: u64,
@@ -759,27 +1081,29 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
         if addr & (u64::from(all) - 1) != 0 {
             return Err(self.abort(addr, ALIGNMENT, true, false));
         }
-        let place = self.machine.ram.offset(addr, all.into());
-        let mark = self.machine.core.mark.take();
-        match place {
-            Some(place) if mark == Some(Mark { place, size: all }) => {
-                self.put_numbers(addr, place, size, pair, values);
-                Ok(0)
-            }
-            _ => Ok(1),
+        let core = &mut self.machine.core;
+        let Some(mark) = core.mark.filter(|m| (m.virt, m.size) == (addr, all)) else {
+            core.mark = None;
+            return Ok(1);
+        };
+        // If this fails and nothing handles it, the mark has to be as before.
+        let found = self.locate_in_ram(addr, all, Use::Store)?;
+        self.machine.core.mark = None;
+        // The address may stand for another place by now.
+        if found.1 != mark.place {
+            return Ok(1);
         }
+        self.put_numbers(addr, found, size, pair, values);
+        Ok(0)
     }
     fn clear_exclusive(&mut self) {
         self.machine.core.mark = None;
     }
     fn atomic(&mut self, f: Update, addr: u64, size: u8, value: u64) -> Result<u64, Stopped> {
-        // Its faults are those of a load.
-        let place = self.locate(addr, size, true, false)?;
-        let old = self.get(place, size);
-        self.report(addr, size, old, AccessKind::Load);
+        let found = self.locate_atomic(addr, size)?;
+        let [old, _] = self.get_numbers(addr, found, size, false);
         let new = f.on(size, old, value);
-        self.put(place, size, new);
-        self.report(addr, size, new, AccessKind::Store);
+        self.put_numbers(addr, found, size, false, [new, 0]);
         Ok(old)
     }
     fn compare_swap(
@@ -790,10 +1114,10 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
         expected: [u64; 2],
         new: [u64; 2],
     ) -> Result<[u64; 2], Stopped> {
-        let place = self.locate(addr, size << u8::from(pair), true, false)?;
-        let old = self.get_numbers(addr, place, size, pair);
+        let found = self.locate_atomic(addr, size << u8::from(pair))?;
+        let old = self.get_numbers(addr, found, size, pair);
         if old == expected.map(|value| low(value, size)) {
-            self.put_numbers(addr, place, size, pair, new);
+            self.put_numbers(addr, found, size, pair, new);
         }
         Ok(old)
     }
@@ -812,6 +1136,9 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
         }
         let before = self.machine.core.spsel;
         self.machine.core.write(number, value);
+        if sysreg::is_for_translation(number) {
+            self.machine.caches.forget_mode();
+        }
         self.observer.control(number, value);
         self.report_stack_pointer(before);
         Ok(())
@@ -821,17 +1148,21 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
             Ok(operation) => operation,
             Err(refusal) => return Err(self.refuse(refusal)),
         };
-        let beyond = operand >> PHYSICAL_BITS != 0;
-        match operation {
-            Operation::Nothing => Ok(()),
-            Operation::Address if beyond => Err(self.abort(operand, ADDRESS_SIZE, true, true)),
-            Operation::Address => Ok(()),
-            // It is a store, and Device memory does not allow this one: "If the
-            // memory region being zeroed is any type of Device memory, this
-            // instruction generates an Alignment fault" (DDI 0601, DC ZVA).
-            Operation::Zero if beyond => Err(self.abort(operand, ADDRESS_SIZE, true, false)),
-            Operation::Zero => Err(self.abort(operand, ALIGNMENT, true, false)),
-        }
+        let core = &self.machine.core;
+        // Rights that the operand has to give, if any.
+        let needed = match operation {
+            Operation::Nothing => return Ok(()),
+            Operation::Zero => return self.clear_block(operand),
+            Operation::Translate { el, usage } => return self.translate(operand, usage, el),
+            Operation::Invalidate => Some(Use::Store),
+            Operation::Address => (core.el == 0).then_some(Use::Load),
+        };
+        let leaf = self.machine.translate(operand, &core.mode(core.el));
+        let checked = leaf.and_then(|leaf| match needed {
+            Some(usage) => leaf.check(usage, core.el),
+            None => Ok(()),
+        });
+        checked.map_err(|status| self.abort(operand, status, true, true))
     }
     #[cold]
     fn exception(&mut self, kind: Call, number: u16) -> Result<(), Stopped> {

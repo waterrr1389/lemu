@@ -1,5 +1,6 @@
 //! The AArch64 machine: the integer instructions of Armv8.0, FEAT_CRC32 and
-//! FEAT_LSE, at EL0 and EL1, with a serial line, PSCI and semihosting.
+//! FEAT_LSE, at EL0 and EL1 with translated addresses, a serial line, PSCI and
+//! semihosting.
 
 mod assembly;
 mod board;
@@ -10,6 +11,7 @@ mod explain;
 pub mod inst;
 mod interpreter;
 mod machine;
+mod paging;
 mod pl011;
 mod semantics;
 mod sysreg;

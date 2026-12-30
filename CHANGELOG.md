@@ -10,8 +10,9 @@ may change the interface.
 
 - `lemu::aarch64` has a machine for AArch64: the integer instructions of
   Armv8.0 with FEAT_CRC32 and FEAT_LSE, at EL0 and EL1, with exceptions and
-  system registers. `Computer` and everything written against it, such as
-  history, work with it. Address translation and interrupts are not there yet.
+  system registers, and with addresses that are translated by tables of 4 KiB
+  pages. `Computer` and everything written against it, such as history, work with
+  it. Interrupts are not there yet.
 - Its board `virt` has a PL011 serial line, a devicetree, PSCI over `HVC`, and
   semihosting, by which a program can print and end with an exit code. The
   addresses are those of the `virt` machine of QEMU.

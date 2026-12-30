@@ -26,6 +26,17 @@ pub enum Made {
     Completed,
 }
 
+/// What a load or store asks for besides its bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// Nothing.
+    Plain,
+    /// The address has to be aligned in any memory.
+    Ordered,
+    /// It is allowed what EL0 is allowed.
+    Unprivileged,
+}
+
 /// What instructions act on.
 pub trait Hart {
     /// The contents of a register, of 64 bits.
@@ -66,20 +77,14 @@ pub trait Hart {
     /// not zero, or behind it.
     fn branch(&mut self, taken: Self::Value, offset: u64) -> Option<Self::Value>;
 
-    /// Loads `size` bytes, zero-extended. An `ordered` access has to be aligned
-    /// in any memory.
-    fn load(
-        &mut self,
-        addr: Self::Value,
-        size: u8,
-        ordered: bool,
-    ) -> Result<Self::Value, Self::Stop>;
+    /// Loads `size` bytes, zero-extended.
+    fn load(&mut self, addr: Self::Value, size: u8, way: Way) -> Result<Self::Value, Self::Stop>;
     /// Stores the low `size` bytes of `value`.
     fn store(
         &mut self,
         addr: Self::Value,
         size: u8,
-        ordered: bool,
+        way: Way,
         value: Self::Value,
     ) -> Result<(), Self::Stop>;
     /// Loads two numbers that follow each other. Each has to be aligned only for
@@ -478,13 +483,13 @@ fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: Op) -> Result<Option<H::Value
             signed,
             width,
             mode,
-            ..
+            unprivileged,
         } => {
             if mode.writes_back() && rn == rd && rn != 31 {
                 return Err(hart.undefined());
             }
             let (addr, base) = address(hart, inst, mode)?;
-            let mut value = hart.load(addr, size, false)?;
+            let mut value = hart.load(addr, size, way(unprivileged))?;
             if signed {
                 value = hart.compute(Made::Copied, [value], |[value]| {
                     width.cut(extend(value, size, true))
@@ -493,13 +498,17 @@ fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: Op) -> Result<Option<H::Value
             hart.set_register(rd, value);
             set_base(hart, rn, base);
         }
-        Op::Store { size, mode, .. } => {
+        Op::Store {
+            size,
+            mode,
+            unprivileged,
+        } => {
             if mode.writes_back() && rn == rd && rn != 31 {
                 return Err(hart.undefined());
             }
             let (addr, base) = address(hart, inst, mode)?;
             let value = hart.register(rd);
-            hart.store(addr, size, false, value)?;
+            hart.store(addr, size, way(unprivileged), value)?;
             set_base(hart, rn, base);
         }
         Op::LoadPair { size, signed, mode } => {
@@ -529,13 +538,13 @@ fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: Op) -> Result<Option<H::Value
         }
         Op::LoadAcquire { size } => {
             let addr = base(hart, rn)?;
-            let value = hart.load(addr, size, true)?;
+            let value = hart.load(addr, size, Way::Ordered)?;
             hart.set_register(rd, value);
         }
         Op::StoreRelease { size } => {
             let addr = base(hart, rn)?;
             let value = hart.register(rd);
-            hart.store(addr, size, true, value)?;
+            hart.store(addr, size, Way::Ordered, value)?;
         }
         Op::LoadExclusive { size, pair, .. } => {
             if pair && rd == ra {
@@ -575,6 +584,15 @@ fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: Op) -> Result<Option<H::Value
         }
     }
     Ok(None)
+}
+
+/// How a load or store that is not ordered is done.
+#[inline(always)]
+fn way(unprivileged: bool) -> Way {
+    match unprivileged {
+        true => Way::Unprivileged,
+        false => Way::Plain,
+    }
 }
 
 /// One register, or two for an instruction that has a `pair`.

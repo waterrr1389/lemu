@@ -5,13 +5,14 @@ use super::{
     assembly::disassemble,
     cache::Caches,
     device_tree::device_tree,
+    paging::{EXTERNAL, Leaf, Use},
     sysreg::{
-        self, COUNT, CURRENT_EL, DAIF, ELR, ESR, FAR, FLAGS, IL, MASKS, NZCV, SP_EL0, SP_EL1,
-        SPSEL, SPSR, SPSR_IL, TABLE, VBAR,
+        self, COUNT, CURRENT_EL, DAIF, ELR, ESR, FAR, FLAGS, IL, MASKS, NZCV, SCTLR, SCTLR_M,
+        SP_EL0, SP_EL1, SPSEL, SPSR, SPSR_IL, TABLE, TTBR0, VBAR,
     },
 };
 use crate::{
-    Boot, Computer, Explanation, Flow, Inspect, InstructionSet, Isa, Observer, Program,
+    Boot, Computer, Explanation, Flow, Inspect, InstructionSet, Isa, Observer, Page, Program,
     STEPS_PER_TICK, SavedInput, Snapshot, Source, Step, Stop, Trap, aside::Aside, memory::Ram,
 };
 use std::{collections::VecDeque, fmt, ops::Range};
@@ -117,14 +118,20 @@ impl fmt::Display for Exception {
         } else {
             "load from"
         };
+        let data = matches!(class, 0x24 | 0x25);
+        // Tables have forbidden it. Without them there is only the size of an
+        // address, whose status has no level.
+        let paged = matches!(status, 0b00_0001..0b01_0000);
         match (class, status) {
             (0x00, _) => write!(f, "undefined instruction"),
             (0x0e, _) => write!(f, "illegal execution state"),
             (0x15, _) => write!(f, "system call without a handler"),
             (0x18, _) => write!(f, "access to a system register that EL0 may not use"),
+            (0x20 | 0x21, _) if paged => write!(f, "page fault: instruction at {value:#x}"),
             (0x20 | 0x21, _) => write!(f, "no instruction can be fetched from {value:#x}"),
             (0x22, _) => write!(f, "misaligned program counter {value:#x}"),
             (0x24 | 0x25, 0x21) => write!(f, "misaligned {access} {value:#x}"),
+            _ if data && paged => write!(f, "page fault: {access} {value:#x}"),
             (0x24 | 0x25, _) => write!(f, "{access} {value:#x}, where there is no memory"),
             (0x26, _) => write!(f, "misaligned stack pointer"),
             (0x3c, _) => write!(f, "breakpoint {}", cause & 0xffff),
@@ -156,6 +163,8 @@ impl Syndrome {
 /// Bytes that an exclusive load has marked.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Mark {
+    /// The address that the program used. A store finds the mark only by the same.
+    pub virt: u64,
     /// Where they are in RAM.
     pub place: usize,
     pub size: u8,
@@ -442,10 +451,11 @@ impl Machine {
         self.run_with(limit, &mut ())
     }
 
-    /// Whether instructions can be fetched from an address, or why not.
-    pub(super) fn fetch_place(&self, pc: u64) -> Result<usize, Syndrome> {
+    /// Where in RAM an exception level fetches an instruction from, or why it
+    /// cannot.
+    pub(super) fn fetch_place(&self, pc: u64, el: u8) -> Result<(usize, Leaf), Syndrome> {
         let abort = |status| Syndrome {
-            esr: (0x20 | u64::from(self.core.el)) << 26 | ONE_WORD | status,
+            esr: (0x20 | u64::from(el)) << 26 | ONE_WORD | status,
             far: Some(pc),
             after: false,
         };
@@ -456,10 +466,10 @@ impl Machine {
                 after: false,
             });
         }
-        if pc >> PHYSICAL_BITS != 0 {
-            return Err(abort(ADDRESS_SIZE));
-        }
-        self.ram.offset(pc, 4).ok_or(abort(EXTERNAL))
+        let leaf = self.translate(pc, &self.core.mode(el)).map_err(abort)?;
+        leaf.check(Use::Fetch, el).map_err(abort)?;
+        let place = self.ram.offset(leaf.phys, 4).ok_or(abort(EXTERNAL))?;
+        Ok((place, leaf))
     }
 
     /// Enters the handler for an exception. False, without any change, if none
@@ -474,10 +484,11 @@ impl Machine {
             (_, 0) => 0,
             _ => NESTED,
         };
-        let handler = vectors.wrapping_add(offset);
+        let handler = core.branch_target(vectors.wrapping_add(offset));
         // What prevents a fetch from the first is an exception for the second.
-        let can = |addr: u64| self.fetch_place(addr).is_ok();
-        if !can(handler) && !can(vectors.wrapping_add(NESTED)) {
+        let can = |addr: u64| self.fetch_place(addr, 1).is_ok();
+        let nested = core.branch_target(vectors.wrapping_add(NESTED));
+        if !can(handler) && !can(nested) {
             return false;
         }
         let core = &mut self.core;
@@ -546,14 +557,6 @@ fn place_tree(config: &Config, taken: &[(u64, u64)]) -> Result<(u64, Vec<u8>), S
 
 /// In a syndrome: the instruction has 32 bits.
 pub(super) const ONE_WORD: u64 = 1 << 25;
-// Why there is an abort.
-/// The address has more bits than a physical address, found before any
-/// translation.
-pub(super) const ADDRESS_SIZE: u64 = 0b00_0000;
-/// Nothing answers at the address.
-pub(super) const EXTERNAL: u64 = 0b01_0000;
-/// The address is not a multiple of the size, and has to be.
-pub(super) const ALIGNMENT: u64 = 0b10_0001;
 
 /// Short forms of what [`Computer`] has for each hart.
 impl Machine {
@@ -653,6 +656,28 @@ impl Computer for Machine {
         let place = self.ram.offset(addr, buf.len());
         place.map(|place| self.ram.read(place, buf)).is_some()
     }
+    fn translate_of(&self, hart: u8, addr: u64) -> Option<u64> {
+        only(hart);
+        let mode = self.core.mode(self.core.el);
+        // Code may be executable but not readable.
+        let usages = [Use::Load, Use::Fetch].into_iter();
+        let mut found = usages.filter_map(|usage| self.physical(addr, usage, &mode).ok());
+        found.next()
+    }
+    fn page_of(&self, hart: u8, addr: u64) -> Option<Page> {
+        only(hart);
+        let leaf = self.walk(addr, &self.core.mode(self.core.el)).ok()?;
+        Some(Page {
+            addr: leaf.phys,
+            user: leaf.is_for_el0(),
+        })
+    }
+    fn address_space_of(&self, hart: u8) -> Option<u64> {
+        only(hart);
+        // The lower half of all addresses is what processes have of their own.
+        let on = self.core.control::<SCTLR>() & SCTLR_M != 0;
+        on.then(|| self.core.control::<TTBR0>())
+    }
     fn write(&mut self, addr: u64, bytes: &[u8]) -> bool {
         let Some(place) = self.ram.offset(addr, bytes.len()) else {
             return false;
@@ -705,6 +730,8 @@ impl Computer for Machine {
     }
     fn freeze(&mut self) {
         self.ram.freeze();
+        // Translations know where the machine's own pages were.
+        self.caches.forget_translations();
     }
     fn differing(&self, other: &Self) -> Vec<Range<u64>> {
         let mut found: Vec<Range<u64>> = if self.memory().eq(other.memory()) {

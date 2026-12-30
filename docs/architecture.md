@@ -107,23 +107,46 @@ For AArch64 also:
   exclusive store whose status register is one of its operands. Bits that should
   be 0 or 1 are ignored instead.
 - `LDXR` and its variants leave a mark, and `STXR` succeeds with the mark of the
-  same address and size. Exceptions, `ERET`, `CLREX`, every `STXR` and a change
-  of memory from outside end it; stores of the same processor do not. An
-  emulator that compares values instead, such as QEMU, differs. `STXR` checks
-  the alignment of the address first, then the mark, and then whether there is
-  memory.
+  same virtual address, size and place in memory. Exceptions, `ERET`, `CLREX`,
+  every `STXR` and a change of memory from outside end it; stores of the same
+  processor do not. An emulator that compares values instead, such as QEMU,
+  differs. `STXR` checks the alignment of the address first, then whether there is
+  a mark for it, and only then translates it.
 - A physical address has 40 bits. Without translation, a longer one is an address
   size fault, and one without memory a synchronous external abort.
 - Data is in Device memory as long as nothing is translated, as the architecture
   says. So misaligned accesses fault whatever `SCTLR_EL1.A` is, and so does every
   `DC ZVA`.
+- Translation has stage 1 with a granule of 4 KiB and 25 to 48 bits of addresses in
+  each half. Another granule in `TCR_EL1` is taken for this one, and another size
+  for the nearest of these. The machine never marks a page as accessed: that is
+  an access flag fault.
+- Each access behaves as if it read the tables, so a changed entry counts at once,
+  whoever changed it. `TLBI`, `IC` and barriers have nothing to do, and an address
+  space number has no effect. A processor may use an old entry until `TLBI`, which
+  a program without it will not notice here.
+- `TCR_EL1.TBI0` and `TBI1` take the top byte out of an address also when nothing
+  is translated. `FAR_EL1` keeps that byte, and a branch leaves it out of the
+  program counter.
+- An access that is not aligned is one of each page that it has bytes in. The first
+  page that forbids it gives the fault, and then nothing is written. If only the
+  second one is Device memory, it is an alignment fault, too.
+- `DC` and `IC` by address translate it, and cause the faults of a store. For EL0
+  the page has to be readable, for `DC IVAC` writable; EL1 needs no right for the
+  others. `AT` leaves a fault in `PAR_EL1`, but is itself aborted if a table is
+  not in memory.
+- Instructions are executed from Device memory as from any other. A kind of memory
+  that `MAIR_EL1` reserves is Device memory if its upper four bits are 0, and
+  Normal if not.
 - `WFI`, `WFE`, `SEV` and `YIELD` do nothing.
 - `SMC` is UNDEFINED, and so are `HVC` and `HLT` where a machine has neither
   firmware nor debugger. System registers that the machine does not have are
   UNDEFINED, too, except the free places between the identification registers,
   which are 0. Reserved bits cannot be written.
-- Exclusive and atomic instructions work on RAM only. On a device they are an
-  external abort, or for `STXR` a failure.
+- Exclusive and atomic instructions and `DC ZVA` work on RAM only. On a device they
+  are an external abort, or for `STXR` without a mark a failure. An access that is
+  not aligned is an external abort there, too, if the tables call a device Normal
+  memory.
 - A pair that is loaded from devices outside takes both of its answers in one step.
   It waits, unchanged, until both are there or one of them is an error.
 

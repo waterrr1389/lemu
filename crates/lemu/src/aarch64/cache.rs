@@ -2,11 +2,14 @@
 //!
 //! Nothing here is part of a machine's state, and nothing may make a
 //! difference: a machine with empty caches does the same as one with full
-//! ones. So a write to code that was decoded is noticed, by guarding its pages
-//! in [`Ram`], and `IC` and `ISB` have nothing to do.
+//! ones. So a write to memory that something was derived from is noticed, by
+//! guarding the pages in [`Ram`], and `IC`, `TLBI` and `ISB` have nothing to do.
 
-use super::inst::Inst;
-use crate::memory::{PAGE, Ram};
+use super::{inst::Inst, paging::Mode};
+use crate::{
+    memory::{PAGE, Ram},
+    translation::{self, EMPTY, Modes, Table},
+};
 
 /// Pages of decoded instructions that are kept, 40 KiB each.
 const CODE_PAGES: usize = 1024;
@@ -16,9 +19,17 @@ const CODE_PAGES: usize = 1024;
 /// a misaligned program counter are not zero.
 const NO_PAGE: u64 = 4;
 
+/// Says which translations in [`Tables`] are valid now. It is apart from them
+/// because everything that changes the mode of the processor reaches it.
 pub(super) struct Caches {
+    /// The tag of the current mode, and of the one for `LDTR` and `STTR`. Zero if it
+    /// has to be looked up.
+    pub tag: u64,
+    pub unprivileged: u64,
+    modes: Modes<Mode>,
     /// The page that is being executed, or [`NO_PAGE`]. What an instruction needs
     /// besides its encoding holds for all of the page.
+    /// It is a virtual one.
     pub here: u64,
     pub tables: Option<Box<Tables>>,
 }
@@ -27,6 +38,9 @@ impl Default for Caches {
     /// Nothing is known.
     fn default() -> Self {
         Self {
+            tag: 0,
+            unprivileged: 0,
+            modes: Modes::default(),
             here: NO_PAGE,
             tables: None,
         }
@@ -34,10 +48,33 @@ impl Default for Caches {
 }
 
 impl Caches {
-    /// To be called when the next instruction may not be fetched or executed as
-    /// the last one was.
+    /// To be called when the exception level or a system register has changed, so
+    /// that addresses may mean something else.
     pub fn forget_mode(&mut self) {
+        self.tag = 0;
+        self.unprivileged = 0;
         self.here = NO_PAGE;
+    }
+
+    /// To be called when page tables have changed, or when the machine's own pages
+    /// have moved.
+    pub fn forget_translations(&mut self) {
+        self.forget_mode();
+        self.modes.forget();
+    }
+
+    /// The tag of a mode.
+    pub fn tag_of(&mut self, mode: Mode, tables: &mut Tables) -> u64 {
+        self.modes.tag(mode).unwrap_or_else(|mode| {
+            self.forget_translations();
+            if self.modes.restart() {
+                translation::clear(&mut tables.fetch);
+                translation::clear(&mut tables.load);
+                translation::clear(&mut tables.store);
+            }
+            let tag = self.modes.tag(mode);
+            tag.unwrap_or_else(|_| unreachable!("all were forgotten"))
+        })
     }
 }
 
@@ -67,6 +104,11 @@ impl Code {
 }
 
 pub(super) struct Tables {
+    /// These have Device memory only while nothing is translated: then all data is
+    /// in it, and only aligned accesses may look here.
+    pub fetch: Table,
+    pub load: Table,
+    pub store: Table,
     /// The page that is being executed. It is outside of `code`, where another
     /// box keeps its place, so that it is found without a look at the list.
     pub current: Box<Code>,
@@ -74,15 +116,24 @@ pub(super) struct Tables {
     code: Vec<Box<Code>>,
     /// By page of RAM: the page in `code` plus one.
     decoded: Vec<u32>,
+    /// By page of RAM: whether it has entries of page tables that translations
+    /// depend on. These pages are listed, too.
+    is_walked: Vec<bool>,
+    walked: Vec<usize>,
 }
 
 impl Tables {
     pub fn new(pages: usize) -> Box<Self> {
         Box::new(Self {
+            fetch: EMPTY,
+            load: EMPTY,
+            store: EMPTY,
             current: Code::new(usize::MAX),
             here: None,
             code: vec![],
             decoded: vec![0; pages],
+            is_walked: vec![false; pages],
+            walked: vec![],
         })
     }
 
@@ -118,33 +169,56 @@ impl Tables {
         code.count += u32::from(code.decoded[at].is_none());
         code.decoded[at] = Some(decoded);
         if code.count == 1 {
-            ram.guard(code.page);
+            let page = code.page;
+            self.guard(page, ram);
         }
     }
 
-    /// Forgets the instructions that changed bytes are part of. A page without
-    /// any is no longer guarded: memory of ended programs is often used for
-    /// data.
-    pub fn changed(&mut self, place: usize, len: usize, ram: &mut Ram) {
+    /// Notes that translations depend on the table entry at `place`.
+    pub fn walked(&mut self, place: usize, ram: &mut Ram) {
+        let page = place / PAGE;
+        if !self.is_walked[page] {
+            self.is_walked[page] = true;
+            self.walked.push(page);
+            self.guard(page, ram);
+        }
+    }
+
+    fn guard(&mut self, page: usize, ram: &mut Ram) {
+        ram.guard(page);
+        translation::guarded(&mut self.store, page);
+    }
+
+    /// The decoded instructions of a page of RAM, if there are any.
+    fn code(&mut self, page: usize) -> Option<&mut Code> {
+        let index = (self.decoded[page] as usize).checked_sub(1)?;
+        let code = match self.here == Some(index) {
+            true => &mut self.current,
+            false => &mut self.code[index],
+        };
+        (code.count > 0).then_some(code)
+    }
+
+    /// Forgets what changed bytes are part of. A page with nothing that matters is
+    /// no longer guarded: memory of ended programs is often used for data.
+    pub fn changed(&mut self, place: usize, len: usize, ram: &mut Ram, caches: &mut Caches) {
         for page in place / PAGE..=(place + len - 1) / PAGE {
-            let index = match self.decoded[page] {
-                0 => None,
-                index => Some(index as usize - 1),
-            };
-            let code = match index {
-                Some(index) if self.here == Some(index) => &mut self.current,
-                Some(index) => &mut self.code[index],
-                None => {
-                    ram.release(page);
-                    continue;
+            if let Some(code) = self.code(page) {
+                let first = place.max(page * PAGE) % PAGE;
+                let last = (place + len - 1).min(page * PAGE + PAGE - 1) % PAGE;
+                for slot in &mut code.decoded[first / 4..=last / 4] {
+                    code.count -= u32::from(slot.take().is_some());
                 }
-            };
-            let first = place.max(page * PAGE) % PAGE;
-            let last = (place + len - 1).min(page * PAGE + PAGE - 1) % PAGE;
-            for slot in &mut code.decoded[first / 4..=last / 4] {
-                code.count -= u32::from(slot.take().is_some());
             }
-            if code.count == 0 {
+            if self.is_walked[page] {
+                caches.forget_translations();
+                for page in std::mem::take(&mut self.walked) {
+                    self.is_walked[page] = false;
+                    if self.code(page).is_none() {
+                        ram.release(page);
+                    }
+                }
+            } else if self.code(page).is_none() {
                 ram.release(page);
             }
         }
@@ -160,6 +234,7 @@ mod tests {
     #[test]
     fn a_page_is_guarded_while_it_has_instructions() {
         let mut ram = Ram::new([(0, 4 * PAGE as u64)]);
+        let mut caches = Caches::default();
         let mut tables = Tables::new(ram.pages());
         assert!(!ram.write(PAGE, &[1; PAGE]));
         tables.enter(1);
@@ -174,11 +249,11 @@ mod tests {
             }
             // One of them is still there.
             assert!(ram.write(PAGE, &[0; PAGE - 4]));
-            tables.changed(PAGE, PAGE - 4, &mut ram);
+            tables.changed(PAGE, PAGE - 4, &mut ram, &mut caches);
             assert_eq!(ram.free_place(1), NOT_OWN);
 
             assert!(ram.write(PAGE, &[0; PAGE]));
-            tables.changed(PAGE, PAGE, &mut ram);
+            tables.changed(PAGE, PAGE, &mut ram, &mut caches);
             assert_ne!(ram.free_place(1), NOT_OWN);
         }
     }

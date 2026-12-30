@@ -5,10 +5,12 @@
 set -eu
 cd "$(dirname "$0")"
 
-for name in serial echo calls exceptions psci semihosting reset; do
+for name in serial echo calls exceptions psci semihosting reset spaces; do
+	script=link.ld
+	[ ! -f "$name.ld" ] || script=$name.ld
 	clang --target=aarch64-none-elf -mgeneral-regs-only -march=armv8-a \
 		-g -O1 -Wall -Wextra -ffreestanding -fno-pic -fno-stack-protector \
 		-fno-asynchronous-unwind-tables -ffile-prefix-map="$PWD=." \
-		-nostdlib -static -fuse-ld=lld -Wl,--build-id=none -Wl,-z,max-page-size=4096 -T link.ld \
+		-nostdlib -static -fuse-ld=lld -Wl,--build-id=none -Wl,-z,max-page-size=4096 -T "$script" \
 		-o "$name.elf" start.S "$name.c"
 done

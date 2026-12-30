@@ -111,7 +111,7 @@ fn an_exception_tells_its_handler_what_happened() {
         (El1h, 0xd400_0002, 0, 0x0200_0000, None), // hvc #0
         (El1h, 0xd400_0003, 0, 0x0200_0000, None), // smc #0
         (El1h, 0xd440_0000, 0, 0x0200_0000, None), // hlt #0
-        (El1h, 0xd508_7800, DATA, 0x0200_0000, None), // at s1e1r, x0
+        (El1h, 0xd50c_7800, DATA, 0x0200_0000, None), // at s1e2r, x0
         // 0x15: SVC.
         (El1h, 0xd402_4681, 0, 0x5600_1234, None), // svc #0x1234
         (El0, 0xd41f_ffe1, 0, 0x5600_ffff, None),  // svc #0xffff
@@ -455,7 +455,7 @@ fn an_exclusive_store_needs_the_mark_of_its_load() {
 fn reserved_bits_of_system_registers_cannot_change() {
     for (name, ones) in [
         // Those of features that are absent, too.
-        ("sctlr_el1", 0x34dd_db9e),
+        ("sctlr_el1", 0x34dd_db9f),
         ("spsr_el1", 0xf030_03df),
         ("cpacr_el1", 0x0030_0000),
         ("esr_el1", 0xffff_ffff),

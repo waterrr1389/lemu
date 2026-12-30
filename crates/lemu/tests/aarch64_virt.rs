@@ -15,12 +15,13 @@ use std::{
 const PROGRAMS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/aarch64-programs");
 /// What each program prints, given in `NAME.txt`, and its exit code. All of it is
 /// what QEMU does.
-const EXPECTED: [(&str, u64); 6] = [
+const EXPECTED: [(&str, u64); 7] = [
     ("serial", 0),
     ("calls", 31),
     ("exceptions", 7),
     ("psci", 0),
     ("semihosting", 42),
+    ("spaces", 0),
     ("reset", 0),
 ];
 

@@ -17,6 +17,7 @@ qemu-system-aarch64 -M virt -cpu cortex-a57 -semihosting -no-reboot -display non
 | `exceptions` | causes exceptions at EL1 and EL0, and prints what the handler finds |
 | `psci` | asks the firmware what it has, and to switch off |
 | `reset` | asks it to start again |
+| `spaces` | runs a process twice at the same addresses, each time with page tables and memory of its own |
 | `semihosting` | prints through the debugger, and ends with a code |
 
 `tests/aarch64_virt.rs` runs them here, and with `--ignored` in QEMU.

@@ -3,7 +3,7 @@
 //!
 //! Numbers are op0, op1, CRn, CRm and op2 in 16 bits, as instructions have them.
 
-use super::machine::Core;
+use super::{machine::Core, paging};
 
 const fn number(op0: u16, op1: u16, crn: u16, crm: u16, op2: u16) -> u16 {
     op0 << 14 | op1 << 11 | crn << 7 | crm << 3 | op2
@@ -19,6 +19,11 @@ pub const DAIF: u16 = number(3, 3, 4, 2, 1);
 pub const SP_EL0: u16 = number(3, 0, 4, 1, 0);
 pub const SP_EL1: u16 = number(3, 4, 4, 1, 0);
 pub const SCTLR: u16 = number(3, 0, 1, 0, 0);
+pub const TTBR0: u16 = number(3, 0, 2, 0, 0);
+pub const TTBR1: u16 = number(3, 0, 2, 0, 1);
+pub const TCR: u16 = number(3, 0, 2, 0, 2);
+pub const PAR: u16 = number(3, 0, 7, 4, 0);
+pub const MAIR: u16 = number(3, 0, 10, 2, 0);
 pub const SPSR: u16 = number(3, 0, 4, 0, 0);
 pub const ELR: u16 = number(3, 0, 4, 0, 1);
 pub const ESR: u16 = number(3, 0, 5, 2, 0);
@@ -28,8 +33,12 @@ const MIDR: u16 = number(3, 0, 0, 0, 0);
 const DCZID: u16 = number(3, 3, 0, 0, 7);
 
 // Bits of SCTLR_EL1.
+/// Addresses are translated.
+pub const SCTLR_M: u64 = 1;
 /// Data accesses have to be aligned.
 pub const SCTLR_A: u64 = 1 << 1;
+/// Data is cached.
+pub const SCTLR_C: u64 = 1 << 2;
 /// The stack pointer has to be aligned at EL1 where it is the base of an access.
 pub const SCTLR_SA: u64 = 1 << 3;
 /// The same at EL0.
@@ -40,13 +49,16 @@ const SCTLR_UMA: u64 = 1 << 9;
 const SCTLR_DZE: u64 = 1 << 14;
 /// EL0 may read `CTR_EL0`.
 const SCTLR_UCT: u64 = 1 << 15;
+/// What can be written cannot be executed.
+pub const SCTLR_WXN: u64 = 1 << 19;
 /// EL0 may maintain caches by address.
 const SCTLR_UCI: u64 = 1 << 26;
 /// Bits that are 1 where the features that gave them a meaning are absent.
 const SCTLR_ONES: u64 = 1 << 29 | 1 << 28 | 1 << 23 | 1 << 22 | 1 << 20 | 1 << 11 | 3 << 7;
-/// The bits above, C, I, nTWI, nTWE and WXN. M is 0: there is no translation.
-const SCTLR_KEPT: u64 = SCTLR_A
-    | 1 << 2
+/// The bits above, I, nTWI and nTWE.
+const SCTLR_KEPT: u64 = SCTLR_M
+    | SCTLR_A
+    | SCTLR_C
     | SCTLR_SA
     | SCTLR_SA0
     | SCTLR_UMA
@@ -55,7 +67,7 @@ const SCTLR_KEPT: u64 = SCTLR_A
     | SCTLR_UCT
     | 1 << 16
     | 1 << 18
-    | 1 << 19
+    | SCTLR_WXN
     | SCTLR_UCI;
 
 /// The interrupt masks D, A, I and F, as `DAIF` and `SPSR_EL1` have them.
@@ -208,6 +220,11 @@ pub fn find(number: u16) -> Option<usize> {
     TABLE.binary_search_by_key(&number, |row| row.number).ok()
 }
 
+/// Whether a register has a part in what addresses mean.
+pub fn is_for_translation(number: u16) -> bool {
+    matches!(number, SCTLR | TTBR0 | TTBR1 | TCR | MAIR)
+}
+
 /// Whether a number is one that later versions of the architecture may give to
 /// another identification register. Until then it reads as zero. The first
 /// eight, next to `MIDR_EL1`, are no such numbers.
@@ -271,10 +288,14 @@ pub fn present(core: &Core, number: u16) -> u64 {
 pub enum Operation {
     /// Nothing: there are no caches, and translations are always as in memory.
     Nothing,
-    /// Nothing but to translate its operand.
+    /// Nothing but to translate its operand, for somebody who may load from there.
     Address,
+    /// The same for somebody who may store there: the contents may get lost.
+    Invalidate,
     /// Fills a block of 64 bytes with zeros.
     Zero,
+    /// Translates its operand for an access from this exception level.
+    Translate { el: u8, usage: paging::Use },
 }
 
 /// An operation of `SYS`, if the present exception level may use it.
@@ -287,7 +308,16 @@ pub fn operation(core: &Core, number: u16) -> Result<Operation, Refusal> {
         // IC IALLUIS, IC IALLU, DC ISW, DC CSW, DC CISW
         (0o10, 7, 1 | 5, 0) | (0o10, 7, 6 | 10 | 14, 2) => (Operation::Nothing, None),
         // DC IVAC
-        (0o10, 7, 6, 1) => (Operation::Address, None),
+        (0o10, 7, 6, 1) => (Operation::Invalidate, None),
+        // AT S1E1R, S1E1W, S1E0R and S1E0W
+        (0o10, 7, 8, op2 @ 0..=3) => {
+            let el = if op2 < 2 { 1 } else { 0 };
+            let usage = match op2 & 1 {
+                0 => paging::Use::Load,
+                _ => paging::Use::Store,
+            };
+            (Operation::Translate { el, usage }, None)
+        }
         // TLBI for EL1
         (0o10, 8, 3 | 7, 0..=3 | 5 | 7) => (Operation::Nothing, None),
         _ => return Err(Refusal::Undefined),

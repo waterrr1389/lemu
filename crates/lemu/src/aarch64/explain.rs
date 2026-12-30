@@ -4,8 +4,8 @@
 use super::{
     inst::{Alu, Exception, Inst, Jump, Op, Update, Width},
     machine::SP,
-    semantics::{Hart, Made, execute_any},
-    sysreg::{CURRENT_EL, ELR, NZCV, SP_EL0, SP_EL1, SPSEL, SPSR},
+    semantics::{Hart, Made, Way, execute_any},
+    sysreg::{CURRENT_EL, ELR, NZCV, PAR, SP_EL0, SP_EL1, SPSEL, SPSR},
 };
 use crate::{Access, AccessKind, Derivation, Explanation, Flow, Location, Step};
 
@@ -279,10 +279,10 @@ impl Hart for Tracker<'_> {
         None
     }
 
-    fn load(&mut self, _: Value, size: u8, _: bool) -> Result<Value, Stopped> {
+    fn load(&mut self, _: Value, size: u8, _: Way) -> Result<Value, Stopped> {
         Ok(self.load_number(size))
     }
-    fn store(&mut self, _: Value, size: u8, _: bool, value: Value) -> Result<(), Stopped> {
+    fn store(&mut self, _: Value, size: u8, _: Way, value: Value) -> Result<(), Stopped> {
         self.store_number(size, &value);
         Ok(())
     }
@@ -338,7 +338,17 @@ impl Hart for Tracker<'_> {
         self.stack_pointer_changed();
         Ok(())
     }
-    fn maintain(&mut self, _: u16, _: Value) -> Result<(), Stopped> {
+    /// `DC ZVA` stores zeros, and `AT` translates an address, for which the tables
+    /// are not named, as they are not for a load.
+    fn maintain(&mut self, _: u16, operand: Value) -> Result<(), Stopped> {
+        for access in self.accesses {
+            let place = place(access);
+            self.found.results.push((place, Derivation::Constant));
+        }
+        if self.step.controls.iter().any(|control| control.0 == PAR) {
+            let result = Derivation::Computed(sources([&operand]));
+            self.write(self.control_at(PAR), result.into());
+        }
         Ok(())
     }
     /// The machine has answered a call. Which arguments it looked at is up to the

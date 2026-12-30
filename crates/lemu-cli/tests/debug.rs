@@ -933,6 +933,42 @@ const AARCH64: &str = concat!(
     "/../lemu/tests/aarch64-programs"
 );
 
+/// A process is run twice at the same addresses. The system stores into its memory by
+/// the physical address.
+#[test]
+fn a_system_call_is_followed_between_address_spaces() {
+    let path = PathBuf::from(format!("{AARCH64}/spaces.elf"));
+    let commands = "break fill\ncontinue\ncontinue\nstack\nfinish\nstack\n\
+                    last *0x500008\nprint *0x500008\ngoto 150\nprint *0x500008\n\
+                    last *0x500008\n";
+    let (text, output) = debug(&path, commands);
+    assert_order(
+        &text,
+        &[
+            "#0   fill",
+            "#1   handle_exception",
+            "#2   vectors",
+            "entered by a trap",
+            "#3   add                  0x00400048",
+            "#4   program              0x00400014",
+            "> finish",
+            "> stack",
+            "#0   entry",
+            "#2   add                  0x00400048",
+            "> last *0x500008",
+            "<fill+0x14>",
+            "str x8, [x0]",
+            "wrote 0x29 to 0x4020a008 <spaces+0x7008>",
+            "> print *0x500008\n0x29 = 41",
+            // The same address in the first space.
+            "> goto 150",
+            "0x28 = 40",
+            "wrote 0x28 to",
+        ],
+    );
+    assert!(output.status.success());
+}
+
 /// The process asks the system to add the squares of 1 to 4, and has 10 for that
 /// of 3. The system adds in `add`, which it calls for each `svc`.
 #[test]
