@@ -170,6 +170,9 @@ The method `help` describes all methods. The command is also a server of the
 {"mcpServers": {"lemu": {"command": "lemu", "args": ["serve"]}}}
 ```
 
+It is listed in the [MCP Registry](https://registry.modelcontextprotocol.io) as
+`mcp-name: io.github.waterrr1389/lemu`.
+
 ## Python bindings
 
 ```sh

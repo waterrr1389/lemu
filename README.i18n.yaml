@@ -26,9 +26,9 @@ with-gdb:
   ja: 4906a5a0782edce4
   zh-CN: 6f970402dbbabf93
 automation:
-  en: 95f9403fe207663c
-  ja: e166f1c0a7bbf0e0
-  zh-CN: b0eaddbf0f704703
+  en: 94d04db4a38a9f7e
+  ja: 40ef116c8e8a9940
+  zh-CN: 38796f1e82476367
 python-bindings:
   en: 66af8554a40e57b1
   ja: 7a950bc12f2306fc

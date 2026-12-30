@@ -128,6 +128,8 @@ riscv64-linux-gnu-gdb kernel/kernel -ex 'target remote :1234'      # in another 
 {"mcpServers": {"lemu": {"command": "lemu", "args": ["serve"]}}}
 ```
 
+它以 `mcp-name: io.github.waterrr1389/lemu` 登记在 [MCP Registry](https://registry.modelcontextprotocol.io) 中。
+
 ## Python 绑定
 
 ```sh
