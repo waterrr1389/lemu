@@ -5,12 +5,9 @@
 //! would never be noticed. So whatever cannot be computed exactly counts as a reason
 //! to stop, and GDB finds out what it means.
 
-use super::{memory, packet::unhex, registers};
+use super::{memory, packet::unhex, registers::Remote};
 use crate::debug::stops::Condition;
-use lemu::{
-    OnHart,
-    riscv::{Machine, Xlen},
-};
+use lemu::OnHart;
 
 /// The bits of what these compute with, whatever the machine has.
 const BITS: u32 = 64;
@@ -58,7 +55,7 @@ struct Code(Vec<Op>);
 
 impl Code {
     /// `None` if there is something in it that GDB does not need for a condition.
-    fn new(bytes: &[u8]) -> Option<Self> {
+    fn new<C: Remote>(bytes: &[u8]) -> Option<Self> {
         /// The number that follows an operation, the highest byte first.
         fn number(rest: &mut &[u8], size: usize) -> Option<u64> {
             let (number, after) = rest.split_at_checked(size)?;
@@ -108,7 +105,7 @@ impl Code {
                 0x25 => Op::Constant(number(&mut rest, 8)?),
                 0x26 => match number(&mut rest, 2)? as u32 {
                     // For `(int)x == 1` GDB means the number, but asks for its bits.
-                    float if registers::is_float(float) => return None,
+                    float if C::is_float(float) => return None,
                     register => Op::Register(register),
                 },
                 0x27 => Op::End,
@@ -135,7 +132,7 @@ impl Code {
         Some(Self(ops))
     }
 
-    fn value(&self, machine: OnHart<Machine>) -> Result<u64, String> {
+    fn value<C: Remote>(&self, machine: OnHart<C>) -> Result<u64, String> {
         const EMPTY: &str = "the condition uses a value that it has not computed";
         let mut stack: Vec<u64> = vec![];
         let mut next = 0;
@@ -171,7 +168,7 @@ impl Code {
                 }
                 Op::Constant(value) => value,
                 Op::Register(number) => {
-                    let bytes = registers::read(machine, number);
+                    let bytes = C::read_register(machine, number);
                     little(&bytes.ok_or_else(|| format!("there is no register {number}"))?)
                 }
                 Op::Load(size) => load(machine, pop()?, size)?,
@@ -236,11 +233,11 @@ fn little(bytes: &[u8]) -> u64 {
 }
 
 /// What GDB would get if it asked for this memory.
-fn load(machine: OnHart<Machine>, addr: u64, size: u8) -> Result<u64, String> {
-    let addr = match machine.xlen() {
-        // What was computed with more bits may have left the address space.
-        Xlen::Rv32 => u64::from(addr as u32),
-        Xlen::Rv64 => addr,
+fn load<C: Remote>(machine: OnHart<C>, addr: u64, size: u8) -> Result<u64, String> {
+    // What was computed with more bits may have left the address space.
+    let addr = match machine.isa().word {
+        4 => u64::from(addr as u32),
+        _ => addr,
     };
     let bytes = memory::read(machine, addr, size.into());
     if bytes.len() < size.into() {
@@ -256,7 +253,7 @@ pub struct Conditions(Vec<Code>);
 impl Conditions {
     /// Of what follows the address in a packet. `None` if every hit counts: without
     /// conditions, and with one that is not understood.
-    pub fn new(text: &[u8]) -> Option<Self> {
+    pub fn new<C: Remote>(text: &[u8]) -> Option<Self> {
         let mut rest = text;
         let mut all = vec![];
         while let Some(after) = rest.strip_prefix(b"X") {
@@ -265,16 +262,16 @@ impl Conditions {
             let size = usize::from_str_radix(size, 16).ok()?;
             let code = &after[comma + 1..];
             let (code, after) = code.split_at_checked(size.checked_mul(2)?)?;
-            all.push(Code::new(&unhex(code)?)?);
+            all.push(Code::new::<C>(&unhex(code)?)?);
             rest = after;
         }
         (rest.is_empty() && !all.is_empty()).then_some(Self(all))
     }
 }
 
-impl Condition<Machine> for Conditions {
+impl<C: Remote> Condition<C> for Conditions {
     /// One that holds is enough.
-    fn holds(&self, machine: OnHart<Machine>) -> Result<bool, String> {
+    fn holds(&self, machine: OnHart<C>) -> Result<bool, String> {
         for code in &self.0 {
             if code.value(machine)? != 0 {
                 return Ok(true);
@@ -287,7 +284,10 @@ impl Condition<Machine> for Conditions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lemu::{Edit, Execution, Program, riscv::Config};
+    use lemu::{
+        Edit, Execution, Program,
+        riscv::{Config, Machine, Xlen},
+    };
 
     const MINUS_ONE: u64 = u64::MAX;
     const LOWEST: u64 = 1 << 63;
@@ -323,7 +323,7 @@ mod tests {
 
     fn value(code: &[u8]) -> Result<u64, String> {
         let machine = machine(Xlen::Rv64);
-        let code = Code::new(code).expect("this is understood");
+        let code = Code::new::<Machine>(code).expect("this is understood");
         code.value(OnHart::next(&machine))
     }
 
@@ -430,8 +430,8 @@ mod tests {
 
     #[test]
     fn what_is_not_understood_is_no_condition() {
-        assert!(Conditions::new(b"X3,220127").is_some());
-        assert!(Conditions::new(b"X3,220127X3,220027").is_some());
+        assert!(Conditions::new::<Machine>(b"X3,220127").is_some());
+        assert!(Conditions::new::<Machine>(b"X3,220127X3,220027").is_some());
         for text in [
             "",
             "cmds:0,X3,220127",
@@ -460,7 +460,7 @@ mod tests {
             "X4,26002b27",
             "X4,26004027",
         ] {
-            assert_eq!(Conditions::new(text.as_bytes()), None, "{text}");
+            assert_eq!(Conditions::new::<Machine>(text.as_bytes()), None, "{text}");
         }
     }
 
@@ -473,11 +473,11 @@ mod tests {
             ("X3,220027X3,220127", Ok(true)),
             ("X3,220127X3,220027", Ok(true)),
         ] {
-            let conditions = Conditions::new(text.as_bytes()).unwrap();
+            let conditions = Conditions::new::<Machine>(text.as_bytes()).unwrap();
             assert_eq!(conditions.holds(OnHart::next(&machine)), expected, "{text}");
         }
         // The second says nothing about the first.
-        let unknown = Conditions::new(b"X3,220027X1,27").unwrap();
+        let unknown = Conditions::new::<Machine>(b"X3,220027X1,27").unwrap();
         assert!(unknown.holds(OnHart::next(&machine)).is_err());
     }
 
@@ -486,10 +486,12 @@ mod tests {
         let machine = machine(Xlen::Rv32);
         for addr in [STACK, STACK | 0xffff_ffff_0000_0000, STACK + (1 << 32)] {
             let code = [constant(addr), vec![0x19, 0x27]].concat();
-            let value = Code::new(&code).unwrap().value(OnHart::next(&machine));
+            let value = Code::new::<Machine>(&code)
+                .unwrap()
+                .value(OnHart::next(&machine));
             assert_eq!(value, Ok(0x5566_7788), "{addr:#x}");
         }
-        let code = Code::new(&[0x26, 0, 2, 0x27]).unwrap();
+        let code = Code::new::<Machine>(&[0x26, 0, 2, 0x27]).unwrap();
         assert_eq!(code.value(OnHart::next(&machine)), Ok(STACK));
     }
 }

@@ -5,10 +5,9 @@
 //! the first write begins another future. For a call that future is only a
 //! detour, which is left when the registers are as they were.
 
-use lemu::{Computer, OnHart, riscv::Machine};
+use super::registers::Remote;
+use lemu::OnHart;
 use std::ops::Range;
-
-const RETURN_ADDRESS: u8 = 1;
 
 /// Another future that a change in the past has begun, and that may be for a
 /// call.
@@ -33,19 +32,19 @@ pub struct Detour {
 /// What GDB saves before a call and writes back after it, but for the flags of
 /// floating point: it writes those last, when the others have shown already
 /// that the call is over.
-fn registers(machine: OnHart<Machine>) -> Vec<u64> {
+fn registers<C: Remote>(machine: OnHart<C>) -> Vec<u64> {
     let registers = 0..machine.isa().registers.len() as u8;
     let registers = registers.map(|register| machine.register(register));
     registers.chain([machine.pc()]).collect()
 }
 
-fn stack(machine: OnHart<Machine>) -> u64 {
+fn stack<C: Remote>(machine: OnHart<C>) -> u64 {
     machine.register(machine.isa().stack_pointer)
 }
 
 impl Detour {
     /// To be made before the change that leaves `machine` behind as `kept`.
-    pub fn new(machine: OnHart<Machine>) -> Self {
+    pub fn new<C: Remote>(machine: OnHart<C>) -> Self {
         Self {
             hart: machine.hart(),
             kept: String::new(),
@@ -60,7 +59,7 @@ impl Detour {
     }
 
     /// The machine as the hart sees it that makes the call.
-    fn own<'a>(&self, machine: OnHart<'a, Machine>) -> OnHart<'a, Machine> {
+    fn own<'a, C: Remote>(&self, machine: OnHart<'a, C>) -> OnHart<'a, C> {
         OnHart::new(machine.computer(), self.hart)
     }
 
@@ -76,11 +75,11 @@ impl Detour {
     /// room for, and writes nothing elsewhere. So a change that the user made
     /// before the call is no part of it. A register that was changed before shows
     /// only when the call has returned and the registers are not as they were.
-    pub fn is_call(&mut self, machine: OnHart<Machine>) -> bool {
+    pub fn is_call<C: Remote>(&mut self, machine: OnHart<C>) -> bool {
         let machine = self.own(machine);
         if self.returns.is_none() {
             let room = stack(machine)..self.stack;
-            let returns = machine.register(RETURN_ADDRESS);
+            let returns = C::return_address(machine);
             let inside = |part: &Range<u64>| room.start <= part.start && part.end <= room.end;
             if room.contains(&returns) && self.written.iter().all(inside) {
                 self.returns = Some(returns);
@@ -95,13 +94,13 @@ impl Detour {
     }
 
     /// Whether the machine has run and GDB has given it all registers back.
-    pub fn is_over(&self, machine: OnHart<Machine>) -> bool {
+    pub fn is_over<C: Remote>(&self, machine: OnHart<C>) -> bool {
         self.has_run() && registers(self.own(machine)) == self.before
     }
 
     /// To be asked when the machine has stopped: true once, if that is within the
     /// call. The user may stay there, and has to know in which future that is.
-    pub fn stopped_inside(&mut self, machine: OnHart<Machine>) -> bool {
+    pub fn stopped_inside<C: Remote>(&mut self, machine: OnHart<C>) -> bool {
         self.returned = self.returns == Some(self.own(machine).pc());
         let inside = self.returns.is_some() && !self.returned;
         inside && !std::mem::replace(&mut self.told, true)

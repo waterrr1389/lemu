@@ -10,13 +10,15 @@ mod registers;
 mod server;
 
 use crate::{
-    exit, load,
+    exit,
+    load::{self, Loaded},
     run::{Console, ConsoleOptions},
     terminal,
 };
 use clap::Args;
 use packet::Arrival;
 use peers::Peers;
+use registers::Remote;
 use server::{After, Server};
 use std::{
     io,
@@ -55,7 +57,12 @@ pub struct Options {
 const GLANCE: Duration = Duration::from_millis(50);
 
 pub fn run(options: &Options) -> Result<ExitCode, String> {
-    let load::Any::Riscv(mut loaded) = load::load(&options.load, options.harts.get()?, None)?;
+    match load::load(&options.load, options.harts.get()?, None)? {
+        load::Any::Riscv(loaded) => serve(options, loaded),
+    }
+}
+
+fn serve<C: Remote>(options: &Options, mut loaded: Loaded<C>) -> Result<ExitCode, String> {
     // What a saved execution has printed is not news.
     loaded.run.take_output();
     let console = Console::new(&ConsoleOptions::default(), &mut loaded.run)?;
@@ -98,9 +105,9 @@ pub fn run(options: &Options) -> Result<ExitCode, String> {
 }
 
 /// Answers one GDB until it leaves.
-fn connected(
+fn connected<C: Remote>(
     stream: TcpStream,
-    server: &mut Server,
+    server: &mut Server<C>,
     interrupted: &Arc<AtomicBool>,
     ended: &AtomicBool,
 ) -> io::Result<After> {
@@ -117,10 +124,10 @@ fn connected(
     after
 }
 
-fn converse(
+fn converse<C: Remote>(
     mut stream: &TcpStream,
     arrivals: &Receiver<Arrival>,
-    server: &mut Server,
+    server: &mut Server<C>,
     ended: &AtomicBool,
 ) -> io::Result<After> {
     use io::Write;

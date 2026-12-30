@@ -2,7 +2,8 @@
 
 use super::packet::{LARGEST, hex, unhex};
 use crate::debug::{Debugger, commands};
-use lemu::{history::compare_machines, riscv::Machine};
+use crate::load::Target;
+use lemu::history::compare_machines;
 
 /// What to do after a command that has led elsewhere.
 pub const ARRIVAL: &str = "GDB follows with its next movement: `stepi` ends right there.";
@@ -62,27 +63,27 @@ fn own(name: &str) -> Option<&'static [&'static str]> {
     found.map(|own| own.1)
 }
 
-fn help() -> String {
-    let commands = commands::overview::<Machine>(|name| own(name).is_none());
+fn help<C: Target>() -> String {
+    let commands = commands::overview::<C>(|name| own(name).is_none());
     format!("{HELP}\n\n{commands}")
 }
 
 /// Whether a packet has the command that ends LeMU.
-pub fn is_quit(packet: &[u8]) -> bool {
+pub fn is_quit<C: Target>(packet: &[u8]) -> bool {
     let line = packet.strip_prefix(b"qRcmd,").and_then(unhex);
     let line = line.and_then(|line| String::from_utf8(line).ok());
-    line.is_some_and(|line| commands::name::<Machine>(&line) == Some("quit"))
+    line.is_some_and(|line| commands::name::<C>(&line) == Some("quit"))
 }
 
 /// Executes a command and returns what it has to say.
-pub fn execute(debugger: &mut Debugger<Machine>, line: &str) -> Result<String, String> {
+pub fn execute<C: Target>(debugger: &mut Debugger<C>, line: &str) -> Result<String, String> {
     // GDB sends nothing at all for `monitor` alone.
     let line = if line.trim().is_empty() { "help" } else { line };
-    let mut name = commands::name::<Machine>(line);
+    let mut name = commands::name::<C>(line);
     if name == Some("help") {
         match line.split_whitespace().nth(1) {
-            Some(about) => name = commands::name::<Machine>(about),
-            None => return Ok(help()),
+            Some(about) => name = commands::name::<C>(about),
+            None => return Ok(help::<C>()),
         }
     }
     if let Some(own) = name.and_then(own) {
@@ -93,21 +94,21 @@ pub fn execute(debugger: &mut Debugger<Machine>, line: &str) -> Result<String, S
 }
 
 /// Whether a command does more than look.
-pub fn may_change(line: &str) -> bool {
+pub fn may_change<C: Target>(line: &str) -> bool {
     matches!(
-        commands::name::<Machine>(line),
+        commands::name::<C>(line),
         Some("goto" | "switch" | "fork" | "set" | "send" | "answer" | "key" | "interrupt")
     )
 }
 
 /// Whether a command is about being somewhere. GDB always arrives after such a
 /// one, even where it was before, so that a script can rely on it.
-pub fn names_a_place(line: &str) -> bool {
-    matches!(commands::name::<Machine>(line), Some("goto" | "switch"))
+pub fn names_a_place<C: Target>(line: &str) -> bool {
+    matches!(commands::name::<C>(line), Some("goto" | "switch"))
 }
 
 /// Whether what GDB has read of the machine `before` may be wrong now.
-pub fn differs(before: &Machine, now: &Machine) -> bool {
+pub fn differs<C: Target>(before: &C, now: &C) -> bool {
     let difference = compare_machines(before, now);
     !difference.harts.is_empty() || !difference.memory.is_empty()
 }
@@ -130,10 +131,11 @@ pub fn packets(text: &str) -> (Vec<Vec<u8>>, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lemu::riscv::Machine;
 
     #[test]
     fn the_help_lists_what_is_accepted_and_names_the_rest() {
-        let help = help();
+        let help = help::<Machine>();
         let listed = |name: &str| {
             let start = format!("  {name} ");
             help.lines().any(|line| line.starts_with(&start))

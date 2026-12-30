@@ -1,11 +1,101 @@
 //! The registers as GDB numbers and describes them: the feature names and the
 //! registers in each are those that its manual asks for.
 
+use super::server::signal;
+use crate::load::Target;
 use lemu::{
     Computer, Edit, OnHart,
-    riscv::{Machine, csr_name},
+    riscv::{Exception, Machine, csr_name},
 };
 use std::fmt::Write;
+
+/// What GDB has to be told about a kind of machine: its registers by the
+/// numbers that GDB has for them, and what its faults are there.
+pub trait Remote: Target {
+    /// The bytes of a register, the lowest first. `None` if there is none with
+    /// this number.
+    fn read_register(machine: OnHart<Self>, number: u32) -> Option<Vec<u8>>;
+
+    /// Those that the packet for all registers has, one after another.
+    fn read_general(machine: OnHart<Self>) -> Vec<u8>;
+
+    /// The registers that a stop is reported with: GDB asks for them next.
+    fn expedited(machine: OnHart<Self>) -> Vec<(u32, Vec<u8>)>;
+
+    /// The edit that gives a register a value, or none if it has that already.
+    fn write_register(
+        machine: OnHart<Self>,
+        number: u32,
+        bytes: &[u8],
+    ) -> Result<Option<Edit>, String>;
+
+    /// The same for all in the packet of [`Remote::read_general`].
+    fn write_general(machine: OnHart<Self>, bytes: &[u8]) -> Result<Vec<Edit>, String>;
+
+    /// Whether a number is that of a register for floating point.
+    fn is_float(number: u32) -> bool;
+
+    /// The description of the machine, as an XML document.
+    fn description(machine: OnHart<Self>) -> String;
+
+    /// The signal that GDB is told for a fault.
+    fn signal(trap: &Self::Trap) -> u8;
+
+    /// Where a function that was called returns to, before it has begun.
+    fn return_address(machine: OnHart<Self>) -> u64;
+}
+
+impl Remote for Machine {
+    fn read_register(machine: OnHart<Self>, number: u32) -> Option<Vec<u8>> {
+        read(machine, number)
+    }
+
+    fn read_general(machine: OnHart<Self>) -> Vec<u8> {
+        read_general(machine)
+    }
+
+    fn expedited(machine: OnHart<Self>) -> Vec<(u32, Vec<u8>)> {
+        const STACK: u32 = 2;
+        const FRAME: u32 = 8;
+        let numbers = [PC, STACK, FRAME].into_iter();
+        let registers = numbers.filter_map(|number| Some((number, read(machine, number)?)));
+        registers.collect()
+    }
+
+    fn write_register(
+        machine: OnHart<Self>,
+        number: u32,
+        bytes: &[u8],
+    ) -> Result<Option<Edit>, String> {
+        write(machine, number, bytes)
+    }
+
+    fn write_general(machine: OnHart<Self>, bytes: &[u8]) -> Result<Vec<Edit>, String> {
+        write_general(machine, bytes)
+    }
+
+    fn is_float(number: u32) -> bool {
+        (FIRST_FLOAT..FIRST_CONTROL).contains(&number)
+    }
+
+    fn description(machine: OnHart<Self>) -> String {
+        description(machine)
+    }
+
+    fn signal(trap: &Exception) -> u8 {
+        match trap.0.cause {
+            2 => signal::ILLEGAL,
+            3 => signal::TRAP,
+            0 | 4 | 6 => signal::BUS,
+            _ => signal::SEGMENT,
+        }
+    }
+
+    fn return_address(machine: OnHart<Self>) -> u64 {
+        const RETURN_ADDRESS: u8 = 1;
+        machine.register(RETURN_ADDRESS)
+    }
+}
 
 const PC: u32 = 32;
 const FIRST_FLOAT: u32 = 33;
@@ -44,11 +134,6 @@ fn place(machine: OnHart<Machine>, number: u32) -> Option<Place> {
     }
 }
 
-/// Whether a number is that of a register for floating point.
-pub fn is_float(number: u32) -> bool {
-    (FIRST_FLOAT..FIRST_CONTROL).contains(&number)
-}
-
 /// How many bytes GDB is told that a register has.
 fn size(machine: OnHart<Machine>, place: Place) -> usize {
     match place {
@@ -68,32 +153,20 @@ fn value(machine: OnHart<Machine>, place: Place) -> u64 {
     }
 }
 
-/// The bytes of a register, the lowest first. `None` if there is none with this
-/// number.
-pub fn read(machine: OnHart<Machine>, number: u32) -> Option<Vec<u8>> {
+fn read(machine: OnHart<Machine>, number: u32) -> Option<Vec<u8>> {
     let place = place(machine, number)?;
     let bytes = value(machine, place).to_le_bytes();
     Some(bytes[..size(machine, place)].into())
 }
 
-pub fn read_general(machine: OnHart<Machine>) -> Vec<u8> {
+fn read_general(machine: OnHart<Machine>) -> Vec<u8> {
     GENERAL
         .filter_map(|number| read(machine, number))
         .flatten()
         .collect()
 }
 
-/// The registers that a stop is reported with: GDB asks for them next.
-pub fn expedited(machine: OnHart<Machine>) -> impl Iterator<Item = (u32, Vec<u8>)> {
-    const STACK: u32 = 2;
-    const FRAME: u32 = 8;
-    [PC, STACK, FRAME]
-        .into_iter()
-        .filter_map(move |number| Some((number, read(machine, number)?)))
-}
-
-/// The edit that gives a register a value, or none if it has that already.
-pub fn write(machine: OnHart<Machine>, number: u32, bytes: &[u8]) -> Result<Option<Edit>, String> {
+fn write(machine: OnHart<Machine>, number: u32, bytes: &[u8]) -> Result<Option<Edit>, String> {
     let place = place(machine, number).ok_or("there is no such register")?;
     if bytes.len() != size(machine, place) {
         return Err("the value has another size than the register".into());
@@ -125,8 +198,7 @@ pub fn write(machine: OnHart<Machine>, number: u32, bytes: &[u8]) -> Result<Opti
     }
 }
 
-/// The same for all in the packet of [`read_general`].
-pub fn write_general(machine: OnHart<Machine>, bytes: &[u8]) -> Result<Vec<Edit>, String> {
+fn write_general(machine: OnHart<Machine>, bytes: &[u8]) -> Result<Vec<Edit>, String> {
     let mut parts = bytes.chunks(machine.isa().word.into());
     let mut edits = vec![];
     for number in GENERAL {
@@ -149,10 +221,9 @@ fn describe(text: &mut String, name: &str, bits: u32, number: u32, more: &str) {
     );
 }
 
-/// The description of the machine, as an XML document.
-pub fn description(machine: OnHart<Machine>) -> String {
+fn description(machine: OnHart<Machine>) -> String {
     let isa = machine.isa();
-    let bits = machine.bits();
+    let bits = u32::from(isa.word) * 8;
     // Without a system of its own, a GDB that is made for Linux would take the
     // program for one of Linux, and not let the machine step.
     let mut text = format!(
