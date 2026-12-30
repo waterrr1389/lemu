@@ -11,4 +11,4 @@ description = "LeMU for web pages, without a binding generator"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-lemu = { package = "lemu-emulator", path = "../lemu" }
+lemu.workspace = true

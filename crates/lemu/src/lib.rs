@@ -86,7 +86,9 @@ pub use riscv::{Config, Input, Machine};
 pub use saved::{Opening, Saved, Source};
 pub use symbols::{Scope, Symbol, SymbolKind, Symbols, UserProgram};
 
-/// Compiles the example in the README.
+/// Compiles the example in the README. The path is a symbolic link to the README of
+/// the repository, which `cargo package` replaces by the file, so that it is the same
+/// in the package.
 #[cfg(doctest)]
-#[doc = include_str!("../../../README.md")]
+#[doc = include_str!("../README.md")]
 struct Readme;

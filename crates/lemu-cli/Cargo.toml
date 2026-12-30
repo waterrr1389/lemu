@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories = ["command-line-utilities", "emulators", "development-tools::debugging"]
 description = "Run and debug RISC-V programs from the command line, forwards and backwards"
+# The tests run programs that the repository keeps in `web/programs` and `studio/demo`.
+exclude = ["/tests"]
 
 [[bin]]
 name = "lemu"
@@ -13,7 +18,7 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-lemu = { package = "lemu-emulator", path = "../lemu" }
+lemu.workspace = true
 clap = { version = "4", features = ["derive"] }
 png = "0.18"
 rustyline = { version = "19.0.0", default-features = false, features = ["derive", "with-file-history"] }

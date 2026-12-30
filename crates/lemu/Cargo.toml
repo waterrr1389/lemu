@@ -4,7 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version = "1.90"
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories = ["emulators", "development-tools::debugging"]
 description = "A programmable instruction set emulator: run, stop, copy, change and replay whole computers as ordinary values"
+# The tests and most examples run programs that the repository keeps in `web/programs`
+# and `studio/demo`, and cannot be built from the package alone.
+exclude = ["/tests", "/examples"]
 
 # The name `lemu` belongs to another package on crates.io.
 [lib]

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories = ["emulators", "development-tools::testing"]
 description = "A reference that checks a RISC-V design instruction by instruction, also where it talks to devices"
 
 [lib]
@@ -12,4 +15,4 @@ description = "A reference that checks a RISC-V design instruction by instructio
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-lemu = { package = "lemu-emulator", path = "../lemu" }
+lemu.workspace = true
