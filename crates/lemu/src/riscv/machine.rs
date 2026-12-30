@@ -49,6 +49,17 @@ pub enum Misaligned {
     Trap,
 }
 
+/// What a program needs from the hart, as its file tells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuiltFor {
+    /// Width of its registers.
+    pub xlen: Xlen,
+    /// Whether it has compressed instructions.
+    pub compressed: bool,
+    /// Whether it passes floating point numbers in registers for them.
+    pub float: bool,
+}
+
 /// What a machine is made of.
 #[derive(Clone, Debug)]
 pub struct Config {

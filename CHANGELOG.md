@@ -8,6 +8,8 @@ may change the interface.
 
 ### Added
 
+- `Program::instruction_set` tells which instruction set a program is for, and
+  for RISC-V what its file says about the hart.
 - `Computer::resumed_stack_pointer_of`, for machines whose traps change the
   stack pointer: calls are followed by the one that the return from a trap
   restores.

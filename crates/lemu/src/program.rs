@@ -1,9 +1,9 @@
-//! RISC-V programs as loaded from a file, with their symbols.
+//! Programs as loaded from a file, with their symbols.
 
 use crate::{
     Computer, Saved, Symbols,
     elf::{self, Elf},
-    riscv::{Config, Machine, RAM_BASE, Xlen},
+    riscv::{BuiltFor, Config, Machine, RAM_BASE, Xlen},
 };
 use std::{ops::Range, sync::Arc};
 
@@ -21,8 +21,16 @@ pub struct Program {
     /// Names for its addresses as the program uses them, which are virtual ones
     /// if it translates addresses. A flat image has none.
     pub symbols: Arc<Symbols>,
-    /// What the file tells about the hart, if it does.
-    built_for: Option<Target>,
+    instruction_set: InstructionSet,
+}
+
+/// The instruction set that a program is for, and with it the kind of machine
+/// that runs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstructionSet {
+    /// RISC-V, with what the file tells about the hart. An ELF file does; a
+    /// flat image does not.
+    Riscv(Option<BuiltFor>),
 }
 
 /// A part of memory that the program fills. Past `data` it is zero.
@@ -34,14 +42,6 @@ pub struct Segment {
     pub data: Vec<u8>,
     /// Size in memory.
     pub size: u64,
-}
-
-/// What a program needs from the hart.
-#[derive(Clone, Copy, Debug)]
-struct Target {
-    xlen: Xlen,
-    compressed: bool,
-    float: bool,
 }
 
 impl Program {
@@ -81,7 +81,7 @@ impl Program {
                 size,
             }],
             symbols: Arc::new(Symbols::new([], code)),
-            built_for: None,
+            instruction_set: InstructionSet::Riscv(None),
         })
     }
 
@@ -124,12 +124,17 @@ impl Program {
                 })
                 .collect(),
             symbols: Arc::new(Symbols::from_elf(&elf, 0)?),
-            built_for: Some(Target {
+            instruction_set: InstructionSet::Riscv(Some(BuiltFor {
                 xlen,
                 compressed: elf.has_compressed(),
                 float: elf.passes_floats(),
-            }),
+            })),
         })
+    }
+
+    /// The instruction set it is for. A flat image is taken for RISC-V.
+    pub fn instruction_set(&self) -> InstructionSet {
+        self.instruction_set
     }
 
     /// The machine it [seems to be built for](Self::board), with the width and
@@ -142,7 +147,8 @@ impl Program {
     /// Changes the width and the instructions of a machine to those the program
     /// was built for, if the file tells.
     pub fn adapt(&self, mut config: Config) -> Config {
-        if let Some(target) = self.built_for {
+        let InstructionSet::Riscv(built_for) = self.instruction_set;
+        if let Some(target) = built_for {
             config.xlen = target.xlen;
             config.compressed = target.compressed;
             // An operating system does without, but not the programs it runs.

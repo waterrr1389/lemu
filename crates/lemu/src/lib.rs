@@ -83,7 +83,7 @@ pub use history::{
 };
 pub use observe::{Access, AccessKind, DiskTransfer, Observer, Step, Trap};
 pub use on_hart::OnHart;
-pub use program::{Program, Segment};
+pub use program::{InstructionSet, Program, Segment};
 pub use saved::{Opening, Saved, Source};
 pub use symbols::{Scope, Symbol, SymbolKind, Symbols, UserProgram};
 

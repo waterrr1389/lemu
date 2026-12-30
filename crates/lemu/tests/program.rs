@@ -2,8 +2,8 @@
 #![allow(clippy::single_range_in_vec_init)]
 
 use lemu::{
-    Computer, Execution, Program, Saved, Source, Stop, Symbol, SymbolKind,
-    riscv::{Config, Ebreak, RAM_BASE, Turns, Xlen},
+    Computer, Execution, InstructionSet, Program, Saved, Source, Stop, Symbol, SymbolKind,
+    riscv::{BuiltFor, Config, Ebreak, RAM_BASE, Turns, Xlen},
 };
 
 const CODE: [u32; 2] = [
@@ -161,6 +161,13 @@ fn segments_load_at_their_physical_address() {
 
         let xlen = if wide { Xlen::Rv64 } else { Xlen::Rv32 };
         assert_eq!((machine.xlen(), program.config().compressed), (xlen, false));
+        let built_for = BuiltFor {
+            xlen,
+            compressed: false,
+            float: false,
+        };
+        let told = InstructionSet::Riscv(Some(built_for));
+        assert_eq!(program.instruction_set(), told);
         assert_eq!(program.symbols.code(), [LINKED..LINKED + 8]);
         let main = program.symbols.find("main").unwrap();
         let Symbol { addr, size, .. } = *main;
@@ -239,6 +246,8 @@ fn unusable_files_are_refused_with_the_reason() {
         word(4, 0x0001_0103, "class 3");
         word(4, 0x0001_0201, "big-endian");
         word(16, 2 | 62 << 16, "not a RISC-V");
+        // AArch64, which no machine runs yet.
+        word(16, 2 | 183 << 16, "not a RISC-V program (ELF machine 183)");
         word(16, 3 | 243 << 16, "position-independent");
         native((24, 24), LOADED + 2, "entry point");
         native((24, 24), 0, "entry point");
@@ -336,6 +345,8 @@ fn a_saved_execution_is_no_program() {
 #[test]
 fn other_files_are_flat_images() {
     let program = Program::load("x", &words(&CODE)).unwrap();
+    // Such a file tells nothing about the hart.
+    assert_eq!(program.instruction_set(), InstructionSet::Riscv(None));
     let mut machine = program.machine_with(ending(&program)).unwrap();
     assert_eq!(machine.pc(), RAM_BASE);
     assert_eq!(machine.run(9), Stop::Halted(0));
