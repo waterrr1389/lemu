@@ -88,7 +88,8 @@ pub struct Access {
     /// The bytes transferred, zero-extended.
     pub value: u64,
     /// From 1 to 8. An access that spans two pages is reported in two parts,
-    /// since they may be anywhere in memory.
+    /// since they may be anywhere in memory. 0 for a character that was printed
+    /// by a call and not by a store to a device: it has no address.
     pub size: u8,
     /// What it was, and with what.
     pub kind: AccessKind,

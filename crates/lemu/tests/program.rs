@@ -3,7 +3,7 @@
 
 use lemu::{
     Computer, Execution, InstructionSet, Program, Saved, Source, Stop, Symbol, SymbolKind,
-    riscv::{BuiltFor, Config, Ebreak, RAM_BASE, Turns, Xlen},
+    riscv::{BuiltFor, Config, Ebreak, Machine, RAM_BASE, Turns, Xlen},
 };
 
 const CODE: [u32; 2] = [
@@ -245,9 +245,14 @@ fn unusable_files_are_refused_with_the_reason() {
         };
         word(4, 0x0001_0103, "class 3");
         word(4, 0x0001_0201, "big-endian");
-        word(16, 2 | 62 << 16, "not a RISC-V");
-        // AArch64, which no machine runs yet.
-        word(16, 2 | 183 << 16, "not a RISC-V program (ELF machine 183)");
+        word(
+            16,
+            2 | 62 << 16,
+            "not a program for RISC-V or AArch64 (ELF machine 62)",
+        );
+        // AArch64, whose programs with addresses of 32 bits have an ABI of their own.
+        let refused = if wide { "not for RISC-V" } else { "ILP32" };
+        word(16, 2 | 183 << 16, refused);
         word(16, 3 | 243 << 16, "position-independent");
         native((24, 24), LOADED + 2, "entry point");
         native((24, 24), 0, "entry point");
@@ -336,7 +341,7 @@ fn a_saved_execution_is_no_program() {
         harts: 2,
         turns: Turns::default(),
     };
-    let run = Execution::new(source.machine().unwrap().1);
+    let run = Execution::new(source.machine::<Machine>().unwrap().1);
     let saved = Saved::new(source, &run, 0).to_bytes();
     let refused = Program::load("x", &saved).err().unwrap();
     assert!(refused.contains("saved execution"), "{refused}");

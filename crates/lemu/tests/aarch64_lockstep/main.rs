@@ -170,6 +170,7 @@ fn begin(model: Model, random: &mut Random) -> (Machine, Program) {
     let program = Program::new(model, random);
     let mut machine = Machine::new(Config {
         ram: vec![(BASE, SIZE as u64)],
+        ..Config::default()
     })
     .unwrap();
     assert!(machine.write(BASE, &program.image));

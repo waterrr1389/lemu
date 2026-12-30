@@ -1,0 +1,14 @@
+#!/bin/sh
+# Builds the programs, each from its C file and the two that all have in common.
+# Needs clang and lld. The names of the sources in them are relative to this
+# directory, so that they are the same wherever they were built.
+set -eu
+cd "$(dirname "$0")"
+
+for name in serial echo calls exceptions psci semihosting reset; do
+	clang --target=aarch64-none-elf -mgeneral-regs-only -march=armv8-a \
+		-g -O1 -Wall -Wextra -ffreestanding -fno-pic -fno-stack-protector \
+		-fno-asynchronous-unwind-tables -ffile-prefix-map="$PWD=." \
+		-nostdlib -static -fuse-ld=lld -Wl,--build-id=none -Wl,-z,max-page-size=4096 -T link.ld \
+		-o "$name.elf" start.S "$name.c"
+done

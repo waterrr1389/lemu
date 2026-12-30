@@ -307,7 +307,7 @@ fn open(
     let interrupted = interrupted.or(pressed.as_deref()).expect("one of them");
     let on_terminal = io::stderr().is_terminal();
     let (started, mut shown) = (Instant::now(), None);
-    let done = |opening: &Opening| saved.end - opening.left();
+    let done = |opening: &Opening<_>| saved.end - opening.left();
     // Some tenths of a second.
     const PART: u64 = 20_000_000;
     let mut ended = Ok(false);
@@ -431,6 +431,7 @@ fn read(
             };
             made(source(board), options).map(Any::Riscv)
         }
+        InstructionSet::Aarch64 => Err("this command runs RISC-V programs only".into()),
     }
 }
 

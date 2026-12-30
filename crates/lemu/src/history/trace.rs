@@ -254,7 +254,12 @@ impl Index {
         for access in &self.accesses[accesses..] {
             match access.kind {
                 AccessKind::Input => self.inputs.push(position),
-                AccessKind::Output => self.outputs.push(position),
+                AccessKind::Output => {
+                    // A step may print several characters.
+                    if self.outputs.last() != Some(&position) {
+                        self.outputs.push(position);
+                    }
+                }
                 AccessKind::Load | AccessKind::DeviceLoad | AccessKind::DeviceStore => {}
                 AccessKind::Store | AccessKind::PageTable | AccessKind::Transfer => {
                     stored = true;

@@ -67,7 +67,8 @@ jobs:
           sudo apt-get update && sudo apt-get install -y libglib2.0-dev ninja-build python3-venv
           crates/lemu/tests/lockstep/build-qemu.sh target/qemu
       - run: echo "$PWD/target/qemu" >> "$GITHUB_PATH"
-      - run: cargo test --release --test lockstep --test devices --test aarch64_lockstep --locked -- --ignored
+      - run: sudo apt-get update && sudo apt-get install -y device-tree-compiler
+      - run: cargo test --release --test lockstep --test devices --test aarch64_lockstep --test aarch64_virt --locked -- --ignored
       - run: cargo test --release --test xv6 --locked
 
   python:

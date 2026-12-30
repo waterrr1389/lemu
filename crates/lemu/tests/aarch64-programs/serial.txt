@@ -1,0 +1,6 @@
+Hello from EL1
+part = 0xb105f00d00141011
+divisor = 0x341
+flags = 0x90
+sent = 0x20
+cleared = 0x0

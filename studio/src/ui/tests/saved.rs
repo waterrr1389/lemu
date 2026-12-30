@@ -154,7 +154,7 @@ fn a_reset_starts_the_program_of_a_saved_run_again(cx: &mut TestAppContext) {
 fn the_program_of_a_saved_run_begins_anew_on_another_machine(cx: &mut TestAppContext) {
     let folder = Folder::new("machine");
     let mut rig = empty(cx);
-    let mut old = Execution::new(source(4).machine().unwrap().1);
+    let mut old = Execution::new(source(4).machine::<Machine>().unwrap().1);
     // Hart 3 will not be there.
     let register = Edit::Register {
         hart: 3,
@@ -212,7 +212,7 @@ fn a_saved_run_that_ended_has_its_end_and_its_output(cx: &mut TestAppContext) {
         turns: Default::default(),
         ..source
     };
-    let mut run = Execution::new(source.machine().unwrap().1);
+    let mut run = Execution::new(source.machine::<Machine>().unwrap().1);
     for answer in (example.answers)() {
         assert!(run.provide(Input::Answer(answer)));
     }
@@ -340,7 +340,7 @@ fn the_history_of_a_saved_run_stays_when_it_runs_on(cx: &mut TestAppContext) {
 fn a_reset_adds_nothing_to_a_saved_run_that_began_with_a_key(cx: &mut TestAppContext) {
     let folder = Folder::new("key");
     let mut rig = empty(cx);
-    let mut run = Execution::new(source(1).machine().unwrap().1);
+    let mut run = Execution::new(source(1).machine::<Machine>().unwrap().1);
     assert!(run.send(Input::Serial(b'a')));
     let bytes = 1000_u32.to_le_bytes().into();
     run.edit(Edit::Memory { addr: WORD, bytes }).unwrap();

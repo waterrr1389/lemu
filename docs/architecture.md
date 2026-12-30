@@ -118,6 +118,29 @@ For AArch64 also:
   says. So misaligned accesses fault whatever `SCTLR_EL1.A` is, and so does every
   `DC ZVA`.
 - `WFI`, `WFE`, `SEV` and `YIELD` do nothing.
-- `HVC`, `SMC` and `HLT` are UNDEFINED. So are system registers that the machine
-  does not have, except the free places between the identification registers,
+- `SMC` is UNDEFINED, and so are `HVC` and `HLT` where a machine has neither
+  firmware nor debugger. System registers that the machine does not have are
+  UNDEFINED, too, except the free places between the identification registers,
   which are 0. Reserved bits cannot be written.
+- Exclusive and atomic instructions work on RAM only. On a device they are an
+  external abort, or for `STXR` a failure.
+- A pair that is loaded from devices outside takes both of its answers in one step.
+  It waits, unchanged, until both are there or one of them is an error.
+
+What the board `virt` for AArch64 does:
+
+- Every `HVC` at EL1 calls the firmware by PSCI 1.1, whatever its immediate. A
+  function it does not have gives -1. `HLT #0xF000` at EL1 calls a debugger by
+  semihosting; an operation that LeMU does not have gives -1, and one that gives
+  nothing leaves `x0` alone. At EL0 both are UNDEFINED.
+- `SYSTEM_RESET` ends the program as `SYSTEM_OFF` does, with exit code 0. A restart
+  would replace all of memory in one step, which no step can report. QEMU does the
+  same with `-no-reboot`.
+- `SYS_EXIT` and `SYS_EXIT_EXTENDED` end the program with its code if the reason is
+  `ADP_Stopped_ApplicationExit`, and with 1 for any other.
+- The devicetree is at the start of RAM, or if the program needs that place, near
+  the end of the first RAM at a multiple of 2 MiB. If the program needs both, it is
+  refused. `x0` has the address at the start.
+- The PL011 sends and receives whether it is enabled or not, as there is no firmware
+  that could have enabled it. Sending takes no time. No received character is lost.
+  The timeout for received characters is over at once.

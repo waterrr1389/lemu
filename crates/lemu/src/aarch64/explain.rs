@@ -341,8 +341,17 @@ impl Hart for Tracker<'_> {
     fn maintain(&mut self, _: u16, _: Value) -> Result<(), Stopped> {
         Ok(())
     }
-    fn exception(&mut self, _: Exception, _: u16) -> Stopped {
-        Stopped
+    /// The machine has answered a call. Which arguments it looked at is up to the
+    /// function, whose number is the first one.
+    fn exception(&mut self, _: Exception, _: u16) -> Result<(), Stopped> {
+        let mut used = vec![self.register(0), self.register(1)];
+        for access in self.accesses.iter().filter(|a| a.kind == AccessKind::Load) {
+            used.push(self.read(place(access)));
+        }
+        if !self.step.registers.is_empty() {
+            self.set_register(0, Derivation::Computed(sources(&used)).into());
+        }
+        Ok(())
     }
     fn undefined(&mut self) -> Stopped {
         Stopped

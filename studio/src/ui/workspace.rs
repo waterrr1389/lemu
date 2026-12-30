@@ -295,8 +295,8 @@ impl Prepared {
             .flatten();
         let shown = past.map(|state| (saved.position, state.hart()));
         source.harts = saved.source.harts;
-        let mut events = saved.events;
-        let scheduled = saved.scheduled.into_iter();
+        let mut events = execution.recording().events().to_vec();
+        let scheduled = execution.scheduled().cloned();
         events.extend(scheduled.map(|(position, input)| (position, Event::Input(input))));
         Ok(Self {
             source,
@@ -1359,7 +1359,7 @@ impl Workspace {
 
 /// What was changed before the first step, such as the arguments of the program, which
 /// belong to its beginning.
-fn first_edits(events: &[(u64, Event<Input>)]) -> impl Iterator<Item = &Edit> {
+fn first_edits<I>(events: &[(u64, Event<I>)]) -> impl Iterator<Item = &Edit> {
     let first = events.iter().take_while(|(at, _)| *at == 0);
     first.filter_map(|(_, event)| match event {
         Event::Edit(edit) => Some(edit),

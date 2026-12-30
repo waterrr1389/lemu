@@ -136,8 +136,9 @@ pub trait Hart {
     fn set_control(&mut self, number: u16, value: Self::Value) -> Result<(), Self::Stop>;
     /// An operation on caches or translations.
     fn maintain(&mut self, number: u16, operand: Self::Value) -> Result<(), Self::Stop>;
-    /// An instruction that asks for an exception.
-    fn exception(&mut self, kind: Exception, number: u16) -> Self::Stop;
+    /// An instruction that asks for an exception. The machine may do what the
+    /// handler would, and then the instruction completes.
+    fn exception(&mut self, kind: Exception, number: u16) -> Result<(), Self::Stop>;
     /// What the architecture calls UNDEFINED.
     fn undefined(&mut self) -> Self::Stop;
     /// Goes back to where an exception came from, and says where that is.
@@ -433,7 +434,7 @@ fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: Op) -> Result<Option<H::Value
             return Ok(Some(target));
         }
 
-        Op::Exception(kind) => return Err(hart.exception(kind, imm as u16)),
+        Op::Exception(kind) => hart.exception(kind, imm as u16)?,
         Op::ExceptionReturn => return hart.exception_return().map(Some),
         // One processor that executes instructions one after another needs no
         // barriers, and may treat every hint as one that has no effect.

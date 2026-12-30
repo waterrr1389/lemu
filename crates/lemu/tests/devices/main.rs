@@ -1,19 +1,21 @@
-//! Accesses the devices of the `virt` machine here and in QEMU, and compares
-//! what they answer.
+//! Accesses the devices of the `virt` machines here and in QEMU, and compares
+//! what they answer. Those for RISC-V are in this file.
 //!
 //! `LEMU_ROUNDS` sets how many random sequences run, `LEMU_SEED` which.
 
 #![cfg(unix)]
 
+mod pl011;
+mod qtest;
+
 use lemu::{
     Computer,
     riscv::{Config, Machine, RAM_BASE},
 };
+use qtest::{Qemu, temporary};
 use std::{
-    io::{BufRead, BufReader, Write},
-    os::unix::net::UnixStream,
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::Command,
     time::{Duration, Instant},
 };
 
@@ -22,7 +24,7 @@ const UART: u64 = 0x1000_0000;
 const DISK: u64 = 0x1000_1000;
 const SECTORS: u64 = 64;
 
-/// Something that loads and stores, 1 or 4 bytes at a time.
+/// Something that loads and stores, up to 4 bytes at a time.
 trait Bus {
     fn load(&mut self, addr: u64, size: u8) -> u64;
     fn store(&mut self, addr: u64, size: u8, value: u64);
@@ -69,89 +71,28 @@ impl Bus for Here {
     }
 }
 
-/// QEMU without a processor, controlled by its protocol for testing devices.
-struct Qemu {
-    process: Child,
-    files: [PathBuf; 2],
-    writer: UnixStream,
-    reader: BufReader<UnixStream>,
+/// QEMU with the same disk.
+fn qemu(image: &[u8]) -> (Qemu, Disk) {
+    let disk = Disk(temporary("disk"));
+    std::fs::write(&disk.0, image).unwrap();
+    let drive = format!("file={},if=none,format=raw,id=disk", disk.0.display());
+    let mut qemu = Command::new("qemu-system-riscv64");
+    qemu.args(["-M", "virt", "-bios", "none", "-serial", "null"])
+        .args(["-global", "virtio-mmio.force-legacy=false"])
+        .args(["-drive", &drive])
+        .args([
+            "-device",
+            "virtio-blk-device,drive=disk,bus=virtio-mmio-bus.0",
+        ]);
+    (Qemu::start(qemu), disk)
 }
 
-impl Qemu {
-    fn new(image: &[u8]) -> Self {
-        let thread = std::thread::current().id();
-        let path = |kind| {
-            let name = format!("lemu-{kind}-{}-{thread:?}", std::process::id());
-            std::env::temp_dir().join(name)
-        };
-        let [socket, disk] = [path("socket"), path("disk")];
-        std::fs::write(&disk, image).unwrap();
-        let drive = format!("file={},if=none,format=raw,id=disk", disk.display());
-        let listen = format!("unix:{},server=on,wait=off", socket.display());
-        let process = Command::new("qemu-system-riscv64")
-            .args(["-M", "virt", "-bios", "none", "-S"])
-            .args(["-display", "none", "-serial", "null", "-monitor", "none"])
-            .args(["-global", "virtio-mmio.force-legacy=false"])
-            .args(["-drive", &drive, "-qtest", &listen])
-            .args([
-                "-device",
-                "virtio-blk-device,drive=disk,bus=virtio-mmio-bus.0",
-            ])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("QEMU is installed");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let writer = loop {
-            match UnixStream::connect(&socket) {
-                Ok(stream) => break stream,
-                Err(e) if Instant::now() > deadline => panic!("QEMU does not listen: {e}"),
-                Err(_) => std::thread::sleep(Duration::from_millis(20)),
-            }
-        };
-        let limit = Some(Duration::from_secs(10));
-        writer.set_read_timeout(limit).unwrap();
-        Self {
-            process,
-            files: [socket, disk],
-            reader: BufReader::new(writer.try_clone().unwrap()),
-            writer,
-        }
-    }
+/// A file that is removed at the end.
+struct Disk(PathBuf);
 
-    fn ask(&mut self, command: &str) -> u64 {
-        writeln!(self.writer, "{command}").unwrap();
-        loop {
-            let mut line = String::new();
-            self.reader.read_line(&mut line).expect("QEMU answers");
-            // It also tells about interrupts and time.
-            if let Some(answer) = line.strip_prefix("OK") {
-                let digits = answer.trim().trim_start_matches("0x");
-                return u64::from_str_radix(digits, 16).unwrap_or(0);
-            }
-            assert!(!line.starts_with("FAIL") && !line.is_empty(), "{line}");
-        }
-    }
-}
-
-impl Drop for Qemu {
+impl Drop for Disk {
     fn drop(&mut self) {
-        self.process.kill().ok();
-        self.process.wait().ok();
-        for file in &self.files {
-            std::fs::remove_file(file).ok();
-        }
-    }
-}
-
-impl Bus for Qemu {
-    fn load(&mut self, addr: u64, size: u8) -> u64 {
-        let letter = if size == 1 { 'b' } else { 'l' };
-        self.ask(&format!("read{letter} {addr:#x}"))
-    }
-    fn store(&mut self, addr: u64, size: u8, value: u64) {
-        let letter = if size == 1 { 'b' } else { 'l' };
-        self.ask(&format!("write{letter} {addr:#x} {value:#x}"));
+        std::fs::remove_file(&self.0).ok();
     }
 }
 
@@ -190,14 +131,17 @@ struct Both {
     qemu: Qemu,
     /// What happened, to be shown if they do not.
     log: Vec<String>,
+    _disk: Disk,
 }
 
 impl Both {
     fn new() -> Self {
+        let (qemu, disk) = qemu(&image());
         Self {
             here: Here::new(&image()),
-            qemu: Qemu::new(&image()),
+            qemu,
             log: vec![],
+            _disk: disk,
         }
     }
 

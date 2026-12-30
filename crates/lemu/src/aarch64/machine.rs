@@ -1,17 +1,20 @@
 //! One AArch64 computer.
 
 use super::{
+    Board, Device,
+    assembly::disassemble,
     cache::Caches,
+    device_tree::device_tree,
     sysreg::{
         self, COUNT, CURRENT_EL, DAIF, ELR, ESR, FAR, FLAGS, IL, MASKS, NZCV, SP_EL0, SP_EL1,
         SPSEL, SPSR, SPSR_IL, TABLE, VBAR,
     },
 };
 use crate::{
-    Computer, Explanation, Flow, Isa, Observer, Snapshot, Step, Stop, Trap, aside::Aside,
-    memory::Ram,
+    Boot, Computer, Explanation, Flow, Inspect, InstructionSet, Isa, Observer, Program,
+    STEPS_PER_TICK, SavedInput, Snapshot, Source, Step, Stop, Trap, aside::Aside, memory::Ram,
 };
-use std::{fmt, ops::Range};
+use std::{collections::VecDeque, fmt, ops::Range};
 
 /// Where the RAM of every board begins.
 pub const RAM_BASE: u64 = 0x4000_0000;
@@ -34,23 +37,71 @@ pub(super) const SP: u8 = 31;
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Address and size of each RAM. Execution begins at the start of the first
-    /// one.
+    /// one, or where the program says.
     pub ram: Vec<(u64, u64)>,
+    /// Address, size and kind of each device.
+    pub devices: Vec<(u64, u64, Device)>,
+    /// Puts a devicetree into the first RAM, whose address is in `x0` at the
+    /// start. It is where that RAM begins if the program leaves the place free,
+    /// or else near its end, at a multiple of 2 MiB.
+    pub device_tree: bool,
+    /// Whether `HVC` at EL1 calls the firmware, by the Power State Coordination
+    /// Interface: `PSCI_VERSION`, `PSCI_FEATURES`, `SYSTEM_OFF` and
+    /// `SYSTEM_RESET`. The last one ends the program as `SYSTEM_OFF` does.
+    pub psci: bool,
+    /// Whether `HLT #0xF000` at EL1 calls a debugger, by the semihosting of the
+    /// Arm ABI: `SYS_WRITEC` and `SYS_WRITE0` print, `SYS_EXIT` and
+    /// `SYS_EXIT_EXTENDED` end the program.
+    pub semihosting: bool,
 }
 
 impl Default for Config {
-    /// 128 MiB of RAM.
+    /// 128 MiB of RAM and nothing else.
     fn default() -> Self {
         Self {
             ram: vec![(RAM_BASE, 128 << 20)],
+            devices: vec![],
+            device_tree: false,
+            psci: false,
+            semihosting: false,
         }
     }
 }
 
-/// Something that arrives from outside the machine. It has no device that takes
-/// anything.
+/// Something that arrives from outside the machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Input {}
+pub enum Input {
+    /// The value for a load that waits, or for the next one that would.
+    Answer(u64),
+    /// In place of an answer: the device reports an error, and the load ends
+    /// with an external abort. If this is the next answer when the program
+    /// stores to an [external device](Device::External), it is for the store.
+    BusError,
+    /// A character for the serial line.
+    Serial(u8),
+    /// A key was pressed or released. No device of this machine takes it.
+    Key {
+        /// Which key.
+        code: u8,
+        /// Whether it was pressed.
+        down: bool,
+    },
+    /// Makes an interrupt pending. The machine has no interrupts and does not
+    /// take it.
+    Interrupt {
+        /// The hart that it is for.
+        hart: u8,
+        /// Which interrupt.
+        number: u8,
+    },
+    /// Gives the turn to a hart. The machine has only one and does not take it.
+    Turn {
+        /// Which hart.
+        hart: u8,
+        /// How many steps it makes.
+        steps: u64,
+    },
+}
 
 /// A [`Trap`] of this machine, described in words. Its cause is the value of
 /// `ESR_EL1`, and its value that of `FAR_EL1` if the exception has an address.
@@ -254,32 +305,70 @@ pub struct Machine {
     pub(super) core: Core,
     pub(super) ram: Ram,
     pub(super) steps: u64,
+    devices: Vec<(Range<u64>, Device)>,
+    /// What has arrived for loads from outside. `None` is an error.
+    pub(super) answers: VecDeque<Option<u64>>,
+    pub(super) output: Vec<u8>,
+    pub(super) psci: bool,
+    pub(super) semihosting: bool,
+    /// The exit code, once the program has ended.
+    pub(super) halted: Option<u64>,
     pub(super) caches: Aside<Caches>,
 }
 
 impl Machine {
     /// A machine after a reset: at the start of RAM, at EL1 with its own stack
-    /// pointer and interrupts masked. Registers and memory are zero.
+    /// pointer and interrupts masked. Registers and memory are zero, but for the
+    /// [devicetree](Config::device_tree).
     pub fn new(config: Config) -> Result<Self, String> {
+        Self::beside(config, &[])
+    }
+
+    /// A machine about to execute a program.
+    pub fn with_program(config: Config, program: &Program) -> Result<Self, String> {
+        if program.instruction_set() != InstructionSet::Aarch64 {
+            return Err("the program is not for AArch64".into());
+        }
+        let taken: Vec<_> = program.segments.iter().map(|s| (s.addr, s.size)).collect();
+        let mut machine = Self::beside(config, &taken)?;
+        let ram: Vec<_> = machine.memory().collect();
+        program.fill(&mut machine, &ram)?;
+        if !program.entry.is_multiple_of(4) || !machine.read(program.entry, &mut [0; 4]) {
+            return Err(program.wrong_entry());
+        }
+        machine.set_pc(program.entry);
+        Ok(machine)
+    }
+
+    /// A new machine, whose devicetree lies beside what a program takes, given by
+    /// address and size.
+    fn beside(config: Config, taken: &[(u64, u64)]) -> Result<Self, String> {
         let first = config.ram.first().ok_or("the machine has no RAM")?.0;
         let limit = RAM_LIMIT.min(usize::MAX as u64);
         if config.ram.iter().any(|&(_, size)| size > limit) {
             return Err(format!("a RAM is larger than {limit:#x} bytes"));
         }
-        let mut ram = config.ram;
-        for &(base, size) in &ram {
+        let devices = config.devices.iter().map(|&(base, size, _)| (base, size));
+        let mut all: Vec<_> = config.ram.iter().copied().chain(devices).collect();
+        for &(base, size) in &all {
             let end = base.checked_add(size).filter(|_| size > 0);
             if end.is_none_or(|end| end > 1 << PHYSICAL_BITS) {
                 return Err(format!("the range at {base:#x} is empty or too large"));
             }
         }
-        ram.sort_unstable();
-        if let Some(pair) = ram
+        all.sort_unstable();
+        if let Some(pair) = all
             .windows(2)
             .find(|pair| pair[0].0 + pair[0].1 > pair[1].0)
         {
             return Err(format!("two ranges overlap at {:#x}", pair[1].0));
         }
+        let tree = match config.device_tree {
+            true => Some(place_tree(&config, taken)?),
+            false => None,
+        };
+        let mut ram = config.ram;
+        ram.sort_unstable();
         // Adjoining RAMs are one, so that an access may span them.
         ram.dedup_by(|next, last| {
             let adjoin = last.0 + last.1 == next.0;
@@ -288,12 +377,40 @@ impl Machine {
         });
         let program = ram.iter().rposition(|r| r.0 <= first).expect("a RAM");
         ram.swap(0, program);
-        Ok(Self {
+        let devices = config.devices.into_iter();
+        let mut machine = Self {
             core: Core::new(first),
             ram: Ram::new(ram),
             steps: 0,
+            devices: devices
+                .map(|(base, size, device)| (base..base + size, device))
+                .collect(),
+            answers: VecDeque::new(),
+            output: vec![],
+            psci: config.psci,
+            semihosting: config.semihosting,
+            halted: None,
             caches: Aside::default(),
-        })
+        };
+        if let Some((addr, tree)) = tree {
+            machine.write(addr, &tree);
+            machine.core.regs[0] = addr;
+        }
+        Ok(machine)
+    }
+
+    /// The devices and their addresses.
+    pub fn devices(&self) -> impl Iterator<Item = (Range<u64>, &Device)> {
+        let devices = self.devices.iter();
+        devices.map(|(range, device)| (range.clone(), device))
+    }
+
+    /// The device that has all these bytes, and the offset in it.
+    pub(super) fn device(&mut self, addr: u64, size: u8) -> Option<(&mut Device, u64)> {
+        let mut devices = self.devices.iter_mut();
+        let (range, device) = devices
+            .find(|(range, _)| range.contains(&addr) && u64::from(size) <= range.end - addr)?;
+        Some((device, addr - range.start))
     }
 
     /// The exception level: 0 for programs, 1 for the operating system.
@@ -404,6 +521,29 @@ impl Machine {
     }
 }
 
+/// The devicetree of a machine and its address, beside what is taken.
+fn place_tree(config: &Config, taken: &[(u64, u64)]) -> Result<(u64, Vec<u8>), String> {
+    /// Operating systems map the tree by blocks of this size.
+    const ALIGNED: u64 = 2 << 20;
+    let tree = device_tree(config);
+    let len = tree.len() as u64;
+    let (base, size) = config.ram[0];
+    let end = base + size;
+    let is_free = |addr: u64| {
+        let fits = base <= addr && addr <= end && len <= end - addr;
+        fits && taken
+            .iter()
+            .all(|&(other, size)| addr + len <= other || other.saturating_add(size) <= addr)
+    };
+    let last = end.saturating_sub(len) / ALIGNED * ALIGNED;
+    match [base, last].into_iter().find(|&addr| is_free(addr)) {
+        Some(addr) => Ok((addr, tree)),
+        None => Err(format!(
+            "there is no room for the {len} bytes of the devicetree at {base:#x} or {last:#x}"
+        )),
+    }
+}
+
 /// In a syndrome: the instruction has 32 bits.
 pub(super) const ONE_WORD: u64 = 1 << 25;
 // Why there is an abort.
@@ -481,6 +621,7 @@ impl Computer for Machine {
     fn set_pc_of(&mut self, hart: u8, pc: u64) {
         only(hart);
         self.core.pc = pc;
+        self.halted = None;
     }
     fn register_of(&self, hart: u8, index: u8) -> u64 {
         only(hart);
@@ -525,7 +666,30 @@ impl Computer for Machine {
         true
     }
     fn send(&mut self, input: Input) -> bool {
-        match input {}
+        let mut devices = self.devices.iter_mut().map(|(_, device)| device);
+        match input {
+            Input::Answer(_) | Input::BusError => {
+                let asks = devices.any(|device| matches!(device, Device::External));
+                if asks {
+                    self.answers.push_back(match input {
+                        Input::Answer(value) => Some(value),
+                        _ => None,
+                    });
+                }
+                asks
+            }
+            Input::Serial(byte) => devices
+                .find_map(|device| match device {
+                    Device::Uart(uart) => Some(uart),
+                    Device::External => None,
+                })
+                .map(|uart| uart.receive(byte))
+                .is_some(),
+            Input::Key { .. } | Input::Interrupt { .. } | Input::Turn { .. } => false,
+        }
+    }
+    fn is_answer(input: &Input) -> bool {
+        matches!(input, Input::Answer(_) | Input::BusError)
     }
     fn flow(&self, raw: u32) -> Flow {
         super::explain::flow(raw)
@@ -537,7 +701,7 @@ impl Computer for Machine {
         self.interpret(limit, observer)
     }
     fn take_output(&mut self) -> Vec<u8> {
-        vec![]
+        std::mem::take(&mut self.output)
     }
     fn freeze(&mut self) {
         self.ram.freeze();
@@ -564,5 +728,134 @@ impl Computer for Machine {
     }
     fn unshared(&self, other: &Self) -> u64 {
         size_of::<Self>() as u64 + self.ram.unshared(&other.ram)
+    }
+}
+
+impl From<Input> for SavedInput {
+    fn from(input: Input) -> Self {
+        match input {
+            Input::Answer(value) => Self::Answer(value),
+            Input::BusError => Self::BusError,
+            Input::Serial(byte) => Self::Serial(byte),
+            Input::Key { code, down } => Self::Key { code, down },
+            Input::Interrupt { hart, number } => Self::Interrupt { hart, number },
+            Input::Turn { hart, steps } => Self::Turn { hart, steps },
+        }
+    }
+}
+
+impl TryFrom<SavedInput> for Input {
+    /// The machine has no such input.
+    type Error = ();
+
+    fn try_from(saved: SavedInput) -> Result<Self, ()> {
+        Ok(match saved {
+            SavedInput::Answer(value) => Self::Answer(value),
+            SavedInput::BusError => Self::BusError,
+            SavedInput::Serial(byte) => Self::Serial(byte),
+            SavedInput::Key { code, down } => Self::Key { code, down },
+            SavedInput::Interrupt { hart, number } => Self::Interrupt { hart, number },
+            SavedInput::Turn { hart, steps } => Self::Turn { hart, steps },
+            SavedInput::Turns(_) => return Err(()),
+        })
+    }
+}
+
+impl Boot for Machine {
+    const INSTRUCTION_SET: &str = "aarch64";
+
+    fn boot(program: &Program, source: &Source) -> Result<Self, String> {
+        let name = &source.board;
+        let board = Board::find(name)
+            .ok_or_else(|| format!("there is no board for AArch64 called {name}"))?;
+        let mut config = board.config();
+        if source.harts != 1 {
+            return Err(format!("the board {name} has only one hart"));
+        }
+        if source.disk.is_some() {
+            return Err(format!("the board {name} has no place for a disk"));
+        }
+        if let Some(memory) = source.checked_memory()? {
+            config.ram[0].1 = memory;
+        }
+        Self::with_program(config, program)
+    }
+}
+
+impl Inspect for Machine {
+    fn instruction_len(&self, _: u16) -> u8 {
+        4
+    }
+
+    fn disassemble(&self, raw: u32, pc: u64, name: impl FnOnce(u64) -> Option<String>) -> String {
+        disassemble(raw, pc, name).to_string()
+    }
+
+    fn level_of(&self, hart: u8) -> u8 {
+        only(hart);
+        self.core.el
+    }
+
+    fn is_asleep(&self, hart: u8) -> bool {
+        only(hart);
+        false
+    }
+
+    // There are none.
+    fn float_text(bits: u64) -> String {
+        format!("{bits:#x}")
+    }
+
+    fn fault(trap: Trap) -> Exception {
+        Exception(trap)
+    }
+
+    #[inline]
+    fn time(&self) -> u64 {
+        self.steps / STEPS_PER_TICK
+    }
+
+    fn has_serial(&self) -> bool {
+        let mut devices = self.devices();
+        devices.any(|(_, device)| matches!(device, Device::Uart(_)))
+    }
+
+    fn has_disk(&self) -> bool {
+        false
+    }
+
+    fn answer(value: u64) -> Input {
+        Input::Answer(value)
+    }
+
+    fn serial(byte: u8) -> Input {
+        Input::Serial(byte)
+    }
+
+    fn key(code: u8, down: bool) -> Input {
+        Input::Key { code, down }
+    }
+
+    fn interrupt(hart: u8, number: u8) -> Input {
+        Input::Interrupt { hart, number }
+    }
+
+    fn turn(hart: u8, steps: u64) -> Input {
+        Input::Turn { hart, steps }
+    }
+
+    fn sets_turns(input: &Input) -> bool {
+        matches!(input, Input::Turn { .. })
+    }
+
+    fn refusal(&self, input: &Input) -> String {
+        match input {
+            Input::Answer(_) | Input::BusError => "nothing in this machine asks for numbers",
+            Input::Serial(_) => "this machine has no serial line",
+            Input::Key { .. } => "this machine has no keyboard",
+            Input::Interrupt { .. } => "this machine has no interrupts",
+            Input::Turn { .. } => "this machine has only one hart",
+        }
+        .into()
     }
 }

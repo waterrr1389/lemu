@@ -10,6 +10,8 @@ const FLOAT_ABI: u32 = 6;
 
 /// The machine number of RISC-V.
 pub const RISCV: u16 = 243;
+/// The machine number of AArch64.
+pub const AARCH64: u16 = 183;
 
 /// A loadable part of the program. Memory past `data` is zero.
 #[derive(Debug, PartialEq, Eq)]

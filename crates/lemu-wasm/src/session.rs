@@ -884,7 +884,7 @@ fn valid_from(write: WrittenBy) -> u64 {
 
 /// A saved session that is being opened: everything in it is executed again.
 pub struct Reopening {
-    opening: Opening,
+    opening: Opening<Machine>,
     source: Source,
     position: u64,
 }
@@ -1213,7 +1213,7 @@ mod tests {
             harts: 2,
             ..session.source.clone()
         };
-        let run = Execution::new(source.machine().unwrap().1);
+        let run = Execution::new(source.machine::<Machine>().unwrap().1);
         let saved = Saved::new(source, &run, 0).to_bytes();
         let refused = Session::open_saved(&saved).err().unwrap();
         assert!(refused.contains("several harts"), "{refused}");

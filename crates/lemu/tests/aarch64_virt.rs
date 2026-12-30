@@ -1,0 +1,478 @@
+//! The AArch64 machine with its board: devices, calls to the firmware and to a
+//! debugger, and what a program finds at its start.
+
+use lemu::{
+    AccessKind, Computer, Derivation, Execution, Inspect, Location, Program, STEPS_PER_TICK,
+    Source, Step, Stop, Symbols, Trace, Wait,
+    aarch64::{Board, Config, Device, Input, Machine, RAM_BASE},
+};
+use std::{
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::Arc,
+};
+
+const PROGRAMS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/aarch64-programs");
+/// What each program prints, given in `NAME.txt`, and its exit code. All of it is
+/// what QEMU does.
+const EXPECTED: [(&str, u64); 6] = [
+    ("serial", 0),
+    ("calls", 31),
+    ("exceptions", 7),
+    ("psci", 0),
+    ("semihosting", 42),
+    ("reset", 0),
+];
+
+fn file(name: &str) -> PathBuf {
+    PathBuf::from(format!("{PROGRAMS}/{name}"))
+}
+
+fn program(name: &str) -> Program {
+    let file = std::fs::read(file(&format!("{name}.elf"))).unwrap();
+    Program::load(name, &file).unwrap()
+}
+
+fn printed(name: &str) -> String {
+    std::fs::read_to_string(file(&format!("{name}.txt"))).unwrap()
+}
+
+fn virt(name: &str) -> Machine {
+    Machine::with_program(Config::virt(), &program(name)).unwrap()
+}
+
+#[test]
+fn programs_print_and_end_as_they_should() {
+    for (name, code) in EXPECTED {
+        let mut machine = virt(name);
+        assert_eq!(machine.run(100_000), Stop::Halted(code), "{name}");
+        let output = String::from_utf8(machine.take_output()).unwrap();
+        assert_eq!(output, printed(name), "{name}");
+    }
+    let mut machine = virt("echo");
+    assert_eq!(machine.run(1000), Stop::Limit);
+    for byte in *b"hello, you." {
+        assert!(machine.send(Input::Serial(byte)));
+    }
+    assert_eq!(machine.run(1000), Stop::Halted(10));
+    assert_eq!(machine.take_output(), b"HELLO, YOU");
+}
+
+/// The console of the debugger is not the serial line in QEMU, but both go to the
+/// same place here.
+#[test]
+#[ignore = "needs QEMU"]
+fn qemu_prints_and_ends_the_same() {
+    let run = |name: &str, input: &str| {
+        let log = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.log"));
+        let output = std::fs::File::create(&log).unwrap();
+        let mut qemu = Command::new("qemu-system-aarch64")
+            .args(["-M", "virt", "-cpu", "cortex-a57", "-semihosting"])
+            .args(["-display", "none", "-serial", "stdio", "-monitor", "none"])
+            .args(["-nic", "none", "-no-reboot", "-kernel"])
+            .arg(file(&format!("{name}.elf")))
+            .stdin(Stdio::piped())
+            .stdout(output.try_clone().unwrap())
+            .stderr(output)
+            .spawn()
+            .expect("QEMU is installed");
+        let mut stdin = qemu.stdin.take().unwrap();
+        std::io::Write::write_all(&mut stdin, input.as_bytes()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let status = loop {
+            match qemu.try_wait().unwrap() {
+                Some(status) => break status,
+                None if std::time::Instant::now() > deadline => {
+                    qemu.kill().unwrap();
+                    qemu.wait().unwrap();
+                    panic!("QEMU does not end {name}");
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        };
+        (std::fs::read_to_string(log).unwrap(), status.code())
+    };
+    for (name, code) in EXPECTED {
+        assert_eq!(run(name, ""), (printed(name), Some(code as i32)), "{name}");
+    }
+    let echo = ("HELLO, YOU".into(), Some(10));
+    assert_eq!(run("echo", "hello, you."), echo);
+}
+
+// An address of a device that the outside models, and one of it that is next to
+// RAM.
+const OUTSIDE: u64 = 0x1000_0000;
+const EDGE: u64 = RAM_BASE - 8;
+const VECTORS: u64 = RAM_BASE + 0x800;
+
+/// A machine with these instructions at the start of RAM and external devices.
+fn machine(program: &[u32]) -> Machine {
+    let config = Config {
+        ram: vec![(RAM_BASE, 0x2000)],
+        devices: vec![
+            (OUTSIDE, 0x100, Device::External),
+            (EDGE, 8, Device::External),
+        ],
+        ..Config::default()
+    };
+    let mut machine = Machine::new(config).unwrap();
+    let image: Vec<u8> = program.iter().flat_map(|raw| raw.to_le_bytes()).collect();
+    assert!(machine.write(RAM_BASE, &image));
+    machine.set_register(1, OUTSIDE);
+    machine
+}
+
+fn control(machine: &Machine, name: &str) -> u64 {
+    let controls = machine.controls();
+    let (number, _) = controls.iter().find(|control| control.1 == name).unwrap();
+    machine.control(*number).unwrap()
+}
+
+fn set_vectors(machine: &mut Machine) {
+    let controls = machine.controls();
+    let vectors = controls.iter().find(|control| control.1 == "vbar_el1");
+    assert!(machine.set_control(vectors.unwrap().0, VECTORS));
+}
+
+const LDR: u32 = 0xb940_0020; // ldr w0, [x1]
+const STR: u32 = 0xb900_0020; // str w0, [x1]
+const LDP: u32 = 0xa940_0c22; // ldp x2, x3, [x1]
+const STP: u32 = 0xa900_0c22; // stp x2, x3, [x1]
+
+/// A machine that stops as it was, whatever the reason.
+#[track_caller]
+fn assert_stops(machine: &mut Machine, stop: Stop<lemu::aarch64::Exception>) {
+    let before = machine.clone();
+    assert_eq!(machine.run(10), stop);
+    assert!(*machine == before);
+}
+
+#[test]
+fn a_load_waits_for_an_answer_from_outside() {
+    let waits = |addr, size| Stop::Waiting(Wait::Answer { addr, size });
+    let mut one = machine(&[LDR, STR]);
+    assert_stops(&mut one, waits(OUTSIDE, 4));
+    assert!(one.send(Input::Answer(0x12_3456_789a)));
+    let step = Step::take(&mut one).unwrap();
+    assert_eq!(one.register(0), 0x3456_789a);
+    assert_eq!(step.accesses[0].kind, AccessKind::Input);
+    // An answer that nobody has asked for stays for the next load.
+    assert!(one.send(Input::Answer(1)));
+    let step = Step::take(&mut one).unwrap();
+    assert_eq!(step.accesses[0].kind, AccessKind::DeviceStore);
+    assert_eq!(step.accesses[0].value, 0x3456_789a);
+
+    // A pair takes both of its answers, or none.
+    let mut pair = machine(&[LDP]);
+    assert_stops(&mut pair, waits(OUTSIDE, 8));
+    assert!(pair.send(Input::Answer(7)));
+    assert_stops(&mut pair, waits(OUTSIDE + 8, 8));
+    assert!(pair.send(Input::Answer(8)));
+    pair.step().unwrap();
+    assert_eq!((pair.register(2), pair.register(3)), (7, 8));
+
+    // Half of it can be in RAM.
+    let mut half = machine(&[LDP]);
+    half.set_register(1, EDGE);
+    assert_stops(&mut half, waits(EDGE, 8));
+    assert!(half.send(Input::Answer(7)));
+    half.step().unwrap();
+    let first = u64::from(LDP);
+    assert_eq!((half.register(2), half.register(3)), (7, first));
+}
+
+#[test]
+fn an_error_from_outside_is_an_external_abort() {
+    const LOAD: u64 = 0x9600_0010;
+    const STORE: u64 = 0x9600_0050;
+    // The instruction, the answers, the syndrome and the address at fault.
+    for (raw, answers, esr, far) in [
+        (LDR, vec![None], LOAD, OUTSIDE),
+        (STR, vec![None], STORE, OUTSIDE),
+        (LDP, vec![None], LOAD, OUTSIDE),
+        (LDP, vec![Some(1), None], LOAD, OUTSIDE + 8),
+        (STP, vec![None], STORE, OUTSIDE),
+    ] {
+        let mut machine = machine(&[raw]);
+        for answer in answers {
+            assert!(machine.send(answer.map_or(Input::BusError, Input::Answer)));
+        }
+        // Without a handler the machine stops, and could still be given one.
+        let before = machine.clone();
+        assert!(matches!(machine.run(1), Stop::Fault(_)), "{raw:#x}");
+        assert!(machine == before, "{raw:#x}");
+        assert!(machine.take_output().is_empty());
+
+        set_vectors(&mut machine);
+        machine.step().unwrap();
+        assert_eq!(machine.pc(), VECTORS + 0x200, "{raw:#x}");
+        assert_eq!(control(&machine, "esr_el1"), esr, "{raw:#x}");
+        assert_eq!(control(&machine, "far_el1"), far, "{raw:#x}");
+        assert_eq!((machine.register(2), machine.register(3)), (0, 0));
+        // The error is used up.
+        machine.set_pc(RAM_BASE);
+        let next = machine.run(1);
+        assert!(!matches!(next, Stop::Fault(_)) && machine.pc() < VECTORS);
+    }
+}
+
+#[test]
+fn a_device_answers_no_atomic_instruction_and_no_part_of_an_access() {
+    let past = OUTSIDE + 0x100 - 8;
+    for (raw, addr, esr) in [
+        (0xc85f_7c22, OUTSIDE, 0x9600_0010), // ldxr x2, [x1]
+        (0xf820_0022, OUTSIDE, 0x9600_0010), // ldadd x0, x2, [x1]
+        (LDR, OUTSIDE + 2, 0x9600_0021),
+        (LDP, past, 0x9600_0010),
+        (STP, past, 0x9600_0050),
+    ] {
+        let mut machine = machine(&[raw]);
+        set_vectors(&mut machine);
+        machine.set_register(1, addr);
+        assert!(machine.send(Input::Answer(1)));
+        let mut step = Step::default();
+        machine.run_with(1, &mut step);
+        assert_eq!(control(&machine, "esr_el1"), esr, "{raw:#x}");
+        assert!(step.accesses.is_empty(), "{raw:#x}");
+        // The answer is still there.
+        machine.set_register(1, OUTSIDE);
+        assert!(machine.write(RAM_BASE, &LDR.to_le_bytes()));
+        machine.set_pc(RAM_BASE);
+        machine.step().unwrap();
+        assert_eq!(machine.register(0), 1);
+    }
+}
+
+#[test]
+fn a_machine_that_has_ended_stays_so_until_it_is_sent_elsewhere() {
+    let mut machine = virt("psci");
+    assert_eq!(machine.run(100_000), Stop::Halted(0));
+    let (end, at) = (machine.position(), machine.pc());
+    assert_eq!(machine.run(100), Stop::Halted(0));
+    assert_eq!((machine.position(), machine.pc()), (end, at));
+    // The step that ended it counts, also when no other was allowed.
+    let mut again = virt("psci");
+    assert_eq!(again.run(end - 1), Stop::Limit);
+    assert_eq!(again.run(1), Stop::Halted(0));
+    machine.take_output();
+    again.take_output();
+    assert!(again == machine);
+    machine.set_pc(at + 4);
+    assert_eq!(machine.run(100_000), Stop::Halted(1));
+    assert!(machine.take_output().starts_with(b"still here\n"));
+}
+
+#[test]
+fn a_machine_without_firmware_and_debugger_has_no_calls() {
+    for raw in [0xd400_0002, 0xd45e_0000] {
+        // hvc #0, hlt #0xf000
+        let mut machine = machine(&[raw]);
+        set_vectors(&mut machine);
+        machine.step().unwrap();
+        assert_eq!(machine.pc(), VECTORS + 0x200);
+        assert_eq!(control(&machine, "esr_el1"), 1 << 25, "undefined");
+    }
+}
+
+#[test]
+fn the_history_knows_what_a_call_read_and_made() {
+    let mut run = Execution::new(virt("semihosting"));
+    assert_eq!(run.run(100_000), Stop::Halted(42));
+    let end = run.position();
+    let symbols = Arc::new(Symbols::default());
+    let trace = Trace::new(run.recording(), 0..end, symbols).unwrap();
+    // Each step that printed counts once, however long the text.
+    assert!(trace.outputs().is_sorted_by(|a, b| a < b));
+    let first = trace.outputs()[0];
+    let mut machine = run.recording().at(first).unwrap();
+    let step = Step::take(&mut machine).unwrap();
+    let text = step
+        .accesses
+        .iter()
+        .filter(|a| a.kind == AccessKind::Output);
+    let text: Vec<u8> = text.map(|access| access.value as u8).collect();
+    assert_eq!(text, b"a text for the debugger\n");
+    let read = step.accesses.iter().filter(|a| a.kind == AccessKind::Load);
+    assert_eq!(
+        read.map(|a| u64::from(a.size)).sum::<u64>(),
+        text.len() as u64 + 1
+    );
+
+    let mut machine = virt("psci");
+    let result = loop {
+        let step = Step::take(&mut machine).unwrap();
+        if step.inst.unwrap().0 == 0xd400_0002 {
+            break machine.explain(&step, &|_| None).results;
+        }
+    };
+    let register = |index| Location::Register { hart: 0, index };
+    let from = Derivation::Computed(vec![register(0), register(1)]);
+    assert_eq!(result, [(register(0), from)]);
+}
+
+/// A file for AArch64 with one segment of `size` bytes that is loaded to `addr`,
+/// linked for another address and entered at its second instruction.
+fn elf(addr: u64, size: u64) -> Vec<u8> {
+    const LINKED: u64 = 0xffff_8000_0000_0000;
+    let mut file = b"\x7fELF\x02\x01\x01".to_vec();
+    file.resize(16, 0);
+    file.extend((2u32 | 183 << 16).to_le_bytes());
+    file.extend(1u32.to_le_bytes());
+    for value in [LINKED + 4, 64, 0] {
+        file.extend(value.to_le_bytes());
+    }
+    file.extend(0u32.to_le_bytes());
+    for value in [64u16, 56, 1, 64, 0, 0] {
+        file.extend(value.to_le_bytes());
+    }
+    file.extend(1u32.to_le_bytes());
+    file.extend(5u32.to_le_bytes());
+    for value in [120, LINKED, addr, 8, size, 4] {
+        file.extend(u64::to_le_bytes(value));
+    }
+    file.extend([0x1f, 0x20, 0x03, 0xd5].repeat(2)); // nop
+    file
+}
+
+fn source(file: Vec<u8>) -> Source {
+    Source {
+        name: "program".into(),
+        file,
+        board: "virt".into(),
+        rv64: false,
+        memory: None,
+        disk: None,
+        harts: 1,
+        turns: Default::default(),
+    }
+}
+
+#[test]
+fn a_program_starts_with_the_devicetree_beside_it() {
+    const RAM: u64 = 128 << 20;
+    const MIB: u64 = 1 << 20;
+    let end = RAM_BASE + RAM;
+    // A tree of some hundred bytes goes to the start of RAM, or else as near to
+    // its end as a multiple of 2 MiB is.
+    for (addr, size, tree) in [
+        (RAM_BASE + 0x8_0000, 0x1000, RAM_BASE),
+        (RAM_BASE, 0x1000, end - 2 * MIB),
+        (RAM_BASE + 0x100, 0x1000, end - 2 * MIB),
+        (RAM_BASE, RAM - 2 * MIB, end - 2 * MIB),
+    ] {
+        let (program, machine) = source(elf(addr, size)).machine::<Machine>().unwrap();
+        // The entry is a virtual address, and stands for where it is loaded.
+        assert_eq!((program.entry, machine.pc()), (addr + 4, addr + 4));
+        assert_eq!(machine.register(0), tree, "{addr:#x}");
+        let mut magic = [0; 4];
+        assert!(machine.read(tree, &mut magic));
+        assert_eq!(magic, [0xd0, 0x0d, 0xfe, 0xed]);
+        assert!((1..32).all(|register| machine.register(register) == 0));
+        assert_eq!(machine.exception_level(), 1);
+        assert_eq!(control(&machine, "daif"), 0xf << 6);
+        assert_eq!(control(&machine, "nzcv"), 0);
+    }
+    let refused = |source: Source| source.machine::<Machine>().err().unwrap();
+    let error = refused(source(elf(RAM_BASE, RAM)));
+    assert!(error.contains("no room for the"), "{error}");
+    let error = refused(source(elf(RAM_BASE - 0x1000, 0x2000)));
+    assert!(error.contains("are outside RAM"), "{error}");
+    // Less than 2 MiB has only one such place.
+    let small = |addr| Source {
+        memory: Some(MIB),
+        ..source(elf(addr, 8))
+    };
+    assert!(refused(small(RAM_BASE)).contains("no room for the"));
+    let (_, machine) = small(RAM_BASE + 0x1_0000).machine::<Machine>().unwrap();
+    assert!(machine.read(RAM_BASE + MIB - 1, &mut [0]));
+    assert!(!machine.read(RAM_BASE + MIB, &mut [0]));
+}
+
+#[test]
+fn a_board_refuses_what_it_does_not_have() {
+    let program = || source(elf(RAM_BASE + (2 << 20), 8));
+    let refused = |source: Source, reason: &str| {
+        let error = source.machine::<Machine>().err().unwrap();
+        assert!(error.contains(reason), "{error}");
+    };
+    refused(
+        Source {
+            harts: 2,
+            ..program()
+        },
+        "only one hart",
+    );
+    let disk = Some(vec![0; 512]);
+    refused(Source { disk, ..program() }, "no place for a disk");
+    let memory = Some(u64::MAX);
+    refused(
+        Source {
+            memory,
+            ..program()
+        },
+        "too many",
+    );
+    let board = "nemu".to_string();
+    refused(
+        Source { board, ..program() },
+        "no board for AArch64 called nemu",
+    );
+    let riscv = vec![0x73, 0, 0x10, 0];
+    refused(source(riscv), "not for AArch64");
+    let error = program().machine::<lemu::riscv::Machine>().err().unwrap();
+    assert!(error.contains("not for RISC-V"), "{error}");
+    // ELF files with addresses of 32 bits are of another ABI.
+    let mut narrow = elf(RAM_BASE, 8);
+    narrow[4] = 1;
+    assert!(Program::load("narrow", &narrow).is_err());
+    assert_eq!(Board::find("virt").unwrap().name, Board::ALL[0].name);
+}
+
+#[test]
+fn inputs_that_nothing_takes_change_nothing() {
+    let mut virt = virt("echo");
+    let before = virt.clone();
+    let key = Input::Key {
+        code: 1,
+        down: true,
+    };
+    let interrupt = Input::Interrupt { hart: 0, number: 1 };
+    let turn = Input::Turn { hart: 0, steps: 1 };
+    for (input, reason) in [
+        (Input::Answer(1), "asks for numbers"),
+        (Input::BusError, "asks for numbers"),
+        (key, "no keyboard"),
+        (interrupt, "no interrupts"),
+        (turn, "only one hart"),
+    ] {
+        assert!(!virt.send(input) && virt == before);
+        assert!(virt.refusal(&input).contains(reason));
+    }
+    assert!(virt.has_serial() && !virt.has_disk());
+    let mut bare = machine(&[]);
+    assert!(!bare.has_serial() && !bare.send(Input::Serial(1)));
+    assert!(bare.refusal(&Input::Serial(1)).contains("no serial line"));
+    virt.run(25 * STEPS_PER_TICK);
+    assert_eq!(virt.time(), 25);
+}
+
+#[test]
+#[ignore = "needs dtc"]
+fn a_compiler_of_devicetrees_has_nothing_to_say() {
+    let machine = Machine::new(Config::virt()).unwrap();
+    let mut header = [0; 8];
+    assert!(machine.read(machine.register(0), &mut header));
+    let len = u32::from_be_bytes(header[4..].try_into().unwrap());
+    let mut tree = vec![0; len as usize];
+    assert!(machine.read(machine.register(0), &mut tree));
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("virt.dtb");
+    std::fs::write(&path, tree).unwrap();
+    let dtc = Command::new("dtc")
+        .args(["-I", "dtb", "-O", "dts"])
+        .arg(&path)
+        .output()
+        .expect("dtc is installed");
+    assert!(dtc.status.success());
+    assert_eq!(String::from_utf8(dtc.stderr).unwrap(), "");
+    assert!(String::from_utf8(dtc.stdout).unwrap().contains("arm,pl011"));
+}

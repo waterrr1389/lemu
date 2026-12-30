@@ -9,7 +9,8 @@
 //! have their length in front:
 //!
 //! ```text
-//! instruction set  name  file  board  rv64 (0 or 1)  memory (0: the board's)
+//! instruction set  name  file  board  rv64 (0 or 1; 0 if not RISC-V)
+//! memory (0: the board's)
 //! disk (0: none, 1: its contents follow)
 //! number of harts  turns
 //! number of events, then for each:
@@ -27,23 +28,27 @@
 //! digest (8 bytes, little-endian)
 //! ```
 //!
-//! The instruction set is a name, `riscv` in every file so far. A file that
-//! names one this version does not run is refused. Turns are their mean, then 0
-//! if all are as long, or 1 and the seed.
+//! The instruction set is `riscv` or `aarch64`. A file that names another one is
+//! refused. What the number of an interrupt means is up to the instruction set;
+//! the rest is the same for both. Turns are their mean, then 0 if all are as
+//! long, or 1 and the seed.
 //!
 //! Version 1 has no inputs that had not arrived, version 2 no disk, and version 3
 //! no harts: there is one, no event names it, and nothing is said about turns.
 //! Version 4 has no instruction set: it is `riscv`.
 
 use crate::{
-    Boot, Computer, Edit, Event, Execution, Program, Repeat,
-    riscv::{Board, Config, Input, Machine, Turns, Xlen},
+    Boot, Edit, Event, Execution, Inspect, Program, Repeat, aarch64,
+    riscv::{self, Board, Config, Turns, Xlen},
 };
 
 const MAGIC: &[u8] = b"LEMU";
 const VERSION: u64 = 5;
-/// The instruction set of every machine that can be saved.
-const INSTRUCTION_SET: &str = "riscv";
+/// The instruction sets of the machines that can be saved.
+const INSTRUCTION_SETS: [&str; 2] = [
+    riscv::Machine::INSTRUCTION_SET,
+    aarch64::Machine::INSTRUCTION_SET,
+];
 /// The most RAM a machine is given. Even untouched memory costs a little.
 const MEMORY_LIMIT: u64 = 64 << 30;
 
@@ -54,9 +59,10 @@ pub struct Source {
     pub name: String,
     /// Its contents.
     pub file: Vec<u8>,
-    /// Name of a [`Board`].
+    /// Name of a board for the program's instruction set, such as a [`Board`].
     pub board: String,
-    /// Whether a flat image is a 64-bit program. ELF files tell.
+    /// Whether a flat image is a 64-bit program. ELF files tell. Only for
+    /// RISC-V.
     pub rv64: bool,
     /// Bytes of RAM, if not as many as the board has.
     pub memory: Option<u64>,
@@ -98,10 +104,7 @@ impl Source {
         if self.rv64 {
             config.xlen = Xlen::Rv64;
         }
-        if let Some(memory) = self.memory {
-            if memory > MEMORY_LIMIT {
-                return Err(format!("{memory} bytes of RAM are too many"));
-            }
+        if let Some(memory) = self.checked_memory()? {
             config.ram[0].1 = memory;
         }
         if let Some(disk) = &self.disk
@@ -111,6 +114,51 @@ impl Source {
         }
         Ok(config)
     }
+
+    /// The memory, unless it is too much.
+    pub(crate) fn checked_memory(&self) -> Result<Option<u64>, String> {
+        match self.memory {
+            Some(memory) if memory > MEMORY_LIMIT => {
+                Err(format!("{memory} bytes of RAM are too many"))
+            }
+            memory => Ok(memory),
+        }
+    }
+}
+
+/// An [input](crate::Computer::Input) in a saved execution, whatever kind of
+/// machine it is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SavedInput {
+    /// The value for a load that waits.
+    Answer(u64),
+    /// An error in place of an answer.
+    BusError,
+    /// A character for the serial line.
+    Serial(u8),
+    /// A key pressed or released.
+    Key {
+        /// Which key.
+        code: u8,
+        /// Whether it was pressed.
+        down: bool,
+    },
+    /// An interrupt.
+    Interrupt {
+        /// The hart that it is for.
+        hart: u8,
+        /// Which one, by the instruction set.
+        number: u8,
+    },
+    /// The turn for a hart.
+    Turn {
+        /// Which hart.
+        hart: u8,
+        /// How many steps it makes.
+        steps: u64,
+    },
+    /// Another way to take turns.
+    Turns(Turns),
 }
 
 /// An execution and a position in it.
@@ -118,15 +166,16 @@ impl Source {
 pub struct Saved {
     /// What the machine was made from.
     pub source: Source,
+    instruction_set: &'static str,
     /// What happened to the machine, by position.
-    pub events: Vec<(u64, Event<Input>)>,
+    pub events: Vec<(u64, Event<SavedInput>)>,
     /// How far it ran.
     pub end: u64,
     /// The instant that somebody wanted to show.
     pub position: u64,
     /// What will arrive when it runs on from there, as in
     /// [`Execution::scheduled`].
-    pub scheduled: Vec<(u64, Input)>,
+    pub scheduled: Vec<(u64, SavedInput)>,
     /// Follows from the state at the end, to find out if another version
     /// executes the program differently.
     digest: u64,
@@ -134,38 +183,68 @@ pub struct Saved {
 
 impl Saved {
     /// `execution` must have started with a new machine of `source`.
-    pub fn new(source: Source, execution: &Execution<Machine>, position: u64) -> Self {
+    pub fn new<C: Boot + Inspect>(source: Source, execution: &Execution<C>, position: u64) -> Self {
+        let events = execution.recording().events().iter().cloned();
+        let scheduled = execution.scheduled().cloned();
         Self {
             source,
-            events: execution.recording().events().to_vec(),
+            instruction_set: C::INSTRUCTION_SET,
+            events: events
+                .map(|(at, event)| match event {
+                    Event::Input(input) => (at, Event::Input(input.into())),
+                    Event::Edit(edit) => (at, Event::Edit(edit)),
+                })
+                .collect(),
             end: execution.position(),
             position,
-            scheduled: execution.scheduled().cloned().collect(),
+            scheduled: scheduled.map(|(at, input)| (at, input.into())).collect(),
             digest: digest(execution),
         }
     }
 
     /// Executes everything again, which takes as long as it did the first
-    /// time. More than `limit` steps are refused.
-    pub fn open(&self, limit: u64) -> Result<(Program, Execution<Machine>), String> {
+    /// time. More than `limit` steps are refused, and a kind of machine that is
+    /// not for the [instruction set](Program::instruction_set) of the program.
+    pub fn open<C: Boot + Inspect>(&self, limit: u64) -> Result<(Program, Execution<C>), String> {
         let mut opening = self.opening(limit)?;
         while !opening.run(u64::MAX)? {}
         opening.finish()
     }
 
     /// Prepares to do what [`open`](Self::open) does in parts.
-    pub fn opening(&self, limit: u64) -> Result<Opening, String> {
+    pub fn opening<C: Boot + Inspect>(&self, limit: u64) -> Result<Opening<C>, String> {
+        let (saved, made) = (self.instruction_set, C::INSTRUCTION_SET);
+        if saved != made {
+            return Err(format!("the execution is one of {saved}, not of {made}"));
+        }
         if self.end > limit {
             return Err(format!(
                 "the execution has {} steps, more than the {limit} allowed",
                 self.end
             ));
         }
+        let input = |saved: SavedInput| {
+            let input = C::Input::try_from(saved);
+            input.map_err(|_| format!("this machine cannot take {saved:?}"))
+        };
+        let events = self.events.iter().map(|(at, event)| {
+            let event = match event {
+                Event::Input(saved) => Event::Input(input(*saved)?),
+                Event::Edit(edit) => Event::Edit(edit.clone()),
+            };
+            Ok((*at, event))
+        });
+        let events = events.collect::<Result<Vec<_>, String>>()?;
+        let scheduled = self
+            .scheduled
+            .iter()
+            .map(|&(at, saved)| Ok((at, input(saved)?)));
+        let scheduled = scheduled.collect::<Result<_, String>>()?;
         let (program, machine) = self.source.machine()?;
         Ok(Opening {
             program,
-            repeat: Repeat::new(machine, self.events.iter().cloned(), self.end),
-            scheduled: self.scheduled.clone(),
+            repeat: Repeat::new(machine, events, self.end),
+            scheduled,
             digest: self.digest,
         })
     }
@@ -175,7 +254,7 @@ impl Saved {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Writer(MAGIC.to_vec());
         out.number(VERSION);
-        out.bytes(INSTRUCTION_SET.as_bytes());
+        out.bytes(self.instruction_set.as_bytes());
         out.bytes(self.source.name.as_bytes());
         out.bytes(&self.source.file);
         out.bytes(self.source.board.as_bytes());
@@ -215,15 +294,14 @@ impl Saved {
             return Err(format!("format {version} is newer than this version"));
         }
         from.version = version;
-        if version >= 5 {
-            let instruction_set = from.text().ok_or(DAMAGED)?;
-            if instruction_set != INSTRUCTION_SET {
-                return Err(format!(
-                    "this version runs no instruction set called {instruction_set}"
-                ));
-            }
-        }
-        from.saved().ok_or_else(|| DAMAGED.into())
+        let instruction_set = if version >= 5 {
+            let name = from.text().ok_or(DAMAGED)?;
+            let known = INSTRUCTION_SETS.into_iter().find(|known| *known == name);
+            known.ok_or_else(|| format!("this version runs no instruction set called {name}"))?
+        } else {
+            riscv::Machine::INSTRUCTION_SET
+        };
+        from.saved(instruction_set).ok_or_else(|| DAMAGED.into())
     }
 }
 
@@ -231,14 +309,14 @@ const DAMAGED: &str = "the saved execution is damaged or incomplete";
 
 /// A saved execution that is being opened in parts. [`Saved::opening`] makes
 /// one.
-pub struct Opening {
+pub struct Opening<C: Boot> {
     program: Program,
-    repeat: Repeat<Machine>,
-    scheduled: Vec<(u64, Input)>,
+    repeat: Repeat<C>,
+    scheduled: Vec<(u64, C::Input)>,
     digest: u64,
 }
 
-impl Opening {
+impl<C: Boot + Inspect> Opening<C> {
     /// Executes at most `steps` steps. True once all of them are done.
     pub fn run(&mut self, steps: u64) -> Result<bool, String> {
         self.repeat.run(steps)
@@ -251,7 +329,7 @@ impl Opening {
 
     /// The program and its execution. An error if that is not what was saved,
     /// or not all of it was executed.
-    pub fn finish(self) -> Result<(Program, Execution<Machine>), String> {
+    pub fn finish(self) -> Result<(Program, Execution<C>), String> {
         let mut execution = self.repeat.finish();
         if digest(&execution) != self.digest {
             return Err(
@@ -259,7 +337,7 @@ impl Opening {
             );
         }
         for (position, input) in self.scheduled {
-            if !execution.schedule(position, input) {
+            if !execution.schedule(position, input.clone()) {
                 return Err(format!("this machine cannot take {input:?}"));
             }
         }
@@ -269,7 +347,7 @@ impl Opening {
 
 /// FNV-1a over what a difference in execution would soon show up in. For a machine
 /// with one hart it is as in all versions of the format.
-fn digest(execution: &Execution<Machine>) -> u64 {
+fn digest<C: Inspect>(execution: &Execution<C>) -> u64 {
     let machine = execution.machine();
     let recording = execution.recording();
     let numbers = [
@@ -310,7 +388,7 @@ impl Writer {
         self.0.extend(bytes);
     }
 
-    fn events(&mut self, events: &[(u64, Event<Input>)]) {
+    fn events(&mut self, events: &[(u64, Event<SavedInput>)]) {
         self.number(events.len() as u64);
         let mut last = 0;
         for (position, event) in events {
@@ -328,21 +406,23 @@ impl Writer {
         }
     }
 
-    fn event(&mut self, event: &Event<Input>) {
+    fn event(&mut self, event: &Event<SavedInput>) {
         let mut put = |kind, numbers: &[u64]| {
             self.0.push(kind);
             numbers.iter().for_each(|&number| self.number(number));
         };
         match *event {
-            Event::Input(Input::Answer(value)) => put(0, &[value]),
-            Event::Input(Input::Serial(byte)) => put(1, &[byte.into()]),
-            Event::Input(Input::Key { code, down }) => {
+            Event::Input(SavedInput::Answer(value)) => put(0, &[value]),
+            Event::Input(SavedInput::Serial(byte)) => put(1, &[byte.into()]),
+            Event::Input(SavedInput::Key { code, down }) => {
                 put(if down { 2 } else { 3 }, &[code.into()])
             }
-            Event::Input(Input::Interrupt { hart, cause }) => put(4, &[hart.into(), cause.into()]),
-            Event::Input(Input::BusError) => put(9, &[0]),
-            Event::Input(Input::Turn { hart, steps }) => put(10, &[hart.into(), steps]),
-            Event::Input(Input::Turns(turns)) => {
+            Event::Input(SavedInput::Interrupt { hart, number }) => {
+                put(4, &[hart.into(), number.into()])
+            }
+            Event::Input(SavedInput::BusError) => put(9, &[0]),
+            Event::Input(SavedInput::Turn { hart, steps }) => put(10, &[hart.into(), steps]),
+            Event::Input(SavedInput::Turns(turns)) => {
                 put(11, &[]);
                 self.turns(turns);
             }
@@ -403,7 +483,7 @@ impl<'a> Reader<'a> {
         String::from_utf8(self.bytes()?.into()).ok()
     }
 
-    fn events(&mut self) -> Option<Vec<(u64, Event<Input>)>> {
+    fn events(&mut self) -> Option<Vec<(u64, Event<SavedInput>)>> {
         let mut events = vec![];
         let mut position = 0u64;
         for _ in 0..self.number()? {
@@ -433,27 +513,27 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn event(&mut self) -> Option<Event<Input>> {
+    fn event(&mut self) -> Option<Event<SavedInput>> {
         let input = match self.take(1)?[0] {
-            0 => Input::Answer(self.number()?),
-            1 => Input::Serial(self.small()?),
-            kind @ (2 | 3) => Input::Key {
+            0 => SavedInput::Answer(self.number()?),
+            1 => SavedInput::Serial(self.small()?),
+            kind @ (2 | 3) => SavedInput::Key {
                 code: self.small()?,
                 down: kind == 2,
             },
-            4 => Input::Interrupt {
+            4 => SavedInput::Interrupt {
                 hart: self.hart()?,
-                cause: self.small()?,
+                number: self.small()?,
             },
             9 => match self.number()? {
-                0 => Input::BusError,
+                0 => SavedInput::BusError,
                 _ => return None,
             },
-            10 if self.version >= 4 => Input::Turn {
+            10 if self.version >= 4 => SavedInput::Turn {
                 hart: self.small()?,
                 steps: self.number()?,
             },
-            11 if self.version >= 4 => Input::Turns(self.turns()?),
+            11 if self.version >= 4 => SavedInput::Turns(self.turns()?),
             kind => {
                 return Some(Event::Edit(match kind {
                     5 => Edit::Register {
@@ -481,7 +561,7 @@ impl<'a> Reader<'a> {
         Some(Event::Input(input))
     }
 
-    fn saved(&mut self) -> Option<Saved> {
+    fn saved(&mut self, instruction_set: &'static str) -> Option<Saved> {
         let version = self.version;
         let source = Source {
             name: self.text()?,
@@ -517,6 +597,7 @@ impl<'a> Reader<'a> {
         let last = events.last().map_or(0, |event| event.0);
         let saved = Saved {
             source,
+            instruction_set,
             events,
             end,
             position,
@@ -531,7 +612,10 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::riscv::Device;
+    use crate::{
+        Location, Stop,
+        riscv::{Device, Input, Machine},
+    };
 
     /// Reads two numbers, prints the character with their sum, and ends.
     const PROGRAM: [u32; 6] = [
@@ -580,13 +664,13 @@ mod tests {
         let (run, saved) = example();
         let read = Saved::from_bytes(&saved.to_bytes()).unwrap();
         assert_eq!(read, saved);
-        let (_, opened) = read.open(1000).unwrap();
+        let (_, opened) = read.open::<Machine>(1000).unwrap();
         assert!(opened.machine() == run.machine());
         assert_eq!(opened.recording().output(), b"F");
         assert!(opened.recording().at(3) == run.recording().at(3));
-        assert!(read.open(3).is_err());
+        assert!(read.open::<Machine>(3).is_err());
 
-        let mut opening = read.opening(1000).unwrap();
+        let mut opening = read.opening::<Machine>(1000).unwrap();
         let mut left = vec![opening.left()];
         while !opening.run(1).unwrap() {
             left.push(opening.left());
@@ -609,7 +693,7 @@ mod tests {
 
         let read = Saved::from_bytes(&saved.to_bytes()).unwrap();
         assert_eq!(read, saved);
-        let (_, mut opened) = read.open(1000).unwrap();
+        let (_, mut opened) = read.open::<Machine>(1000).unwrap();
         assert!(opened.scheduled().eq(run.scheduled()));
         assert_eq!(opened.run(100), run.run(100));
         assert!(opened.machine() == run.machine());
@@ -668,7 +752,7 @@ mod tests {
         let (mut run, saved) = several();
         let read = Saved::from_bytes(&saved.to_bytes()).unwrap();
         assert_eq!(read, saved);
-        let (_, mut opened) = read.open(1000).unwrap();
+        let (_, mut opened) = read.open::<Machine>(1000).unwrap();
         assert!(opened.machine() == run.machine());
         for position in 0..=run.position() {
             assert!(opened.recording().at(position) == run.recording().at(position));
@@ -723,9 +807,15 @@ mod tests {
             let error = Saved::from_bytes(&other).unwrap_err();
             assert!(error.contains("instruction set called mips "), "{error}");
             let rest = &bytes[name + 6..];
-            let other = [&bytes[..name], b"\x07aarch64", rest].concat();
+            let other = [&bytes[..name], b"\x07sparc64", rest].concat();
             let error = Saved::from_bytes(&other).unwrap_err();
-            assert!(error.contains("instruction set called aarch64"), "{error}");
+            assert!(error.contains("instruction set called sparc64"), "{error}");
+            // It is one that there is, but not that of the program.
+            let other = [&bytes[..name], b"\x07aarch64", rest].concat();
+            let other = Saved::from_bytes(&other).unwrap();
+            let error = other.open::<Machine>(1000).err().unwrap();
+            assert!(error.contains("of aarch64, not of riscv"), "{error}");
+            assert!(other.open::<aarch64::Machine>(1000).is_err());
             // Not a text.
             let other = [&bytes[..name], b"\x01\xff", rest].concat();
             assert_eq!(Saved::from_bytes(&other).unwrap_err(), DAMAGED);
@@ -745,7 +835,7 @@ mod tests {
         let (mut run, saved) = several();
         let read = Saved::from_bytes(&bytes).unwrap();
         assert_eq!(read, saved);
-        let (_, mut opened) = read.open(1000).unwrap();
+        let (_, mut opened) = read.open::<Machine>(1000).unwrap();
         assert!(opened.machine() == run.machine());
         assert_eq!(opened.run(100), run.run(100));
         assert!(opened.machine() == run.machine());
@@ -774,7 +864,7 @@ mod tests {
             value: 300,
         };
         assert!(saved.events.contains(&(3, Event::Edit(control))));
-        let (_, opened) = saved.open(1000).unwrap();
+        let (_, opened) = saved.open::<Machine>(1000).unwrap();
         assert_eq!(opened.machine().register(7), 1 << 40 | 30);
         assert_eq!(opened.scheduled().count(), 1);
         // It has the same content in the present format.
@@ -811,12 +901,12 @@ mod tests {
         source.memory = None;
         let saved = Saved::new(
             source.clone(),
-            &Execution::new(source.machine().unwrap().1),
+            &Execution::new(source.machine::<Machine>().unwrap().1),
             0,
         );
         let read = Saved::from_bytes(&saved.to_bytes()).unwrap();
         assert_eq!(read, saved);
-        let (_, opened) = read.open(0).unwrap();
+        let (_, opened) = read.open::<Machine>(0).unwrap();
         let mut devices = opened.machine().devices();
         let disk = devices.find_map(|(_, device)| match device {
             Device::Disk(disk) => Some(disk),
@@ -825,31 +915,96 @@ mod tests {
         assert_eq!(disk.unwrap().size(), Some(1024));
     }
 
+    /// Counts the characters up to a full stop and prints them in capitals.
+    fn echo() -> (Execution<aarch64::Machine>, Saved) {
+        let source = Source {
+            name: "echo".into(),
+            file: include_bytes!("../tests/aarch64-programs/echo.elf").into(),
+            board: "virt".into(),
+            rv64: false,
+            memory: Some(4 << 20),
+            disk: None,
+            harts: 1,
+            turns: Turns::default(),
+        };
+        let mut run = Execution::new(source.machine().unwrap().1);
+        for (position, byte) in [(30, b'a'), (90, b'b')] {
+            assert!(run.schedule(position, aarch64::Input::Serial(byte)));
+        }
+        run.run(60);
+        let index = 20;
+        let edit = Edit::Register {
+            hart: 0,
+            index,
+            value: 7,
+        };
+        run.edit(edit).unwrap();
+        run.run(20);
+        let saved = Saved::new(source, &run, 40);
+        (run, saved)
+    }
+
+    #[test]
+    fn an_execution_of_aarch64_opens_with_the_same_past() {
+        let (mut run, saved) = echo();
+        assert_eq!((saved.events.len(), saved.scheduled.len()), (2, 1));
+        let bytes = saved.to_bytes();
+        assert!(bytes.starts_with(b"LEMU\x05\x07aarch64\x04echo"));
+        let read = Saved::from_bytes(&bytes).unwrap();
+        assert_eq!(read, saved);
+        let (_, mut opened) = read.open::<aarch64::Machine>(1000).unwrap();
+        for position in 0..=run.position() {
+            assert!(opened.recording().at(position) == run.recording().at(position));
+        }
+        let written = opened
+            .recording()
+            .last_write(Location::Register { hart: 0, index: 20 }, 80);
+        assert!(written.is_some());
+        for run in [&mut run, &mut opened] {
+            assert!(run.schedule(150, aarch64::Input::Serial(b'.')));
+            assert_eq!(run.run(1000), Stop::Halted(2));
+            assert_eq!(run.recording().output(), b"AB");
+        }
+        assert!(opened.machine() == run.machine());
+
+        let error = read.open::<Machine>(1000).err().unwrap();
+        assert!(error.contains("of aarch64, not of riscv"), "{error}");
+        // This one has no way to take turns that could change.
+        let turns = SavedInput::Turns(Turns::default());
+        let mut other = read;
+        other.events.push((80, Event::Input(turns)));
+        let error = other.open::<aarch64::Machine>(1000).err().unwrap();
+        assert!(error.contains("cannot take Turns"), "{error}");
+    }
+
     #[test]
     fn every_event_survives() {
         let mut saved = example().1;
         saved.events = [
-            Event::Input(Input::Answer(u64::MAX)),
-            Event::Input(Input::BusError),
-            Event::Input(Input::Serial(255)),
-            Event::Input(Input::Key {
+            Event::Input(SavedInput::Answer(u64::MAX)),
+            Event::Input(SavedInput::BusError),
+            Event::Input(SavedInput::Serial(255)),
+            Event::Input(SavedInput::Key {
                 code: 1,
                 down: true,
             }),
-            Event::Input(Input::Key {
+            Event::Input(SavedInput::Key {
                 code: 82,
                 down: false,
             }),
-            Event::Input(Input::Interrupt { hart: 7, cause: 11 }),
-            Event::Input(Input::Turn {
+            Event::Input(SavedInput::Interrupt {
+                hart: 7,
+                number: 11,
+            }),
+            Event::Input(SavedInput::Turn {
                 hart: 5,
                 steps: u64::MAX,
             }),
-            Event::Input(Input::Turns(Turns {
+            Event::Input(SavedInput::Turns(Turns {
                 mean: u32::MAX,
                 seed: Some(u64::MAX),
             })),
-            Event::Input(Input::Turns(Turns {
+            Event::Input(SavedInput::Turns(Turns {
                 mean: 1,
                 seed: None,
             })),
@@ -879,9 +1034,17 @@ mod tests {
         assert_eq!(Saved::from_bytes(&saved.to_bytes()).unwrap(), saved);
     }
 
+    /// The one for AArch64 with a program that is not all there, so that its
+    /// bytes are few enough to be damaged one by one.
+    fn small() -> Saved {
+        let mut saved = echo().1;
+        saved.source.file.truncate(100);
+        saved
+    }
+
     #[test]
     fn damaged_bytes_are_refused() {
-        for saved in [example().1, several().1] {
+        for saved in [example().1, several().1, small()] {
             damage(&saved.to_bytes());
         }
     }
@@ -898,13 +1061,14 @@ mod tests {
             let mut changed = bytes.to_vec();
             changed[at] ^= 0x11;
             if let Ok(saved) = Saved::from_bytes(&changed) {
-                let _ = saved.open(1000);
+                let _ = saved.open::<Machine>(1000);
+                let _ = saved.open::<aarch64::Machine>(1000);
             }
         }
         let mut other = Saved::from_bytes(bytes).unwrap();
         other.digest ^= 1;
-        assert!(other.open(1000).is_err());
+        assert!(other.open::<Machine>(1000).is_err());
         other.source.memory = Some(u64::MAX);
-        assert!(other.open(1000).is_err());
+        assert!(other.open::<Machine>(1000).is_err());
     }
 }

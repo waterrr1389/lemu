@@ -11,8 +11,12 @@ may change the interface.
 - `lemu::aarch64` has a machine for AArch64: the integer instructions of
   Armv8.0 with FEAT_CRC32 and FEAT_LSE, at EL0 and EL1, with exceptions and
   system registers. `Computer` and everything written against it, such as
-  history, work with it. It has RAM, but no address translation, interrupts or
-  devices, and `Program` and the `lemu` command do not make one.
+  history, work with it. Address translation and interrupts are not there yet.
+- Its board `virt` has a PL011 serial line, a devicetree, PSCI over `HVC`, and
+  semihosting, by which a program can print and end with an exit code. The
+  addresses are those of the `virt` machine of QEMU.
+- `Program` loads ELF files for AArch64, and `Boot`, `Inspect` and saved
+  executions work with their machine.
 - `Program::instruction_set` tells which instruction set a program is for, and
   for RISC-V what its file says about the hart.
 - The trait `Boot` makes a machine for a program, so that code can be written
@@ -27,7 +31,7 @@ may change the interface.
 
 ### Changed
 
-- Saved executions record their instruction set, which is `riscv`, in format 5.
+- Saved executions record their instruction set, `riscv` or `aarch64`, in format 5.
   Files of earlier formats still open; earlier versions of LeMU refuse the new
   ones as newer.
 - Breaking: `Machine`, `Config` and `Input` are no longer re-exported at the top
@@ -39,6 +43,10 @@ may change the interface.
   `source.machine::<Machine>()`.
 - Breaking: `riscv::device::STEPS_PER_TICK` is `lemu::STEPS_PER_TICK`, since the
   clock is the same for every kind of machine.
+- Breaking: `Saved::new`, `open` and `opening` work for any kind of machine, which
+  `Opening` has as a parameter. The inputs in `Saved::events` and
+  `Saved::scheduled` are of the type `SavedInput`, which is the same for all.
+- Breaking: `InstructionSet` has a variant for AArch64.
 - Breaking: `screen` is a method of the new trait `Inspect` instead of
   `Computer`, which keeps only what the library itself calls. Bring
   `lemu::Inspect` into scope to call it.

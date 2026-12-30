@@ -60,6 +60,7 @@ impl Named for Machine {
 fn machine(mode: Mode, program: &[u32]) -> Machine {
     let mut machine = Machine::new(Config {
         ram: vec![(RAM_BASE, RAM_SIZE)],
+        ..Config::default()
     })
     .unwrap();
     let image: Vec<u8> = program.iter().flat_map(|raw| raw.to_le_bytes()).collect();

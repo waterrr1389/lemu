@@ -4,7 +4,7 @@ use super::{
     Config, Ebreak,
     inst::{Inst, Op, instruction_len},
 };
-use crate::Program;
+use crate::{InstructionSet, Program};
 
 /// A machine that programs are commonly built for.
 #[derive(Debug)]
@@ -60,6 +60,9 @@ impl Board {
     /// The board an AM program was built for, by the serial line that its
     /// `putch` writes to.
     fn by_putch(program: &Program) -> Option<&'static Self> {
+        if !matches!(program.instruction_set(), InstructionSet::Riscv(_)) {
+            return None;
+        }
         program.symbols.find("_trm_init")?;
         let putch = program.symbols.find("putch")?;
         let segment = program.segments.iter().find(|segment| {
@@ -105,7 +108,7 @@ impl Board {
 }
 
 impl Program {
-    /// The machine that the program seems to be built for, or else `basic`.
+    /// The machine that a RISC-V program seems to be built for, or else `basic`.
     pub fn board(&self) -> &'static Board {
         Board::by_putch(self)
             .or_else(|| Board::by_name(self))

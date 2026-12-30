@@ -18,7 +18,8 @@ use super::{
 };
 use crate::{
     Boot, Computer, Explanation, Flow, Inspect, Isa, Observer, OnHart, Page, Program,
-    STEPS_PER_TICK, Screen, Snapshot, Source, Step, Stop, Trap, aside::Aside, memory::Ram,
+    STEPS_PER_TICK, SavedInput, Screen, Snapshot, Source, Step, Stop, Trap, aside::Aside,
+    memory::Ram,
 };
 use std::{collections::VecDeque, fmt, ops::Range};
 
@@ -951,7 +952,43 @@ impl Computer for Machine {
     }
 }
 
+impl From<Input> for SavedInput {
+    fn from(input: Input) -> Self {
+        match input {
+            Input::Answer(value) => Self::Answer(value),
+            Input::BusError => Self::BusError,
+            Input::Serial(byte) => Self::Serial(byte),
+            Input::Key { code, down } => Self::Key { code, down },
+            Input::Interrupt { hart, cause } => Self::Interrupt {
+                hart,
+                number: cause,
+            },
+            Input::Turn { hart, steps } => Self::Turn { hart, steps },
+            Input::Turns(turns) => Self::Turns(turns),
+        }
+    }
+}
+
+impl From<SavedInput> for Input {
+    fn from(saved: SavedInput) -> Self {
+        match saved {
+            SavedInput::Answer(value) => Self::Answer(value),
+            SavedInput::BusError => Self::BusError,
+            SavedInput::Serial(byte) => Self::Serial(byte),
+            SavedInput::Key { code, down } => Self::Key { code, down },
+            SavedInput::Interrupt { hart, number } => Self::Interrupt {
+                hart,
+                cause: number,
+            },
+            SavedInput::Turn { hart, steps } => Self::Turn { hart, steps },
+            SavedInput::Turns(turns) => Self::Turns(turns),
+        }
+    }
+}
+
 impl Boot for Machine {
+    const INSTRUCTION_SET: &str = "riscv";
+
     fn boot(program: &Program, source: &Source) -> Result<Self, String> {
         program.machine_with(source.config_for(program)?)
     }

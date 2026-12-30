@@ -1,0 +1,11 @@
+version = 0x10001
+version by another number = 0x10001
+has PSCI_VERSION = 0x0
+has SYSTEM_OFF = 0x0
+has SYSTEM_RESET = 0x0
+has PSCI_FEATURES = 0x0
+has what nobody defined = 0xffffffffffffffff
+undefined = 0xffffffffffffffff
+no function = 0xffffffffffffffff
+of a vendor = 0xffffffffffffffff
+level = 0x4

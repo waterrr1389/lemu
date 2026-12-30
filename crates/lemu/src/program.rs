@@ -1,7 +1,7 @@
 //! Programs as loaded from a file, with their symbols.
 
 use crate::{
-    Computer, Saved, Source, Symbols,
+    Computer, Saved, SavedInput, Source, Symbols,
     elf::{self, Elf},
     riscv::{BuiltFor, Config, Machine, RAM_BASE, Xlen},
 };
@@ -31,11 +31,16 @@ pub enum InstructionSet {
     /// RISC-V, with what the file tells about the hart. An ELF file does; a
     /// flat image does not.
     Riscv(Option<BuiltFor>),
+    /// AArch64.
+    Aarch64,
 }
 
 /// A computer that can be made for a program. Code that is written against
 /// this trait makes whichever kind of machine it is used with.
-pub trait Boot: Computer {
+pub trait Boot: Computer<Input: Into<SavedInput> + TryFrom<SavedInput>> {
+    /// The name of the instruction set in a [saved execution](Saved).
+    const INSTRUCTION_SET: &'static str;
+
     /// A new computer about to execute `program`, which `source` holds as a
     /// file. `source` names the board and tells the memory, the disk and the
     /// harts.
@@ -96,10 +101,24 @@ impl Program {
 
     fn from_elf(name: &str, file: &[u8]) -> Result<Self, String> {
         let elf = Elf::parse(file)?;
-        if elf.machine != elf::RISCV {
-            let machine = elf.machine;
-            return Err(format!("not a RISC-V program (ELF machine {machine})"));
-        }
+        let instruction_set = match elf.machine {
+            elf::RISCV => InstructionSet::Riscv(Some(BuiltFor {
+                xlen: match elf.is_64_bit {
+                    true => Xlen::Rv64,
+                    false => Xlen::Rv32,
+                },
+                compressed: elf.has_compressed(),
+                float: elf.passes_floats(),
+            })),
+            // The other class has pointers of 32 bits.
+            elf::AARCH64 if elf.is_64_bit => InstructionSet::Aarch64,
+            elf::AARCH64 => return Err("AArch64 programs of the ILP32 ABI cannot be run".into()),
+            machine => {
+                return Err(format!(
+                    "not a program for RISC-V or AArch64 (ELF machine {machine})"
+                ));
+            }
+        };
         if !elf.is_fixed {
             return Err("not a linked executable; shared or position-independent \
                  files cannot be run"
@@ -115,11 +134,6 @@ impl Program {
                 (offset < s.size).then(|| s.addr + offset)
             })
             .unwrap_or(elf.entry);
-        let xlen = if elf.is_64_bit {
-            Xlen::Rv64
-        } else {
-            Xlen::Rv32
-        };
         Ok(Self {
             name: name.into(),
             entry,
@@ -133,11 +147,7 @@ impl Program {
                 })
                 .collect(),
             symbols: Arc::new(Symbols::from_elf(&elf, 0)?),
-            instruction_set: InstructionSet::Riscv(Some(BuiltFor {
-                xlen,
-                compressed: elf.has_compressed(),
-                float: elf.passes_floats(),
-            })),
+            instruction_set,
         })
     }
 
@@ -146,18 +156,17 @@ impl Program {
         self.instruction_set
     }
 
-    /// The machine it [seems to be built for](Self::board), with the width and
-    /// the instructions the program needs. A flat image does not tell those, and
-    /// gets the defaults.
+    /// The RISC-V machine it [seems to be built for](Self::board), with the width
+    /// and the instructions the program needs. A flat image does not tell those,
+    /// and gets the defaults.
     pub fn config(&self) -> Config {
         self.adapt(self.board().config())
     }
 
-    /// Changes the width and the instructions of a machine to those the program
-    /// was built for, if the file tells.
+    /// Changes the width and the instructions of a RISC-V machine to those the
+    /// program was built for, if the file tells.
     pub fn adapt(&self, mut config: Config) -> Config {
-        let InstructionSet::Riscv(built_for) = self.instruction_set;
-        if let Some(target) = built_for {
+        if let InstructionSet::Riscv(Some(target)) = self.instruction_set {
             config.xlen = target.xlen;
             config.compressed = target.compressed;
             // An operating system does without, but not the programs it runs.
@@ -166,37 +175,31 @@ impl Program {
         config
     }
 
-    /// A new [machine for it](Self::config) about to execute the program.
+    /// A new [RISC-V machine for it](Self::config) about to execute the program.
     pub fn machine(&self) -> Result<Machine, String> {
         self.machine_with(self.config())
     }
 
-    /// A new machine about to execute the program.
+    /// A new RISC-V machine about to execute the program. An error if it is for
+    /// AArch64: [`aarch64::Machine::with_program`] makes that one.
     ///
     /// The configuration decides, also against the file: code can be tried on
     /// another width or without compressed instructions. A program that was not
     /// built for that may compute something else without any error, so use
     /// [`adapt`](Self::adapt) unless that is the intention.
+    ///
+    /// [`aarch64::Machine::with_program`]: crate::aarch64::Machine::with_program
     pub fn machine_with(&self, config: Config) -> Result<Machine, String> {
+        if !matches!(self.instruction_set, InstructionSet::Riscv(_)) {
+            return Err("the program is not for RISC-V".into());
+        }
         let compressed = config.compressed;
         let has_tree = config.device_tree;
         let mut machine = Machine::new(config)?;
         // It is passed on in the register for the second argument.
         let tree = has_tree.then_some(machine.register(11));
-        for Segment { addr, data, size } in &self.segments {
-            let end = addr.saturating_add(*size);
-            let fits = |ram: Range<u64>| ram.start <= *addr && end <= ram.end;
-            if !machine.memory().any(fits) || !machine.write(*addr, data) {
-                let ram: Vec<_> = machine
-                    .memory()
-                    .map(|ram| format!("{:#x} to {:#x}", ram.start, ram.end))
-                    .collect();
-                return Err(format!(
-                    "{size} bytes of the program at {addr:#010x} are outside RAM, which spans {}",
-                    ram.join(", ")
-                ));
-            }
-        }
+        let ram: Vec<_> = machine.memory().collect();
+        self.fill(&mut machine, &ram)?;
         if let Some(tree) = tree {
             let covers = |s: &&Segment| s.addr <= tree && tree - s.addr < s.size;
             if let Some(segment) = self.segments.iter().find(covers) {
@@ -208,14 +211,39 @@ impl Program {
         }
         let aligned = self.entry.is_multiple_of(if compressed { 2 } else { 4 });
         if !aligned || !machine.read(self.entry, &mut [0; 2]) {
-            return Err(format!(
-                "the entry point {:#010x} is not an instruction in RAM",
-                self.entry
-            ));
+            return Err(self.wrong_entry());
         }
         for hart in 0..machine.harts() {
             machine.set_pc_of(hart, self.entry);
         }
         Ok(machine)
+    }
+
+    /// Puts the program into the memory of a new computer that has this RAM.
+    pub(crate) fn fill(
+        &self,
+        computer: &mut impl Computer,
+        ram: &[Range<u64>],
+    ) -> Result<(), String> {
+        for Segment { addr, data, size } in &self.segments {
+            let end = addr.saturating_add(*size);
+            let fits = |ram: &Range<u64>| ram.start <= *addr && end <= ram.end;
+            if !ram.iter().any(fits) || !computer.write(*addr, data) {
+                let ram: Vec<_> = ram
+                    .iter()
+                    .map(|ram| format!("{:#x} to {:#x}", ram.start, ram.end))
+                    .collect();
+                return Err(format!(
+                    "{size} bytes of the program at {addr:#010x} are outside RAM, which spans {}",
+                    ram.join(", ")
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn wrong_entry(&self) -> String {
+        let entry = self.entry;
+        format!("the entry point {entry:#010x} is not an instruction in RAM")
     }
 }

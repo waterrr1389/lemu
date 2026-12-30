@@ -37,9 +37,10 @@
 //!
 //! # Where to start
 //!
-//! - [`Program`] loads an ELF file or a flat image and makes the machine it was
-//!   built for. [`Board`](riscv::Board) lists the machines that are ready, and
-//!   [`Config`](riscv::Config) describes any other.
+//! - [`Program`] loads an ELF file or a flat image and makes the RISC-V machine it
+//!   was built for. [`Board`](riscv::Board) lists the machines that are ready, and
+//!   [`Config`](riscv::Config) describes any other. For a program for AArch64,
+//!   [`with_program`](aarch64::Machine::with_program) makes the machine.
 //! - [`Machine`](riscv::Machine) runs, and its [`Snapshot`] starts any number of futures from one
 //!   instant. A copy shares memory until one side writes to it.
 //! - [`Execution`] is a machine that remembers its past. Its [`Recording`] gives
@@ -56,7 +57,8 @@
 //! need to know about a machine. That trait has to be in scope to read registers
 //! and memory. `Machine` is the one for RISC-V, with 32 or 64 bits. [`Inspect`]
 //! adds what only those need who show a machine, such as its screen.
-//! [`aarch64::Machine`] executes AArch64 instructions, and has no devices.
+//! [`aarch64::Machine`] is the one for AArch64, at EL0 and EL1 and without address
+//! translation or interrupts. [`Boot`] makes either from a [`Source`].
 //!
 //! The directory `examples` has a short program for each of these uses.
 #![forbid(unsafe_code)]
@@ -90,7 +92,7 @@ pub use history::{
 pub use observe::{Access, AccessKind, DiskTransfer, Observer, Step, Trap};
 pub use on_hart::OnHart;
 pub use program::{Boot, InstructionSet, Program, Segment};
-pub use saved::{Opening, Saved, Source};
+pub use saved::{Opening, Saved, SavedInput, Source};
 pub use symbols::{Scope, Symbol, SymbolKind, Symbols, UserProgram};
 
 /// Compiles the example in the README. The path is a symbolic link to the README of
