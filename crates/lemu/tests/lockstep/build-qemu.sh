@@ -17,8 +17,10 @@ curl -sSfLO "https://download.qemu.org/qemu-$version.tar.xz"
 echo "$sha256  qemu-$version.tar.xz" | sha256sum -c -
 tar xf "qemu-$version.tar.xz"
 cd "qemu-$version"
-./configure --target-list=riscv32-softmmu,riscv64-softmmu \
+./configure --target-list=riscv32-softmmu,riscv64-softmmu,aarch64-softmmu \
   --without-default-features --enable-tcg --enable-fdt=internal
-make -j"${JOBS:-$(nproc)}" qemu-system-riscv32 qemu-system-riscv64
-strip -o "$out/qemu-system-riscv32" build/qemu-system-riscv32
-strip -o "$out/qemu-system-riscv64" build/qemu-system-riscv64
+programs="qemu-system-riscv32 qemu-system-riscv64 qemu-system-aarch64"
+make -j"${JOBS:-$(nproc)}" $programs
+for program in $programs; do
+  strip -o "$out/$program" "build/$program"
+done
