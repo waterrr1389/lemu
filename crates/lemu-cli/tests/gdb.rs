@@ -3548,3 +3548,62 @@ fn a_step_goes_into_a_system_call_of_aarch64_and_back() {
         ],
     );
 }
+
+/// The first process has made another one, and since then a timer has interrupted.
+#[test]
+#[ignore = "needs GDB, for release builds"]
+fn a_kernel_for_aarch64_goes_back_over_timer_interrupts() {
+    if only_lemu("GDB cannot record what a kernel does") {
+        return;
+    }
+    let files = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lemu/tests/aarch64-xv6");
+    let kernel = files.join("kernel");
+    let server = Server::with_disk(&kernel, Some(&files.join("fs.img")));
+    let commands = &[
+        "tbreak sys_fork",
+        "continue",
+        "backtrace 3",
+        "tbreak timerintr",
+        "continue",
+        "tbreak timerintr",
+        "continue",
+        "backtrace 3",
+        "set $ticks = *(int *)&ticks",
+        "print *(int *)&nextpid",
+        "watch *(int *)&nextpid",
+        "reverse-continue",
+        "backtrace 2",
+        "print $ticks - *(int *)&ticks > 0",
+        "delete",
+        // And forward again over the same interrupts.
+        "tbreak timerintr",
+        "continue",
+        "tbreak timerintr",
+        "continue",
+        "print $ticks - *(int *)&ticks",
+        "print *(int *)&nextpid",
+    ];
+    let (text, _) = Gdb::start(&server, &kernel, commands).finish();
+    assert_order(
+        &text,
+        &[
+            "Temporary breakpoint 1, ",
+            " in sys_fork ()",
+            "in syscall ()",
+            "in usertrap ()",
+            "Temporary breakpoint 3, ",
+            " in timerintr ()",
+            "in devintr ()",
+            "$1 = 3",
+            "+reverse-continue",
+            "Hardware watchpoint 4: *(int *)&nextpid",
+            "Old value = 3",
+            "New value = 2",
+            " in allocpid ()",
+            "in allocproc ()",
+            "$2 = 1",
+            "$3 = 0",
+            "$4 = 3",
+        ],
+    );
+}

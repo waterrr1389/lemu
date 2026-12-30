@@ -69,7 +69,7 @@ jobs:
       - run: echo "$PWD/target/qemu" >> "$GITHUB_PATH"
       - run: sudo apt-get update && sudo apt-get install -y device-tree-compiler
       - run: cargo test --release --test lockstep --test devices --test aarch64_lockstep --test aarch64_virt --locked -- --ignored
-      - run: cargo test --release --test xv6 --locked
+      - run: cargo test --release --test xv6 --test aarch64_xv6 --locked
 
   python:
     runs-on: ubuntu-latest
