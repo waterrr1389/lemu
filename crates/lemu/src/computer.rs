@@ -340,8 +340,9 @@ pub trait Inspect: Computer {
     fn serial(byte: u8) -> Self::Input;
     /// The input that is a key pressed or released.
     fn key(code: u8, down: bool) -> Self::Input;
-    /// The input that makes an interrupt pending. What `number` means is up to
-    /// the instruction set.
+    /// The input that makes an interrupt pending. What `number` means, and
+    /// whether somebody else decides which hart gets it, is up to the instruction
+    /// set.
     fn interrupt(hart: u8, number: u8) -> Self::Input;
     /// The input that gives the turn to a hart for so many steps.
     fn turn(hart: u8, steps: u64) -> Self::Input;

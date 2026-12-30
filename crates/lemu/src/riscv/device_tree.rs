@@ -1,7 +1,7 @@
 //! Tells an operating system what the machine has.
 
 use super::{Config, Device, Xlen};
-use crate::device_tree::Tree;
+use crate::{device::TICKS_PER_SECOND, device_tree::Tree};
 
 /// Numbers by which nodes refer to each other. Those for the interrupts of each
 /// hart are in [`hart_interrupts`].
@@ -140,7 +140,7 @@ pub(super) fn device_tree(config: &Config) -> Vec<u8> {
         tree.node("cpus", |tree| {
             tree.numbers("#address-cells", &[1]);
             tree.numbers("#size-cells", &[0]);
-            tree.numbers("timebase-frequency", &[super::device::TICKS_PER_SECOND]);
+            tree.numbers("timebase-frequency", &[TICKS_PER_SECOND]);
             for number in 0..config.harts {
                 tree.node(&format!("cpu@{number}"), |tree| hart(tree, config, number));
             }

@@ -516,8 +516,8 @@ fn machines_of_both_instruction_sets_have_their_names_in_common() {
     assert!(error.contains("main.2, main.3, main, fixed"), "{error}");
     let other = client.call("fork", json!({"machine": "main"}));
     assert_eq!(other["machine"], "main.4");
-    let error = client.fail("change", json!({"interrupt": 3}));
-    assert!(error.contains("no interrupts"), "{error}");
+    let error = client.fail("change", json!({"interrupt": 64}));
+    assert!(error.contains("interrupts 0 to 63"), "{error}");
 
     let all = client.call("machines", json!({}));
     let names = |all: &Value| -> Vec<String> {

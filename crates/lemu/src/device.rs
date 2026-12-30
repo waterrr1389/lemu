@@ -3,6 +3,7 @@
 /// Steps for each tick of the 10 MHz clock: a machine behaves like one that
 /// executes 100 million instructions per second.
 pub const STEPS_PER_TICK: u64 = 10;
+pub(crate) const TICKS_PER_SECOND: u32 = 10_000_000;
 
 /// What a device gives to a load.
 pub(crate) enum Loaded {

@@ -57,8 +57,8 @@
 //! need to know about a machine. That trait has to be in scope to read registers
 //! and memory. `Machine` is the one for RISC-V, with 32 or 64 bits. [`Inspect`]
 //! adds what only those need who show a machine, such as its screen.
-//! [`aarch64::Machine`] is the one for AArch64, at EL0 and EL1 and without address
-//! translation or interrupts. [`Boot`] makes either from a [`Source`].
+//! [`aarch64::Machine`] is the one for AArch64, at EL0 and EL1. [`Boot`] makes either
+//! from a [`Source`].
 //!
 //! The directory `examples` has a short program for each of these uses.
 #![forbid(unsafe_code)]

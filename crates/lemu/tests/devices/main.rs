@@ -5,6 +5,7 @@
 
 #![cfg(unix)]
 
+mod aarch64;
 mod pl011;
 mod qtest;
 
@@ -71,13 +72,14 @@ impl Bus for Here {
     }
 }
 
-/// QEMU with the same disk.
-fn qemu(image: &[u8]) -> (Qemu, Disk) {
+/// QEMU with the same disk. `program` and `args` say which machine it is.
+fn qemu(program: &str, args: &[&str], image: &[u8]) -> (Qemu, Disk) {
     let disk = Disk(temporary("disk"));
     std::fs::write(&disk.0, image).unwrap();
     let drive = format!("file={},if=none,format=raw,id=disk", disk.0.display());
-    let mut qemu = Command::new("qemu-system-riscv64");
-    qemu.args(["-M", "virt", "-bios", "none", "-serial", "null"])
+    let mut qemu = Command::new(program);
+    qemu.args(["-M", "virt", "-serial", "null"])
+        .args(args)
         .args(["-global", "virtio-mmio.force-legacy=false"])
         .args(["-drive", &drive])
         .args([
@@ -126,19 +128,25 @@ fn image() -> Vec<u8> {
 }
 
 /// Both machines, which have to answer the same.
-struct Both {
-    here: Here,
+struct Both<H> {
+    here: H,
     qemu: Qemu,
     /// What happened, to be shown if they do not.
     log: Vec<String>,
     _disk: Disk,
 }
 
-impl Both {
+impl Both<Here> {
     fn new() -> Self {
-        let (qemu, disk) = qemu(&image());
+        let qemu = qemu("qemu-system-riscv64", &["-bios", "none"], &image());
+        Self::of(Here::new(&image()), qemu)
+    }
+}
+
+impl<H: Bus> Both<H> {
+    fn of(here: H, (qemu, disk): (Qemu, Disk)) -> Self {
         Self {
-            here: Here::new(&image()),
+            here,
             qemu,
             log: vec![],
             _disk: disk,
@@ -170,7 +178,7 @@ fn serial_line_and_interrupt_controller_are_those_of_qemu() {
     // By the specification, only what a device wants after completion makes
     // the next interrupt. QEMU notes when it begins to want one, also before
     // completion. So nothing else happens until then, and it wants none.
-    fn complete(both: &mut Both, claim: u64, source: u64) {
+    fn complete(both: &mut Both<Here>, claim: u64, source: u64) {
         both.store(UART + 3, 1, 3);
         both.store(UART + 1, 1, 0);
         both.store(claim, 4, source);

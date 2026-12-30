@@ -144,6 +144,8 @@ pub trait Hart {
     /// An instruction that asks for an exception. The machine may do what the
     /// handler would, and then the instruction completes.
     fn exception(&mut self, kind: Exception, number: u16) -> Result<(), Self::Stop>;
+    /// Waits for an interrupt or an event, or sends one, for the hints that do.
+    fn hint(&mut self, number: u16) -> Result<(), Self::Stop>;
     /// What the architecture calls UNDEFINED.
     fn undefined(&mut self) -> Self::Stop;
     /// Goes back to where an exception came from, and says where that is.
@@ -441,9 +443,10 @@ fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: Op) -> Result<Option<H::Value
 
         Op::Exception(kind) => hart.exception(kind, imm as u16)?,
         Op::ExceptionReturn => return hart.exception_return().map(Some),
+        Op::Hint => hart.hint(imm as u16)?,
         // One processor that executes instructions one after another needs no
-        // barriers, and may treat every hint as one that has no effect.
-        Op::Hint | Op::Barrier(_) | Op::Prefetch => {}
+        // barriers.
+        Op::Barrier(_) | Op::Prefetch => {}
         Op::ClearExclusive => hart.clear_exclusive(),
         Op::SetState => match amount {
             // SPSel

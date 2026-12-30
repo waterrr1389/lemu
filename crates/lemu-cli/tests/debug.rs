@@ -978,7 +978,7 @@ fn a_wrong_argument_of_a_system_call_is_followed_and_corrected() {
     let commands = format!(
         "break add if x0 == 10\ncontinue\nlast x0\norigin x0\nstack\nfork fixed\n\
          set x0 = 9\ncontinue\noutput\ncompare main\nmachines\ngoto 545\nprint x0\n\
-         save {}\nswitch main\nprint x0\ndelete\ncontinue\noutput\ninterrupt 3\n",
+         save {}\nswitch main\nprint x0\ndelete\ncontinue\noutput\ninterrupt 64\n",
         saved.display()
     );
     let (text, output) = debug(&path, &commands);
@@ -1025,7 +1025,7 @@ fn a_wrong_argument_of_a_system_call_is_followed_and_corrected() {
     );
     let errors = String::from_utf8_lossy(&output.stderr).into_owned() + &text;
     assert!(
-        errors.contains("this machine has no interrupts"),
+        errors.contains("shared peripheral interrupts 0 to 63"),
         "{errors}"
     );
 

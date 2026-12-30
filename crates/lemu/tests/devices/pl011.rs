@@ -18,12 +18,13 @@
 
 use crate::{
     Bus, Random,
+    aarch64::Here,
     qtest::{Qemu, connect, temporary},
     setting,
 };
 use lemu::{
     Computer, Inspect,
-    aarch64::{Config, Input, Machine, RAM_BASE},
+    aarch64::{Config, Input},
 };
 use std::{
     io::{Read, Write},
@@ -50,51 +51,6 @@ const FIFOS: u64 = 1 << 4;
 const MODEM_INTERRUPTS: u64 = 0xf;
 const RECEIVED: u64 = 1 << 4;
 const TIMEOUT: u64 = 1 << 6;
-
-/// LeMU, where one instruction does each access.
-struct Here(Machine);
-
-impl Here {
-    const CODE: [u32; 6] = [
-        0x3940_0020, // ldrb w0, [x1]
-        0x7940_0020, // ldrh w0, [x1]
-        0xb940_0020, // ldr w0, [x1]
-        0x3900_0020, // strb w0, [x1]
-        0x7900_0020, // strh w0, [x1]
-        0xb900_0020, // str w0, [x1]
-    ];
-
-    fn new() -> Self {
-        let mut machine = Machine::new(Config {
-            device_tree: false,
-            ..Config::virt()
-        })
-        .unwrap();
-        for (i, word) in (0..).zip(Self::CODE) {
-            assert!(machine.write(RAM_BASE + 4 * i, &word.to_le_bytes()));
-        }
-        Self(machine)
-    }
-
-    fn access(&mut self, addr: u64, size: u8, instruction: u64, value: u64) -> u64 {
-        let pc = RAM_BASE + 4 * (instruction + u64::from(size.ilog2()));
-        self.0.set_register(0, value);
-        self.0.set_register(1, addr);
-        self.0.set_pc(pc);
-        assert_eq!(self.0.step(), Ok(()));
-        assert_eq!(self.0.pc(), pc + 4, "no access to {addr:#x}");
-        self.0.register(0)
-    }
-}
-
-impl Bus for Here {
-    fn load(&mut self, addr: u64, size: u8) -> u64 {
-        self.access(addr, size, 0, 0)
-    }
-    fn store(&mut self, addr: u64, size: u8, value: u64) {
-        self.access(addr, size, 3, value);
-    }
-}
 
 /// Both machines, which have to answer the same.
 struct Both {
@@ -124,7 +80,7 @@ impl Both {
         qemu.args(["-serial", &serial]);
         let qemu = Qemu::start(qemu);
         Self {
-            here: Here::new(),
+            here: Here::new(Config::virt()),
             qemu,
             line: connect(&socket),
             socket,

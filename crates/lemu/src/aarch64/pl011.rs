@@ -194,6 +194,11 @@ impl Pl011 {
         Stored::Print(byte)
     }
 
+    /// Whether it asks for an interrupt.
+    pub(super) fn interrupt(&self) -> bool {
+        self.raised & self.enabled != 0
+    }
+
     /// Whether an access is one that the registers have. It begins with the
     /// lowest byte of one.
     pub(super) fn answers(offset: u64, size: u8) -> bool {

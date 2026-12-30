@@ -1,0 +1,25 @@
+waiting
+late
+interrupt 1e with the priority = 0xa0
+not yet
+interrupt 3f with the priority = 0x40
+back in the first
+interrupt 1b with the priority = 0xa0
+interrupt 21 with the priority = 0x80
+waiting
+late
+interrupt 1e with the priority = 0xa0
+not yet
+interrupt 3f with the priority = 0x40
+back in the first
+interrupt 1b with the priority = 0xa0
+interrupt 21 with the priority = 0x80
+waiting
+late
+interrupt 1e with the priority = 0xa0
+not yet
+interrupt 3f with the priority = 0x40
+back in the first
+interrupt 1b with the priority = 0xa0
+interrupt 21 with the priority = 0x80
+early = 0x0

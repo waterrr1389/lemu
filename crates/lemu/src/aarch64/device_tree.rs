@@ -1,10 +1,17 @@
 //! Tells an operating system what the machine has.
 
-use super::{Config, Device};
+use super::{Config, Device, gic};
 use crate::device_tree::Tree;
 
-/// The number by which the serial line refers to its clock.
+// Numbers by which nodes refer to each other.
+/// The clock of the serial line.
 const CLOCK: u32 = 1;
+const GIC: u32 = 2;
+
+/// An interrupt that is there as long as its line is high.
+const HIGH: u32 = 4;
+/// Set in the flags of a PPI for each processor that has it.
+const FIRST_PROCESSOR: u32 = 1 << 8;
 
 /// The devicetree of a machine.
 pub(super) fn device_tree(config: &Config) -> Vec<u8> {
@@ -12,12 +19,25 @@ pub(super) fn device_tree(config: &Config) -> Vec<u8> {
         let is_uart = |device: &&_| matches!(device, (_, _, Device::Uart(_)));
         config.devices.iter().filter(is_uart)
     };
+    let wires = config.devices.iter().find_map(|device| match &device.2 {
+        Device::Gic(gic) => Some(&gic.wires[..]),
+        _ => None,
+    });
+    let interrupt = |tree: &mut Tree, addr: u64| {
+        let mut wires = wires.unwrap_or_default().iter();
+        if let Some(&(spi, _)) = wires.find(|wire| wire.1 == addr) {
+            tree.numbers("interrupts", &[0, spi.into(), HIGH]);
+        }
+    };
     let mut tree = Tree::default();
     tree.node("", |tree| {
         tree.numbers("#address-cells", &[2]);
         tree.numbers("#size-cells", &[2]);
         tree.texts("compatible", &["linux,dummy-virt"]);
         tree.texts("model", &["lemu,virt"]);
+        if wires.is_some() {
+            tree.numbers("interrupt-parent", &[GIC]);
+        }
         if let Some((addr, _, _)) = uarts().next() {
             let path = format!("/pl011@{addr:x}");
             tree.node("chosen", |tree| tree.texts("stdout-path", &[&path]));
@@ -47,6 +67,17 @@ pub(super) fn device_tree(config: &Config) -> Vec<u8> {
                 tree.texts("method", &["hvc"]);
             });
         }
+        if wires.is_some() {
+            tree.node("timer", |tree| {
+                tree.texts("compatible", &["arm,armv8-timer"]);
+                // For the secure, physical and virtual timer and that of EL2, in this
+                // order. The machine has the second and the third.
+                let ppis = [13, 14, 11, 10];
+                let ppis = ppis.map(|ppi| [1, ppi, FIRST_PROCESSOR | HIGH]);
+                tree.numbers("interrupts", &ppis.concat());
+                tree.property("always-on", &[]);
+            });
+        }
         if uarts().next().is_some() {
             tree.node("apb-pclk", |tree| {
                 tree.texts("compatible", &["fixed-clock"]);
@@ -56,13 +87,29 @@ pub(super) fn device_tree(config: &Config) -> Vec<u8> {
                 tree.numbers("phandle", &[CLOCK]);
             });
         }
-        for (addr, size, _) in uarts() {
-            tree.node(&format!("pl011@{addr:x}"), |tree| {
-                tree.texts("compatible", &["arm,pl011", "arm,primecell"]);
-                tree.range(*addr, *size);
-                tree.numbers("clocks", &[CLOCK, CLOCK]);
-                tree.texts("clock-names", &["uartclk", "apb_pclk"]);
-            });
+        for &(addr, size, ref device) in &config.devices {
+            match device {
+                Device::External => {}
+                Device::Uart(_) => tree.node(&format!("pl011@{addr:x}"), |tree| {
+                    tree.texts("compatible", &["arm,pl011", "arm,primecell"]);
+                    tree.range(addr, size);
+                    interrupt(tree, addr);
+                    tree.numbers("clocks", &[CLOCK, CLOCK]);
+                    tree.texts("clock-names", &["uartclk", "apb_pclk"]);
+                }),
+                Device::Gic(_) => tree.node(&format!("intc@{addr:x}"), |tree| {
+                    tree.texts("compatible", &["arm,cortex-a15-gic"]);
+                    let interface = addr + gic::INTERFACE;
+                    tree.ranges(&[
+                        (addr, gic::DISTRIBUTOR_END),
+                        (interface, gic::SIZE - gic::INTERFACE),
+                    ]);
+                    tree.numbers("#interrupt-cells", &[3]);
+                    tree.numbers("#address-cells", &[0]);
+                    tree.property("interrupt-controller", &[]);
+                    tree.numbers("phandle", &[GIC]);
+                }),
+            }
         }
     });
     tree.finish()
@@ -99,23 +146,35 @@ mod tests {
             ),
             ("/pl011@9000000/reg", numbers(&[0, 0x900_0000, 0, 0x1000])),
             ("/pl011@9000000/clocks", [&clock[..], clock].concat()),
+            ("/pl011@9000000/interrupts", numbers(&[0, 1, 4])),
+            ("/interrupt-parent", found["/intc@8000000/phandle"].clone()),
+            ("/intc@8000000/compatible", b"arm,cortex-a15-gic\0".to_vec()),
+            (
+                "/intc@8000000/reg",
+                numbers(&[0, 0x800_0000, 0, 0x1000, 0, 0x801_0000, 0, 0x2000]),
+            ),
+            ("/intc@8000000/interrupt-controller", vec![]),
+            ("/timer/compatible", b"arm,armv8-timer\0".into()),
+            (
+                "/timer/interrupts",
+                numbers(&[1, 13, 0x104, 1, 14, 0x104, 1, 11, 0x104, 1, 10, 0x104]),
+            ),
         ] {
             assert_eq!(found.get(path), Some(&value), "{path}");
         }
-        // Nothing that is not there: an interrupt controller, a timer or a disk.
-        let nodes = found.keys().map(|path| path.split('/').nth(1).unwrap());
-        let nodes: std::collections::BTreeSet<_> = nodes
-            .filter(|name| !name.starts_with(['#', 'c', 'm']))
-            .collect();
-        assert_eq!(
-            nodes.into_iter().collect::<Vec<_>>(),
-            ["apb-pclk", "pl011@9000000", "psci"]
-        );
+        // Nothing that is not there, such as a disk.
+        assert!(!found.keys().any(|path| path.starts_with("/virtio")));
 
         config.devices.clear();
         config.psci = false;
         let found = properties(&device_tree(&config));
-        for path in ["/chosen/stdout-path", "/apb-pclk/phandle", "/psci/method"] {
+        for path in [
+            "/chosen/stdout-path",
+            "/apb-pclk/phandle",
+            "/psci/method",
+            "/interrupt-parent",
+            "/timer/interrupts",
+        ] {
             assert!(!found.contains_key(path), "{path}");
         }
         assert!(!found.contains_key("/cpus/cpu@0/enable-method"));

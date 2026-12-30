@@ -4,6 +4,7 @@
 //! Numbers are op0, op1, CRn, CRm and op2 in 16 bits, as instructions have them.
 
 use super::{machine::Core, paging};
+use crate::device::TICKS_PER_SECOND;
 
 const fn number(op0: u16, op1: u16, crn: u16, crm: u16, op2: u16) -> u16 {
     op0 << 14 | op1 << 11 | crn << 7 | crm << 3 | op2
@@ -31,6 +32,16 @@ pub const FAR: u16 = number(3, 0, 6, 0, 0);
 pub const VBAR: u16 = number(3, 0, 12, 0, 0);
 const MIDR: u16 = number(3, 0, 0, 0, 0);
 const DCZID: u16 = number(3, 3, 0, 0, 7);
+pub const ISR: u16 = number(3, 0, 12, 1, 0);
+const CNTKCTL: u16 = number(3, 0, 14, 1, 0);
+pub const CNTPCT: u16 = number(3, 3, 14, 0, 1);
+pub const CNTVCT: u16 = number(3, 3, 14, 0, 2);
+pub const CNTP_TVAL: u16 = number(3, 3, 14, 2, 0);
+pub const CNTP_CTL: u16 = number(3, 3, 14, 2, 1);
+pub const CNTP_CVAL: u16 = number(3, 3, 14, 2, 2);
+pub const CNTV_TVAL: u16 = number(3, 3, 14, 3, 0);
+pub const CNTV_CTL: u16 = number(3, 3, 14, 3, 1);
+pub const CNTV_CVAL: u16 = number(3, 3, 14, 3, 2);
 
 // Bits of SCTLR_EL1.
 /// Addresses are translated.
@@ -49,13 +60,17 @@ const SCTLR_UMA: u64 = 1 << 9;
 const SCTLR_DZE: u64 = 1 << 14;
 /// EL0 may read `CTR_EL0`.
 const SCTLR_UCT: u64 = 1 << 15;
+/// `WFI` may wait at EL0.
+pub const SCTLR_NTWI: u64 = 1 << 16;
+/// `WFE` may wait at EL0.
+pub const SCTLR_NTWE: u64 = 1 << 18;
 /// What can be written cannot be executed.
 pub const SCTLR_WXN: u64 = 1 << 19;
 /// EL0 may maintain caches by address.
 const SCTLR_UCI: u64 = 1 << 26;
 /// Bits that are 1 where the features that gave them a meaning are absent.
 const SCTLR_ONES: u64 = 1 << 29 | 1 << 28 | 1 << 23 | 1 << 22 | 1 << 20 | 1 << 11 | 3 << 7;
-/// The bits above, I, nTWI and nTWE.
+/// The bits above and I.
 const SCTLR_KEPT: u64 = SCTLR_M
     | SCTLR_A
     | SCTLR_C
@@ -65,13 +80,24 @@ const SCTLR_KEPT: u64 = SCTLR_M
     | 1 << 12
     | SCTLR_DZE
     | SCTLR_UCT
-    | 1 << 16
-    | 1 << 18
+    | SCTLR_NTWI
+    | SCTLR_NTWE
     | SCTLR_WXN
     | SCTLR_UCI;
 
+// Bits of CNTKCTL_EL1, which let EL0 use the physical and virtual counters and
+// timers.
+const EL0PCTEN: u64 = 1;
+const EL0VCTEN: u64 = 1 << 1;
+const EL0VTEN: u64 = 1 << 8;
+const EL0PTEN: u64 = 1 << 9;
+
 /// The interrupt masks D, A, I and F, as `DAIF` and `SPSR_EL1` have them.
 pub const MASKS: u64 = 0xf << 6;
+/// The one for IRQ, which is also where `ISR_EL1` tells of one.
+pub const MASK_I: u64 = 1 << 7;
+/// The same for FIQ.
+pub const MASK_F: u64 = 1 << 6;
 /// The flags N, Z, C and V, as `NZCV` and `SPSR_EL1` have them.
 pub const FLAGS: u64 = 0xf << 28;
 /// Where `PSTATE.IL` is in `SPSR_EL1`.
@@ -98,6 +124,12 @@ enum El0 {
     /// The same as at EL1 if this bit of `SCTLR_EL1` is set. Otherwise the access
     /// is trapped.
     If(u64),
+    /// Read, if one of these bits of `CNTKCTL_EL1` is set. Otherwise that is
+    /// trapped.
+    Counter(u64),
+    /// The same as at EL1 if this bit of `CNTKCTL_EL1` is set. Otherwise the
+    /// access is trapped.
+    Timer(u64),
 }
 
 /// A row of the table.
@@ -186,8 +218,11 @@ const ROWS: &[Register] = {
         row((3, 0, 10, 2, 0),  "mair_el1", Both, Nothing, 0, ALL),
         row((3, 0, 10, 3, 0),  "amair_el1", Both, Nothing, 0, 0),
         row((3, 0, 12, 0, 0),  "vbar_el1", Both, Nothing, 0, ALL << 11),
+        row((3, 0, 12, 1, 0),  "isr_el1", RO, Nothing, 0, 0),
         row((3, 0, 13, 0, 1),  "contextidr_el1", Both, Nothing, 0, LOW),
         row((3, 0, 13, 0, 4),  "tpidr_el1", Both, Nothing, 0, ALL),
+        // The event stream has nothing to do, since `WFE` never waits.
+        row((3, 0, 14, 1, 0),  "cntkctl_el1", Both, Nothing, 0, 0x3ff),
         // There are no caches, so there is nothing to select.
         row((3, 1, 0, 0, 0),   "ccsidr_el1", RO, Nothing, 0, 0),
         row((3, 1, 0, 0, 1),   "clidr_el1", RO, Nothing, 0, 0),
@@ -199,6 +234,16 @@ const ROWS: &[Register] = {
         row((3, 3, 4, 2, 1),   "daif", Both, If(SCTLR_UMA), MASKS, MASKS),
         row((3, 3, 13, 0, 2),  "tpidr_el0", Both, Same, 0, ALL),
         row((3, 3, 13, 0, 3),  "tpidrro_el0", Both, Read, 0, ALL),
+        // The counters and what is left of a timer follow from the clock.
+        row((3, 3, 14, 0, 0),  "cntfrq_el0", Both, Counter(EL0PCTEN | EL0VCTEN), TICKS_PER_SECOND as u64, LOW),
+        row((3, 3, 14, 0, 1),  "cntpct_el0", RO, Counter(EL0PCTEN), 0, 0),
+        row((3, 3, 14, 0, 2),  "cntvct_el0", RO, Counter(EL0VCTEN), 0, 0),
+        row((3, 3, 14, 2, 0),  "cntp_tval_el0", Both, Timer(EL0PTEN), 0, 0),
+        row((3, 3, 14, 2, 1),  "cntp_ctl_el0", Both, Timer(EL0PTEN), 0, 3),
+        row((3, 3, 14, 2, 2),  "cntp_cval_el0", Both, Timer(EL0PTEN), 0, ALL),
+        row((3, 3, 14, 3, 0),  "cntv_tval_el0", Both, Timer(EL0VTEN), 0, 0),
+        row((3, 3, 14, 3, 1),  "cntv_ctl_el0", Both, Timer(EL0VTEN), 0, 3),
+        row((3, 3, 14, 3, 2),  "cntv_cval_el0", Both, Timer(EL0VTEN), 0, ALL),
         row((3, 4, 4, 1, 0),   "sp_el1", Use::None, Nothing, 0, ALL),
     ]
 };
@@ -239,9 +284,9 @@ pub enum Refusal {
     Trapped,
 }
 
-/// Lets EL0 do what a bit of `SCTLR_EL1` allows it.
-fn allowed(core: &Core, bit: u64) -> Result<(), Refusal> {
-    if core.el == 0 && core.control::<SCTLR>() & bit == 0 {
+/// Lets EL0 do what one of these bits of a register, such as `SCTLR_EL1`, allows it.
+fn allowed<const NUMBER: u16>(core: &Core, bits: u64) -> Result<(), Refusal> {
+    if core.el == 0 && core.control::<NUMBER>() & bits == 0 {
         return Err(Refusal::Trapped);
     }
     Ok(())
@@ -267,7 +312,9 @@ pub fn check(core: &Core, number: u16, writes: bool) -> Result<(), Refusal> {
         return Err(Refusal::Undefined);
     }
     match row.el0 {
-        El0::If(bit) => allowed(core, bit),
+        El0::If(bit) => allowed::<SCTLR>(core, bit),
+        El0::Timer(bit) => allowed::<CNTKCTL>(core, bit),
+        El0::Counter(bits) if !writes => allowed::<CNTKCTL>(core, bits),
         El0::Same => Ok(()),
         El0::Read if !writes => Ok(()),
         _ if core.el == 1 => Ok(()),
@@ -279,7 +326,7 @@ pub fn check(core: &Core, number: u16, writes: bool) -> Result<(), Refusal> {
 /// `DC ZVA` is prohibited.
 pub fn present(core: &Core, number: u16) -> u64 {
     match number {
-        DCZID if allowed(core, SCTLR_DZE).is_err() => 1 << 4,
+        DCZID if allowed::<SCTLR>(core, SCTLR_DZE).is_err() => 1 << 4,
         _ => 0,
     }
 }
@@ -323,7 +370,7 @@ pub fn operation(core: &Core, number: u16) -> Result<Operation, Refusal> {
         _ => return Err(Refusal::Undefined),
     };
     match found {
-        (operation, Some(bit)) => allowed(core, bit).map(|()| operation),
+        (operation, Some(bit)) => allowed::<SCTLR>(core, bit).map(|()| operation),
         (operation, None) if core.el == 1 => Ok(operation),
         _ => Err(Refusal::Undefined),
     }
@@ -350,8 +397,10 @@ mod tests {
                 find(row.number).map(|place| TABLE[place].name),
                 Some(row.name)
             );
-            // Kept bits begin at zero but for PSTATE, whose reset is defined.
-            let defined = [SPSEL, CURRENT_EL, DAIF].contains(&row.number);
+            // Kept bits begin at zero but for PSTATE, whose reset is defined, and
+            // the frequency, which the firmware would have set.
+            let defined =
+                [SPSEL, CURRENT_EL, DAIF].contains(&row.number) || row.name == "cntfrq_el0";
             assert!(row.reset & row.kept == 0 || defined, "{}", row.name);
         }
     }

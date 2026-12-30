@@ -65,8 +65,14 @@ impl Tree {
 
     /// Address and size, two numbers each.
     pub fn range(&mut self, addr: u64, size: u64) {
-        let halves = |n: u64| [(n >> 32) as u32, n as u32];
-        self.numbers("reg", &[halves(addr), halves(size)].concat());
+        self.ranges(&[(addr, size)]);
+    }
+
+    /// The same for several places that belong together.
+    pub fn ranges(&mut self, ranges: &[(u64, u64)]) {
+        let numbers = ranges.iter().flat_map(|&(addr, size)| [addr, size]);
+        let halves = numbers.flat_map(|n| [(n >> 32) as u32, n as u32]);
+        self.numbers("reg", &halves.collect::<Vec<_>>());
     }
 
     pub fn finish(mut self) -> Vec<u8> {

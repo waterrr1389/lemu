@@ -363,6 +363,9 @@ impl Hart for Tracker<'_> {
         }
         Ok(())
     }
+    fn hint(&mut self, _: u16) -> Result<(), Stopped> {
+        Ok(())
+    }
     fn undefined(&mut self) -> Stopped {
         Stopped
     }

@@ -207,10 +207,26 @@ const CONTROLS: &[Control] = &[
         valid: |_, value| value < 16,
         value: Some(|_, random| random.below(16)),
     },
-    identity(number(3, 0, 1, 0, 1)), // ACTLR_EL1
-    identity(number(3, 1, 0, 0, 0)), // CCSIDR_EL1
-    identity(number(3, 1, 0, 0, 1)), // CLIDR_EL1
-    identity(number(3, 3, 0, 0, 1)), // CTR_EL0
+    Control {
+        number: number(3, 0, 12, 1, 0), // ISR_EL1
+        value: None,
+        ..storage(0)
+    },
+    // Of the timers only what does not follow from the clock, which is another in
+    // QEMU, and so is its frequency.
+    Control {
+        number: number(3, 0, 14, 1, 0), // CNTKCTL_EL1
+        comparable: u64::MAX,
+        valid: |_, value| value >> 10 == 0,
+        value: Some(|_, random| random.below(1 << 10)),
+    },
+    storage(number(3, 3, 14, 2, 2)),  // CNTP_CVAL_EL0
+    storage(number(3, 3, 14, 3, 2)),  // CNTV_CVAL_EL0
+    identity(number(3, 3, 14, 0, 0)), // CNTFRQ_EL0
+    identity(number(3, 0, 1, 0, 1)),  // ACTLR_EL1
+    identity(number(3, 1, 0, 0, 0)),  // CCSIDR_EL1
+    identity(number(3, 1, 0, 0, 1)),  // CLIDR_EL1
+    identity(number(3, 3, 0, 0, 1)),  // CTR_EL0
 ];
 
 /// What is known about a system register.

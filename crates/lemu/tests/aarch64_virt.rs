@@ -2,7 +2,7 @@
 //! debugger, and what a program finds at its start.
 
 use lemu::{
-    AccessKind, Computer, Derivation, Execution, Inspect, Location, Program, STEPS_PER_TICK,
+    AccessKind, Computer, Derivation, Execution, Inspect, Location, Program, STEPS_PER_TICK, Saved,
     Source, Step, Stop, Symbols, Trace, Wait,
     aarch64::{Board, Config, Device, Input, Machine, RAM_BASE},
 };
@@ -15,7 +15,7 @@ use std::{
 const PROGRAMS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/aarch64-programs");
 /// What each program prints, given in `NAME.txt`, and its exit code. All of it is
 /// what QEMU does.
-const EXPECTED: [(&str, u64); 7] = [
+const EXPECTED: [(&str, u64); 8] = [
     ("serial", 0),
     ("calls", 31),
     ("exceptions", 7),
@@ -23,6 +23,7 @@ const EXPECTED: [(&str, u64); 7] = [
     ("semihosting", 42),
     ("spaces", 0),
     ("reset", 0),
+    ("interrupts", 0),
 ];
 
 fn file(name: &str) -> PathBuf {
@@ -46,7 +47,7 @@ fn virt(name: &str) -> Machine {
 fn programs_print_and_end_as_they_should() {
     for (name, code) in EXPECTED {
         let mut machine = virt(name);
-        assert_eq!(machine.run(100_000), Stop::Halted(code), "{name}");
+        assert_eq!(machine.run(1_000_000), Stop::Halted(code), "{name}");
         let output = String::from_utf8(machine.take_output()).unwrap();
         assert_eq!(output, printed(name), "{name}");
     }
@@ -437,13 +438,13 @@ fn inputs_that_nothing_takes_change_nothing() {
         code: 1,
         down: true,
     };
-    let interrupt = Input::Interrupt { hart: 0, number: 1 };
+    let interrupt = Input::Interrupt { spi: 64 };
     let turn = Input::Turn { hart: 0, steps: 1 };
     for (input, reason) in [
         (Input::Answer(1), "asks for numbers"),
         (Input::BusError, "asks for numbers"),
         (key, "no keyboard"),
-        (interrupt, "no interrupts"),
+        (interrupt, "interrupts 0 to 63"),
         (turn, "only one hart"),
     ] {
         assert!(!virt.send(input) && virt == before);
@@ -453,8 +454,32 @@ fn inputs_that_nothing_takes_change_nothing() {
     let mut bare = machine(&[]);
     assert!(!bare.has_serial() && !bare.send(Input::Serial(1)));
     assert!(bare.refusal(&Input::Serial(1)).contains("no serial line"));
+    let interrupt = Input::Interrupt { spi: 1 };
+    assert!(!bare.send(interrupt) && bare.refusal(&interrupt).contains("no GIC"));
     virt.run(25 * STEPS_PER_TICK);
     assert_eq!(virt.time(), 25);
+}
+
+#[test]
+fn a_saved_run_has_the_interrupts_from_outside() {
+    let source = source(std::fs::read(file("interrupts.elf")).unwrap());
+    let (_, machine) = source.machine::<Machine>().unwrap();
+    let mut run = Execution::new(machine);
+    // The first one is not enabled and stays pending, and the program takes the
+    // second one in between its own.
+    for (steps, spi) in [(500, 8), (1500, 31)] {
+        run.run(steps);
+        assert!(run.send(Input::Interrupt { spi }));
+    }
+    run.run(1000);
+    let expected = "waiting\ninterrupt 3f with the priority = 0x40\n";
+    assert_eq!(run.take_output(), expected.as_bytes());
+    let saved = Saved::new(source, &run, run.position()).to_bytes();
+    let (_, opened) = Saved::from_bytes(&saved)
+        .unwrap()
+        .open::<Machine>(u64::MAX)
+        .unwrap();
+    assert!(opened.machine() == run.machine());
 }
 
 #[test]

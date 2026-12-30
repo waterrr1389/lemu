@@ -138,7 +138,20 @@ For AArch64 also:
 - Instructions are executed from Device memory as from any other. A kind of memory
   that `MAIR_EL1` reserves is Device memory if its upper four bits are 0, and
   Normal if not.
-- `WFI`, `WFE`, `SEV` and `YIELD` do nothing.
+- `WFE` never waits: a processor may go on at any time, and a program has to look
+  again anyway. It still uses the event register up, which `SEV`, `SEVL` and `ERET`
+  set, and at EL0 it is trapped where `SCTLR_EL1.nTWE` forbids waiting and the
+  register is empty. `YIELD` does nothing.
+- An interrupt is taken before the first instruction for which it is signalled and
+  not masked, so a write that unmasks it or makes a timer due counts at once,
+  without an `ISB`.
+- `CNTPCT_EL0` and `CNTVCT_EL0` are both the clock of the machine. `CNTFRQ_EL0`
+  begins with its frequency and can be written, which changes nothing else. The
+  event stream of `CNTKCTL_EL1` has no effect. A timer whose `CVAL` is the largest
+  number is not set: a program that sleeps with no other timer waits for something
+  from outside.
+- An interrupt whose handler cannot be fetched stops the machine with `Fault`, as an
+  exception does.
 - `SMC` is UNDEFINED, and so are `HVC` and `HLT` where a machine has neither
   firmware nor debugger. System registers that the machine does not have are
   UNDEFINED, too, except the free places between the identification registers,
@@ -150,8 +163,25 @@ For AArch64 also:
 - A pair that is loaded from devices outside takes both of its answers in one step.
   It waits, unchanged, until both are there or one of them is an error.
 
+What its GICv2 does where the specification leaves a choice:
+
+- There are 96 interrupts, of which 64 are shared, and 32 levels of priority: the
+  lower three bits are 0. The least binary point is 2, for group 1 it is 3.
+- SGIs are always enabled. The interrupts of the timers are level-sensitive, and
+  this cannot be changed. An SPI can be either.
+- With one processor, `GICD_ITARGETSR` is 0 and ignores writes.
+- If `GICD_CTLR` disables the group of the most important pending interrupt, nothing
+  is signalled, even if one of the other group is pending as well. `GICC_HPPIR`
+  tells of an interrupt whose group `GICC_CTLR` disables.
+- Of what is UNPREDICTABLE, a write to `GICC_EOIR` of an interrupt that is not
+  active has no effect, nor has one to `GICC_DIR` without `EOImode`.
+- An interrupt can be sent from outside by the number of its SPI. It is pending
+  until it is acknowledged, as after a write to `GICD_ISPENDR`.
+
 What the board `virt` for AArch64 does:
 
+- The interrupts of the timers are 30 for the physical and 27 for the virtual one.
+  The PL011 has SPI 1.
 - Every `HVC` at EL1 calls the firmware by PSCI 1.1, whatever its immediate. A
   function it does not have gives -1. `HLT #0xF000` at EL1 calls a debugger by
   semihosting; an operation that LeMU does not have gives -1, and one that gives
@@ -166,4 +196,5 @@ What the board `virt` for AArch64 does:
   refused. `x0` has the address at the start.
 - The PL011 sends and receives whether it is enabled or not, as there is no firmware
   that could have enabled it. Sending takes no time. No received character is lost.
-  The timeout for received characters is over at once.
+  The timeout for received characters is over at once, so that a program that
+  enables its interrupt hears of each character.

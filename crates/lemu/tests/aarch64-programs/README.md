@@ -18,6 +18,7 @@ qemu-system-aarch64 -M virt -cpu cortex-a57 -semihosting -no-reboot -display non
 | `psci` | asks the firmware what it has, and to switch off |
 | `reset` | asks it to start again |
 | `spaces` | runs a process twice at the same addresses, each time with page tables and memory of its own |
+| `interrupts` | is interrupted by both timers and by two shared peripheral interrupts, one of them during another interrupt, and sleeps in between |
 | `semihosting` | prints through the debugger, and ends with a code |
 
 `tests/aarch64_virt.rs` runs them here, and with `--ignored` in QEMU.

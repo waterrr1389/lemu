@@ -4,11 +4,14 @@ use super::{
     Board, Device,
     assembly::disassemble,
     cache::Caches,
+    device::Accessor,
     device_tree::device_tree,
+    gic::{Gic, SPIS, Signal},
     paging::{EXTERNAL, Leaf, Use},
     sysreg::{
-        self, COUNT, CURRENT_EL, DAIF, ELR, ESR, FAR, FLAGS, IL, MASKS, NZCV, SCTLR, SCTLR_M,
-        SP_EL0, SP_EL1, SPSEL, SPSR, SPSR_IL, TABLE, TTBR0, VBAR,
+        self, CNTP_CVAL, CNTP_TVAL, CNTV_CVAL, CNTV_TVAL, COUNT, CURRENT_EL, DAIF, ELR, ESR, FAR,
+        FLAGS, IL, MASK_F, MASK_I, MASKS, NZCV, SCTLR, SCTLR_M, SP_EL0, SP_EL1, SPSEL, SPSR,
+        SPSR_IL, TABLE, TTBR0, VBAR,
     },
 };
 use crate::{
@@ -87,13 +90,12 @@ pub enum Input {
         /// Whether it was pressed.
         down: bool,
     },
-    /// Makes an interrupt pending. The machine has no interrupts and does not
-    /// take it.
+    /// Makes a shared peripheral interrupt pending until the program acknowledges
+    /// it, as a program does through `GICD_ISPENDR`. Which hart it is for is up to
+    /// the interrupt controller.
     Interrupt {
-        /// The hart that it is for.
-        hart: u8,
-        /// Which interrupt.
-        number: u8,
+        /// Its number among them, from 0 to 63. Its INTID is greater by 32.
+        spi: u8,
     },
     /// Gives the turn to a hart. The machine has only one and does not take it.
     Turn {
@@ -105,13 +107,21 @@ pub enum Input {
 }
 
 /// A [`Trap`] of this machine, described in words. Its cause is the value of
-/// `ESR_EL1`, and its value that of `FAR_EL1` if the exception has an address.
+/// `ESR_EL1`, and its value that of `FAR_EL1` if the exception has an address. For
+/// an interrupt they are its INTID, and 1 for an FIQ or 0 for an IRQ.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Exception(pub Trap);
 
 impl fmt::Display for Exception {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Trap { cause, value, .. } = self.0;
+        let Trap {
+            interrupt,
+            cause,
+            value,
+        } = self.0;
+        if interrupt {
+            return write!(f, "interrupt {cause} without a handler");
+        }
         let (class, status) = (cause >> 26 & 0x3f, cause & 0x3f);
         let access = if cause >> 6 & 1 == 1 {
             "store to"
@@ -124,6 +134,7 @@ impl fmt::Display for Exception {
         let paged = matches!(status, 0b00_0001..0b01_0000);
         match (class, status) {
             (0x00, _) => write!(f, "undefined instruction"),
+            (0x01, _) => write!(f, "instruction that EL0 may not wait with"),
             (0x0e, _) => write!(f, "illegal execution state"),
             (0x15, _) => write!(f, "system call without a handler"),
             (0x18, _) => write!(f, "access to a system register that EL0 may not use"),
@@ -205,6 +216,11 @@ pub(super) struct Core {
     /// What the last exclusive load has marked. An exception ends it, so that no
     /// other context can use it by accident.
     pub mark: Option<Mark>,
+    /// The event register, which `WFE` looks at.
+    pub event: bool,
+    /// `WFI` has completed, and only something from outside can wake the
+    /// processor.
+    pub asleep: bool,
 }
 
 impl Core {
@@ -221,6 +237,8 @@ impl Core {
             il: false,
             controls: [0; COUNT],
             mark: None,
+            event: false,
+            asleep: false,
         };
         for (value, row) in core.controls.iter_mut().zip(TABLE) {
             let elsewhere = [SPSEL, CURRENT_EL, DAIF].contains(&row.number);
@@ -314,7 +332,9 @@ pub struct Machine {
     pub(super) core: Core,
     pub(super) ram: Ram,
     pub(super) steps: u64,
-    devices: Vec<(Range<u64>, Device)>,
+    /// The clock less what follows from the step count: sleeping moves it on.
+    pub(super) clock: u64,
+    pub(super) devices: Vec<(Range<u64>, Device)>,
     /// What has arrived for loads from outside. `None` is an error.
     pub(super) answers: VecDeque<Option<u64>>,
     pub(super) output: Vec<u8>,
@@ -322,6 +342,8 @@ pub struct Machine {
     pub(super) semihosting: bool,
     /// The exit code, once the program has ended.
     pub(super) halted: Option<u64>,
+    /// Step before which no interrupt can be taken unless something changes.
+    pub(super) quiet_until: Aside<u64>,
     pub(super) caches: Aside<Caches>,
 }
 
@@ -372,6 +394,7 @@ impl Machine {
         {
             return Err(format!("two ranges overlap at {:#x}", pair[1].0));
         }
+        check_interrupts(&config)?;
         let tree = match config.device_tree {
             true => Some(place_tree(&config, taken)?),
             false => None,
@@ -391,6 +414,7 @@ impl Machine {
             core: Core::new(first),
             ram: Ram::new(ram),
             steps: 0,
+            clock: 0,
             devices: devices
                 .map(|(base, size, device)| (base..base + size, device))
                 .collect(),
@@ -399,6 +423,7 @@ impl Machine {
             psci: config.psci,
             semihosting: config.semihosting,
             halted: None,
+            quiet_until: Aside::default(),
             caches: Aside::default(),
         };
         if let Some((addr, tree)) = tree {
@@ -438,7 +463,7 @@ impl Machine {
         Snapshot::of(self)
     }
 
-    /// Executes one instruction.
+    /// Executes one instruction or takes one interrupt.
     pub fn step(&mut self) -> Result<(), Stop<Exception>> {
         match self.run_with(1, &mut ()) {
             Stop::Limit => Ok(()),
@@ -473,8 +498,31 @@ impl Machine {
     }
 
     /// Enters the handler for an exception. False, without any change, if none
-    /// could run: the exceptions of the attempt would never end.
+    /// could run.
     pub(super) fn enter_exception(&mut self, syndrome: Syndrome) -> bool {
+        let back = self
+            .core
+            .pc
+            .wrapping_add(if syndrome.after { 4 } else { 0 });
+        if !self.enter(0, back) {
+            return false;
+        }
+        *self.core.control_mut::<ESR>() = syndrome.esr;
+        if let Some(addr) = syndrome.far {
+            *self.core.control_mut::<FAR>() = addr;
+        }
+        true
+    }
+
+    /// The same for an interrupt that comes before the next instruction.
+    pub(super) fn enter_interrupt(&mut self, fast: bool) -> bool {
+        self.enter(if fast { 0x100 } else { 0x80 }, self.core.pc)
+    }
+
+    /// Enters the handler at an offset among those for the present state, which
+    /// returns to `back`. False, without any change, if none could run: the
+    /// exceptions of the attempt would never end.
+    fn enter(&mut self, kind: u64, back: u64) -> bool {
         let core = &self.core;
         let vectors = core.control::<VBAR>();
         // The handler for an exception at EL1 with its own stack pointer.
@@ -484,7 +532,7 @@ impl Machine {
             (_, 0) => 0,
             _ => NESTED,
         };
-        let handler = core.branch_target(vectors.wrapping_add(offset));
+        let handler = core.branch_target(vectors.wrapping_add(offset + kind));
         // What prevents a fetch from the first is an exception for the second.
         let can = |addr: u64| self.fetch_place(addr, 1).is_ok();
         let nested = core.branch_target(vectors.wrapping_add(NESTED));
@@ -498,11 +546,7 @@ impl Machine {
             | u64::from(core.el) << 2
             | u64::from(core.spsel);
         *core.control_mut::<SPSR>() = state;
-        *core.control_mut::<ELR>() = core.pc.wrapping_add(if syndrome.after { 4 } else { 0 });
-        *core.control_mut::<ESR>() = syndrome.esr;
-        if let Some(addr) = syndrome.far {
-            *core.control_mut::<FAR>() = addr;
-        }
+        *core.control_mut::<ELR>() = back;
         core.daif = MASKS;
         core.il = false;
         core.select(1, 1);
@@ -526,10 +570,125 @@ impl Machine {
         core.nzcv = state & FLAGS;
         core.daif = state & MASKS;
         core.mark = None;
+        core.event = true;
         core.pc = core.control::<ELR>();
         self.caches.forget_mode();
+        self.reconsider_interrupts();
         legal
     }
+}
+
+/// Interrupts.
+impl Machine {
+    pub(super) fn gic(&self) -> Option<&Gic> {
+        self.devices.iter().find_map(|(_, device)| match device {
+            Device::Gic(gic) => Some(gic),
+            _ => None,
+        })
+    }
+
+    fn gic_mut(&mut self) -> Option<&mut Gic> {
+        self.devices
+            .iter_mut()
+            .find_map(|(_, device)| match device {
+                Device::Gic(gic) => Some(gic),
+                _ => None,
+            })
+    }
+
+    /// What a device may want to know about the processor.
+    pub(super) fn accessor(&self) -> Accessor {
+        Accessor {
+            core: 0,
+            timers: self.core.lines(self.time()),
+        }
+    }
+
+    /// The interrupt that the controller signals to the processor, whether or
+    /// not that takes it now.
+    pub(super) fn signal(&self) -> Option<Signal> {
+        self.signal_at(self.time())
+    }
+
+    fn signal_at(&self, time: u64) -> Option<Signal> {
+        self.gic()?.signal(0, self.core.lines(time))
+    }
+
+    /// To be called when a device has changed: those that ask for an interrupt
+    /// tell the controller that they are connected to.
+    pub(super) fn devices_changed(&mut self) {
+        let devices = &self.devices;
+        let asks = |addr: u64| {
+            let mut devices = devices.iter();
+            devices.any(|(range, device)| range.start == addr && device.interrupt())
+        };
+        let wires = self.gic().map_or(&[][..], |gic| &gic.wires);
+        let asking = wires.iter().filter(|wire| asks(wire.1));
+        let asking = asking.fold(0, |all: u64, wire| all | 1 << wire.0);
+        if let Some(gic) = self.gic_mut() {
+            gic.look(asking);
+        }
+        self.reconsider_interrupts();
+    }
+
+    /// To be called when anything that decides about interrupts has changed.
+    pub(super) fn reconsider_interrupts(&mut self) {
+        *self.quiet_until = 0;
+        if self.core.asleep {
+            self.sleep();
+        }
+    }
+
+    /// Leaves the processor asleep until an interrupt is signalled, whether it is
+    /// masked or not. If that of a timer comes by itself, the clock moves on at
+    /// once to its time.
+    fn sleep(&mut self) {
+        let now = self.time();
+        let mut times = std::iter::once(now).chain(self.core.alarms(now));
+        let end = times.find(|&time| self.signal_at(time).is_some());
+        if let Some(end) = end {
+            self.clock = self.clock.wrapping_add(end - now);
+        }
+        self.core.asleep = end.is_none();
+    }
+
+    /// The interrupt to take now. If there is none, notes when to look again.
+    pub(super) fn due_interrupt(&mut self) -> Option<Signal> {
+        let now = self.time();
+        let masks = self.core.daif & (MASK_I | MASK_F);
+        let mut alarm = None;
+        if masks != MASK_I | MASK_F {
+            let due = self.signal_at(now).filter(|signal| {
+                let mask = if signal.fast { MASK_F } else { MASK_I };
+                masks & mask == 0
+            });
+            if due.is_some() {
+                return due;
+            }
+            alarm = self.core.alarms(now).next();
+        }
+        *self.quiet_until = alarm.map_or(u64::MAX, |alarm| {
+            let tick = (self.steps / STEPS_PER_TICK).saturating_add(alarm - now);
+            tick.saturating_mul(STEPS_PER_TICK)
+        });
+        None
+    }
+}
+
+/// Whether the interrupt controller of a machine can be made as asked for.
+fn check_interrupts(config: &Config) -> Result<(), String> {
+    let mut gics = config.devices.iter().filter_map(|device| match &device.2 {
+        Device::Gic(gic) => Some(gic),
+        _ => None,
+    });
+    let wires = gics.next().map_or(&[][..], |gic| &gic.wires);
+    if wires.iter().any(|wire| wire.0 >= SPIS) {
+        return Err(format!("a GIC has the SPIs 0 to {}", SPIS - 1));
+    }
+    if gics.next().is_some() {
+        return Err("a machine has one GIC at most".into());
+    }
+    Ok(())
 }
 
 /// The devicetree of a machine and its address, beside what is taken.
@@ -624,6 +783,7 @@ impl Computer for Machine {
     fn set_pc_of(&mut self, hart: u8, pc: u64) {
         only(hart);
         self.core.pc = pc;
+        self.core.asleep = false;
         self.halted = None;
     }
     fn register_of(&self, hart: u8, index: u8) -> u64 {
@@ -640,15 +800,24 @@ impl Computer for Machine {
     }
     fn control_of(&self, hart: u8, index: u16) -> Option<u64> {
         only(hart);
-        self.core.read(index)
+        self.read_control(index)
+    }
+    fn whole(&self, control: u16) -> u16 {
+        match control {
+            CNTP_TVAL => CNTP_CVAL,
+            CNTV_TVAL => CNTV_CVAL,
+            _ => control,
+        }
     }
     fn set_control_of(&mut self, hart: u8, index: u16, value: u64) -> bool {
         only(hart);
         self.caches.forget_mode();
-        self.core.write(index, value)
+        let exists = self.write_control(index, value);
+        self.reconsider_interrupts();
+        exists
     }
     fn controls(&self) -> Vec<(u16, String)> {
-        // The others never change.
+        // The others never change or show something else.
         let rows = TABLE.iter().filter(|row| row.kept != 0);
         rows.map(|row| (row.number, row.name.into())).collect()
     }
@@ -692,7 +861,7 @@ impl Computer for Machine {
     }
     fn send(&mut self, input: Input) -> bool {
         let mut devices = self.devices.iter_mut().map(|(_, device)| device);
-        match input {
+        let taken = match input {
             Input::Answer(_) | Input::BusError => {
                 let asks = devices.any(|device| matches!(device, Device::External));
                 if asks {
@@ -706,15 +875,24 @@ impl Computer for Machine {
             Input::Serial(byte) => devices
                 .find_map(|device| match device {
                     Device::Uart(uart) => Some(uart),
-                    Device::External => None,
+                    _ => None,
                 })
                 .map(|uart| uart.receive(byte))
                 .is_some(),
-            Input::Key { .. } | Input::Interrupt { .. } | Input::Turn { .. } => false,
-        }
+            Input::Interrupt { spi } => {
+                let gic = self.gic_mut().filter(|_| spi < SPIS);
+                gic.map(|gic| gic.raise(spi)).is_some()
+            }
+            Input::Key { .. } | Input::Turn { .. } => false,
+        };
+        self.devices_changed();
+        taken
     }
     fn is_answer(input: &Input) -> bool {
         matches!(input, Input::Answer(_) | Input::BusError)
+    }
+    fn wakes(input: &Input) -> bool {
+        !matches!(input, Input::Turn { .. })
     }
     fn flow(&self, raw: u32) -> Flow {
         super::explain::flow(raw)
@@ -754,7 +932,8 @@ impl Computer for Machine {
         place.is_some_and(|place| self.ram.unwritten_since(&earlier.ram, place, len as usize))
     }
     fn unshared(&self, other: &Self) -> u64 {
-        size_of::<Self>() as u64 + self.ram.unshared(&other.ram)
+        let own = size_of::<Self>() + self.devices.len() * size_of::<(Range<u64>, Device)>();
+        own as u64 + self.ram.unshared(&other.ram)
     }
 }
 
@@ -765,7 +944,10 @@ impl From<Input> for SavedInput {
             Input::BusError => Self::BusError,
             Input::Serial(byte) => Self::Serial(byte),
             Input::Key { code, down } => Self::Key { code, down },
-            Input::Interrupt { hart, number } => Self::Interrupt { hart, number },
+            Input::Interrupt { spi } => Self::Interrupt {
+                hart: 0,
+                number: spi,
+            },
             Input::Turn { hart, steps } => Self::Turn { hart, steps },
         }
     }
@@ -781,7 +963,7 @@ impl TryFrom<SavedInput> for Input {
             SavedInput::BusError => Self::BusError,
             SavedInput::Serial(byte) => Self::Serial(byte),
             SavedInput::Key { code, down } => Self::Key { code, down },
-            SavedInput::Interrupt { hart, number } => Self::Interrupt { hart, number },
+            SavedInput::Interrupt { number, .. } => Self::Interrupt { spi: number },
             SavedInput::Turn { hart, steps } => Self::Turn { hart, steps },
             SavedInput::Turns(_) => return Err(()),
         })
@@ -825,7 +1007,7 @@ impl Inspect for Machine {
 
     fn is_asleep(&self, hart: u8) -> bool {
         only(hart);
-        false
+        self.core.asleep
     }
 
     // There are none.
@@ -839,7 +1021,7 @@ impl Inspect for Machine {
 
     #[inline]
     fn time(&self) -> u64 {
-        self.steps / STEPS_PER_TICK
+        Self::time(self)
     }
 
     fn has_serial(&self) -> bool {
@@ -863,8 +1045,8 @@ impl Inspect for Machine {
         Input::Key { code, down }
     }
 
-    fn interrupt(hart: u8, number: u8) -> Input {
-        Input::Interrupt { hart, number }
+    fn interrupt(_: u8, number: u8) -> Input {
+        Input::Interrupt { spi: number }
     }
 
     fn turn(hart: u8, steps: u64) -> Input {
@@ -880,7 +1062,8 @@ impl Inspect for Machine {
             Input::Answer(_) | Input::BusError => "nothing in this machine asks for numbers",
             Input::Serial(_) => "this machine has no serial line",
             Input::Key { .. } => "this machine has no keyboard",
-            Input::Interrupt { .. } => "this machine has no interrupts",
+            Input::Interrupt { .. } if self.gic().is_none() => "this machine has no GIC",
+            Input::Interrupt { .. } => "there are the shared peripheral interrupts 0 to 63",
             Input::Turn { .. } => "this machine has only one hart",
         }
         .into()

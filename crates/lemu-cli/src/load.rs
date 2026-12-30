@@ -197,7 +197,8 @@ impl Target for riscv::Machine {
 }
 
 impl Target for aarch64::Machine {
-    const INTERRUPT: &'static str = "raise an interrupt; this machine has none";
+    const INTERRUPT: &'static str =
+        "raise a shared peripheral interrupt: 0 to 63, 1 is the serial line";
 
     // There is one board, and nothing to be turned on first.
     fn hint(_: &aarch64::Exception, _: OnHart<Self>) -> Option<Hint> {

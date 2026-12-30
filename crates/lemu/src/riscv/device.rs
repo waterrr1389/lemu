@@ -9,7 +9,6 @@ use crate::{
 use std::collections::VecDeque;
 
 const TICKS_PER_MICROSECOND: u64 = 10;
-pub(super) const TICKS_PER_SECOND: u32 = 10_000_000;
 
 /// What answers at a range of addresses that is not RAM.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -9,11 +9,11 @@ use super::{
     semantics::{Hart, Made, Way, execute, execute_any, extend},
     sysreg::{
         self, CURRENT_EL, DAIF, ELR, ESR, FAR, IL, NZCV, Operation, PAR, Refusal, SCTLR, SCTLR_A,
-        SCTLR_C, SCTLR_SA, SCTLR_SA0, SPSEL, SPSR,
+        SCTLR_C, SCTLR_NTWE, SCTLR_NTWI, SCTLR_SA, SCTLR_SA0, SPSEL, SPSR,
     },
 };
 use crate::{
-    Access, AccessKind, Observer, Stop, Wait,
+    Access, AccessKind, Observer, Stop, Trap, Wait,
     device::{Loaded, Stored},
     memory::{NOT_OWN, PAGE},
     translation::{Translation, find, remember, slot},
@@ -113,6 +113,7 @@ impl Machine {
         let tables = self.caches.tables.take();
         let mut tables = tables.unwrap_or_else(|| Tables::new(self.ram.pages()));
         let end = self.steps.saturating_add(limit);
+        self.reconsider_interrupts();
         let mut hart = Active {
             machine: self,
             tables: &mut tables,
@@ -123,8 +124,15 @@ impl Machine {
             if hart.observer.stop(hart.machine) {
                 break Stop::Met;
             }
-            if hart.machine.steps == end {
-                break Stop::Limit;
+            if hart.machine.steps >= *hart.machine.quiet_until {
+                match hart.attend(end) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        hart.machine.steps += 1;
+                        continue;
+                    }
+                    Err(stop) => break *stop,
+                }
             }
             match hart.advance(hart.machine.core.pc) {
                 Ok(next) => hart.machine.core.pc = next,
@@ -160,6 +168,33 @@ fn is_within(at: usize, size: u8, count: usize) -> bool {
 }
 
 impl<O: Observer<Machine>> Active<'_, O> {
+    /// Does what is not part of every step. True if an interrupt was taken.
+    #[cold]
+    fn attend(&mut self, end: u64) -> Result<bool, Ended> {
+        let machine = &mut *self.machine;
+        if machine.steps == end {
+            return Err(Box::new(Stop::Limit));
+        }
+        if machine.core.asleep {
+            return Err(Box::new(Stop::Waiting(Wait::Interrupt)));
+        }
+        let Some(signal) = machine.due_interrupt() else {
+            *machine.quiet_until = end.min(*machine.quiet_until);
+            return Ok(false);
+        };
+        let trap = Trap {
+            interrupt: true,
+            cause: signal.id.into(),
+            value: signal.fast.into(),
+        };
+        let before = machine.core.spsel;
+        if !machine.enter_interrupt(signal.fast) {
+            return Err(Box::new(Stop::Fault(Exception(trap))));
+        }
+        self.report_entry(trap, &[SPSR, ELR], before);
+        Ok(true)
+    }
+
     /// Executes the instruction at `pc`, and says where to go on.
     #[inline(always)]
     fn advance(&mut self, pc: u64) -> Result<u64, Ended> {
@@ -268,24 +303,28 @@ impl<O: Observer<Machine>> Active<'_, O> {
         if !self.machine.enter_exception(syndrome) {
             return Err(Box::new(Stop::Fault(Exception(syndrome.trap()))));
         }
-        let handler = self.machine.core.pc;
-        self.observer.trap(syndrome.trap(), handler);
-        for number in [SPSR, ELR, ESR] {
-            self.report_control(number);
-        }
-        if syndrome.far.is_some() {
-            self.report_control(FAR);
-        }
-        for number in [DAIF, CURRENT_EL, SPSEL, IL] {
+        let written: &[u16] = match syndrome.far {
+            Some(_) => &[SPSR, ELR, ESR, FAR],
+            None => &[SPSR, ELR, ESR],
+        };
+        self.report_entry(syndrome.trap(), written, before);
+        Ok(self.machine.core.pc)
+    }
+
+    /// Reports that a handler was entered, which has written these registers for
+    /// it. `before` is what `SPSel` was.
+    fn report_entry(&mut self, trap: Trap, written: &[u16], before: u8) {
+        self.observer.trap(trap, self.machine.core.pc);
+        for &number in written.iter().chain(&[DAIF, CURRENT_EL, SPSEL, IL]) {
             self.report_control(number);
         }
         self.report_stack_pointer(before);
-        Ok(handler)
     }
 
     /// Reports the present value of a system register as a write of it.
     fn report_control(&mut self, number: u16) {
-        let value = self.machine.core.read(number).expect("it is in the table");
+        let value = self.machine.read_control(number);
+        let value = value.expect("it is in the table");
         self.observer.control(number, value);
     }
 
@@ -534,9 +573,14 @@ impl<O: Observer<Machine>> Active<'_, O> {
         let Spot {
             virt, phys, size, ..
         } = spot;
+        let accessor = self.machine.accessor();
         let (device, offset) = self.machine.device(phys, size).expect("it was located");
-        let (value, kind) = match device.load(offset, size) {
-            Loaded::Value(value) => (value, AccessKind::DeviceLoad),
+        let (value, kind) = match device.load(offset, size, accessor) {
+            Loaded::Value(value) => {
+                // Some are taken by reading them.
+                self.machine.devices_changed();
+                (value, AccessKind::DeviceLoad)
+            }
             Loaded::Ask => match self.machine.answers.front() {
                 Some(&Some(value)) => {
                     self.machine.answers.pop_front();
@@ -555,8 +599,9 @@ impl<O: Observer<Machine>> Active<'_, O> {
         let Spot {
             virt, phys, size, ..
         } = spot;
+        let accessor = self.machine.accessor();
         let (device, offset) = self.machine.device(phys, size).expect("it was located");
-        let kind = match device.store(offset, size, low(value, size)) {
+        let kind = match device.store(offset, size, low(value, size), accessor) {
             Stored::Done => AccessKind::DeviceStore,
             Stored::Print(byte) => {
                 self.machine.output.push(byte);
@@ -568,6 +613,7 @@ impl<O: Observer<Machine>> Active<'_, O> {
             }
         };
         self.report(phys, virt, size, value, kind);
+        self.machine.devices_changed();
         Ok(())
     }
 
@@ -1130,7 +1176,7 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
         if let Err(refusal) = sysreg::check(core, number, false) {
             return Err(self.refuse(refusal));
         }
-        Ok(self.machine.core.read(number).unwrap_or(0))
+        Ok(self.machine.read_control(number).unwrap_or(0))
     }
     fn set_control(&mut self, number: u16, value: u64) -> Result<(), Stopped> {
         let core = &self.machine.core;
@@ -1138,10 +1184,12 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
             return Err(self.refuse(refusal));
         }
         let before = self.machine.core.spsel;
-        self.machine.core.write(number, value);
+        self.machine.write_control(number, value);
         if sysreg::is_for_translation(number) {
             self.machine.caches.forget_mode();
         }
+        // Few registers matter to interrupts, but few writes are to others.
+        self.machine.reconsider_interrupts();
         self.observer.control(number, value);
         self.report_stack_pointer(before);
         Ok(())
@@ -1183,6 +1231,34 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
         };
         let syndrome = syndrome(class, number.into(), None);
         Err(Box::new(Break::Exception(Syndrome { after, ..syndrome })))
+    }
+    #[cold]
+    fn hint(&mut self, number: u16) -> Result<(), Stopped> {
+        const WFE: u16 = 2;
+        const WFI: u16 = 3;
+        const SEV: u16 = 4;
+        const SEVL: u16 = 5;
+        let machine = &mut *self.machine;
+        // EL1 may forbid EL0 to wait, but there is nothing to forbid if the
+        // instruction would not.
+        let may_wait =
+            |bit| match machine.core.el == 0 && machine.core.control::<SCTLR>() & bit == 0 {
+                // Any condition, and which of the instructions it is.
+                true => Err(exception(0x01, 0x1e << 20 | u64::from(number == WFE), None)),
+                false => Ok(()),
+            };
+        match number {
+            WFE if machine.core.event => machine.core.event = false,
+            WFE => may_wait(SCTLR_NTWE)?,
+            WFI if machine.signal().is_none() => {
+                may_wait(SCTLR_NTWI)?;
+                machine.core.asleep = true;
+                machine.reconsider_interrupts();
+            }
+            SEV | SEVL => machine.core.event = true,
+            _ => {}
+        }
+        Ok(())
     }
     #[cold]
     fn undefined(&mut self) -> Stopped {
