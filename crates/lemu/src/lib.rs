@@ -62,6 +62,7 @@
 #![warn(missing_docs)]
 
 pub mod aarch64;
+mod aside;
 mod computer;
 mod elf;
 pub mod history;

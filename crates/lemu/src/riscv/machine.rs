@@ -18,13 +18,9 @@ use super::{
 };
 use crate::{
     Boot, Computer, Explanation, Flow, Inspect, Isa, Observer, OnHart, Page, Program, Screen,
-    Snapshot, Source, Step, Stop, Trap, memory::Ram,
+    Snapshot, Source, Step, Stop, Trap, aside::Aside, memory::Ram,
 };
-use std::{
-    collections::VecDeque,
-    fmt,
-    ops::{Deref, DerefMut, Range},
-};
+use std::{collections::VecDeque, fmt, ops::Range};
 
 /// Where the RAM of every board begins, and where flat images are loaded and entered.
 pub const RAM_BASE: u64 = 0x8000_0000;
@@ -183,33 +179,6 @@ impl fmt::Display for Exception {
             15 => write!(f, "the page of {value:#010x} cannot be written"),
             cause => write!(f, "exception {cause} ({value:#x})"),
         }
-    }
-}
-
-/// Something computed from the state or meant for the host. It is not part of
-/// the state: a copy starts without it, and all of them are equal.
-#[derive(Default)]
-pub(super) struct Aside<T>(T);
-
-impl<T: Default> Clone for Aside<T> {
-    fn clone(&self) -> Self {
-        Self::default()
-    }
-}
-impl<T> PartialEq for Aside<T> {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-impl<T> Deref for Aside<T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
-impl<T> DerefMut for Aside<T> {
-    fn deref_mut(&mut self) -> &mut T {
-        &mut self.0
     }
 }
 

@@ -8,9 +8,8 @@
 use super::{
     Machine,
     csr::{Csrs, MACHINE},
-    machine::Aside,
 };
-use crate::Computer;
+use crate::{Computer, aside::Aside};
 
 /// Most harts that a machine can have.
 pub(super) const HARTS: u8 = 8;
