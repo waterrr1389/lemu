@@ -274,9 +274,3 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 Licensed under either [MIT](/LICENSE-MIT) or [Apache 2.0](/LICENSE-APACHE), at
 your option.
-
-## Name
-
-LeMU (レミュウ) is the underwater park in the visual novel *Ever17*. *Blickwinkel*
-is German for a point of view. This project is not affiliated with the creators
-of the game.

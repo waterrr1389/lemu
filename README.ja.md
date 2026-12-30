@@ -219,7 +219,3 @@ cargo test --release --test long_run -- --ignored --nocapture
 ## ライセンス
 
 [MIT](/LICENSE-MIT) または [Apache 2.0](/LICENSE-APACHE) のいずれかを選択して利用できます。
-
-## 名称
-
-LeMU（レミュウ）は、ビジュアルノベル『Ever17』に登場する海洋テーマパークです。*Blickwinkel* はドイツ語で「視点」を意味します。本プロジェクトは、同作の制作元とは関係ありません。
