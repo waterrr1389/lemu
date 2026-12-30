@@ -1,7 +1,7 @@
 //! The instruction table: what each A64 encoding is called and what it does.
 //!
-//! A row is the only place that knows an encoding. The decoder
-//! works from it. Fields and registers have the names of the Arm
+//! A row is the only place that knows an encoding. The decoder and the
+//! disassembler work from it. Fields and registers have the names of the Arm
 //! manual (DDI 0487): `Rd` or `Rt` is [`Inst::rd`], `Rm` or `Rs` is
 //! [`Inst::rm`], and so on.
 

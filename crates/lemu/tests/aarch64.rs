@@ -1,8 +1,14 @@
-//! Checks the AArch64 decoder against Arm's list of encodings.
+//! Checks the AArch64 decoder and disassembler against Arm's list of encodings,
+//! GNU objdump and llvm-mc.
 
-use lemu::aarch64::inst::{Inst, TABLE};
+use lemu::aarch64::{
+    disassemble,
+    inst::{Format, Inst, TABLE},
+};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    path::Path,
+    process::Command,
     sync::LazyLock,
 };
 
@@ -287,4 +293,406 @@ fn every_word_decodes_as_arm_says() {
     });
     println!("{refused:#?}");
     assert_eq!(refused.len(), REFUSALS.len(), "a refusal is never needed");
+}
+
+const BASE: u64 = 0x8000_0000;
+const RANDOM_WORDS: usize = 100_000;
+const WORDS_PER_ROW: usize = 300;
+
+/// Words of every row with varied fields, words with everything that has a name
+/// of its own, and random ones.
+fn words() -> Vec<u32> {
+    let mut seed = 0x1234_5678_9abc_def1u64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 16) as u32
+    };
+    let mut all = vec![];
+    for row in TABLE {
+        for _ in 0..WORDS_PER_ROW {
+            let mut raw = random();
+            // Aliases depend on registers that are 31, on numbers that are 0 and
+            // on two registers that are the same.
+            for low in [0, 5, 10, 16] {
+                match random() % 4 {
+                    0 => raw &= !(31 << low),
+                    1 => raw |= 31 << low,
+                    _ => {}
+                }
+            }
+            if random() % 4 == 0 {
+                raw = raw & !(31 << 16) | field(raw, 9, 5) << 16;
+            }
+            all.push(raw & !row.mask | row.bits);
+        }
+        // Few enough numbers to have them all: positions of a bit field, bitmask
+        // immediates, conditions, hints, barriers, system registers.
+        let numbers = match row.format {
+            Format::Bitfield => 10..=21,
+            // The only one with an alias that depends on the number.
+            Format::Bitmask if row.name == "orr" => 10..=22,
+            Format::Select => 12..=15,
+            Format::BranchIf => 0..=3,
+            Format::Hint
+            | Format::Domain
+            | Format::Optional
+            | Format::State
+            | Format::System
+            | Format::SystemResult
+            | Format::ReadControl
+            | Format::WriteControl => 5..=19,
+            _ => continue,
+        };
+        let largest = field(u32::MAX, *numbers.end(), *numbers.start());
+        let mask = largest << numbers.start();
+        for register in [31, 3] {
+            for number in 0..=largest {
+                let raw = register | register << 5 | register << 16;
+                let raw = raw & !mask | number << numbers.start();
+                if (raw ^ row.bits) & row.mask & mask == 0 {
+                    all.push(raw & !row.mask | row.bits);
+                }
+            }
+        }
+    }
+    all.extend((0..RANDOM_WORDS).map(|_| random()));
+    all
+}
+
+/// Runs a disassembler and returns what it writes to its output and its errors.
+fn run(command: &mut Command) -> (String, String) {
+    let output = command.output().expect("the disassembler is installed");
+    assert!(output.status.success(), "{command:?}");
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (text(output.stdout), text(output.stderr))
+}
+
+/// What GNU objdump writes for each word, without its comments.
+fn objdump(words: &[u32], dir: &Path) -> Vec<String> {
+    let file = dir.join("words.bin");
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    std::fs::write(&file, bytes).unwrap();
+    let (listing, _) = run(Command::new("aarch64-linux-gnu-objdump")
+        .args(["-D", "-z", "-b", "binary", "-m", "aarch64"])
+        .arg(format!("--adjust-vma={BASE:#x}"))
+        .arg(&file));
+    let lines = listing.lines().filter_map(|line| {
+        let mut parts = line.trim_start().splitn(3, '\t');
+        let address = u64::from_str_radix(parts.next()?.strip_suffix(':')?, 16).ok()?;
+        let raw = u32::from_str_radix(parts.next()?.trim(), 16).ok()?;
+        let text = parts.next()?.replace('\t', " ");
+        let text = text.split_once("//").map_or(&*text, |(text, _)| text);
+        Some((address, raw, text.trim().to_owned()))
+    });
+    let lines: Vec<_> = lines.collect();
+    assert_eq!(lines.len(), words.len());
+    let checked = lines.into_iter().zip(words).enumerate();
+    checked
+        .map(|(i, ((address, raw, text), &word))| {
+            assert_eq!((address, raw), (BASE + i as u64 * 4, word));
+            text
+        })
+        .collect()
+}
+
+/// What llvm-mc writes for each of `count` words in a file if it is an
+/// instruction with these features.
+fn llvm(file: &Path, count: usize, features: &str) -> Vec<Option<String>> {
+    let (listing, errors) = run(Command::new("llvm-mc")
+        .args(["--disassemble", "--triple=aarch64"])
+        .arg(format!("--mattr={features}"))
+        .arg(file));
+    let mut known = vec![true; count];
+    let refused = |line: &&str| line.contains("invalid instruction encoding");
+    for error in errors.lines().filter(refused) {
+        let place = error.strip_prefix(file.to_str().unwrap()).unwrap();
+        let line: usize = place.split(':').nth(1).unwrap().parse().unwrap();
+        known[line - 1] = false;
+    }
+    // One line for each instruction, after a directive.
+    let mut written = listing
+        .lines()
+        .map(|line| line.split_once("//").map_or(line, |(text, _)| text))
+        .map(|line| line.trim().replace('\t', " "))
+        .filter(|line| !line.is_empty() && line != ".text");
+    let texts = known
+        .iter()
+        .map(|&known| known.then(|| written.next().unwrap()))
+        .collect();
+    assert_eq!(written.next(), None);
+    texts
+}
+
+/// One word, and what each disassembler makes of it.
+struct Case {
+    raw: u32,
+    ours: Option<String>,
+    objdump: Option<String>,
+    /// With the features that LeMU has.
+    llvm: Option<String>,
+    /// Whether llvm-mc knows it as an instruction of any feature.
+    llvm_all: bool,
+}
+
+/// Whether a disassembler gives a text that starts like this.
+fn starts(text: &Option<String>, start: &str) -> bool {
+    text.as_ref().is_some_and(|text| text.starts_with(start))
+}
+
+/// A difference that is right as it is.
+struct Rule {
+    reason: &'static str,
+    allows: fn(&Case) -> bool,
+}
+
+/// Instructions of extensions that llvm-mc does not know, or refuses with these
+/// operands, by the start of their names. LeMU has no name that starts like this.
+#[rustfmt::skip]
+const ONLY_IN_OBJDUMP: &[&str] = &[
+    // FEAT_LS64 and its variants
+    "ld64b", "st64b",
+    // FEAT_LRCPC3
+    "ldiapp", "stilp",
+    // FEAT_LSE128
+    "ldclrp", "ldsetp", "swpp",
+    // FEAT_THE
+    "rcw",
+    // FEAT_MOPS_GO
+    "setgo",
+    // FEAT_TME
+    "tcancel",
+];
+
+/// The system registers of LeMU's machine, which are to be called by name.
+const SYSTEM_REGISTERS: &str = "
+    midr_el1 mpidr_el1 revidr_el1 id_aa64pfr0_el1 id_aa64pfr1_el1 id_aa64isar0_el1
+    id_aa64isar1_el1 id_aa64isar2_el1 id_aa64mmfr0_el1 id_aa64mmfr1_el1 id_aa64mmfr2_el1
+    id_aa64dfr0_el1 mdscr_el1 oslar_el1 oslsr_el1 osdlr_el1 sctlr_el1 actlr_el1 amair_el1
+    afsr0_el1 afsr1_el1 cpacr_el1 ttbr0_el1 ttbr1_el1 tcr_el1 mair_el1 vbar_el1 esr_el1
+    far_el1 elr_el1 spsr_el1 par_el1 sp_el0 spsel currentel daif nzcv isr_el1
+    contextidr_el1 tpidr_el1 tpidr_el0 tpidrro_el0 ctr_el0 dczid_el0 clidr_el1 ccsidr_el1
+    csselr_el1 cntfrq_el0 cntpct_el0 cntvct_el0 cntp_tval_el0 cntp_ctl_el0 cntp_cval_el0
+    cntv_tval_el0 cntv_ctl_el0 cntv_cval_el0 cntkctl_el1";
+
+const RULES: &[Rule] = &[
+    Rule {
+        reason: "UDF, DCPS and DRPS, which have no row because they are UNDEFINED",
+        allows: |case| {
+            let undefined = |e: &Encoding| {
+                let mut without = WITHOUT_ROW.iter();
+                without.any(|(name, why)| e.name == *name && matches!(why, Without::Undefined))
+            };
+            let mut encodings = ENCODINGS.iter();
+            case.ours.is_none() && encodings.any(|e| e.matches(case.raw) && undefined(e))
+        },
+    },
+    Rule {
+        reason: "op0 = 0 in the space of MSR and MRS: both others write any number there as \
+                 a system register, where Arm has no instruction, or one of another feature",
+        allows: |case| {
+            case.ours.is_none()
+                && case.raw & 0xffd8_0000 == 0xd500_0000
+                && ENCODINGS.iter().all(|e| !e.matches(case.raw))
+        },
+    },
+    Rule {
+        reason: "SYSP, MRRS and MSRR of FEAT_D128, which llvm-mc knows without the feature",
+        allows: |case| case.ours.is_none() && case.raw & 0xffc0_0000 == 0xd540_0000,
+    },
+    Rule {
+        reason: "RPRFM of FEAT_RPRFM, which the others know without the feature: we write the \
+                 prefetch that it is then, whose operation has no name",
+        allows: |case| {
+            starts(&case.ours, "prfm #")
+                && starts(&case.objdump, "rprfm ")
+                && starts(&case.llvm, "rprfm ")
+        },
+    },
+    Rule {
+        reason: "an instruction of a feature that LeMU does not have",
+        allows: |case| case.ours.is_none() && case.llvm.is_none() && case.llvm_all,
+    },
+    Rule {
+        reason: "floating point, SIMD, SVE or SME that only objdump takes for an instruction",
+        allows: |case| {
+            let group = field(case.raw, 28, 25);
+            let vectors = matches!(group, 0b0000 | 0b0010 | 0b0111 | 0b1111)
+                || group & 0b0101 == 0b0100 && field(case.raw, 26, 26) == 1;
+            case.ours.is_none() && case.llvm.is_none() && vectors
+        },
+    },
+    Rule {
+        reason: "an instruction of a feature that only objdump knows",
+        allows: |case| {
+            let mut names = ONLY_IN_OBJDUMP.iter();
+            let theirs = case.objdump.as_deref().unwrap_or_default();
+            // LDAPR and STLR with writeback, of FEAT_LRCPC3. The second has the name of
+            // another instruction, so that these go by their bits.
+            let writes_base = case.raw & 0x3fbf_fc00 == 0x1980_0800;
+            case.ours.is_none()
+                && case.llvm.is_none()
+                && (writes_base || names.any(|name| theirs.starts_with(name)))
+        },
+    },
+    Rule {
+        reason: "LDAR with 0 in bits that should be 1, which processors ignore and objdump does \
+                 not",
+        allows: |case| {
+            let ones = case.raw & 0x001f_7c00 == 0x001f_7c00;
+            let ldar = case.raw & 0x3fe0_8000 == 0x08c0_8000;
+            ldar && !ones && case.objdump.is_none() && case.ours.is_some() && case.llvm.is_some()
+        },
+    },
+    Rule {
+        reason: "LDPSW with a register twice, which is CONSTRAINED UNPREDICTABLE: objdump refuses \
+                 it, though not LDP",
+        allows: |case| {
+            let register = |low| field(case.raw, low + 4, low);
+            let (rt, rt2, rn) = (register(0), register(10), register(5));
+            let writes_base = field(case.raw, 23, 23) == 1 && rn != 31;
+            let twice = rt == rt2 || writes_base && (rn == rt || rn == rt2);
+            let ldpsw = case.raw & 0xfe40_0000 == 0x6840_0000;
+            ldpsw && twice && case.objdump.is_none() && case.ours.is_some() && case.llvm.is_some()
+        },
+    },
+    Rule {
+        reason: "ORR of a number to the stack pointer that MOVZ or MOVN could make for another \
+                 register: Arm's rule for `mov` excludes it, and objdump does not",
+        allows: |case| {
+            let (Some(ours), Some(theirs)) = (&case.ours, &case.objdump) else {
+                return false;
+            };
+            let as_mov = ours.replace("orr wsp, wzr, ", "mov wsp, ");
+            let as_mov = as_mov.replace("orr sp, xzr, ", "mov sp, ");
+            as_mov == *theirs && case.llvm == case.ours
+        },
+    },
+    Rule {
+        reason: "a part of PSTATE or an operation of SYS or SYSL of another feature, for which \
+                 llvm-mc without the feature writes the numbers that we do",
+        allows: |case| {
+            let lower = |text: &Option<String>| text.as_ref().map(|text| text.to_lowercase());
+            case.raw & 0xffd0_0000 == 0xd500_0000
+                && case.ours.is_some()
+                && case.objdump.is_some()
+                && lower(&case.ours) == lower(&case.llvm)
+        },
+    },
+    Rule {
+        reason: "SMSTART and SMSTOP of FEAT_SME, which llvm-mc knows without the feature",
+        allows: |case| {
+            let svcr = case.raw & 0xffff_f0ff == 0xd503_407f;
+            svcr && case.ours.is_some()
+                && starts(&case.objdump, "smst")
+                && starts(&case.llvm, "smst")
+        },
+    },
+    Rule {
+        reason: "SPSel with a number above 1, of which only the lowest bit counts: objdump does \
+                 not write the name then, though llvm-mc does",
+        allows: |case| {
+            let number = field(case.raw, 11, 8);
+            case.raw & 0xffff_f0ff == 0xd500_40bf
+                && number > 1
+                && case.ours == Some(format!("msr spsel, #{number:#x}"))
+                && case.objdump == Some(format!("msr s0_0_c4_c{number}_5, xzr"))
+                && case.llvm == Some(format!("msr SPSel, #{number}"))
+        },
+    },
+    Rule {
+        reason: "a system register that LeMU does not have, which we write as its number",
+        allows: |case| {
+            let (Some(ours), Some(theirs)) = (&case.ours, &case.objdump) else {
+                return false;
+            };
+            let number = format!(
+                "s{}_{}_c{}_c{}_{}",
+                field(case.raw, 20, 19),
+                field(case.raw, 18, 16),
+                field(case.raw, 15, 12),
+                field(case.raw, 11, 8),
+                field(case.raw, 7, 5)
+            );
+            let Some((before, after)) = ours.split_once(&number) else {
+                return false;
+            };
+            let name = theirs.strip_prefix(before);
+            let name = name.and_then(|name| name.strip_suffix(after));
+            name.is_some_and(|name| {
+                field(case.raw, 31, 20) & 0xffd == 0xd51
+                    && !SYSTEM_REGISTERS.split_whitespace().any(|ours| ours == name)
+            })
+        },
+    },
+];
+
+/// Names that are written only when the fields of an instruction are right for them.
+const ALIASES: &str = "
+    mov mvn cmp cmn tst neg negs ngc ngcs asr lsl lsr ror sbfiz sbfx ubfiz ubfx bfi bfxil bfc
+    sxtb sxth sxtw uxtb uxth cset csetm cinc cinv cneg mul mneg smull smnegl umull umnegl ret
+    nop yield wfe wfi sev sevl csdb ssbb pssbb ic dc at tlbi
+    stadd staddl staddb staddlh stclr steor stset stsmax stsmin stumax stumin
+    movz movn orr orn and sub subs sbc extr csinc csinv csneg madd msub smaddl umsubl hint sys
+    ldadd ldaddal swp";
+
+#[test]
+#[ignore = "needs aarch64-linux-gnu-objdump and llvm-mc"]
+fn agrees_with_other_disassemblers() {
+    let words = words();
+    let dir = std::env::temp_dir().join(format!("lemu-aarch64-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("words.txt");
+    let line = |word: &u32| {
+        let [a, b, c, d] = word.to_le_bytes();
+        format!("{a:#x} {b:#x} {c:#x} {d:#x}\n")
+    };
+    std::fs::write(&file, words.iter().map(line).collect::<String>()).unwrap();
+    let (objdump, llvm_ours, llvm_all) = std::thread::scope(|scope| {
+        let objdump = scope.spawn(|| objdump(&words, &dir));
+        // Without EL3, llvm-mc refuses SMC.
+        let features = "+crc,+lse,+el3,-fp-armv8,-neon";
+        let ours = scope.spawn(|| llvm(&file, words.len(), features));
+        let all = llvm(&file, words.len(), "+all");
+        (objdump.join().unwrap(), ours.join().unwrap(), all)
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let mut used = vec![0; RULES.len()];
+    let mut names = HashSet::new();
+    let mut wrong = vec![];
+    let theirs = objdump.into_iter().zip(llvm_ours).zip(llvm_all);
+    for (i, (&raw, ((objdump, llvm), llvm_all))) in words.iter().zip(theirs).enumerate() {
+        let ours = disassemble(raw, BASE + i as u64 * 4, |_| None);
+        let case = Case {
+            raw,
+            ours: Some(ours).filter(|text| *text != format!(".word {raw:#010x}")),
+            objdump: Some(objdump).filter(|text| !text.starts_with(".inst ")),
+            llvm,
+            llvm_all: llvm_all.is_some(),
+        };
+        if let Some(text) = &case.ours {
+            names.insert(text.split(' ').next().unwrap().to_owned());
+        }
+        if case.ours == case.objdump && case.ours.is_some() == case.llvm.is_some() {
+            continue;
+        }
+        match RULES.iter().position(|rule| (rule.allows)(&case)) {
+            Some(rule) => used[rule] += 1,
+            None => wrong.push(format!(
+                "{raw:#010x}: {:?}, objdump {:?}, llvm-mc {:?}",
+                case.ours, case.objdump, case.llvm
+            )),
+        }
+    }
+    let shown = wrong[..wrong.len().min(40)].join("\n");
+    assert!(wrong.is_empty(), "{} differ:\n{shown}", wrong.len());
+    for (rule, used) in RULES.iter().zip(used) {
+        println!("{used:6} {}", rule.reason);
+        assert!(used > 0, "no word needs this rule: {}", rule.reason);
+    }
+    for name in ALIASES.split_whitespace() {
+        assert!(names.contains(name), "no word gave `{name}`");
+    }
 }
