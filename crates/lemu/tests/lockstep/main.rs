@@ -11,7 +11,9 @@
 
 #![cfg(unix)]
 
+mod gdb;
 mod qemu;
+mod random;
 mod shared;
 
 use lemu::{
@@ -23,6 +25,7 @@ use lemu::{
     },
 };
 use qemu::Qemu;
+use random::Random;
 use std::ops::Range;
 
 const MEGABYTES: usize = 16;
@@ -45,44 +48,7 @@ const SIZE: usize = 0x9000;
 /// all of them.
 const POINTERS: [u8; 3] = [2, 8, 9];
 
-struct Random(u64);
-
 impl Random {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ z >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ z >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ z >> 31
-    }
-
-    fn below(&mut self, end: u64) -> u64 {
-        self.next() % end
-    }
-
-    fn one_in(&mut self, n: u64) -> bool {
-        self.below(n) == 0
-    }
-
-    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
-        from[self.below(from.len() as u64) as usize]
-    }
-
-    /// Numbers near which mistakes live.
-    fn value(&mut self) -> u64 {
-        let power = 1u64 << self.below(64);
-        match self.below(8) {
-            0 => 0,
-            1 => u64::MAX,
-            2 => power,
-            3 => power.wrapping_neg(),
-            4 => power - 1,
-            5 => self.below(64),
-            6 => self.next() as i32 as u64,
-            _ => self.next(),
-        }
-    }
-
     /// The bits of a number, often a special one or close to a limit.
     fn float(&mut self) -> u64 {
         let format = self.pick(&[Format::Single, Format::Double]);
