@@ -61,6 +61,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod aarch64;
 mod computer;
 mod elf;
 pub mod history;
