@@ -527,6 +527,24 @@ impl Machine {
         self.run.forget_schedule();
     }
 
+    fn set_snapshot_memory(&mut self, bytes: u64) {
+        self.run.set_memory(bytes);
+    }
+
+    /// What `Recording::set_memory` limits: for each snapshot of the past but the
+    /// first, what it does not share with the one before it.
+    #[getter]
+    fn snapshot_bytes(&self) -> u64 {
+        let mut snapshots = self.run.recording().snapshots();
+        let mut before = snapshots.next();
+        let mut bytes = 0;
+        for snapshot in snapshots {
+            bytes += before.map_or(0, |before| snapshot.unshared(before));
+            before = Some(snapshot);
+        }
+        bytes
+    }
+
     #[pyo3(signature = (place, before=None, *, hart=None))]
     fn last_write(
         &self,

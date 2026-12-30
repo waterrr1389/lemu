@@ -167,6 +167,18 @@ class Machine:
         """This instant, to fork any number of machines from cheaply."""
     def forget_schedule(self) -> None:
         """Forgets everything that would arrive later."""
+    def set_snapshot_memory(self, bytes: int) -> None:
+        """Lets the snapshots of the past, from which `fork(at=...)` and the
+        questions about it start, take this many bytes, 1 GiB at first. With less,
+        going back far takes longer and gives the same. The latest snapshot stays
+        whatever it takes.
+
+        Every fork and copy has the limit of the machine it comes from, and from
+        then on one of its own. A machine from `open` has 1 GiB again."""
+    @property
+    def snapshot_bytes(self) -> int:
+        """Bytes that these snapshots take now. Forks share the ones they have in
+        common, which count for each of them."""
 
     def last_write(
         self,

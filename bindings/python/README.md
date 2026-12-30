@@ -27,6 +27,9 @@ print(machine.compare(other))
 
 - A `Machine` always remembers its past. `fork(at=position)` goes back;
   what arrived later arrives there again, unless `forget_schedule()` is called.
+- Its past is kept as snapshots, which may take 1 GiB for each machine that runs
+  for long. `set_snapshot_memory(bytes)` allows less, for this machine and for the
+  forks made from it afterwards; `snapshot_bytes` tells how much they take.
 - `run()` stops at breakpoints (`code=`) and at accesses to memory (`reads=`,
   `writes=`). It does not hold the interpreter lock, so threads run machines in
   parallel, and Ctrl-C works.

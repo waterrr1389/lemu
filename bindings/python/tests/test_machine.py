@@ -22,6 +22,20 @@ SUM = assemble(
     0x0010_0073,  # ebreak
 )
 ILLEGAL = assemble(0xFFFF_FFFF)
+# Writes to each of 256 pages again and again, so that every snapshot of its past
+# shares none of them with the one before it.
+PAGES = assemble(
+    0x8010_02B7,  # lui t0, 0x80100
+    0x8020_0337,  # lui t1, 0x80200
+    0x0000_13B7,  # lui t2, 1
+    0x0002_8E13,  # mv t3, t0
+    0x00AE_2023,  # sw a0, 0(t3)
+    0x0015_0513,  # addi a0, a0, 1
+    0x007E_0E33,  # add t3, t3, t2
+    0xFE6E_1AE3,  # bne t3, t1, .-12
+    0xFEDF_F06F,  # j .-20
+)
+MIB = 1 << 20
 # Saved by `lemu run --harts 2`, and by `lemu gdb` while one hart went on alone.
 TWO_HARTS = bytes.fromhex(
     "4c454d55040968617274732e62696e10b7130080130e10002fa0c3016f000000"
@@ -184,6 +198,60 @@ def test_a_fork_of_the_past_repeats_it_until_told_otherwise(system):
         system.fork(at=system.position + 1)
     with pytest.raises(ValueError, match="past"):
         system.send_serial("x", at=0)
+
+
+def test_snapshots_take_no_more_memory_than_they_may():
+    machine = lemu.Machine(PAGES)
+    texts = [instruction.text for instruction in machine.disassemble(count=9)]
+    assert texts[4] == "sw a0, 0(t3)" and texts[7:] == ["bne t3, t1, 0x80000010", "j 0x8000000c"]
+    machine.run(60_000_000)
+    assert machine.snapshot_bytes > 8 * MIB
+    early, late = machine.fork(at=9_000_000), machine.fork(at=59_000_000)
+    step = machine.step_at(30_000_000)
+
+    machine.set_snapshot_memory(3 * MIB)
+    assert MIB < machine.snapshot_bytes <= 3 * MIB
+    machine.run(60_000_000)
+    assert MIB < machine.snapshot_bytes <= 3 * MIB
+    # Several snapshots fit, and a write to every page between two of them.
+    assert machine.snapshot_bytes > 2 * 256 * 4096
+    assert machine.fork(at=9_000_000) == early and machine.fork(at=59_000_000) == late
+    assert str(machine.step_at(30_000_000)) == str(step)
+    assert machine.last_write("t2").position == 2
+
+    # The latest one stays, to go back a little from.
+    machine.set_snapshot_memory(0)
+    assert 0 < machine.snapshot_bytes < 2 * MIB
+    machine.run(20_000_000)
+    assert 0 < machine.snapshot_bytes < 2 * MIB
+    assert machine.fork(at=9_000_000) == early and machine.fork(at=59_000_000) == late
+    with pytest.raises(OverflowError):
+        machine.set_snapshot_memory(-1)
+
+
+def test_a_fork_has_the_limit_of_its_origin_until_it_gets_its_own():
+    machine = lemu.Machine(PAGES)
+    assert machine.snapshot_bytes == 0
+    machine.set_snapshot_memory(3 * MIB)
+    machine.run(30_000_000)
+    snapshot = machine.snapshot()
+    forks = [machine.fork(), machine.fork(at=10_000_000), snapshot.fork(), copy.copy(machine)]
+    for fork in forks:
+        fork.run(60_000_000)
+        assert MIB < fork.snapshot_bytes <= 3 * MIB
+
+    fork = forks[0]
+    held = machine.snapshot_bytes
+    fork.set_snapshot_memory(0)
+    assert fork.snapshot_bytes < machine.snapshot_bytes == held
+    fork.set_snapshot_memory(1 << 40)
+    fork.run(60_000_000)
+    assert fork.snapshot_bytes > 8 * MIB
+    machine.run(60_000_000)
+    assert machine.snapshot_bytes <= 3 * MIB
+
+    # A saved execution does not tell what its machine was allowed.
+    assert lemu.Machine.open(machine.save()).snapshot_bytes > 8 * MIB
 
 
 def test_a_panic_is_traced_back_to_its_cause(system):
