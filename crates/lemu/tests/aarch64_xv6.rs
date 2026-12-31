@@ -30,15 +30,21 @@ fn enter(run: &mut Execution<Machine>, line: &str) -> String {
     for byte in line.bytes() {
         assert!(run.send(Input::Serial(byte)));
     }
+    settle(run, |_| {})
+}
+
+/// Runs until the shell asks for the next line. `look` sees the machine now and then.
+fn settle(run: &mut Execution<Machine>, mut look: impl FnMut(&Machine)) -> String {
     let mut output = String::new();
     for _ in 0..5000 {
         assert_eq!(run.run(200_000), Stop::Limit);
+        look(run.machine());
         output += &String::from_utf8(run.take_output()).unwrap();
         if output.ends_with("\n$ ") {
             return output;
         }
     }
-    panic!("no prompt after {line:?}: {output}");
+    panic!("no prompt: {output}");
 }
 
 #[test]
@@ -51,6 +57,10 @@ fn it_boots_and_runs_its_programs() {
     let output = enter(&mut run, "forktest\n");
     assert_eq!(output, "forktest\nfork test\nfork test OK\n$ ");
     let output = enter(&mut run, "stressfs\n");
+    check_stressfs(&mut run, &output);
+}
+
+fn check_stressfs(run: &mut Execution<Machine>, output: &str) {
     // Five processes write at once, so their letters may be mixed.
     let mut letters = BTreeMap::new();
     for letter in output.chars() {
@@ -59,10 +69,91 @@ fn it_boots_and_runs_its_programs() {
     assert!(output.starts_with("stressfs\nstressfs starting\n"));
     let digits = ('0'..='9').map(|digit| letters.get(&digit).copied().unwrap_or(0));
     assert_eq!(digits.sum::<u32>(), 5, "{output}");
-    let files = enter(&mut run, "ls\n");
+    let files = enter(run, "ls\n");
     for i in 0..5 {
         assert!(files.contains(&format!("\nstressfs{i}      2 ")), "{files}");
     }
+}
+
+/// Boots with several cores and runs two programs that keep all of them busy. The same
+/// seed gives the same run, and another one another order.
+fn it_runs_on(harts: u8) {
+    let session = |seed| {
+        let turns = Turns {
+            seed: Some(seed),
+            ..Turns::default()
+        };
+        let source = Source {
+            harts,
+            turns,
+            ..source()
+        };
+        let mut run = Execution::new(source.machine::<Machine>().unwrap().1);
+        // Which core has the turn, and where each of them is.
+        let mut order = vec![];
+        let mut look = |machine: &Machine| {
+            order.push(machine.hart().into());
+            order.extend((0..harts).map(|hart| machine.pc_of(hart)));
+        };
+        let output = settle(&mut run, &mut look);
+        for hart in 1..harts {
+            let starts = output.matches(&format!("hart {hart} starting\n")).count();
+            assert_eq!(starts, 1, "{output}");
+        }
+        for (line, expected) in [("forktest\n", "fork test OK\n$ "), ("stressfs\n", "\n$ ")] {
+            for byte in line.bytes() {
+                assert!(run.send(Input::Serial(byte)));
+            }
+            let output = settle(&mut run, &mut look);
+            assert!(
+                output.starts_with(line) && output.ends_with(expected),
+                "{output}"
+            );
+            if line == "stressfs\n" {
+                check_stressfs(&mut run, &output);
+            }
+        }
+        (run, order)
+    };
+    let (run, order) = session(1);
+    let steps = order.chunks(1 + usize::from(harts)).map(|now| now[0]);
+    let steps: Vec<_> = steps.collect();
+    for hart in 0..harts {
+        assert!(
+            steps.contains(&hart.into()),
+            "core {hart} has no part in it"
+        );
+    }
+    let (again, same) = session(1);
+    assert!(again.machine() == run.machine() && same == order);
+    let (_, other) = session(2);
+    assert!(other != order);
+    // The run follows from the state at the start, and from any on the way. Each of
+    // these machines has remembered nothing about the ones before.
+    let end = run.position();
+    for from in [0, end / 3, end / 2 + 1234] {
+        let mut later = run.fork_at(from).unwrap();
+        assert_eq!(later.run(end - from), Stop::Limit);
+        assert!(later.machine() == run.machine(), "from {from}");
+    }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "takes minutes without optimization")]
+fn it_runs_on_two_cores() {
+    it_runs_on(2);
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "takes minutes without optimization")]
+fn it_runs_on_four_cores() {
+    it_runs_on(4);
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "takes minutes without optimization")]
+fn it_runs_on_eight_cores() {
+    it_runs_on(8);
 }
 
 /// A session that is left, gone back in, and saved.
