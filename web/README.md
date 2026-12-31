@@ -1,7 +1,7 @@
 # LeMU in a browser
 
-A page that runs RISC-V programs, goes back in their past, and shares an
-instant as a link. Nothing is sent to a server; the link holds the program and
+A page that runs programs for RISC-V and AArch64, goes back in their past, and
+shares an instant as a link. Nothing is sent to a server; the link holds the program and
 everything that was typed.
 
 ```sh
@@ -13,6 +13,12 @@ python3 -m http.server --directory web 8000   # or any other static server
 Then open <http://localhost:8000>. Four programs are included; ELF files, flat
 images and saved executions can be opened or dropped on the page. An ELF file and
 a second file together are a program and what its disk contains.
+
+The included programs are for RISC-V. An ELF file for AArch64 runs on the board
+`virt`, alone or with a disk, and everything below works with it as well; the
+line beside the program names the instruction set and the board. A flat image
+is a RISC-V program. A machine with several harts is not shown yet, of either
+kind.
 
 - **Small system with a bug** has three tasks, a timer and a shell. Type
   `rename 1 primefinder`: the kernel panics a little later. *Find the cause*
@@ -55,6 +61,8 @@ together with the rest.
 While the console or the screen has the focus, keys go to the program.
 
 `node web/test.mjs` checks the page in a headless Chromium, with Linux too if
-`LEMU_LINUX` names the folder in which it was built. The programs' sources
+`LEMU_LINUX` names the folder in which it was built. Its programs for AArch64
+are those in `crates/lemu/tests`: `aarch64-programs/calls.elf`, and the port of
+xv6 in `aarch64-xv6`. The programs' sources
 and the Makefile that builds them are in `programs/`, except those of xv6:
 `programs/xv6/build.sh` fetches and builds it.

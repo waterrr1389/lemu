@@ -181,6 +181,32 @@ async function selectWord(place) {
   }`);
 }
 
+// Opens files as the button of the page does.
+async function chooseFiles(files) {
+  const { root: { nodeId } } = await call("DOM.getDocument");
+  const input = await call("DOM.querySelector", { nodeId, selector: "#file" });
+  await call("DOM.setFileInputFiles", { nodeId: input.nodeId, files });
+}
+
+// Shows the code of a function, wherever the machine is.
+const showFunction = (name) => evaluate(`{
+  document.querySelector("#code").value = ${quoted(name)};
+  document.querySelector("#function").requestSubmit();
+}`);
+
+const register = (name) => `[...document.querySelectorAll("#registers .cell")]
+  .find((cell) => cell.firstChild.textContent === "${name}")`;
+
+const goToPosition = (position) => evaluate(`{
+  const position = document.querySelector("#position");
+  position.value = "${position}";
+  position.dispatchEvent(new Event("change"));
+}`);
+
+// Programs for AArch64 that the tests of the library keep.
+const aarch64 = join(root, "../crates/lemu/tests");
+const onAarch64 = `document.querySelector("#board").textContent === "AArch64 on the virt board"`;
+
 const scenarios = {
   async "a panic is traced back and avoided in another future"() {
     await open(page);
@@ -604,6 +630,160 @@ const scenarios = {
     assert.equal(await set("ft0", "0x3ff0000000000000"), "1.0");
     await evaluate(`${cell("ft0")}.scrollIntoView()`);
     await picture("floating");
+  },
+
+  async "a program for AArch64 runs, goes back and is shared"() {
+    await open(page);
+    await chooseFiles([join(aarch64, "aarch64-programs/calls.elf")]);
+    await until("the program", onAarch64);
+    assert.equal(await evaluate(`document.querySelector("#program").value`), "calls.elf");
+    assert.equal(await position(), 0);
+    const names = await evaluate(`[...document.querySelectorAll("#registers .cell .name")]
+      .map((name) => name.textContent).join()`);
+    assert.match(names, /^pc,x0,x1,x2,.*,x30,sp$/);
+    assert.equal(names.split(",").length, 33);
+    await click("#run");
+    await until("the end", `document.querySelector("#message").textContent.includes("exit code 31")`);
+    assert.equal(await text("#console"), "1 5 15 31\n");
+    await picture("aarch64");
+
+    const end = await position();
+    await click("#back");
+    assert.equal(await position(), end - 1);
+    await click("#step");
+    assert.equal(await position(), end);
+    assert.match(await text("#message"), /exit code 31/);
+    // It ends with a number that is not zero, but no instruction of it failed:
+    // the calls of the system are none.
+    await click("#why");
+    await until("the answer", `document.querySelector("#notice").textContent.includes("No instruction failed")`);
+    assert.equal(await position(), end);
+
+    await goToPosition(end - 300);
+    const [there, shown] = [await position(), await text("#registers")];
+    assert.equal(there, end - 300);
+    await click("#link");
+    await until("the link", `location.hash.startsWith("#run=")`);
+    const link = await evaluate("location.href");
+    await open(link);
+    assert.ok(await evaluate(onAarch64));
+    assert.equal(await position(), there);
+    assert.equal(await text("#registers"), shown);
+    await click("#last");
+    assert.equal(await position(), end);
+    assert.equal(await text("#console"), "1 5 15 31\n");
+  },
+
+  async "a wrong argument of a system call for AArch64 is followed and corrected"() {
+    await open(page);
+    await chooseFiles([join(aarch64, "aarch64-programs/calls.elf")]);
+    await until("the program", onAarch64);
+    await click("#run");
+    await until("the end", `document.querySelector("#message").textContent.includes("exit code 31")`);
+    await click("#first");
+    await showFunction("add");
+    assert.equal(await text("#place"), "add");
+    // The system adds the squares that the process gives it, one call for each.
+    const value = (name) => evaluate(`${register(name)}.lastChild.textContent`);
+    let [stops, before] = [0, await position()];
+    await click("#stop");
+    for (;;) {
+      await until("the breakpoint", `document.querySelector("#message").textContent.includes("breakpoint")
+        && Number(document.querySelector("#position").value.replaceAll(",", "")) > ${before}`);
+      stops += 1;
+      assert.equal(await text("#place"), "add");
+      if (await value("x0") === "000000000000000a") break;
+      before = await position();
+      await click("#run");
+    }
+    // The square of three is not ten.
+    assert.equal(stops, 3);
+    const called = await position();
+
+    // The handler of the exception loaded it from where the entry had put it,
+    // and the process had computed it.
+    await evaluate(`${register("x0")}.click()`);
+    assert.equal(await text("#selected"), "x0");
+    assert.ok(await evaluate(`${register("x0")}.classList.contains("chosen")`));
+    await explains(/Written at position [\d,]+ in handle_exception\+0x[0-9a-f]+:ldr x0, \[x0\]/);
+    await picture("aarch64-cause");
+    await follow();
+    await explains(/in entry\+0x[0-9a-f]+:stp x0, x1, \[sp\]/);
+    assert.ok(await position() < called);
+    await follow();
+    assert.equal(await text("#selected"), "x0");
+    await explains(/in square\+0x[0-9a-f]+:cinc x0, x8, eq/);
+
+    await goToPosition(called);
+    assert.equal(await value("x0"), "000000000000000a");
+    await evaluate(`{
+      document.querySelector("#new").value = "9";
+      document.querySelector("#change").requestSubmit();
+    }`);
+    assert.equal(await value("x0"), "0000000000000009");
+    await explains(/You changed it/);
+    await click("#listing .now .mark");
+    await click("#run");
+    await until("the other end", `document.querySelector("#message").textContent.includes("exit code 30")`);
+    assert.equal(await text("#console"), "1 5 14 30\n");
+    assert.ok(await evaluate(`!document.querySelector("#other").hidden`));
+    await picture("aarch64-future");
+    await click("#other");
+    assert.equal(await text("#console"), "1 5 15 31\n");
+  },
+
+  async "an operating system for AArch64 runs programs from its disk"() {
+    await open(page);
+    await chooseFiles(["kernel", "fs.img"].map((name) => join(aarch64, "aarch64-xv6", name)));
+    await until("the program", onAarch64);
+    assert.equal(await evaluate(`document.querySelector("#program").value`), "kernel");
+    assert.ok(await evaluate(`!document.querySelector("#disk").hidden`));
+    await click("#run");
+    await until("the shell", consoleShows("init: starting sh\n$ "), 120_000);
+    await type("ls\r");
+    await until("the list of files", consoleShows("README         2 2 2425\n"));
+    await until("the prompt", consoleShows("console        3 22 0\n$ "));
+    await click("#run");
+    await picture("aarch64-xv6");
+
+    // The last system call that asked about a file, and who made it.
+    const end = await position();
+    await showFunction("sys_fstat");
+    assert.equal(await text("#place"), "sys_fstat");
+    await click("#ran");
+    await until("its last run", `document.querySelector("#listing .now") !== null
+      && document.querySelector("#elsewhere").hidden`);
+    assert.equal(await text("#place"), "sys_fstat");
+    assert.ok(await position() < end);
+    await click("#calls");
+    const calls = `[...document.querySelectorAll("#chain button")].map((call) => call.textContent).join(" ")`;
+    await until("the calls", `/^sys_fstat syscall .*trap: .*ls: main/.test(${calls})`, 60_000);
+    await picture("aarch64-calls");
+    await evaluate(`[...document.querySelectorAll("#chain button")]
+      .find((call) => call.textContent === "ls: main").click()`);
+    assert.match(await text("#place"), /^ls: main/);
+    // The program on the disk has names of its own where it runs.
+    await showFunction("fmtname");
+    assert.equal(await text("#place"), "fmtname");
+    assert.equal(await text("#notice"), "");
+    assert.ok(await evaluate(`document.querySelector("#listing .instruction") !== null`));
+
+    // Before a file was written, it is not on the disk.
+    await click("#last");
+    const before = await position();
+    assert.equal(before, end);
+    await type("echo kept > note\r");
+    await type("cat note\r");
+    await until("the file", consoleShows("kept\n$ "));
+    await evaluate(`{
+      const slider = document.querySelector("#timeline");
+      slider.value = ${before};
+      slider.dispatchEvent(new Event("input"));
+    }`);
+    assert.equal(await evaluate(consoleShows("echo kept")), false);
+    await type("cat note\r");
+    await until("the error", consoleShows("cat: cannot open note"));
+    assert.ok(await evaluate(`!document.querySelector("#other").hidden`));
   },
 
   async "it fits a narrow window"() {

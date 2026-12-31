@@ -146,6 +146,9 @@ export class Engine {
     return this.bytes(this.wasm.rv_save());
   }
 
+  // What is shown. `isa` names the instruction set, `zero` is the number of the
+  // register that is always zero, or null if there is none, and `sp` the
+  // number of the stack pointer.
   state() {
     const state = JSON.parse(this.text(this.wasm.rv_state()));
     state.pc = BigInt(`0x${state.pc}`);

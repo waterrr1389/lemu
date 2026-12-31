@@ -48,6 +48,12 @@ may change the interface.
   `controls` are its system registers by name, `Hart.privilege` is the exception
   level, and `send_interrupt` takes the number of a shared peripheral interrupt
   and no hart.
+- The web page opens ELF files for AArch64 and saved executions of them, on the
+  board `virt`, alone or with a disk. What it does with a program for RISC-V it
+  does with them: it goes back, follows a value to where it came from, begins
+  another future, finds the cause of a failure, shows the calls, and names the
+  programs on a disk of xv6. The line beside the program names the instruction
+  set with the board.
 - `Computer::resumed_stack_pointer_of`, for machines whose traps change the
   stack pointer: calls are followed by the one that the return from a trap
   restores.
@@ -82,6 +88,9 @@ may change the interface.
   `aarch64::disassemble` gives one instead of a string.
 - Breaking: `Inspect::disassemble` gives an `Asm` instead of a string, and
   `Inspect::disk` gives the disk where `has_disk` told whether there is one.
+- The web page names the calls that led to a position by their functions,
+  without the offset at which a trap entered one, as `stack` of `lemu debug`
+  does.
 - Breaking: `BOARDS` of the Python bindings has the boards by instruction set,
   as a `dict[str, dict[str, str]]`, since both sets have a board `virt`. Its keys
   are the values of `Machine.instruction_set`, and `lemu.BOARDS["riscv"]` is what
