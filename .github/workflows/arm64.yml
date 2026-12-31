@@ -1,0 +1,36 @@
+name: arm64
+
+# An arm64 processor as the judge of the AArch64 machine. Branches named hw/ are for
+# those who have none: pushing one runs only this.
+on:
+  push:
+    branches: [main, "hw/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # GitHub does not promise a processor, so the log says which one judged.
+      - run: |
+          grep -m 1 Features /proc/cpuinfo
+          grep -m 1 'CPU part' /proc/cpuinfo
+          uname -r
+          getconf PAGESIZE
+          rustc -V
+      - run: |
+          mkdir -p target
+          cc -O1 -o target/stepper crates/lemu/tests/aarch64-native/stepper.c
+          LEMU_STEPPER=target/stepper cargo test --release --test aarch64_native --locked -- --ignored --nocapture
