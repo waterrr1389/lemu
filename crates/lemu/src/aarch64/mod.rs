@@ -11,6 +11,7 @@ mod device;
 mod device_tree;
 mod explain;
 mod gic;
+mod gic3;
 pub mod inst;
 mod interpreter;
 mod interrupts;
@@ -23,5 +24,5 @@ mod timer;
 
 pub use assembly::disassemble;
 pub use board::Board;
-pub use device::{Device, Gic, Pl011};
+pub use device::{Device, Gic, Gic3, Pl011};
 pub use machine::{Config, Exception, Input, Machine, RAM_BASE};

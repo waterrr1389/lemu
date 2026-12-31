@@ -230,6 +230,37 @@ What its GICv2 does where the specification leaves a choice:
 - An interrupt can be sent from outside by the number of its SPI. It is pending
   until it is acknowledged, as after a write to `GICD_ISPENDR`.
 
+A machine can have a GICv3 instead. It is one device: the distributor, and from offset
+0xa0000 on a redistributor of 128 KiB for each processor. Elsewhere in its range an
+access is an external abort. Its CPU interface is in the system registers `ICC_*`, which
+exist only in a machine that has one, and `ID_AA64PFR0_EL1` tells so. The values are
+state of the controller and not of the processor, because interrupts depend on them. So
+an instruction that acknowledges or ends an interrupt reports the active priorities as
+registers that it has written, and only an instruction acknowledges: who looks at
+`ICC_IAR1_EL1` from outside sees what a read would give, and changes nothing.
+
+What the GICv3 does where the specification leaves a choice:
+
+- It has one Security state (`GICD_CTLR.DS` is 1), affinity routing only, no LPIs and no
+  interrupts for any one of several processors. `ICC_SRE_EL1` is always 7.
+- Interrupts, priorities and least binary points are those of the GICv2. Group 0 is
+  always an FIQ, and SGIs have to be enabled.
+- Of what is UNPREDICTABLE, a write to `ICC_EOIR<n>_EL1` of an interrupt that is not the
+  last one that was acknowledged gives up the highest priority in use all the same. One
+  to `ICC_DIR_EL1` without `EOImode` has no effect.
+- `GICR_ICFGR1` is 0 and cannot be changed: PPIs are level-sensitive.
+- If `GICD_CTLR` disables a group, its interrupts do not count, and those of the other
+  group come. If only `ICC_IGRPEN<n>_EL1` disables it, its most important interrupt hides
+  what is less important, as in QEMU.
+- An SPI for an affinity that no processor has stays pending and reaches nobody.
+  `Interrupt_Routing_Mode` can be written and has no effect.
+- While `GICR_WAKER.ProcessorSleep` is 1, which it is after a reset, a processor gets no
+  interrupt and can acknowledge none.
+- `CPU_ON` resets the CPU interface of the processor that it starts, and changes nothing
+  in its redistributor.
+- An access of a size that a register does not have reads as 0 and is ignored, as is one
+  to an offset without a register.
+
 What the board `virt` for AArch64 does:
 
 - The interrupts of the timers are 30 for the physical and 27 for the virtual one.

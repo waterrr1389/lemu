@@ -36,8 +36,43 @@ pub const VBAR: u16 = number(3, 0, 12, 0, 0);
 const MIDR: u16 = number(3, 0, 0, 0, 0);
 /// Which core this is.
 const MPIDR: u16 = number(3, 0, 0, 0, 5);
+/// What the processor has. Field GIC tells of the system registers of a GICv3.
+pub const PFR0: u16 = number(3, 0, 0, 4, 0);
 const DCZID: u16 = number(3, 3, 0, 0, 7);
 pub const ISR: u16 = number(3, 0, 12, 1, 0);
+// The CPU interface of a GICv3. No other register has a number between those of the
+// second and of the last one.
+pub const ICC_PMR: u16 = number(3, 0, 4, 6, 0);
+pub const ICC_IAR0: u16 = number(3, 0, 12, 8, 0);
+pub const ICC_EOIR0: u16 = number(3, 0, 12, 8, 1);
+pub const ICC_HPPIR0: u16 = number(3, 0, 12, 8, 2);
+pub const ICC_BPR0: u16 = number(3, 0, 12, 8, 3);
+pub const ICC_AP0R0: u16 = number(3, 0, 12, 8, 4);
+pub const ICC_AP1R0: u16 = number(3, 0, 12, 9, 0);
+pub const ICC_DIR: u16 = number(3, 0, 12, 11, 1);
+pub const ICC_RPR: u16 = number(3, 0, 12, 11, 3);
+pub const ICC_SGI1R: u16 = number(3, 0, 12, 11, 5);
+pub const ICC_ASGI1R: u16 = number(3, 0, 12, 11, 6);
+pub const ICC_SGI0R: u16 = number(3, 0, 12, 11, 7);
+pub const ICC_IAR1: u16 = number(3, 0, 12, 12, 0);
+pub const ICC_EOIR1: u16 = number(3, 0, 12, 12, 1);
+pub const ICC_HPPIR1: u16 = number(3, 0, 12, 12, 2);
+pub const ICC_BPR1: u16 = number(3, 0, 12, 12, 3);
+pub const ICC_CTLR: u16 = number(3, 0, 12, 12, 4);
+pub const ICC_SRE: u16 = number(3, 0, 12, 12, 5);
+pub const ICC_IGRPEN0: u16 = number(3, 0, 12, 12, 6);
+pub const ICC_IGRPEN1: u16 = number(3, 0, 12, 12, 7);
+/// Those of them that keep something.
+pub const INTERFACE_STATE: [u16; 8] = [
+    ICC_PMR,
+    ICC_BPR0,
+    ICC_AP0R0,
+    ICC_AP1R0,
+    ICC_BPR1,
+    ICC_CTLR,
+    ICC_IGRPEN0,
+    ICC_IGRPEN1,
+];
 pub const CNTKCTL: u16 = number(3, 0, 14, 1, 0);
 pub const CNTPCT: u16 = number(3, 3, 14, 0, 1);
 pub const CNTVCT: u16 = number(3, 3, 14, 0, 2);
@@ -96,6 +131,8 @@ const SCTLR_KEPT: u64 = SCTLR_M
 const FPCR_KEPT: u64 = 0x1f << 22;
 /// The same for `FPSR`: QC, and what has happened, IDC, IXC, UFC, OFC, DZC and IOC.
 const FPSR_KEPT: u64 = 1 << 27 | 1 << 7 | 0x1f;
+/// ID_AA64PFR0_EL1.GIC: there are the system registers of a GICv3.
+pub const PFR0_GIC: u64 = 1 << 24;
 
 // Bits of CNTKCTL_EL1, which let EL0 use the physical and virtual counters and
 // timers.
@@ -237,6 +274,7 @@ const ROWS: &[Register] = {
         row((3, 0, 4, 1, 0),   "sp_el0", Both, Nothing, 0, ALL),
         row((3, 0, 4, 2, 0),   "spsel", Both, Nothing, 1, 1),
         row((3, 0, 4, 2, 2),   "currentel", RO, Nothing, 1 << 2, 1 << 2),
+        row((3, 0, 4, 6, 0),   "icc_pmr_el1", Both, Nothing, 0, 0xf8),
         row((3, 0, 5, 1, 0),   "afsr0_el1", Both, Nothing, 0, 0),
         row((3, 0, 5, 1, 1),   "afsr1_el1", Both, Nothing, 0, 0),
         row((3, 0, 5, 2, 0),   "esr_el1", Both, Nothing, 0, LOW),
@@ -247,6 +285,27 @@ const ROWS: &[Register] = {
         row((3, 0, 10, 3, 0),  "amair_el1", Both, Nothing, 0, 0),
         row((3, 0, 12, 0, 0),  "vbar_el1", Both, Nothing, 0, ALL << 11),
         row((3, 0, 12, 1, 0),  "isr_el1", RO, Nothing, 0, 0),
+        // The interrupt controller has the values of these and of `icc_pmr_el1`, also
+        // those after a reset. A machine without a GICv3 does not have them at all.
+        row((3, 0, 12, 8, 0),  "icc_iar0_el1", RO, Nothing, 0, 0),
+        row((3, 0, 12, 8, 1),  "icc_eoir0_el1", Write, Nothing, 0, 0),
+        row((3, 0, 12, 8, 2),  "icc_hppir0_el1", RO, Nothing, 0, 0),
+        row((3, 0, 12, 8, 3),  "icc_bpr0_el1", Both, Nothing, 0, 7),
+        row((3, 0, 12, 8, 4),  "icc_ap0r0_el1", Both, Nothing, 0, LOW),
+        row((3, 0, 12, 9, 0),  "icc_ap1r0_el1", Both, Nothing, 0, LOW),
+        row((3, 0, 12, 11, 1), "icc_dir_el1", Write, Nothing, 0, 0),
+        row((3, 0, 12, 11, 3), "icc_rpr_el1", RO, Nothing, 0, 0),
+        row((3, 0, 12, 11, 5), "icc_sgi1r_el1", Write, Nothing, 0, 0),
+        row((3, 0, 12, 11, 6), "icc_asgi1r_el1", Write, Nothing, 0, 0),
+        row((3, 0, 12, 11, 7), "icc_sgi0r_el1", Write, Nothing, 0, 0),
+        row((3, 0, 12, 12, 0), "icc_iar1_el1", RO, Nothing, 0, 0),
+        row((3, 0, 12, 12, 1), "icc_eoir1_el1", Write, Nothing, 0, 0),
+        row((3, 0, 12, 12, 2), "icc_hppir1_el1", RO, Nothing, 0, 0),
+        row((3, 0, 12, 12, 3), "icc_bpr1_el1", Both, Nothing, 0, 7),
+        row((3, 0, 12, 12, 4), "icc_ctlr_el1", Both, Nothing, 0, 3),
+        row((3, 0, 12, 12, 5), "icc_sre_el1", Both, Nothing, 0, 0),
+        row((3, 0, 12, 12, 6), "icc_igrpen0_el1", Both, Nothing, 0, 1),
+        row((3, 0, 12, 12, 7), "icc_igrpen1_el1", Both, Nothing, 0, 1),
         row((3, 0, 13, 0, 1),  "contextidr_el1", Both, Nothing, 0, LOW),
         row((3, 0, 13, 0, 4),  "tpidr_el1", Both, Nothing, 0, ALL),
         // The event stream ends the wait of a `WFE`.
@@ -300,6 +359,12 @@ pub fn is_for_translation(number: u16) -> bool {
     matches!(number, SCTLR | TTBR0 | TTBR1 | TCR | MAIR)
 }
 
+/// Whether a register belongs to the CPU interface of a GICv3.
+pub fn is_of_interface(number: u16) -> bool {
+    let is_one = number == ICC_PMR || (ICC_IAR0..=ICC_IGRPEN1).contains(&number);
+    is_one && find(number).is_some()
+}
+
 /// Whether a number is one that later versions of the architecture may give to
 /// another identification register. Until then it reads as zero. The first
 /// eight, next to `MIDR_EL1`, are no such numbers.
@@ -334,8 +399,15 @@ fn allowed<const NUMBER: u16>(core: &Core, bits: u64) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Whether the present exception level may read or write a register.
-pub fn check(core: &Core, number: u16, writes: bool) -> Result<(), Refusal> {
+/// Whether the present exception level may read or write a register. `has_interface`
+/// tells whether the machine has the CPU interface of a GICv3. It is asked only for
+/// those registers, because it takes a search.
+pub fn check(
+    core: &Core,
+    number: u16,
+    writes: bool,
+    has_interface: impl FnOnce() -> bool,
+) -> Result<(), Refusal> {
     let Some(place) = find(number) else {
         return match is_reserved(number) && core.el == 1 && !writes {
             true => Ok(()),
@@ -350,7 +422,8 @@ pub fn check(core: &Core, number: u16, writes: bool) -> Result<(), Refusal> {
         Use::None => false,
     };
     // The stack pointer in use has no other name.
-    if !exists || number == SP_EL0 && core.spsel == 0 {
+    if !exists || number == SP_EL0 && core.spsel == 0 || is_of_interface(number) && !has_interface()
+    {
         return Err(Refusal::Undefined);
     }
     if matches!(number, FPCR | FPSR) && !has_vectors(core) {

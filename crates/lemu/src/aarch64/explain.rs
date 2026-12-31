@@ -5,7 +5,10 @@ use super::{
     inst::{Alu, Exception, Inst, Jump, Op, Update, Width},
     machine::{FIRST_VECTOR, REGISTERS, SP},
     semantics::{Hart, Made, Way, execute_any},
-    sysreg::{CURRENT_EL, ELR, NZCV, PAR, SP_EL0, SP_EL1, SPSEL, SPSR},
+    sysreg::{
+        CURRENT_EL, ELR, ICC_HPPIR0, ICC_HPPIR1, ICC_IAR0, ICC_IAR1, ICC_RPR, NZCV, PAR, SP_EL0,
+        SP_EL1, SPSEL, SPSR,
+    },
 };
 use crate::{Access, AccessKind, Derivation, Explanation, Flow, Location, Step};
 
@@ -188,6 +191,16 @@ impl Tracker<'_> {
         }
     }
 
+    /// The registers that an access of another one has changed. These are only ones that
+    /// show the state of the interrupt controller.
+    fn others_changed(&mut self, accessed: u16) {
+        for &(number, _) in &self.step.controls {
+            if number != accessed {
+                self.write(self.control_at(number), Derivation::Device.into());
+            }
+        }
+    }
+
     /// The stack pointer, if another one has come into use.
     fn stack_pointer_changed(&mut self) {
         let sp = |r: &(u8, u64)| r.0 == SP;
@@ -353,10 +366,16 @@ impl Hart for Tracker<'_> {
     }
 
     fn control(&mut self, number: u16) -> Result<Value, Stopped> {
-        Ok(self.read(self.control_at(number)))
+        self.others_changed(number);
+        Ok(match number {
+            // They have no value of their own, but show what the controller has found.
+            ICC_IAR0 | ICC_IAR1 | ICC_HPPIR0 | ICC_HPPIR1 | ICC_RPR => Derivation::Device.into(),
+            _ => self.read(self.control_at(number)),
+        })
     }
     fn set_control(&mut self, number: u16, value: Value) -> Result<(), Stopped> {
         self.write(self.control_at(number), value);
+        self.others_changed(number);
         self.stack_pointer_changed();
         Ok(())
     }

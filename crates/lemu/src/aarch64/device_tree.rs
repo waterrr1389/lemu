@@ -1,6 +1,6 @@
 //! Tells an operating system what the machine has.
 
-use super::{Config, Device, gic};
+use super::{Config, Device, gic, gic3};
 use crate::device_tree::Tree;
 use std::ops::Range;
 
@@ -11,7 +11,8 @@ const GIC: u32 = 2;
 
 /// An interrupt that is there as long as its line is high.
 const HIGH: u32 = 4;
-/// Where the flags of a PPI have a bit for each processor that has it.
+/// Where the flags of a PPI have a bit for each processor that has it, if the
+/// controller is a GICv2.
 const PROCESSORS: u32 = 8;
 
 /// The devicetree of a machine that has its RAM disk at `initrd`.
@@ -86,8 +87,12 @@ pub(super) fn device_tree(config: &Config, initrd: Option<&Range<u64>>) -> Vec<u
                 // For the secure, physical and virtual timer and that of EL2, in this
                 // order. The machine has the second and the third.
                 let ppis = [13, 14, 11, 10];
-                let all = (1 << config.harts) - 1;
-                let ppis = ppis.map(|ppi| [1, ppi, all << PROCESSORS | HIGH]);
+                let is_gic3 = |device: &(u64, u64, Device)| matches!(device.2, Device::Gic3(_));
+                let processors = match config.devices.iter().any(is_gic3) {
+                    true => 0,
+                    false => (1 << config.harts) - 1,
+                };
+                let ppis = ppis.map(|ppi| [1, ppi, processors << PROCESSORS | HIGH]);
                 tree.numbers("interrupts", &ppis.concat());
                 tree.property("always-on", &[]);
             });
@@ -118,6 +123,22 @@ pub(super) fn device_tree(config: &Config, initrd: Option<&Range<u64>>) -> Vec<u
                         (addr, gic::DISTRIBUTOR_END),
                         (interface, gic::SIZE - gic::INTERFACE),
                     ]);
+                    tree.numbers("#interrupt-cells", &[3]);
+                    tree.numbers("#address-cells", &[0]);
+                    tree.property("interrupt-controller", &[]);
+                    tree.numbers("phandle", &[GIC]);
+                }),
+                Device::Gic3(_) => tree.node(&format!("intc@{addr:x}"), |tree| {
+                    tree.texts("compatible", &["arm,gic-v3"]);
+                    let cores = u64::from(config.harts);
+                    tree.ranges(&[
+                        (addr, gic3::DISTRIBUTOR_END),
+                        (
+                            addr + gic3::REDISTRIBUTORS,
+                            cores * gic3::REDISTRIBUTOR_SIZE,
+                        ),
+                    ]);
+                    tree.numbers("#redistributor-regions", &[1]);
                     tree.numbers("#interrupt-cells", &[3]);
                     tree.numbers("#address-cells", &[0]);
                     tree.property("interrupt-controller", &[]);
@@ -214,6 +235,50 @@ mod tests {
             assert!(!found.contains_key(path), "{path}");
         }
         assert!(!found.contains_key("/cpus/cpu@0/enable-method"));
+    }
+
+    /// By `Documentation/devicetree/bindings/interrupt-controller/arm,gic-v3.yaml` of
+    /// Linux, the flags of a PPI have no processors, and one region can have all
+    /// redistributors.
+    #[test]
+    fn it_describes_a_gicv3() {
+        let numbers =
+            |numbers: &[u32]| -> Vec<u8> { numbers.iter().flat_map(|n| n.to_be_bytes()).collect() };
+        for (harts, redistributors) in [(1, 0x2_0000), (3, 0x6_0000)] {
+            let gicv3 = Config {
+                harts,
+                ..Config::virt_gicv3()
+            };
+            let mut found = properties(&device_tree(&gicv3, None));
+            for (path, value) in [
+                ("/intc@8000000/compatible", b"arm,gic-v3\0".to_vec()),
+                (
+                    "/intc@8000000/reg",
+                    numbers(&[0, 0x800_0000, 0, 0x1_0000, 0, 0x80a_0000, 0, redistributors]),
+                ),
+                ("/intc@8000000/#redistributor-regions", numbers(&[1])),
+                (
+                    "/timer/interrupts",
+                    numbers(&[1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 10, 4]),
+                ),
+            ] {
+                assert_eq!(found.remove(path), Some(value), "{path}");
+            }
+            // Everything else is as with a GICv2.
+            let gicv2 = Config {
+                harts,
+                ..Config::virt()
+            };
+            let mut others = properties(&device_tree(&gicv2, None));
+            for path in [
+                "/intc@8000000/compatible",
+                "/intc@8000000/reg",
+                "/timer/interrupts",
+            ] {
+                others.remove(path);
+            }
+            assert_eq!(found, others);
+        }
     }
 
     #[test]

@@ -9,8 +9,8 @@ use super::{
     paging::{ALIGNMENT, EXTERNAL, EXTERNAL_ON_WALK, Leaf, Use, failed_par},
     semantics::{Hart, Made, Way, execute, execute_any, extend},
     sysreg::{
-        self, CURRENT_EL, DAIF, ELR, ESR, FAR, IL, NZCV, Operation, PAR, Refusal, SCTLR, SCTLR_A,
-        SCTLR_C, SCTLR_NTWE, SCTLR_NTWI, SCTLR_SA, SCTLR_SA0, SPSEL, SPSR,
+        self, CURRENT_EL, DAIF, ELR, ESR, FAR, IL, INTERFACE_STATE, NZCV, Operation, PAR, Refusal,
+        SCTLR, SCTLR_A, SCTLR_C, SCTLR_NTWE, SCTLR_NTWI, SCTLR_SA, SCTLR_SA0, SPSEL, SPSR,
     },
 };
 use crate::{
@@ -1151,6 +1151,43 @@ impl<O: Observer<Machine>> Active<'_, O> {
         Ok(())
     }
 
+    /// Reads a register of the CPU interface of a GICv3, which may acknowledge an
+    /// interrupt.
+    #[cold]
+    fn read_interface(&mut self, number: u16) -> u64 {
+        let before = self.interface();
+        let accessor = self.machine.accessor();
+        let gic = self.machine.gic3_mut().expect("it has the register");
+        let value = gic.read_control(accessor.core, number, accessor.timers[accessor.core]);
+        self.machine.reconsider_interrupts();
+        self.report_interface(before, number);
+        value
+    }
+
+    #[cold]
+    fn write_interface(&mut self, number: u16, value: u64) {
+        let before = self.interface();
+        self.machine.write_control(number, value);
+        self.machine.reconsider_interrupts();
+        self.observer.control(number, value);
+        self.report_interface(before, number);
+    }
+
+    /// What the registers of the CPU interface have that keep something.
+    fn interface(&self) -> [Option<u64>; INTERFACE_STATE.len()] {
+        INTERFACE_STATE.map(|number| self.machine.read_control(&self.machine.core, number))
+    }
+
+    /// Reports those of them that an access of another one has changed.
+    fn report_interface(&mut self, before: [Option<u64>; INTERFACE_STATE.len()], accessed: u16) {
+        for (number, before) in INTERFACE_STATE.into_iter().zip(before) {
+            let now = self.machine.read_control(&self.machine.core, number);
+            if number != accessed && now != before {
+                self.report_control(number);
+            }
+        }
+    }
+
     /// The encoding of the instruction that is being executed.
     fn encoding(&self) -> u32 {
         match self.decoded(self.machine.core.pc) {
@@ -1396,16 +1433,26 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
     }
 
     fn control(&mut self, number: u16) -> Result<u64, Stopped> {
-        let core = &self.machine.core;
-        if let Err(refusal) = sysreg::check(core, number, false) {
+        let machine = &self.machine;
+        let core = &machine.core;
+        let has_interface = || machine.gic3().is_some();
+        if let Err(refusal) = sysreg::check(core, number, false, has_interface) {
             return Err(self.refuse(refusal));
+        }
+        if sysreg::is_of_interface(number) {
+            return Ok(self.read_interface(number));
         }
         Ok(self.machine.read_control(core, number).unwrap_or(0))
     }
     fn set_control(&mut self, number: u16, value: u64) -> Result<(), Stopped> {
-        let core = &self.machine.core;
-        if let Err(refusal) = sysreg::check(core, number, true) {
+        let machine = &self.machine;
+        let has_interface = || machine.gic3().is_some();
+        if let Err(refusal) = sysreg::check(&machine.core, number, true, has_interface) {
             return Err(self.refuse(refusal));
+        }
+        if sysreg::is_of_interface(number) {
+            self.write_interface(number, value);
+            return Ok(());
         }
         let before = self.machine.core.spsel;
         self.machine.write_control(number, value);

@@ -5,7 +5,7 @@ use super::{
     machine::{Core, Machine},
     sysreg::{
         CNTP_CTL, CNTP_CVAL, CNTP_TVAL, CNTPCT, CNTV_CTL, CNTV_CVAL, CNTV_TVAL, CNTVCT, ISR,
-        MASK_F, MASK_I,
+        MASK_F, MASK_I, PFR0, PFR0_GIC, is_of_interface,
     },
 };
 use crate::STEPS_PER_TICK;
@@ -109,6 +109,11 @@ impl Machine {
                 Some(_) => MASK_I,
                 None => 0,
             },
+            PFR0 if self.gic3().is_some() => core.read(number)? | PFR0_GIC,
+            _ if is_of_interface(number) => {
+                let lines = core.lines(self.time());
+                self.gic3()?.control(core.id.into(), number, lines)
+            }
             _ => core.read(number)?,
         })
     }
@@ -118,6 +123,12 @@ impl Machine {
     pub(super) fn write_control(&mut self, number: u16, value: u64) -> bool {
         let compare = self.time().wrapping_add(value as i32 as u64);
         match number {
+            _ if is_of_interface(number) => {
+                let core = self.core.id.into();
+                let gic = self.gic3_mut();
+                gic.map(|gic| gic.set_control(core, number, value))
+                    .is_some()
+            }
             CNTP_TVAL => self.core.write(CNTP_CVAL, compare),
             CNTV_TVAL => self.core.write(CNTV_CVAL, compare),
             _ => self.core.write(number, value),

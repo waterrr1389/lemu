@@ -6,6 +6,7 @@ use super::{
     cache::Caches,
     device::Accessor,
     device_tree::device_tree,
+    gic3::Gic3,
     interrupts::{Controller, SPIS, Signal},
     paging::{EXTERNAL, Leaf, Use},
     sysreg::{
@@ -17,7 +18,9 @@ use super::{
 use crate::{
     Asm, Boot, Computer, Disk, Explanation, Flow, Idle, Inspect, InstructionSet, Isa, Observer,
     Page, Program, STEPS_PER_TICK, SavedInput, Snapshot, Source, Step, Stop, Trap, Turns,
-    aside::Aside, memory::Ram, turns::Order,
+    aside::Aside,
+    memory::Ram,
+    turns::{HARTS, Order},
 };
 use std::{collections::VecDeque, fmt, ops::Range};
 
@@ -695,6 +698,22 @@ impl Machine {
         devices.find_map(|(_, device)| device.controller())
     }
 
+    /// The controller if it is a GICv3, whose CPU interface is in system registers.
+    pub(super) fn gic3(&self) -> Option<&Gic3> {
+        self.devices.iter().find_map(|(_, device)| match device {
+            Device::Gic3(gic) => Some(gic),
+            _ => None,
+        })
+    }
+
+    pub(super) fn gic3_mut(&mut self) -> Option<&mut Gic3> {
+        let mut devices = self.devices.iter_mut();
+        devices.find_map(|(_, device)| match device {
+            Device::Gic3(gic) => Some(gic),
+            _ => None,
+        })
+    }
+
     fn gic_mut(&mut self) -> Option<&mut dyn Controller> {
         let mut devices = self.devices.iter_mut();
         devices.find_map(|(_, device)| device.controller_mut())
@@ -702,9 +721,14 @@ impl Machine {
 
     /// What a device may want to know about the core that accesses it.
     pub(super) fn accessor(&self) -> Accessor {
+        let time = self.time();
+        let mut timers = [0; HARTS as usize];
+        for core in self.cores() {
+            timers[usize::from(core.id)] = core.lines(time);
+        }
         Accessor {
             core: self.core.id.into(),
-            timers: self.core.lines(self.time()),
+            timers,
         }
     }
 
@@ -951,7 +975,10 @@ impl Computer for Machine {
     }
     fn controls(&self) -> Vec<(u16, String)> {
         // The others never change or show something else.
-        let rows = TABLE.iter().filter(|row| row.kept != 0);
+        let has_interface = self.gic3().is_some();
+        let rows = TABLE
+            .iter()
+            .filter(|row| row.kept != 0 && (has_interface || !sysreg::is_of_interface(row.number)));
         rows.map(|row| (row.number, row.name.into())).collect()
     }
     fn read(&self, addr: u64, buf: &mut [u8]) -> bool {

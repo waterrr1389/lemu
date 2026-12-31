@@ -21,6 +21,9 @@ may change the interface.
   virtio disks, a devicetree, PSCI over `HVC`, by which a program starts the other
   cores, and semihosting, by which it can print and end with an exit code. The addresses and interrupts are those of the
   `virt` machine of QEMU.
+- `aarch64::Gic3` is a GICv3 interrupt controller, with distributor and
+  redistributors in memory and its CPU interface in the system registers `ICC_*`.
+  `aarch64::Config::virt_gicv3` is the board `virt` with it.
 - `Program` loads ELF files for AArch64, and `Boot`, `Inspect` and saved
   executions work with their machine.
 - `Program::load` takes the `Image` of a Linux kernel for AArch64, which it knows by

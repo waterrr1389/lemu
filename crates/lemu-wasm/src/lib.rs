@@ -26,8 +26,8 @@ use std::cell::RefCell;
     reason = "a page has one, which stays where it is"
 )]
 enum Open {
-    Riscv(Session<riscv::Machine>),
-    Aarch64(Session<aarch64::Machine>),
+    Riscv(Box<Session<riscv::Machine>>),
+    Aarch64(Box<Session<aarch64::Machine>>),
 }
 
 /// A saved session that is being opened, likewise.
@@ -36,8 +36,8 @@ enum Open {
     reason = "a page has one, which stays where it is"
 )]
 enum Opening {
-    Riscv(Reopening<riscv::Machine>),
-    Aarch64(Reopening<aarch64::Machine>),
+    Riscv(Box<Reopening<riscv::Machine>>),
+    Aarch64(Box<Reopening<aarch64::Machine>>),
 }
 
 /// Does the same with a value of either kind.
@@ -133,8 +133,12 @@ pub extern "C" fn rv_open() -> *const u8 {
     let open = || -> Result<Open, String> {
         let program = Program::load(&name, file)?;
         Ok(match program.instruction_set() {
-            InstructionSet::Riscv(_) => Open::Riscv(Session::start(program, file, &board, disk)?),
-            InstructionSet::Aarch64 => Open::Aarch64(Session::start(program, file, &board, disk)?),
+            InstructionSet::Riscv(_) => {
+                Open::Riscv(Box::new(Session::start(program, file, &board, disk)?))
+            }
+            InstructionSet::Aarch64 => {
+                Open::Aarch64(Box::new(Session::start(program, file, &board, disk)?))
+            }
         })
     };
     opened(open())
@@ -148,8 +152,8 @@ pub extern "C" fn rv_open_saved() -> *const u8 {
         let saved = Saved::from_bytes(&take())?;
         let program = Program::load(&saved.source.name, &saved.source.file)?;
         Ok(match program.instruction_set() {
-            InstructionSet::Riscv(_) => Opening::Riscv(Session::reopen(saved)?),
-            InstructionSet::Aarch64 => Opening::Aarch64(Session::reopen(saved)?),
+            InstructionSet::Riscv(_) => Opening::Riscv(Box::new(Session::reopen(saved)?)),
+            InstructionSet::Aarch64 => Opening::Aarch64(Box::new(Session::reopen(saved)?)),
         })
     };
     match open() {
@@ -182,8 +186,8 @@ pub extern "C" fn rv_work(steps: u64) -> bool {
             return true;
         }
         Ok(true) => opened(match opening {
-            Opening::Riscv(opening) => opening.finish().map(Open::Riscv),
-            Opening::Aarch64(opening) => opening.finish().map(Open::Aarch64),
+            Opening::Riscv(opening) => opening.finish().map(|open| Open::Riscv(Box::new(open))),
+            Opening::Aarch64(opening) => opening.finish().map(|open| Open::Aarch64(Box::new(open))),
         }),
         Err(error) => give(error.into_bytes()),
     };

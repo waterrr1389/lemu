@@ -1,6 +1,6 @@
 //! Machines that are ready to use, by name.
 
-use super::{Config, Device, Gic, RAM_BASE, gic};
+use super::{Config, Device, Gic, Gic3, RAM_BASE, gic, gic3};
 use crate::{Disk, Turns};
 
 const GIC: u64 = 0x800_0000;
@@ -47,11 +47,23 @@ impl Config {
     /// semihosting. The addresses and interrupts are those of the `virt` machine of
     /// QEMU.
     pub fn virt() -> Self {
+        Self::virt_with(|wires| (gic::SIZE, Device::Gic(Gic::new(wires))))
+    }
+
+    /// The same with a GICv3 in place of the GICv2, as QEMU has it with
+    /// `gic-version=3,its=off`.
+    pub fn virt_gicv3() -> Self {
+        Self::virt_with(|wires| (gic3::SIZE, Device::Gic3(Gic3::new(wires))))
+    }
+
+    /// `controller` makes the interrupt controller with these wires, and tells how many
+    /// bytes it has.
+    fn virt_with(controller: impl FnOnce(Vec<(u8, u64)>) -> (u64, Device)) -> Self {
         let places = (0..PLACES).map(|i| (DISKS + PLACE * i, 16 + i as u8));
         let wires = places.clone().map(|(addr, spi)| (spi, addr));
-        let gic = Gic::new([(1, UART)].into_iter().chain(wires).collect());
+        let (size, gic) = controller([(1, UART)].into_iter().chain(wires).collect());
         let mut devices = vec![
-            (GIC, gic::SIZE, Device::Gic(gic)),
+            (GIC, size, gic),
             (UART, 0x1000, Device::Uart(Default::default())),
         ];
         devices.extend(places.map(|(addr, _)| (addr, PLACE, Device::Disk(Disk::default()))));

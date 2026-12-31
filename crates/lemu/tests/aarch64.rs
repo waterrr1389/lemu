@@ -473,8 +473,12 @@ const SYSTEM_REGISTERS: &str = "
     id_aa64isar1_el1 id_aa64isar2_el1 id_aa64mmfr0_el1 id_aa64mmfr1_el1 id_aa64mmfr2_el1
     dbgbvr0_el1 dbgbcr0_el1 dbgwvr0_el1 dbgwcr0_el1 dbgbvr1_el1 dbgbcr1_el1 dbgwvr1_el1 dbgwcr1_el1
     id_aa64dfr0_el1 mdscr_el1 oslar_el1 oslsr_el1 osdlr_el1 sctlr_el1 actlr_el1 amair_el1
-    afsr0_el1 afsr1_el1 cpacr_el1 ttbr0_el1 ttbr1_el1 tcr_el1 mair_el1 vbar_el1 esr_el1
+    icc_pmr_el1 afsr0_el1 afsr1_el1 cpacr_el1 ttbr0_el1 ttbr1_el1 tcr_el1 mair_el1 vbar_el1 esr_el1
     far_el1 elr_el1 spsr_el1 par_el1 sp_el0 spsel currentel daif nzcv isr_el1
+    icc_iar0_el1 icc_eoir0_el1 icc_hppir0_el1 icc_bpr0_el1 icc_ap0r0_el1 icc_ap1r0_el1
+    icc_dir_el1 icc_rpr_el1 icc_sgi1r_el1 icc_asgi1r_el1 icc_sgi0r_el1 icc_iar1_el1
+    icc_eoir1_el1 icc_hppir1_el1 icc_bpr1_el1 icc_ctlr_el1 icc_sre_el1 icc_igrpen0_el1
+    icc_igrpen1_el1
     contextidr_el1 tpidr_el1 tpidr_el0 tpidrro_el0 ctr_el0 dczid_el0 clidr_el1 ccsidr_el1
     csselr_el1 cntfrq_el0 cntpct_el0 cntvct_el0 cntp_tval_el0 cntp_ctl_el0 cntp_cval_el0
     cntv_tval_el0 cntv_ctl_el0 cntv_cval_el0 cntkctl_el1 fpcr fpsr";
@@ -655,6 +659,55 @@ const ALIASES: &str = "
     stadd staddl staddb staddlh stclr steor stset stsmax stsmin stumax stumin
     movz movn orr orn and sub subs sbc extr csinc csinv csneg madd msub smaddl umsubl hint sys
     ldadd ldaddal swp";
+
+/// The registers of the CPU interface of a GICv3 (IHI 0069G, 12.2), which are too few
+/// for random words to find each. A name is written where the register allows the access.
+#[test]
+#[ignore = "needs aarch64-linux-gnu-objdump"]
+fn registers_of_a_gicv3_have_the_names_of_objdump() {
+    // CRn, CRm and op2, and whether it can be read and written.
+    let registers = [
+        (4, 6, 0, true, true),
+        (12, 8, 0, true, false),
+        (12, 8, 1, false, true),
+        (12, 8, 2, true, false),
+        (12, 8, 3, true, true),
+        (12, 8, 4, true, true),
+        (12, 9, 0, true, true),
+        (12, 11, 1, false, true),
+        (12, 11, 3, true, false),
+        (12, 11, 5, false, true),
+        (12, 11, 6, false, true),
+        (12, 11, 7, false, true),
+        (12, 12, 0, true, false),
+        (12, 12, 1, false, true),
+        (12, 12, 2, true, false),
+        (12, 12, 3, true, true),
+        (12, 12, 4, true, true),
+        (12, 12, 5, true, true),
+        (12, 12, 6, true, true),
+        (12, 12, 7, true, true),
+    ];
+    let mut words = vec![];
+    for (i, (crn, crm, op2, reads, writes)) in (0..).zip(registers) {
+        let register = crn << 12 | crm << 8 | op2 << 5 | i;
+        words.extend(reads.then_some(0xd538_0000 | register));
+        words.extend(writes.then_some(0xd518_0000 | register));
+    }
+    let count = |first: u32| words.iter().filter(|&word| word >> 20 == first).count();
+    assert_eq!((count(0xd53), count(0xd51)), (14, 15));
+    let dir = std::env::temp_dir().join(format!("lemu-gicv3-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let theirs = objdump(&words, &dir);
+    std::fs::remove_dir_all(&dir).unwrap();
+    for (raw, theirs) in words.into_iter().zip(theirs) {
+        assert_eq!(disassemble(raw, BASE, |_| None).to_string(), theirs);
+        assert!(
+            theirs.contains(" icc_") || theirs.contains(", icc_"),
+            "{theirs}"
+        );
+    }
+}
 
 #[test]
 #[ignore = "needs aarch64-linux-gnu-objdump and llvm-mc"]

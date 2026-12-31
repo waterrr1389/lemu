@@ -290,7 +290,8 @@ impl Machine {
         }
     }
 
-    /// Turns a core on, as after a reset but for its first argument.
+    /// Turns a core on, as after a reset but for its first argument. The CPU interface of
+    /// a GICv3 is a part of the core.
     pub(super) fn start_core(
         &mut self,
         hart: u64,
@@ -310,6 +311,9 @@ impl Machine {
         core.on = true;
         core.regs[0] = argument;
         self.parked[usize::from(hart)] = Some(Box::new(core));
+        if let Some(gic) = self.gic3_mut() {
+            gic.reset_interface(hart.into());
+        }
         Ok(hart)
     }
 
