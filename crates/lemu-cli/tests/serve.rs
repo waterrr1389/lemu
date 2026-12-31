@@ -577,3 +577,33 @@ fn a_character_that_a_debugger_prints_has_no_address() {
         "{trace}"
     );
 }
+
+#[test]
+fn a_kernel_is_loaded_with_its_ram_disk_and_its_command_line() {
+    const PROGRAMS: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../lemu/tests/aarch64-programs"
+    );
+    let printed = std::fs::read_to_string(format!("{PROGRAMS}/image.txt")).unwrap();
+    let disk = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("serve.initrd");
+    std::fs::write(&disk, "a text from the RAM disk\nand its last line\n").unwrap();
+    let mut client = Client::new();
+    let mut options = json!({
+        "path": format!("{PROGRAMS}/image.bin"),
+        "initrd": disk,
+        "append": "console=ttyAMA0 name=\"two words\"",
+    });
+    let loaded = client.call("load", options.clone());
+    assert_eq!(
+        (&loaded["isa"], &loaded["board"]),
+        (&json!("AArch64"), &json!("virt"))
+    );
+    let ended = client.call("run", json!({}));
+    let reason = ended["stopped"].as_str().unwrap();
+    assert!(reason.contains("exit code 0"), "{ended}");
+    assert_eq!(client.call("output", json!({}))["output"], printed);
+
+    options["rv64"] = json!(true);
+    let error = client.fail("load", options);
+    assert!(error.contains("this is a kernel for AArch64"), "{error}");
+}

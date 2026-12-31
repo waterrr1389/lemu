@@ -27,6 +27,11 @@ const EXPECTED: [(&str, u8, u64); 9] = [
     ("cores", 3, 0),
 ];
 
+/// The program that is started as a kernel, and what it is given.
+const KERNEL: &str = "image.bin";
+const INITRD: &str = "a text from the RAM disk\nand its last line\n";
+const ARGUMENTS: &str = "console=ttyAMA0 name=\"two words\"";
+
 fn file(name: &str) -> PathBuf {
     PathBuf::from(format!("{PROGRAMS}/{name}"))
 }
@@ -66,6 +71,21 @@ fn programs_print_and_end_as_they_should() {
 }
 
 #[test]
+fn a_kernel_finds_what_its_boot_loader_passed_on() {
+    let source = Source {
+        initrd: Some(INITRD.into()),
+        arguments: Some(ARGUMENTS.into()),
+        ..source(std::fs::read(file(KERNEL)).unwrap())
+    };
+    let (program, mut machine) = source.machine::<Machine>().unwrap();
+    let segment = &program.segments[0];
+    assert!(segment.size > segment.data.len() as u64, "there is a .bss");
+    assert_eq!(machine.run(1_000_000), Stop::Halted(0));
+    let output = String::from_utf8(machine.take_output()).unwrap();
+    assert_eq!(output, printed("image"));
+}
+
+#[test]
 fn cores_do_the_same_whatever_their_turns_are() {
     let program = program("cores");
     for (mean, seed) in [
@@ -93,15 +113,15 @@ fn cores_do_the_same_whatever_their_turns_are() {
 #[test]
 #[ignore = "needs QEMU"]
 fn qemu_prints_and_ends_the_same() {
-    let run = |name: &str, harts: u8, input: &str| {
+    let run = |name: &str, kernel: &str, options: &[&str], input: &str| {
         let log = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.log"));
         let output = std::fs::File::create(&log).unwrap();
         let mut qemu = Command::new("qemu-system-aarch64")
             .args(["-M", "virt", "-cpu", "cortex-a57", "-semihosting"])
-            .args(["-smp", &harts.to_string()])
+            .args(options)
             .args(["-display", "none", "-serial", "stdio", "-monitor", "none"])
             .args(["-nic", "none", "-no-reboot", "-kernel"])
-            .arg(file(&format!("{name}.elf")))
+            .arg(file(kernel))
             .stdin(Stdio::piped())
             .stdout(output.try_clone().unwrap())
             .stderr(output)
@@ -125,10 +145,18 @@ fn qemu_prints_and_ends_the_same() {
     };
     for (name, harts, code) in EXPECTED {
         let expected = (printed(name), Some(code as i32));
-        assert_eq!(run(name, harts, ""), expected, "{name}");
+        let (elf, harts) = (format!("{name}.elf"), harts.to_string());
+        assert_eq!(run(name, &elf, &["-smp", &harts], ""), expected, "{name}");
     }
     let echo = ("HELLO, YOU".into(), Some(10));
-    assert_eq!(run("echo", 1, "hello, you."), echo);
+    assert_eq!(run("echo", "echo.elf", &[], "hello, you."), echo);
+
+    let initrd = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("image.initrd");
+    std::fs::write(&initrd, INITRD).unwrap();
+    let initrd = initrd.to_str().unwrap();
+    let options = ["-m", "128M", "-initrd", initrd, "-append", ARGUMENTS];
+    let kernel = (printed("image"), Some(0));
+    assert_eq!(run("image", KERNEL, &options, ""), kernel);
 }
 
 // An address of a device that the outside models, and one of it that is next to

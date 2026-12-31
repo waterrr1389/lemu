@@ -9,6 +9,16 @@ qemu-system-aarch64 -M virt -cpu cortex-a57 -semihosting -no-reboot -display non
     -serial stdio -monitor none -kernel NAME.elf >NAME.txt 2>&1 </dev/null
 ```
 
+`image` is a kernel image, `image.bin`, with a header from `image.S` in front. It is
+given a RAM disk and a command line:
+
+```sh
+printf 'a text from the RAM disk\nand its last line\n' >/tmp/image.initrd
+qemu-system-aarch64 -M virt -cpu cortex-a57 -m 128M -no-reboot -display none \
+    -serial stdio -monitor none -kernel image.bin -initrd /tmp/image.initrd \
+    -append 'console=ttyAMA0 name="two words"' >image.txt 2>&1 </dev/null
+```
+
 `cores` needs `-smp 3` there. What `race` prints depends on the order in which its two
 cores go on, so there is no `race.txt`.
 
@@ -24,6 +34,7 @@ cores go on, so there is no `race.txt`.
 | `interrupts` | is interrupted by both timers and by two shared peripheral interrupts, one of them during another interrupt, and sleeps in between |
 | `cores` | starts two more cores and turns one off. All three count together with exclusive instructions and a lock, wait for each other by events, and interrupt each other |
 | `race` | adds to one variable on two cores without a lock, and says so if some of it is lost |
+| `image` | tells which registers, command line and RAM disk a boot loader passes to a kernel |
 | `semihosting` | prints through the debugger, and ends with a code |
 
 `tests/aarch64_virt.rs` runs them here, and with `--ignored` in QEMU.

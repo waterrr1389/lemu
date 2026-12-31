@@ -1,0 +1,10 @@
+level = 0x1
+masks = 0x3c0
+x1, x2 and x3 = 0x0
+x0 modulo 8 = 0x0
+magic = 0xd00dfeed
+bootargs = console=ttyAMA0 name="two words"
+initrd-start = 0x44000000
+initrd-end = 0x4400002b
+a text from the RAM disk
+and its last line

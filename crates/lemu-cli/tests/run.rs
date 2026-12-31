@@ -525,10 +525,44 @@ fn a_ram_disk_and_a_command_line_are_for_new_machines_of_aarch64() {
     let riscv = program("no-kernel.bin", &[], 0);
     refused(&riscv, &initrd, "takes no RAM disk");
     refused(&riscv, &append, "takes no command line");
+}
 
-    // A kernel that is nothing but a header.
-    let mut image = [0; 64];
-    image[56..60].copy_from_slice(b"ARM\x64");
-    let kernel = write("header.bin", &image);
-    refused(&kernel, &["--rv64"], "a kernel for AArch64");
+#[test]
+fn a_kernel_is_given_a_ram_disk_and_a_command_line() {
+    let programs = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../lemu/tests/aarch64-programs"
+    );
+    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let kernel = PathBuf::from(format!("{programs}/image.bin"));
+    let printed = std::fs::read_to_string(format!("{programs}/image.txt")).unwrap();
+    let (disk, saved) = (folder.join("image.initrd"), folder.join("image.lemu"));
+    std::fs::write(&disk, "a text from the RAM disk\nand its last line\n").unwrap();
+    let options = [
+        "--initrd",
+        disk.to_str().unwrap(),
+        "--append",
+        "console=ttyAMA0 name=\"two words\"",
+    ];
+    let output = run(&kernel, &options, "");
+    assert_eq!(text(&output.stdout), printed);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+
+    let save = ["--save", saved.to_str().unwrap()];
+    let output = run(&kernel, &[&options[..], &save].concat(), "");
+    assert_eq!(text(&output.stdout), printed);
+    let output = run(&saved, &[], "");
+    assert_eq!(text(&output.stdout), printed);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+
+    for (program, options, reason) in [
+        (&saved, &options[..2], "has its machine and arguments"),
+        (&saved, &options[2..], "has its machine and arguments"),
+        (&kernel, &["--rv64"], "this is a kernel for AArch64"),
+    ] {
+        let output = run(program, options, "");
+        assert_eq!(output.status.code(), Some(1));
+        let error = text(&output.stderr);
+        assert!(error.contains(reason), "{options:?}: {error}");
+    }
 }
