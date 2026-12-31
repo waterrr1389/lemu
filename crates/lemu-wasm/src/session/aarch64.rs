@@ -229,3 +229,33 @@ fn the_last_failure_is_found_with_the_register_that_held_its_address() {
     });
     assert_eq!(later.collect::<Vec<_>>(), [0x5600_ffff]);
 }
+
+#[test]
+fn a_load_of_a_vector_register_that_failed_names_its_base() {
+    let mut session = Session::open("calls.elf", CALLS, "", None).unwrap();
+    let start = session.machine().pc();
+    let (vectors, handler) = (0x4000_0000, 0x4000_0200);
+    session.set_word(start, 0x3dc0_0060).unwrap(); // ldr q0, [x3]
+    session.set_word(handler, 0x1400_0000).unwrap(); // b handler
+    session
+        .edit(Edit::Register {
+            hart: 0,
+            index: 3,
+            value: 1 << 39,
+        })
+        .unwrap();
+    // VBAR_EL1, and FPEN in CPACR_EL1.
+    for (index, value) in [(0xc600, vectors), (0xc082, 3 << 20)] {
+        let edit = Edit::Control {
+            hart: 0,
+            index,
+            value,
+        };
+        session.edit(edit).unwrap();
+    }
+    session.advance(2, FOREVER);
+    assert_eq!(session.machine().pc(), handler);
+    session.ask_failure();
+    let failure = answer(&mut session);
+    assert_eq!(failure, r#"{"position":0,"source":{"register":3}}"#);
+}

@@ -86,6 +86,8 @@ const WITHOUT_ROW: &[(&str, Without)] = &[
         "LDRSB_32BL_ldst_regoff",
         Without::Inside("LDRSB_32B_ldst_regoff"),
     ),
+    ("STR_BL_ldst_regoff", Without::Inside("STR_B_ldst_regoff")),
+    ("LDR_BL_ldst_regoff", Without::Inside("LDR_B_ldst_regoff")),
     ("DCPS1_DC_exception", Without::Undefined),
     ("DCPS2_DC_exception", Without::Undefined),
     ("DCPS3_DC_exception", Without::Undefined),
@@ -95,7 +97,7 @@ const WITHOUT_ROW: &[(&str, Without)] = &[
 
 #[test]
 fn the_table_has_the_encodings_of_arm() {
-    assert_eq!(ENCODINGS.len(), 477);
+    assert_eq!(ENCODINGS.len(), 556);
     let encoding = |name: &str| ENCODINGS.iter().find(|e| e.name == name).unwrap();
     for (name, why) in WITHOUT_ROW {
         let (mask, bits) = (encoding(name).mask, encoding(name).bits);
@@ -129,7 +131,7 @@ fn the_table_has_the_encodings_of_arm() {
         missing.is_empty() && extra.is_empty(),
         "missing: {missing:#?}\nextra: {extra:#?}"
     );
-    assert_eq!(TABLE.len(), 461, "a row is there twice");
+    assert_eq!(TABLE.len(), 538, "a row is there twice");
 }
 
 /// Every bitmask immediate by its fields `N:immr:imms`, made from what it means:
@@ -474,7 +476,14 @@ const SYSTEM_REGISTERS: &str = "
     far_el1 elr_el1 spsr_el1 par_el1 sp_el0 spsel currentel daif nzcv isr_el1
     contextidr_el1 tpidr_el1 tpidr_el0 tpidrro_el0 ctr_el0 dczid_el0 clidr_el1 ccsidr_el1
     csselr_el1 cntfrq_el0 cntpct_el0 cntvct_el0 cntp_tval_el0 cntp_ctl_el0 cntp_cval_el0
-    cntv_tval_el0 cntv_ctl_el0 cntv_cval_el0 cntkctl_el1";
+    cntv_tval_el0 cntv_ctl_el0 cntv_cval_el0 cntkctl_el1 fpcr fpsr";
+
+/// Whether a word is in one of the groups for floating point and Advanced SIMD:
+/// computations, or loads and stores.
+fn is_for_vectors(raw: u32) -> bool {
+    let group = field(raw, 28, 25);
+    group & 0b0111 == 0b0111 || group & 0b0101 == 0b0100 && field(raw, 26, 26) == 1
+}
 
 const RULES: &[Rule] = &[
     Rule {
@@ -511,15 +520,24 @@ const RULES: &[Rule] = &[
         },
     },
     Rule {
+        reason: "an instruction of floating point or vectors that LeMU does not have yet, which \
+                 is one of those that `aarch64/extract.py` leaves out",
+        allows: |case| {
+            case.ours.is_none()
+                && case.llvm.is_some()
+                && is_for_vectors(case.raw)
+                && ENCODINGS.iter().all(|e| !e.matches(case.raw))
+        },
+    },
+    Rule {
         reason: "an instruction of a feature that LeMU does not have",
         allows: |case| case.ours.is_none() && case.llvm.is_none() && case.llvm_all,
     },
     Rule {
         reason: "floating point, SIMD, SVE or SME that only objdump takes for an instruction",
         allows: |case| {
-            let group = field(case.raw, 28, 25);
-            let vectors = matches!(group, 0b0000 | 0b0010 | 0b0111 | 0b1111)
-                || group & 0b0101 == 0b0100 && field(case.raw, 26, 26) == 1;
+            let scalable = matches!(field(case.raw, 28, 25), 0b0000 | 0b0010);
+            let vectors = scalable || is_for_vectors(case.raw);
             case.ours.is_none() && case.llvm.is_none() && vectors
         },
     },
@@ -652,7 +670,7 @@ fn agrees_with_other_disassemblers() {
     let (objdump, llvm_ours, llvm_all) = std::thread::scope(|scope| {
         let objdump = scope.spawn(|| objdump(&words, &dir));
         // Without EL3, llvm-mc refuses SMC.
-        let features = "+crc,+lse,+el3,-fp-armv8,-neon";
+        let features = "+crc,+lse,+el3,+fp-armv8,+neon";
         let ours = scope.spawn(|| llvm(&file, words.len(), features));
         let all = llvm(&file, words.len(), "+all");
         (objdump.join().unwrap(), ours.join().unwrap(), all)

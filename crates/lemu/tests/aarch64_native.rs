@@ -530,8 +530,8 @@ impl Round {
                     | Op::CompareSwap { .. }
             )
         };
-        // No access has more bytes.
-        let bytes = addr..addr + 16;
+        // No access has more bytes: those of two vector registers.
+        let bytes = addr..addr + 32;
         let is_there = |other: &Range<u64>| bytes.start < other.end && other.start < bytes.end;
         match class {
             0x24 if status == 0x21 && inst.is_some_and(is_ordered) => Some(Rule::Alignment),
@@ -913,6 +913,12 @@ mod native {
                     different.push(format!("{name}: {ours:#x}, processor {theirs:#x}"));
                 }
             }
+            let is_open = |half: usize| {
+                let pair = made.inst.filter(|inst| {
+                    made.fault.is_some() && matches!(inst.op, Op::LoadVectorPair { .. })
+                });
+                pair.is_some_and(|inst| [inst.rd, inst.ra].contains(&(half as u8 / 2)))
+            };
             let ours = vectors(&self.round.machine);
             for (i, (ours, mut theirs)) in ours.into_iter().zip(self.stepper.vectors()).enumerate()
             {
@@ -924,7 +930,7 @@ mod native {
                 if i == STATUS {
                     theirs &= FPSR_BITS;
                 }
-                if ours != theirs {
+                if ours != theirs && !is_open(i) {
                     different.push(format!("{name}: {ours:#x}, processor {theirs:#x}"));
                 }
             }

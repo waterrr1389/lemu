@@ -199,7 +199,8 @@ pub enum Update {
 /// What an instruction does. Sizes are in bytes.
 ///
 /// Number 31 names the zero register, except where [`Op::rd_is_sp`] and
-/// [`Op::rn_is_sp`] say that it is the stack pointer.
+/// [`Op::rn_is_sp`] say that it is the stack pointer. Of the vector registers it is
+/// one like the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Op {
     /// `rd` gets the address of the instruction plus the immediate.
@@ -390,6 +391,36 @@ pub enum Op {
         /// Where in memory.
         mode: Mode,
     },
+    /// The vector register `rd` gets memory, and zeros above it.
+    LoadVector {
+        /// 1, 2, 4, 8 or 16.
+        size: u8,
+        /// Where in memory.
+        mode: Mode,
+    },
+    /// Memory gets the low bytes of the vector register `rd`.
+    StoreVector {
+        /// 1, 2, 4, 8 or 16.
+        size: u8,
+        /// Where in memory.
+        mode: Mode,
+    },
+    /// The vector registers `rd` and `ra` get two values that follow each other in
+    /// memory, and zeros above them.
+    LoadVectorPair {
+        /// Size of each: 4, 8 or 16.
+        size: u8,
+        /// Where in memory.
+        mode: Mode,
+    },
+    /// Memory gets the low bytes of the vector register `rd` and after them those of
+    /// `ra`.
+    StoreVectorPair {
+        /// Size of each: 4, 8 or 16.
+        size: u8,
+        /// Where in memory.
+        mode: Mode,
+    },
     /// Says that memory will be needed, which has no effect here. `rd` is the
     /// kind of access.
     Prefetch,
@@ -478,6 +509,10 @@ impl Op {
             | Self::Store { size, .. }
             | Self::LoadPair { size, .. }
             | Self::StorePair { size, .. }
+            | Self::LoadVector { size, .. }
+            | Self::StoreVector { size, .. }
+            | Self::LoadVectorPair { size, .. }
+            | Self::StoreVectorPair { size, .. }
             | Self::LoadAcquire { size }
             | Self::StoreRelease { size }
             | Self::LoadExclusive { size, .. }
@@ -512,6 +547,10 @@ impl Op {
             | Self::Store { .. }
             | Self::LoadPair { .. }
             | Self::StorePair { .. }
+            | Self::LoadVector { .. }
+            | Self::StoreVector { .. }
+            | Self::LoadVectorPair { .. }
+            | Self::StoreVectorPair { .. }
             | Self::Prefetch
             | Self::LoadAcquire { .. }
             | Self::StoreRelease { .. }
@@ -709,6 +748,22 @@ const fn store(size: u8, mode: Mode) -> Op {
         mode,
         unprivileged: false,
     }
+}
+
+const fn load_vector(size: u8, mode: Mode) -> Op {
+    Op::LoadVector { size, mode }
+}
+
+const fn store_vector(size: u8, mode: Mode) -> Op {
+    Op::StoreVector { size, mode }
+}
+
+const fn load_vectors(size: u8, mode: Mode) -> Op {
+    Op::LoadVectorPair { size, mode }
+}
+
+const fn store_vectors(size: u8, mode: Mode) -> Op {
+    Op::StoreVectorPair { size, mode }
 }
 
 /// A load or store of [`Mode::Offset`] with the rights of EL0.
@@ -1257,6 +1312,85 @@ pub(super) const ROWS: &[Encoding] = {
         row("swpl",      LSE, 0xf860_8000, Status, atomic(Update::Swap, 8, L)),
         row("swpa",      LSE, 0xf8a0_8000, Status, atomic(Update::Swap, 8, A)),
         row("swpal",     LSE, 0xf8e0_8000, Status, atomic(Update::Swap, 8, AL)),
+
+        // Loads and stores of vector registers.
+        row("ldr",       LITERAL, 0x1c00_0000, LoadLiteral, load_vector(4, Literal)),
+        row("ldr",       LITERAL, 0x5c00_0000, LoadLiteral, load_vector(8, Literal)),
+        row("ldr",       LITERAL, 0x9c00_0000, LoadLiteral, load_vector(16, Literal)),
+        row("str",       SCALED, 0x3d00_0000, Scaled, store_vector(1, Offset)),
+        row("ldr",       SCALED, 0x3d40_0000, Scaled, load_vector(1, Offset)),
+        row("str",       SCALED, 0x7d00_0000, Scaled, store_vector(2, Offset)),
+        row("ldr",       SCALED, 0x7d40_0000, Scaled, load_vector(2, Offset)),
+        row("str",       SCALED, 0xbd00_0000, Scaled, store_vector(4, Offset)),
+        row("ldr",       SCALED, 0xbd40_0000, Scaled, load_vector(4, Offset)),
+        row("str",       SCALED, 0xfd00_0000, Scaled, store_vector(8, Offset)),
+        row("ldr",       SCALED, 0xfd40_0000, Scaled, load_vector(8, Offset)),
+        row("str",       SCALED, 0x3d80_0000, Scaled, store_vector(16, Offset)),
+        row("ldr",       SCALED, 0x3dc0_0000, Scaled, load_vector(16, Offset)),
+        row("stur",      UNSCALED, 0x3c00_0000, Unscaled, store_vector(1, Offset)),
+        row("ldur",      UNSCALED, 0x3c40_0000, Unscaled, load_vector(1, Offset)),
+        row("stur",      UNSCALED, 0x7c00_0000, Unscaled, store_vector(2, Offset)),
+        row("ldur",      UNSCALED, 0x7c40_0000, Unscaled, load_vector(2, Offset)),
+        row("stur",      UNSCALED, 0xbc00_0000, Unscaled, store_vector(4, Offset)),
+        row("ldur",      UNSCALED, 0xbc40_0000, Unscaled, load_vector(4, Offset)),
+        row("stur",      UNSCALED, 0xfc00_0000, Unscaled, store_vector(8, Offset)),
+        row("ldur",      UNSCALED, 0xfc40_0000, Unscaled, load_vector(8, Offset)),
+        row("stur",      UNSCALED, 0x3c80_0000, Unscaled, store_vector(16, Offset)),
+        row("ldur",      UNSCALED, 0x3cc0_0000, Unscaled, load_vector(16, Offset)),
+        row("str",       UNSCALED, 0x3c00_0400, Unscaled, store_vector(1, After)),
+        row("ldr",       UNSCALED, 0x3c40_0400, Unscaled, load_vector(1, After)),
+        row("str",       UNSCALED, 0x7c00_0400, Unscaled, store_vector(2, After)),
+        row("ldr",       UNSCALED, 0x7c40_0400, Unscaled, load_vector(2, After)),
+        row("str",       UNSCALED, 0xbc00_0400, Unscaled, store_vector(4, After)),
+        row("ldr",       UNSCALED, 0xbc40_0400, Unscaled, load_vector(4, After)),
+        row("str",       UNSCALED, 0xfc00_0400, Unscaled, store_vector(8, After)),
+        row("ldr",       UNSCALED, 0xfc40_0400, Unscaled, load_vector(8, After)),
+        row("str",       UNSCALED, 0x3c80_0400, Unscaled, store_vector(16, After)),
+        row("ldr",       UNSCALED, 0x3cc0_0400, Unscaled, load_vector(16, After)),
+        row("str",       UNSCALED, 0x3c00_0c00, Unscaled, store_vector(1, Before)),
+        row("ldr",       UNSCALED, 0x3c40_0c00, Unscaled, load_vector(1, Before)),
+        row("str",       UNSCALED, 0x7c00_0c00, Unscaled, store_vector(2, Before)),
+        row("ldr",       UNSCALED, 0x7c40_0c00, Unscaled, load_vector(2, Before)),
+        row("str",       UNSCALED, 0xbc00_0c00, Unscaled, store_vector(4, Before)),
+        row("ldr",       UNSCALED, 0xbc40_0c00, Unscaled, load_vector(4, Before)),
+        row("str",       UNSCALED, 0xfc00_0c00, Unscaled, store_vector(8, Before)),
+        row("ldr",       UNSCALED, 0xfc40_0c00, Unscaled, load_vector(8, Before)),
+        row("str",       UNSCALED, 0x3c80_0c00, Unscaled, store_vector(16, Before)),
+        row("ldr",       UNSCALED, 0x3cc0_0c00, Unscaled, load_vector(16, Before)),
+        row("str",       UNSCALED, 0x3c20_0800, RegisterOffset, store_vector(1, Indexed)),
+        row("ldr",       UNSCALED, 0x3c60_0800, RegisterOffset, load_vector(1, Indexed)),
+        row("str",       UNSCALED, 0x7c20_0800, RegisterOffset, store_vector(2, Indexed)),
+        row("ldr",       UNSCALED, 0x7c60_0800, RegisterOffset, load_vector(2, Indexed)),
+        row("str",       UNSCALED, 0xbc20_0800, RegisterOffset, store_vector(4, Indexed)),
+        row("ldr",       UNSCALED, 0xbc60_0800, RegisterOffset, load_vector(4, Indexed)),
+        row("str",       UNSCALED, 0xfc20_0800, RegisterOffset, store_vector(8, Indexed)),
+        row("ldr",       UNSCALED, 0xfc60_0800, RegisterOffset, load_vector(8, Indexed)),
+        row("str",       UNSCALED, 0x3ca0_0800, RegisterOffset, store_vector(16, Indexed)),
+        row("ldr",       UNSCALED, 0x3ce0_0800, RegisterOffset, load_vector(16, Indexed)),
+        row("stnp",      PAIR, 0x2c00_0000, Pair, store_vectors(4, Offset)),
+        row("ldnp",      PAIR, 0x2c40_0000, Pair, load_vectors(4, Offset)),
+        row("stnp",      PAIR, 0x6c00_0000, Pair, store_vectors(8, Offset)),
+        row("ldnp",      PAIR, 0x6c40_0000, Pair, load_vectors(8, Offset)),
+        row("stnp",      PAIR, 0xac00_0000, Pair, store_vectors(16, Offset)),
+        row("ldnp",      PAIR, 0xac40_0000, Pair, load_vectors(16, Offset)),
+        row("stp",       PAIR, 0x2d00_0000, Pair, store_vectors(4, Offset)),
+        row("ldp",       PAIR, 0x2d40_0000, Pair, load_vectors(4, Offset)),
+        row("stp",       PAIR, 0x6d00_0000, Pair, store_vectors(8, Offset)),
+        row("ldp",       PAIR, 0x6d40_0000, Pair, load_vectors(8, Offset)),
+        row("stp",       PAIR, 0xad00_0000, Pair, store_vectors(16, Offset)),
+        row("ldp",       PAIR, 0xad40_0000, Pair, load_vectors(16, Offset)),
+        row("stp",       PAIR, 0x2c80_0000, Pair, store_vectors(4, After)),
+        row("ldp",       PAIR, 0x2cc0_0000, Pair, load_vectors(4, After)),
+        row("stp",       PAIR, 0x6c80_0000, Pair, store_vectors(8, After)),
+        row("ldp",       PAIR, 0x6cc0_0000, Pair, load_vectors(8, After)),
+        row("stp",       PAIR, 0xac80_0000, Pair, store_vectors(16, After)),
+        row("ldp",       PAIR, 0xacc0_0000, Pair, load_vectors(16, After)),
+        row("stp",       PAIR, 0x2d80_0000, Pair, store_vectors(4, Before)),
+        row("ldp",       PAIR, 0x2dc0_0000, Pair, load_vectors(4, Before)),
+        row("stp",       PAIR, 0x6d80_0000, Pair, store_vectors(8, Before)),
+        row("ldp",       PAIR, 0x6dc0_0000, Pair, load_vectors(8, Before)),
+        row("stp",       PAIR, 0xad80_0000, Pair, store_vectors(16, Before)),
+        row("ldp",       PAIR, 0xadc0_0000, Pair, load_vectors(16, Before)),
     ]
 };
 
@@ -1313,6 +1447,9 @@ impl Inst {
     /// Decodes the instruction `raw`. `None` if the architecture leaves the
     /// word unallocated or its fields make it UNDEFINED, in a machine whose
     /// optional features are FEAT_CRC32 and FEAT_LSE.
+    ///
+    /// Of the instructions of floating point and vectors there are only those that load
+    /// and store one register or two; the others count as unallocated.
     ///
     /// Words whose behaviour is CONSTRAINED UNPREDICTABLE do decode, such as a
     /// load of the same register twice, and so do system registers, operations

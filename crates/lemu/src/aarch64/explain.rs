@@ -3,7 +3,7 @@
 
 use super::{
     inst::{Alu, Exception, Inst, Jump, Op, Update, Width},
-    machine::{REGISTERS, SP},
+    machine::{FIRST_VECTOR, REGISTERS, SP},
     semantics::{Hart, Made, Way, execute_any},
     sysreg::{CURRENT_EL, ELR, NZCV, PAR, SP_EL0, SP_EL1, SPSEL, SPSR},
 };
@@ -223,6 +223,15 @@ impl Hart for Tracker<'_> {
             self.write(self.register_at(index), value);
         }
     }
+    fn vector(&mut self, half: u8) -> Value {
+        self.read(self.register_at(FIRST_VECTOR + half))
+    }
+    fn set_vector(&mut self, half: u8, value: Value) {
+        self.write(self.register_at(FIRST_VECTOR + half), value);
+    }
+    fn need_vectors(&mut self) -> Result<(), Stopped> {
+        Ok(())
+    }
     fn stack_pointer(&mut self) -> Value {
         self.read(self.register_at(SP))
     }
@@ -286,11 +295,24 @@ impl Hart for Tracker<'_> {
         self.store_number(size, &value);
         Ok(())
     }
-    fn load_pair(&mut self, _: Value, size: u8) -> Result<[Value; 2], Stopped> {
-        Ok(self.load_numbers(size, true))
+    fn load_several<const N: usize>(
+        &mut self,
+        _: Value,
+        size: u8,
+        _: u8,
+    ) -> Result<[Value; N], Stopped> {
+        Ok(std::array::from_fn(|_| self.load_number(size)))
     }
-    fn store_pair(&mut self, _: Value, size: u8, values: [Value; 2]) -> Result<(), Stopped> {
-        self.store_numbers(size, true, &values);
+    fn store_several<const N: usize>(
+        &mut self,
+        _: Value,
+        size: u8,
+        _: u8,
+        values: [Value; N],
+    ) -> Result<(), Stopped> {
+        for value in &values {
+            self.store_number(size, value);
+        }
         Ok(())
     }
     fn load_exclusive(&mut self, _: Value, size: u8, pair: bool) -> Result<[Value; 2], Stopped> {

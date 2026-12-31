@@ -15,7 +15,7 @@ use lemu::{
 
 const PROGRAMS: u64 = 60;
 /// For what a machine remembers, which takes a while to matter.
-const MORE_PROGRAMS: u64 = 400;
+const MORE_PROGRAMS: u64 = 600;
 const STEPS: usize = 200;
 /// `x0` to `x30`, the stack pointer, and the halves of `V0` to `V31`.
 const REGISTERS: u8 = 96;

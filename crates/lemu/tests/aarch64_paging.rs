@@ -50,6 +50,9 @@ const C: u64 = 1 << 2;
 const DZE: u64 = 1 << 14;
 const WXN: u64 = 1 << 19;
 
+/// `CPACR_EL1` that allows floating point and vectors.
+const FPEN: u64 = 0b11 << 20;
+
 const ERET: u32 = 0xd69f_03e0;
 const NOP: u32 = 0xd503_201f;
 const LDR: u32 = 0xf940_0002; // ldr x2, [x0]
@@ -321,6 +324,71 @@ fn alignment_depends_on_the_kind_of_memory() {
     map(&mut machine, TABLES, PLACE, 0);
     machine.set_register(0, PLACE + 4);
     assert_eq!(step(&mut machine), Some((0x9600_0007, PLACE + 4)));
+}
+
+#[test]
+fn a_register_of_16_bytes_is_aligned_as_a_whole() {
+    // `Mem_read__2` in Arm's Sail model compares the address with the size of one register,
+    // also for each register of a pair.
+    let kinds = [DATA | GOOD, DATA | DEVICE | GOOD];
+    for (kind, sctlr, faults) in [(0, 0, false), (1, 0, true), (0, A, true)] {
+        for (raw, bytes) in [
+            (0x3dc0_0001_u32, 16), // ldr q1, [x0]
+            (0x3d80_0001, 16),     // str q1, [x0]
+            (0xad40_0801, 16),     // ldp q1, q2, [x0]
+            (0xad00_0801, 16),     // stp q1, q2, [x0]
+            (0x6d40_0801, 8),      // ldp d1, d2, [x0]
+            (0x6d00_0801, 8),      // stp d1, d2, [x0]
+        ] {
+            let mut machine = machine(&[raw, raw]);
+            map(&mut machine, TABLES, PLACE, kinds[kind]);
+            let before = get(&machine, "sctlr_el1");
+            set(&mut machine, "sctlr_el1", before | sctlr);
+            set(&mut machine, "cpacr_el1", FPEN);
+            // The first access has its translation remembered.
+            assert_eq!(step(&mut machine), None, "{raw:#x}");
+            machine.set_register(0, PLACE + 8);
+            let writes = u64::from(raw >> 22 & 1 == 0) << 6;
+            let expected = (faults && bytes == 16).then_some((0x9600_0021 | writes, PLACE + 8));
+            assert_eq!(step(&mut machine), expected, "{raw:#x} in kind {kind}");
+        }
+    }
+}
+
+#[test]
+fn an_access_of_vector_registers_that_faults_changes_nothing() {
+    let last = PLACE + PAGE;
+    // The instruction, `x0`, and whether it stores. All of them would change `x0`.
+    for (raw, base, writes) in [
+        // The second register is in the next page, or the end of the first one.
+        (0xadc1_0c02_u32, last - 48, false), // ldp q2, q3, [x0, #32]!
+        (0xadc1_0c02, last - 40, false),
+        (0xacc1_0c02, last - 16, false), // ldp q2, q3, [x0], #32
+        (0xad81_0c02, last - 48, true),  // stp q2, q3, [x0, #32]!
+        (0xad81_0c02, last - 40, true),
+        (0xac81_0c02, last - 16, true),  // stp q2, q3, [x0], #32
+        (0x6cc1_0c02, last - 8, false),  // ldp d2, d3, [x0], #16
+        (0x6c81_0c02, last - 8, true),   // stp d2, d3, [x0], #16
+        (0x3cc1_0c02, last - 24, false), // ldr q2, [x0, #16]!
+        (0x3cc1_0402, last - 8, false),  // ldr q2, [x0], #16
+        (0x3c81_0c02, last - 24, true),  // str q2, [x0, #16]!
+        (0x3c81_0402, last - 8, true),   // str q2, [x0], #16
+    ] {
+        let mut machine = machine(&[raw]);
+        set(&mut machine, "cpacr_el1", FPEN);
+        machine.set_register(0, base);
+        for register in 32..96 {
+            machine.set_register(register, 0x0101_0101_0101_0101 * u64::from(register));
+        }
+        let before = machine.clone();
+        let syndrome = 0x9600_0007 | u64::from(writes) << 6;
+        assert_eq!(step(&mut machine), Some((syndrome, last)), "{raw:#x}");
+        for register in (0..31).chain(32..96) {
+            let values = (machine.register(register), before.register(register));
+            assert_eq!(values.0, values.1, "register {register} after {raw:#x}");
+        }
+        assert_eq!(machine.differing(&before), [], "{raw:#x}");
+    }
 }
 
 #[test]

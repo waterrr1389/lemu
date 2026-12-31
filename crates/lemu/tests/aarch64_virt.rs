@@ -2,8 +2,8 @@
 //! debugger, and what a program finds at its start.
 
 use lemu::{
-    AccessKind, Computer, Derivation, Execution, Inspect, Location, Program, STEPS_PER_TICK, Saved,
-    Source, Step, Stop, Symbols, Trace, Turns, Wait,
+    AccessKind, Computer, Derivation, Edit, Execution, Inspect, Location, Program, STEPS_PER_TICK,
+    Saved, Source, Step, Stop, Symbols, Trace, Turns, Wait,
     aarch64::{Board, Config, Device, Input, Machine, RAM_BASE},
 };
 use std::{
@@ -171,6 +171,14 @@ const STR: u32 = 0xb900_0020; // str w0, [x1]
 const LDP: u32 = 0xa940_0c22; // ldp x2, x3, [x1]
 const STP: u32 = 0xa900_0c22; // stp x2, x3, [x1]
 
+const LDR_Q: u32 = 0x3dc0_0020; // ldr q0, [x1]
+
+/// Lets `CPACR_EL1` allow floating point and vectors.
+fn allow_vectors(machine: &mut Machine) {
+    const CPACR: u16 = 0xc082;
+    assert!(machine.set_control(CPACR, 0b11 << 20));
+}
+
 /// A machine that stops as it was, whatever the reason.
 #[track_caller]
 fn assert_stops(machine: &mut Machine, stop: Stop<lemu::aarch64::Exception>) {
@@ -202,6 +210,16 @@ fn a_load_waits_for_an_answer_from_outside() {
     assert!(pair.send(Input::Answer(8)));
     pair.step().unwrap();
     assert_eq!((pair.register(2), pair.register(3)), (7, 8));
+
+    // A Q register is two numbers.
+    let mut vector = machine(&[LDR_Q]);
+    allow_vectors(&mut vector);
+    assert_stops(&mut vector, waits(OUTSIDE, 8));
+    assert!(vector.send(Input::Answer(7)));
+    assert_stops(&mut vector, waits(OUTSIDE + 8, 8));
+    assert!(vector.send(Input::Answer(8)));
+    vector.step().unwrap();
+    assert_eq!((vector.register(32), vector.register(33)), (7, 8));
 
     // Half of it can be in RAM.
     let mut half = machine(&[LDP]);
@@ -502,6 +520,44 @@ fn a_saved_run_has_the_interrupts_from_outside() {
     run.run(1000);
     let expected = "waiting\ninterrupt 3f with the priority = 0x40\n";
     assert_eq!(run.take_output(), expected.as_bytes());
+    let saved = Saved::new(source, &run, run.position()).to_bytes();
+    let (_, opened) = Saved::from_bytes(&saved)
+        .unwrap()
+        .open::<Machine>(u64::MAX)
+        .unwrap();
+    assert!(opened.machine() == run.machine());
+}
+
+#[test]
+fn a_saved_run_has_the_vector_registers() {
+    let mut file = elf(RAM_BASE, 28);
+    file.truncate(120);
+    for raw in [
+        0xd503_201f_u32, // nop
+        0xd2a0_0600,     // mov x0, #0x300000
+        0xd518_1040,     // msr cpacr_el1, x0
+        0x10ff_ffa1,     // adr x1, nop
+        0xac40_443f,     // ldnp q31, q17, [x1]
+        0xd280_03e0,     // mov x0, #0x1f
+        0xd51b_4420,     // msr fpsr, x0
+    ] {
+        file.extend(raw.to_le_bytes());
+    }
+    let size = file.len() as u64 - 120;
+    file[96..104].copy_from_slice(&size.to_le_bytes());
+    let source = source(file);
+    let (_, machine) = source.machine::<Machine>().unwrap();
+    let mut run = Execution::new(machine);
+    assert_eq!(run.run(6), Stop::Limit);
+    let edit = Edit::Register {
+        hart: 0,
+        index: 95,
+        value: 9,
+    };
+    run.edit(edit).unwrap();
+    assert_eq!(run.machine().register(95), 9);
+    assert_eq!(run.machine().register(94), 0xd2a0_0600_d503_201f);
+    assert_eq!(control(run.machine(), "fpsr"), 0x1f);
     let saved = Saved::new(source, &run, run.position()).to_bytes();
     let (_, opened) = Saved::from_bytes(&saved)
         .unwrap()

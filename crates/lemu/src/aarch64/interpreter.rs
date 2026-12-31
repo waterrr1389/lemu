@@ -5,7 +5,7 @@ use super::{
     cache::{Decoded, Tables},
     cores::NotStarted,
     inst::{Alu, Exception as Call, Inst, Update, Width},
-    machine::{Core, Exception, Machine, Mark, ONE_WORD, SP, Syndrome},
+    machine::{Core, Exception, FIRST_VECTOR, Machine, Mark, ONE_WORD, SP, Syndrome},
     paging::{ALIGNMENT, EXTERNAL, EXTERNAL_ON_WALK, Leaf, Use, failed_par},
     semantics::{Hart, Made, Way, execute, execute_any, extend},
     sysreg::{
@@ -202,12 +202,18 @@ fn low(value: u64, size: u8) -> u64 {
     extend(value, size, false)
 }
 
-/// Whether aligned numbers of this size from `at` on are all in one page.
+/// Whether an address is a multiple of `unit`, a power of two.
+fn is_aligned(virt: u64, unit: u8) -> bool {
+    virt & (u64::from(unit) - 1) == 0
+}
+
+/// Whether numbers of this size from `at` on are all in one page, and `at` is a multiple
+/// of `unit`, which is at least the size.
 #[inline(always)]
-fn is_within(at: usize, size: u8, count: usize) -> bool {
-    let size = usize::from(size);
-    // One that is aligned always is.
-    at & (size - 1) == 0 && (count == 1 || at + count * size <= PAGE)
+fn is_within(at: usize, size: u8, unit: u8, count: usize) -> bool {
+    let (len, unit) = (count * usize::from(size), usize::from(unit));
+    // What is no longer than it is aligned always is in one.
+    at & (unit - 1) == 0 && (len <= unit || at + len <= PAGE)
 }
 
 impl<O: Observer<Machine>> Active<'_, O> {
@@ -515,10 +521,17 @@ impl<O: Observer<Machine>> Active<'_, O> {
         device.is_some_and(|(device, offset)| device.answers(offset, size))
     }
 
-    /// Where a number is, or why it cannot be accessed.
-    fn locate(&mut self, virt: u64, size: u8, way: Way, usage: Use) -> Result<Number, Stopped> {
+    /// Where a number is, or why it cannot be accessed. `aligned` tells whether the
+    /// access is that it belongs to.
+    fn locate(
+        &mut self,
+        virt: u64,
+        size: u8,
+        aligned: bool,
+        way: Way,
+        usage: Use,
+    ) -> Result<Number, Stopped> {
         let core = &self.machine.core;
-        let aligned = virt & (u64::from(size) - 1) == 0;
         let writes = usage == Use::Store;
         // This comes before everything else.
         if !aligned && (way == Way::Ordered || core.control::<SCTLR>() & SCTLR_A != 0) {
@@ -551,7 +564,9 @@ impl<O: Observer<Machine>> Active<'_, O> {
 
     /// The same for numbers that have to be in RAM and aligned.
     fn locate_in_ram(&mut self, virt: u64, size: u8, usage: Use) -> Result<(u64, usize), Stopped> {
-        let Spot { phys, place, .. } = self.locate(virt, size, Way::Ordered, usage)?.first;
+        let aligned = is_aligned(virt, size);
+        let number = self.locate(virt, size, aligned, Way::Ordered, usage)?;
+        let Spot { phys, place, .. } = number.first;
         match place {
             Some(place) => Ok((phys, place)),
             None => Err(self.abort(virt, EXTERNAL, usage == Use::Store, false)),
@@ -709,9 +724,10 @@ impl<O: Observer<Machine>> Active<'_, O> {
         &mut self,
         virt: u64,
         size: u8,
+        unit: u8,
         way: Way,
     ) -> Result<[u64; N], Stopped> {
-        let numbers = self.locate_all::<N>(virt, size, way, Use::Load)?;
+        let numbers = self.locate_all::<N>(virt, size, unit, way, Use::Load)?;
         let mut answers = 0;
         for number in &numbers {
             if self.is_external(number) {
@@ -736,10 +752,11 @@ impl<O: Observer<Machine>> Active<'_, O> {
         &mut self,
         virt: u64,
         size: u8,
+        unit: u8,
         way: Way,
         values: [u64; N],
     ) -> Result<(), Stopped> {
-        let numbers = self.locate_all::<N>(virt, size, way, Use::Store)?;
+        let numbers = self.locate_all::<N>(virt, size, unit, way, Use::Store)?;
         if self.machine.answers.front() == Some(&None)
             && let Some(number) = numbers.iter().find(|number| self.is_external(number))
         {
@@ -755,22 +772,26 @@ impl<O: Observer<Machine>> Active<'_, O> {
         &mut self,
         virt: u64,
         size: u8,
+        unit: u8,
         way: Way,
         usage: Use,
     ) -> Result<[Number; N], Stopped> {
+        // The next register begins at the next multiple.
+        let aligned = is_aligned(virt, unit);
         let mut numbers = [None; N];
         for (i, number) in (0..).zip(&mut numbers) {
             let virt = virt.wrapping_add(i * u64::from(size));
-            *number = Some(self.locate(virt, size, way, usage)?);
+            *number = Some(self.locate(virt, size, aligned, way, usage)?);
         }
         Ok(numbers.map(|number| number.expect("each was located")))
     }
 
-    /// Loads aligned numbers from a page whose translation is remembered.
+    /// Loads numbers from a page whose translation is remembered, if the address is a
+    /// multiple of `unit`.
     #[inline(always)]
-    fn load_known<const N: usize>(&mut self, virt: u64, size: u8) -> Option<[u64; N]> {
+    fn load_known<const N: usize>(&mut self, virt: u64, size: u8, unit: u8) -> Option<[u64; N]> {
         let at = virt as usize % PAGE;
-        if !is_within(at, size, N) {
+        if !is_within(at, size, unit, N) {
             return None;
         }
         let tag = self.machine.caches.tag;
@@ -799,9 +820,15 @@ impl<O: Observer<Machine>> Active<'_, O> {
 
     /// Stores them. False if it is not remembered.
     #[inline(always)]
-    fn store_known<const N: usize>(&mut self, virt: u64, size: u8, values: [u64; N]) -> bool {
+    fn store_known<const N: usize>(
+        &mut self,
+        virt: u64,
+        size: u8,
+        unit: u8,
+        values: [u64; N],
+    ) -> bool {
         let at = virt as usize % PAGE;
-        if !is_within(at, size, N) {
+        if !is_within(at, size, unit, N) {
             return false;
         }
         let tag = self.machine.caches.tag;
@@ -1176,6 +1203,19 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
             self.observer.register(index, value);
         }
     }
+    fn vector(&mut self, half: u8) -> u64 {
+        self.machine.core.vectors[usize::from(half)]
+    }
+    fn set_vector(&mut self, half: u8, value: u64) {
+        self.machine.core.vectors[usize::from(half)] = value;
+        self.observer.register(FIRST_VECTOR + half, value);
+    }
+    fn need_vectors(&mut self) -> Result<(), Stopped> {
+        match sysreg::has_vectors(&self.machine.core) {
+            true => Ok(()),
+            false => Err(self.refuse(Refusal::NoVectors)),
+        }
+    }
     #[inline(always)]
     fn stack_pointer(&mut self) -> u64 {
         self.machine.core.regs[usize::from(SP)]
@@ -1239,32 +1279,43 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
     #[inline(always)]
     fn load(&mut self, addr: u64, size: u8, way: Way) -> Result<u64, Stopped> {
         if way != Way::Unprivileged
-            && let Some([value]) = self.load_known(addr, size)
+            && let Some([value]) = self.load_known(addr, size, size)
         {
             return Ok(value);
         }
-        self.load_slowly(addr, size, way).map(|[value]| value)
+        self.load_slowly(addr, size, size, way).map(|[value]| value)
     }
     #[inline(always)]
     fn store(&mut self, addr: u64, size: u8, way: Way, value: u64) -> Result<(), Stopped> {
-        if way != Way::Unprivileged && self.store_known(addr, size, [value]) {
+        if way != Way::Unprivileged && self.store_known(addr, size, size, [value]) {
             return Ok(());
         }
-        self.store_slowly(addr, size, way, [value])
+        self.store_slowly(addr, size, size, way, [value])
     }
     #[inline(always)]
-    fn load_pair(&mut self, addr: u64, size: u8) -> Result<[u64; 2], Stopped> {
-        match self.load_known(addr, size) {
+    fn load_several<const N: usize>(
+        &mut self,
+        addr: u64,
+        size: u8,
+        unit: u8,
+    ) -> Result<[u64; N], Stopped> {
+        match self.load_known(addr, size, unit) {
             Some(values) => Ok(values),
-            None => self.load_slowly(addr, size, Way::Plain),
+            None => self.load_slowly(addr, size, unit, Way::Plain),
         }
     }
     #[inline(always)]
-    fn store_pair(&mut self, addr: u64, size: u8, values: [u64; 2]) -> Result<(), Stopped> {
-        if self.store_known(addr, size, values) {
+    fn store_several<const N: usize>(
+        &mut self,
+        addr: u64,
+        size: u8,
+        unit: u8,
+        values: [u64; N],
+    ) -> Result<(), Stopped> {
+        if self.store_known(addr, size, unit, values) {
             return Ok(());
         }
-        self.store_slowly(addr, size, Way::Plain, values)
+        self.store_slowly(addr, size, unit, Way::Plain, values)
     }
 
     fn load_exclusive(&mut self, addr: u64, size: u8, pair: bool) -> Result<[u64; 2], Stopped> {

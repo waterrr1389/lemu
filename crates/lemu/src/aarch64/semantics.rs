@@ -50,6 +50,13 @@ pub trait Hart {
     fn register(&mut self, index: u8) -> Self::Value;
     /// A write to number 31 has no effect.
     fn set_register(&mut self, index: u8, value: Self::Value);
+    /// Half of a vector register: number 2 *n* has the low bits of V*n*, and the next one
+    /// the high ones.
+    fn vector(&mut self, half: u8) -> Self::Value;
+    /// Changes such a half.
+    fn set_vector(&mut self, half: u8, value: Self::Value);
+    /// Fails if the program may not use floating point and vectors now.
+    fn need_vectors(&mut self) -> Result<(), Self::Stop>;
     /// The stack pointer in use.
     fn stack_pointer(&mut self) -> Self::Value;
     /// Changes the stack pointer in use.
@@ -87,15 +94,22 @@ pub trait Hart {
         way: Way,
         value: Self::Value,
     ) -> Result<(), Self::Stop>;
-    /// Loads two numbers that follow each other. Each has to be aligned only for
-    /// itself.
-    fn load_pair(&mut self, addr: Self::Value, size: u8) -> Result<[Self::Value; 2], Self::Stop>;
-    /// Stores two of them, or nothing.
-    fn store_pair(
+    /// Loads numbers of `size` bytes that follow each other, all of them or none. Where
+    /// it has to be aligned, the address is a multiple of `unit` bytes: a register that
+    /// is loaded as several numbers is one access.
+    fn load_several<const N: usize>(
         &mut self,
         addr: Self::Value,
         size: u8,
-        values: [Self::Value; 2],
+        unit: u8,
+    ) -> Result<[Self::Value; N], Self::Stop>;
+    /// The same for a store.
+    fn store_several<const N: usize>(
+        &mut self,
+        addr: Self::Value,
+        size: u8,
+        unit: u8,
+        values: [Self::Value; N],
     ) -> Result<(), Self::Stop>;
     /// Loads one number, or two that are aligned together, and marks the place.
     /// Without a second one its value is zero.
@@ -162,7 +176,7 @@ pub fn execute<H: Hart>(hart: &mut H, inst: &Inst) -> Result<Option<H::Value>, H
             match inst.row {
                 $($row => perform(hart, inst, const { ROWS[$row].op }),)*
                 // Atomic instructions, of which there are many and few are
-                // executed.
+                // executed, and those with vector registers.
                 _ => execute_any(hart, inst),
             }
         };
@@ -519,7 +533,7 @@ fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: Op) -> Result<Option<H::Value
                 return Err(hart.undefined());
             }
             let (addr, base) = address(hart, inst, mode)?;
-            let mut values = hart.load_pair(addr, size)?;
+            let mut values = hart.load_several(addr, size, size)?;
             if signed {
                 values = values.map(|value| {
                     hart.compute(Made::Copied, [value], |[value]| extend(value, size, true))
@@ -536,7 +550,59 @@ fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: Op) -> Result<Option<H::Value
             }
             let (addr, base) = address(hart, inst, mode)?;
             let values = [hart.register(rd), hart.register(ra)];
-            hart.store_pair(addr, size, values)?;
+            hart.store_several(addr, size, size, values)?;
+            set_base(hart, rn, base);
+        }
+        // The number of a vector register has nothing to do with that of the base, so
+        // writeback is always defined.
+        Op::LoadVector { size, mode } => {
+            hart.need_vectors()?;
+            let (addr, base) = address(hart, inst, mode)?;
+            let value = match size {
+                16 => hart.load_several(addr, 8, 16)?,
+                _ => [hart.load(addr, size, Way::Plain)?, hart.constant(0)],
+            };
+            set_vectors(hart, rd, value);
+            set_base(hart, rn, base);
+        }
+        Op::StoreVector { size, mode } => {
+            hart.need_vectors()?;
+            let (addr, base) = address(hart, inst, mode)?;
+            let [low, high] = vector(hart, rd, size);
+            match size {
+                16 => hart.store_several(addr, 8, 16, [low, high])?,
+                _ => hart.store(addr, size, Way::Plain, low)?,
+            }
+            set_base(hart, rn, base);
+        }
+        Op::LoadVectorPair { size, mode } => {
+            if rd == ra {
+                return Err(hart.undefined());
+            }
+            hart.need_vectors()?;
+            let (addr, base) = address(hart, inst, mode)?;
+            let [first, second] = match size {
+                16 => {
+                    let [a, b, c, d] = hart.load_several(addr, 8, 16)?;
+                    [[a, b], [c, d]]
+                }
+                _ => {
+                    let values: [_; 2] = hart.load_several(addr, size, size)?;
+                    values.map(|low| [low, hart.constant(0)])
+                }
+            };
+            set_vectors(hart, rd, first);
+            set_vectors(hart, ra, second);
+            set_base(hart, rn, base);
+        }
+        Op::StoreVectorPair { size, mode } => {
+            hart.need_vectors()?;
+            let (addr, base) = address(hart, inst, mode)?;
+            let [[a, b], [c, d]] = [rd, ra].map(|register| vector(hart, register, size));
+            match size {
+                16 => hart.store_several(addr, 8, 16, [a, b, c, d])?,
+                _ => hart.store_several(addr, size, size, [a, c])?,
+            }
             set_base(hart, rn, base);
         }
         Op::LoadAcquire { size } => {
@@ -607,6 +673,24 @@ fn pair_of<H: Hart>(hart: &mut H, pair: bool, first: u8, second: u8) -> [H::Valu
         false => hart.constant(0),
     };
     [value, second]
+}
+
+/// Both halves of a vector register. The high one is only read if the low `size` bytes
+/// reach into it, and otherwise zero.
+#[inline(always)]
+fn vector<H: Hart>(hart: &mut H, register: u8, size: u8) -> [H::Value; 2] {
+    let low = hart.vector(2 * register);
+    let high = match size {
+        16 => hart.vector(2 * register + 1),
+        _ => hart.constant(0),
+    };
+    [low, high]
+}
+
+#[inline(always)]
+fn set_vectors<H: Hart>(hart: &mut H, register: u8, [low, high]: [H::Value; 2]) {
+    hart.set_vector(2 * register, low);
+    hart.set_vector(2 * register + 1, high);
 }
 
 /// The register that an address begins with.

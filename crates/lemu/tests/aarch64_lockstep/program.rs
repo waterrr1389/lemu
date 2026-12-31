@@ -152,7 +152,8 @@ const CONTROLS: &[Control] = &[
         number: CPACR,
         comparable: 3 << 20,
         valid: |_, value| value & !(3 << 20) == 0,
-        value: Some(|_, random| random.below(4) << 20),
+        // A program whose vector instructions are all exceptions does little else.
+        value: Some(|_, random| random.pick(&[0, 1, 2, 3, 3, 3]) << 20),
     },
     Control {
         number: FPCR,
@@ -333,6 +334,8 @@ pub fn is_unpredictable(raw: u32, inst: &Inst) -> bool {
         Op::Load { mode, .. } | Op::Store { mode, .. } => base(mode) && rn == rd,
         Op::LoadPair { mode, .. } => rd == ra || base(mode) && (rn == rd || rn == ra),
         Op::StorePair { mode, .. } => base(mode) && (rn == rd || rn == ra),
+        // The base is a register of another kind.
+        Op::LoadVectorPair { .. } => rd == ra,
         Op::LoadExclusive { pair: true, .. } => no_status || rd == ra,
         Op::LoadExclusive { .. } | Op::LoadAcquire { .. } | Op::StoreRelease { .. } => {
             no_status || no_second
@@ -539,7 +542,15 @@ impl Writer<'_> {
                 | Op::WriteControl
                 | Op::System
         );
-        let destination = row.mask & 31 == 0 && !reads_only;
+        // Its registers are of another kind than those with a purpose.
+        let is_for_vectors = matches!(
+            row.op,
+            Op::LoadVector { .. }
+                | Op::StoreVector { .. }
+                | Op::LoadVectorPair { .. }
+                | Op::StoreVectorPair { .. }
+        );
+        let destination = row.mask & 31 == 0 && !reads_only && !is_for_vectors;
         if destination {
             put(0, 5, plain(rd));
         }
@@ -573,10 +584,16 @@ impl Writer<'_> {
         };
         let scaled = row.format == lemu::aarch64::inst::Format::Scaled;
         match row.op {
-            Op::Load { size, mode, .. } | Op::Store { size, mode, .. } => {
+            Op::Load { size, mode, .. }
+            | Op::Store { size, mode, .. }
+            | Op::LoadVector { size, mode }
+            | Op::StoreVector { size, mode } => {
                 memory(mode, size, scaled, false);
             }
-            Op::LoadPair { size, mode, .. } | Op::StorePair { size, mode } => {
+            Op::LoadPair { size, mode, .. }
+            | Op::StorePair { size, mode }
+            | Op::LoadVectorPair { size, mode }
+            | Op::StoreVectorPair { size, mode } => {
                 memory(mode, size, false, true);
             }
             Op::LoadAcquire { .. } | Op::StoreRelease { .. } => {
@@ -651,7 +668,7 @@ impl Writer<'_> {
         let (random, space) = (&mut *self.random, &mut self.space);
         let pointer = random.pick(&POINTERS);
         let register = |random: &mut Random| random.below(16) as u32;
-        match random.below(if space.is_translated() { 12 } else { 6 }) {
+        match random.below(if space.is_translated() { 14 } else { 7 }) {
             // Change what the processor does.
             0 | 1 => {
                 let writable = CONTROLS.iter().filter(|control| control.value.is_some());
@@ -700,8 +717,28 @@ impl Writer<'_> {
                 code.push(store);
                 code
             }
+            // Read or write the state of floating point, mostly at EL0, where programs
+            // are seldom for long.
+            5 => {
+                let number = random.pick(&[FPCR, FPSR]);
+                let value = super::control(number).unwrap().value.unwrap()(space, random);
+                let state = random_state(random) & !0x10_000f | random.pick(&[0, 0, 5]);
+                let mut code = self.write_control(at, SPSR, state).to_vec();
+                let from = self.literal(value);
+                code.extend([
+                    ldr_literal(16, at + 8, from),
+                    0x1000_0072, // adr x18, at + 24
+                    msr(ELR, 18),
+                    0xd69f_03e0, // eret
+                    match self.random.one_in(2) {
+                        true => msr(number, 16),
+                        false => msr(number, register(self.random)) | 1 << 21,
+                    },
+                ]);
+                code
+            }
             // Change an entry of a page table.
-            6 | 7 => {
+            7..=9 => {
                 let Some((addr, value)) = space.change(random) else {
                     return vec![self.instruction()];
                 };
@@ -714,7 +751,7 @@ impl Writer<'_> {
                 code
             }
             // Go on elsewhere, or with other data.
-            8 | 9 => {
+            10 | 11 => {
                 let register = random.pick(&[19, 20, 21, 22, 25, 26, 30, 31]);
                 let addr = match register {
                     31 => space.some_data(random),
@@ -729,7 +766,7 @@ impl Writer<'_> {
                 }
             }
             // Ask what an address stands for.
-            10 => {
+            12 => {
                 let operation = AT + random.below(4) as u16;
                 let asked = random.pick(&POINTERS[..4]);
                 vec![msr(operation, asked), msr(PAR, register(random)) | 1 << 21]
@@ -803,7 +840,7 @@ impl Program {
         while at < CODE + CODE_SIZE {
             // Page tables need more changes until everything about them was seen.
             let rate = if writer.space.is_translated() { 8 } else { 16 };
-            let code = if writer.random.one_in(rate) && at + 24 <= CODE + CODE_SIZE {
+            let code = if writer.random.one_in(rate) && at + 28 <= CODE + CODE_SIZE {
                 writer.group(at)
             } else {
                 vec![writer.instruction()]

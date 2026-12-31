@@ -5,7 +5,8 @@ Usage: python3 -I extract.py Instructions.json > encodings.txt
 Instructions.json is a part of Arm's machine-readable architecture specification,
 "Features, Registers, A64, A32/T32", under the BSD 3-Clause licence (see LICENSE).
 It is too large to keep here. An encoding is taken unless its conditions need a
-feature that is not in FEATURES.
+feature that is not in FEATURES. Of those that need one in VECTORS only the classes
+in CLASSES are taken, because LeMU does not have all of them yet.
 
 Each line is NAME MASK BITS, then !MASK:BITS for every pattern that Arm's conditions
 on fields take out of the encoding. Bits that only "should be" 0 or 1 are not part of
@@ -16,7 +17,21 @@ import hashlib
 import json
 import sys
 
-FEATURES = {"FEAT_CRC32", "FEAT_LSE"}
+VECTORS = {"FEAT_FP", "FEAT_AdvSIMD"}
+FEATURES = {"FEAT_CRC32", "FEAT_LSE"} | VECTORS
+# The part of a name that tells the class, as in LDR_B_ldst_regoff.
+CLASSES = {
+    "ldst_unscaled",
+    "ldst_immpost",
+    "ldst_immpre",
+    "ldst_regoff",
+    "ldst_pos",
+    "ldstpair_off",
+    "ldstpair_post",
+    "ldstpair_pre",
+    "ldstnapair_offs",
+    "loadlit",
+}
 
 EVERYTHING = (0, 0)
 
@@ -41,20 +56,20 @@ def overlaps(some, others):
     return [both for both in found if both]
 
 
-def where(condition, wanted, fields):
+def where(condition, wanted, fields, features):
     """Patterns that together match the words for which the condition is `wanted`."""
     kind = condition["_type"]
     if kind == "AST.Bool":
         return [EVERYTHING] if condition["value"] == wanted else []
     if kind == "AST.Function" and condition["name"] == "IsFeatureImplemented":
         (feature,) = condition["arguments"]
-        return [EVERYTHING] if (feature["value"] in FEATURES) == wanted else []
+        return [EVERYTHING] if (feature["value"] in features) == wanted else []
     if kind == "AST.UnaryOp" and condition["op"] == "!":
-        return where(condition["expr"], not wanted, fields)
+        return where(condition["expr"], not wanted, fields, features)
     if kind == "AST.BinaryOp":
         op, left, right = condition["op"], condition["left"], condition["right"]
         if op in ("&&", "||"):
-            sides = where(left, wanted, fields), where(right, wanted, fields)
+            sides = [where(side, wanted, fields, features) for side in (left, right)]
             return overlaps(*sides) if (op == "&&") == wanted else sides[0] + sides[1]
         if op in ("==", "!=", "IN"):
             values = right["values"] if op == "IN" else [right]
@@ -70,7 +85,7 @@ def where(condition, wanted, fields):
     raise ValueError(f"unknown condition {condition}")
 
 
-def encodings(node, conditions=(), fields={}):
+def encodings(node, features, conditions=(), fields={}):
     """Name, mask, bits and refused patterns of every encoding below a node."""
     if node["_type"] == "Instruction.InstructionAlias":
         return
@@ -80,7 +95,7 @@ def encodings(node, conditions=(), fields={}):
     fields = fields | {part.get("name"): part["range"]["start"] for part in parts}
     if node["_type"] != "Instruction.Instruction":
         for child in node["children"]:
-            yield from encodings(child, conditions, fields)
+            yield from encodings(child, features, conditions, fields)
         return
     mask = bits = 0
     for part in parts:
@@ -89,10 +104,15 @@ def encodings(node, conditions=(), fields={}):
         fixed &= ~pattern(part["should_be_mask"]["value"], low)[1]
         mask |= fixed
         bits |= value & fixed
-    refused = [p for c in conditions for p in where(c, False, fields)]
+    refused = [p for c in conditions for p in where(c, False, fields, features)]
     if EVERYTHING not in refused:
         refused = sorted({p for p in refused if overlap(p, (mask, bits))})
         yield node["name"], mask, bits, refused
+
+
+def is_wanted(name):
+    """Whether an encoding that needs one of VECTORS is in one of CLASSES."""
+    return any(f"_{group}_" in f"{name}_" for group in CLASSES)
 
 
 def main():
@@ -100,7 +120,8 @@ def main():
         data = file.read()
     specification = json.loads(data)
     (a64,) = [s for s in specification["instructions"] if s["name"] == "A64"]
-    rows = list(encodings(a64))
+    others = {name for name, *_ in encodings(a64, FEATURES - VECTORS)}
+    rows = [row for row in encodings(a64, FEATURES) if row[0] in others or is_wanted(row[0])]
     print("# Made by extract.py from Arm's Instructions.json; see LICENSE.")
     print(f"# Release {specification['_meta']['version']['ref']}, SHA-256")
     print(f"# {hashlib.sha256(data).hexdigest()}")

@@ -241,6 +241,12 @@ fn holds(size: u8) -> Width {
     if size == 8 { Width::X } else { Width::W }
 }
 
+/// The part of a vector register that has this many bytes.
+fn vector(number: u8, size: u8) -> String {
+    let names = ["b", "h", "s", "d", "q"];
+    format!("{}{number}", names[size.trailing_zeros() as usize])
+}
+
 /// A kind of prefetch, in whose place a load has its register.
 fn prefetch(number: u8) -> String {
     let kind = ["pld", "pli", "pst"].get(usize::from(number >> 3));
@@ -302,11 +308,18 @@ impl Inst {
             _ => m,
         };
         let name = |sp| if sp { pointer } else { register };
+        let (rd, ra) = match self.op {
+            Op::LoadVector { size, .. }
+            | Op::StoreVector { size, .. }
+            | Op::LoadVectorPair { size, .. }
+            | Op::StoreVectorPair { size, .. } => (vector(self.rd, size), vector(self.ra, size)),
+            _ => (name(self.op.rd_is_sp())(self.rd, d), register(self.ra, d)),
+        };
         [
-            name(self.op.rd_is_sp())(self.rd, d),
+            rd,
             name(self.op.rn_is_sp())(self.rn, n),
             register(self.rm, m),
-            register(self.ra, d),
+            ra,
         ]
     }
 
@@ -367,7 +380,11 @@ impl Inst {
             Op::Load { mode, .. }
             | Op::Store { mode, .. }
             | Op::LoadPair { mode, .. }
-            | Op::StorePair { mode, .. } => mode,
+            | Op::StorePair { mode, .. }
+            | Op::LoadVector { mode, .. }
+            | Op::StoreVector { mode, .. }
+            | Op::LoadVectorPair { mode, .. }
+            | Op::StoreVectorPair { mode, .. } => mode,
             _ => Mode::Offset,
         };
         match mode {

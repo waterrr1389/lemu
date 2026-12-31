@@ -2,9 +2,11 @@
 //! two after every step.
 //!
 //! Where the two differ for a reason that is known, neither executes the
-//! instruction, and both go on behind it. [`Difference`] has the reasons.
+//! instruction, and both go on behind it. [`Difference`] has the reasons, and says
+//! where less than that is left out.
 //!
-//! The module `shared` compares three cores that share memory. The module `steps` has what random programs show without another machine.
+//! The module `shared` compares three cores that share memory. The module `steps` has
+//! what random programs show without another machine.
 //!
 //! `LEMU_ROUNDS` sets how many programs run on each model, `LEMU_SEED` which.
 //! Older versions of QEMU differ where 11.1 does not; `../lockstep/build-qemu.sh`
@@ -26,7 +28,7 @@ use lemu::{
     Access, AccessKind, Computer, Observer, OnHart, Stop, Trap,
     aarch64::{
         Config, Machine, disassemble,
-        inst::{Inst, Op, TABLE},
+        inst::{Inst, Mode, Op, TABLE},
     },
 };
 use program::{
@@ -105,7 +107,17 @@ enum Difference {
     TwoFaults,
     /// Nothing answers in the second of two pages. QEMU has stored in the first one by
     /// then, and here nothing has been stored. Those are several accesses, too.
+    ///
+    /// Of a pair of vector registers QEMU has stored the first one whatever the fault of
+    /// the second one is. So does the manual, which stores one after the other:
+    /// `execute_aarch64_instrs_memory_pair_simdfp_post_idx` in Arm's Sail model. Such
+    /// memory may change before the exception, and need not.
     HalfStored,
+    /// The second register of a load of two vector registers faults. QEMU has changed
+    /// the first one by then. The manual changes both after both loads: the same
+    /// function in the Sail model. Everything but the first register is compared, and
+    /// QEMU gets that from here.
+    HalfLoaded,
     /// An access that is not aligned begins in Normal memory and goes on in a page of
     /// Device memory. That is CONSTRAINED UNPREDICTABLE: DDI 0487, "Crossing a page
     /// boundary with different memory types or Shareability attributes". It is not
@@ -192,6 +204,7 @@ fn overlap(one: &Range<u64>, other: &Range<u64>) -> bool {
 fn has_two_pages(op: Op, addr: u64) -> bool {
     let count = match op {
         Op::LoadPair { .. } | Op::StorePair { .. } => 2,
+        // QEMU accesses two vector registers one after the other.
         _ => 1,
     };
     addr % 4096 + count * width(op) > 4096
@@ -203,9 +216,36 @@ fn width(op: Op) -> u64 {
         Op::Load { size, .. }
         | Op::Store { size, .. }
         | Op::LoadPair { size, .. }
-        | Op::StorePair { size, .. } => size.into(),
+        | Op::StorePair { size, .. }
+        | Op::LoadVector { size, .. }
+        | Op::StoreVector { size, .. }
+        | Op::LoadVectorPair { size, .. }
+        | Op::StoreVectorPair { size, .. } => size.into(),
         _ => 1,
     }
+}
+
+/// The vector registers that an instruction names.
+fn named_vectors(inst: &Inst) -> impl Iterator<Item = u8> {
+    let count = match inst.op {
+        Op::LoadVector { .. } | Op::StoreVector { .. } => 1,
+        Op::LoadVectorPair { .. } | Op::StoreVectorPair { .. } => 2,
+        _ => 0,
+    };
+    [inst.rd, inst.ra].into_iter().take(count)
+}
+
+/// Whether the access of the second one of two vector registers caused an abort.
+fn is_in_second(before: &Machine, inst: &Inst, trap: Trap) -> bool {
+    let (Op::LoadVectorPair { size, mode } | Op::StoreVectorPair { size, mode }) = inst.op else {
+        return false;
+    };
+    let base = before.register(inst.rn);
+    let addr = match mode {
+        Mode::After => base,
+        _ => base.wrapping_add(inst.imm),
+    };
+    matches!(class(trap), 0x24 | 0x25) && trap.value.wrapping_sub(addr) >= size.into()
 }
 
 /// Bytes that an exclusive access transfers together.
@@ -260,6 +300,12 @@ struct Counts {
     completed: Vec<usize>,
     /// How often there were aborts, by the kind of access and the status.
     aborts: BTreeMap<(Kind, u64), usize>,
+    /// How often floating point and vectors were used at an exception level, with a
+    /// value of `FPEN` in `CPACR_EL1`, by an access to memory or else by `MRS` and
+    /// `MSR`: trapped where that value says so, and completed where it does not.
+    uses: BTreeMap<(u8, u64, bool), usize>,
+    /// Aborts because an address of 16 bytes is only a multiple of 8.
+    half_aligned: usize,
     /// Instructions that were not compared, and the reasons for those that were
     /// supposed to be.
     skipped: usize,
@@ -271,6 +317,8 @@ impl Counts {
         Self {
             completed: vec![0; TABLE.len()],
             aborts: BTreeMap::new(),
+            uses: BTreeMap::new(),
+            half_aligned: 0,
             skipped: 0,
             differences: BTreeMap::new(),
         }
@@ -283,6 +331,10 @@ impl Counts {
         for (&abort, count) in &other.aborts {
             *self.aborts.entry(abort).or_default() += count;
         }
+        for (&case, count) in &other.uses {
+            *self.uses.entry(case).or_default() += count;
+        }
+        self.half_aligned += other.half_aligned;
         self.skipped += other.skipped;
         for (&difference, count) in &other.differences {
             *self.differences.entry(difference).or_default() += count;
@@ -360,6 +412,12 @@ impl<'a> Round<'a> {
                         && inst.is_some_and(|i| addr % width(i.op) != 0) =>
                 {
                     Some(Difference::FaultOrder)
+                }
+                0x24 | 0x25
+                    if trap.cause >> 6 & 1 == 1
+                        && inst.is_some_and(|inst| is_in_second(before, &inst, trap)) =>
+                {
+                    Some(Difference::HalfStored)
                 }
                 // The address of the fault is that of the second page.
                 0x24 | 0x25
@@ -536,10 +594,23 @@ impl<'a> Round<'a> {
             self.qemu.forget_translations();
         }
         let mut different = vec![];
-        let inst = last
-            .inst
-            .and_then(Inst::decode)
-            .filter(|_| last.trap.is_none());
+        let decoded = last.inst.and_then(Inst::decode);
+        if let Some(inst) = decoded {
+            self.count_vectors(&before, &inst, last.trap);
+            if let Some(trap) = last.trap
+                && matches!(inst.op, Op::LoadVectorPair { .. })
+                && is_in_second(&before, &inst, trap)
+            {
+                let halves = [0, 1].map(|half| self.machine.register(32 + 2 * inst.rd + half));
+                self.qemu.set_vector(inst.rd, halves);
+                let count = self.counts.differences.entry(Difference::HalfLoaded);
+                *count.or_default() += 1;
+            }
+            for index in named_vectors(&inst) {
+                self.compare_vector(index, &mut different);
+            }
+        }
+        let inst = decoded.filter(|_| last.trap.is_none());
         self.note(&before, inst);
         let theirs = self.agree(last.trap.is_some(), inst, &mut different);
         compare_registers(OnHart::next(&self.machine), theirs, &mut different);
@@ -579,6 +650,36 @@ impl<'a> Round<'a> {
             .aborts
             .entry((kind, trap.cause & 0x3f))
             .or_default() += 1;
+    }
+
+    /// Counts uses of floating point and vectors, and what only they can cause.
+    fn count_vectors(&mut self, before: &Machine, inst: &Inst, trap: Option<Trap>) {
+        let is_access = named_vectors(inst).next().is_some();
+        let is_control = matches!(inst.op, Op::ReadControl | Op::WriteControl)
+            && matches!(inst.imm as u16, program::FPCR | program::FPSR);
+        if !is_access && !is_control {
+            return;
+        }
+        let level = before.exception_level();
+        let allowed = before.control(program::CPACR).unwrap() >> 20 & 3;
+        let is_trapped = match allowed {
+            1 => level == 0,
+            3 => false,
+            _ => true,
+        };
+        let happened = match trap {
+            Some(trap) => is_trapped && class(trap) == 7,
+            None => !is_trapped,
+        };
+        if happened {
+            let case = (level, allowed, is_access);
+            *self.counts.uses.entry(case).or_default() += 1;
+        }
+        let is_half_aligned = trap.is_some_and(|trap| {
+            let aborts = matches!(class(trap), 0x24 | 0x25) && trap.cause & 0x3f == 0x21;
+            aborts && width(inst.op) == 16 && trap.value % 16 == 8
+        });
+        self.counts.half_aligned += usize::from(is_half_aligned);
     }
 
     /// Follows what QEMU remembers of exclusive loads, and counts instructions.
@@ -852,6 +953,14 @@ fn random_programs() {
         failures.extend(summary.failures);
     }
     println!("aborts: {:x?}", counts.aborts);
+    println!(
+        "uses of vectors by level, FPEN and access to memory: {:?}",
+        counts.uses
+    );
+    println!(
+        "aborts of 16 bytes at a multiple of 8: {}",
+        counts.half_aligned
+    );
     let shown = failures.iter().take(6).cloned().collect::<Vec<_>>();
     assert!(
         failures.is_empty(),
@@ -877,5 +986,24 @@ fn random_programs() {
             }
         }
     }
-    assert!(rare.is_empty(), "seldom aborted:\n{}", rare.join("\n"));
+    for level in 0..2 {
+        for allowed in 0..4 {
+            for is_access in [false, true] {
+                let case = (level, allowed, is_access);
+                let count = counts.uses.get(&case).copied().unwrap_or(0);
+                if rounds >= 1000 && count < 20 {
+                    rare.push(format!(
+                        "EL{level} with FPEN {allowed}, memory {is_access}: {count}"
+                    ));
+                }
+            }
+        }
+    }
+    if rounds >= 1000 && counts.half_aligned < 20 {
+        rare.push(format!(
+            "16 bytes at a multiple of 8: {}",
+            counts.half_aligned
+        ));
+    }
+    assert!(rare.is_empty(), "seldom happened:\n{}", rare.join("\n"));
 }

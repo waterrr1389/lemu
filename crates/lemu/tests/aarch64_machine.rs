@@ -3,7 +3,7 @@
 //! Arm Architecture Reference Manual (DDI 0487) and its pseudocode.
 
 use lemu::{
-    Computer, Execution, Location, Stop, Trace, Trap,
+    Computer, Execution, Location, Stop, Trace, Trap, WrittenBy,
     aarch64::{Config, Exception, Machine, RAM_BASE},
 };
 use std::sync::Arc;
@@ -226,7 +226,10 @@ fn el0_may_do_what_its_own_bit_of_sctlr_allows() {
 #[test]
 fn floating_point_and_vectors_are_trapped_as_fpen_says() {
     let rows = [
-        0xd53b_4400_u32, // mrs x0, fpcr
+        0x3dc0_0020_u32, // ldr q0, [x1]
+        0x3d00_0020,     // str b0, [x1]
+        0x6d40_0420,     // ldp d0, d1, [x1]
+        0xd53b_4400,     // mrs x0, fpcr
         0xd51b_4420,     // msr fpsr, x0
     ];
     for (mode, fpen, allowed) in [
@@ -270,6 +273,112 @@ fn floating_point_and_vectors_are_trapped_as_fpen_says() {
         value: 0,
     };
     assert!(Exception(trap).to_string().contains("CPACR_EL1"));
+}
+
+#[test]
+fn an_undefined_instruction_comes_before_the_trap_and_the_stack_pointer_after_it() {
+    for (raw, fpen, expected) in [
+        (0xad40_0020_u32, 0, 0x0200_0000), // ldp q0, q0, [x1]
+        (0x3ce2_0820, 0, 0x0200_0000),     // ldr q0, [x1, x2] with a reserved extension
+        (0x3dc0_03e0, 0, NO_VECTORS),      // ldr q0, [sp]
+        (0x3dc0_03e0, FPEN, 0x9a00_0000),
+    ] {
+        let mut machine = machine(El1h, &[raw]);
+        machine.set("cpacr_el1", fpen);
+        machine.set("sctlr_el1", SA);
+        machine.set("sp_el1", DATA + 8);
+        assert_eq!(syndrome(&mut machine), expected, "{raw:#x} with {fpen:#x}");
+    }
+}
+
+/// The numbers of the halves of a vector register.
+const fn halves(register: u8) -> [u8; 2] {
+    [32 + 2 * register, 33 + 2 * register]
+}
+
+#[test]
+fn a_load_of_a_vector_register_changes_all_of_it() {
+    // `V[t]` is written with `ZeroExtend(data, 128)`, and memory is little-endian.
+    const LOW: u64 = 0x8786_8584_8382_8180;
+    const HIGH: u64 = 0x8f8e_8d8c_8b8a_8988;
+    for (raw, first, second) in [
+        (0x3d40_0001_u32, [LOW & 0xff, 0], None),    // ldr b1, [x0]
+        (0x7d40_0001, [LOW & 0xffff, 0], None),      // ldr h1, [x0]
+        (0xbd40_0001, [LOW & 0xffff_ffff, 0], None), // ldr s1, [x0]
+        (0xfd40_0001, [LOW, 0], None),               // ldr d1, [x0]
+        (0x3dc0_0001, [LOW, HIGH], None),            // ldr q1, [x0]
+        // ldp s1, s2, [x0] and ldp d1, d2, [x0]
+        (0x2d40_0801, [LOW & 0xffff_ffff, 0], Some([LOW >> 32, 0])),
+        (0x6d40_0801, [LOW, 0], Some([HIGH, 0])),
+        // ldp q31, q2, [x0]: no register is the one that is always zero.
+        (0xad40_081f, [LOW, HIGH], Some([!LOW, !HIGH])),
+    ] {
+        let mut machine = machine(El1h, &[raw]);
+        machine.set("cpacr_el1", FPEN);
+        let bytes: Vec<u8> = (0x80..0x90).chain((0x70..0x80).rev()).collect();
+        assert!(machine.write(DATA, &bytes));
+        assert!(machine.write(DATA + 16, &(!LOW).to_le_bytes()));
+        assert!(machine.write(DATA + 24, &(!HIGH).to_le_bytes()));
+        for register in 32..96 {
+            machine.set_register(register, u64::MAX);
+        }
+        machine.step().unwrap();
+        assert_eq!(machine.pc(), CODE + 4, "{raw:#x}");
+        let read = |register| halves(register).map(|half| machine.register(half));
+        assert_eq!(read(raw as u8 & 31), first, "{raw:#x}");
+        assert_eq!(read(2), second.unwrap_or([u64::MAX; 2]), "{raw:#x}");
+        assert_eq!(read(3), [u64::MAX; 2], "{raw:#x}");
+    }
+}
+
+#[test]
+fn a_store_of_a_vector_register_writes_no_more_than_its_size() {
+    for (raw, size, count) in [
+        (0x3d00_0001_u32, 1, 1), // str b1, [x0]
+        (0x7d00_0001, 2, 1),     // str h1, [x0]
+        (0xbd00_0001, 4, 1),     // str s1, [x0]
+        (0xfd00_0001, 8, 1),     // str d1, [x0]
+        (0x3d80_0001, 16, 1),    // str q1, [x0]
+        (0x2d00_0801, 4, 2),     // stp s1, s2, [x0]
+        (0x6d00_0801, 8, 2),     // stp d1, d2, [x0]
+        (0xad00_0801, 16, 2),    // stp q1, q2, [x0]
+    ] {
+        let mut machine = machine(El1h, &[raw]);
+        machine.set("cpacr_el1", FPEN);
+        let registers: [Vec<u8>; 2] = [(0x10..0x20).collect(), (0x20..0x30).collect()];
+        for (register, bytes) in (1..).zip(&registers) {
+            for (half, bytes) in halves(register).into_iter().zip(bytes.chunks(8)) {
+                machine.set_register(half, u64::from_le_bytes(bytes.try_into().unwrap()));
+            }
+        }
+        assert!(machine.write(DATA, &[0xee; 40]));
+        machine.step().unwrap();
+        let mut expected: Vec<u8> = registers[..count]
+            .iter()
+            .flat_map(|bytes| bytes[..size].to_vec())
+            .collect();
+        expected.resize(40, 0xee);
+        let mut stored = [0; 40];
+        assert!(machine.read(DATA, &mut stored));
+        assert_eq!(stored[..], expected, "{raw:#x}");
+    }
+}
+
+#[test]
+fn a_base_may_have_the_number_of_the_vector_register() {
+    for (raw, moved) in [
+        (0x3cc1_0421_u32, 16), // ldr q1, [x1], #16
+        (0x3c81_0c21, 16),     // str q1, [x1, #16]!
+        (0xacc1_0821, 32),     // ldp q1, q2, [x1], #32
+        (0xac81_0422, 32),     // stp q2, q1, [x1], #32
+    ] {
+        let mut machine = machine(El1h, &[raw]);
+        machine.set("cpacr_el1", FPEN);
+        let base = machine.register(1);
+        machine.step().unwrap();
+        assert_eq!(machine.pc(), CODE + 4, "{raw:#x}");
+        assert_eq!(machine.register(1), base + moved, "{raw:#x}");
+    }
 }
 
 #[test]
@@ -597,6 +706,46 @@ fn the_past_can_be_asked_about_a_system_call() {
     let path: Vec<_> = path.iter().map(|hop| (hop.position, hop.value)).collect();
     // The store, and the third step, in the handler, that computed the value.
     assert_eq!(path, [(5, 8), (3, 8)]);
+}
+
+#[test]
+fn the_past_of_a_vector_register_is_known_for_each_half() {
+    let program = [
+        0x3dc0_0000, // ldr q0, [x0]
+        0x3d80_0020, // str q0, [x1]
+    ];
+    let mut start = machine(El1h, &program);
+    start.set("cpacr_el1", FPEN);
+    let [_, high] = halves(0);
+    start.set_register(high, 5);
+    assert!(start.write(DATA + 8, &7_u64.to_le_bytes()));
+    let mut run = Execution::new(start);
+    assert_eq!(run.run(2), Stop::Limit);
+    let memory = |addr| Location::Memory { addr, size: 8 };
+    let register = Location::Register {
+        hart: 0,
+        index: high,
+    };
+
+    let trace = Trace::new(run.recording(), 0..2, Arc::default()).unwrap();
+    let path = trace.origin(memory(DATA + 0x88), trace.end());
+    let path: Vec<_> = path
+        .iter()
+        .map(|hop| (hop.location, hop.step, hop.value))
+        .collect();
+    assert_eq!(
+        path,
+        [
+            (memory(DATA + 0x88), Some(1), 7),
+            (register, Some(0), 7),
+            (memory(DATA + 8), None, 7),
+        ]
+    );
+    let load = Some(WrittenBy::Step(0));
+    assert_eq!(trace.last_write(register, trace.end()), load);
+    assert_eq!(run.recording().last_write(register, 2), load);
+    assert_eq!(run.recording().at(0).unwrap().register(high), 5);
+    assert_eq!(run.recording().at(1).unwrap().register(high), 7);
 }
 
 #[test]

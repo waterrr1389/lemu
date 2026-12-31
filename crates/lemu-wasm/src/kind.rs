@@ -140,7 +140,11 @@ impl Kind for aarch64::Machine {
             Op::Load { mode, .. }
             | Op::Store { mode, .. }
             | Op::LoadPair { mode, .. }
-            | Op::StorePair { mode, .. } => mode != Mode::Literal,
+            | Op::StorePair { mode, .. }
+            | Op::LoadVector { mode, .. }
+            | Op::StoreVector { mode, .. }
+            | Op::LoadVectorPair { mode, .. }
+            | Op::StoreVectorPair { mode, .. } => mode != Mode::Literal,
             Op::LoadAcquire { .. }
             | Op::StoreRelease { .. }
             | Op::LoadExclusive { .. }

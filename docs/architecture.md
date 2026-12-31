@@ -134,6 +134,11 @@ For AArch64 also:
 - A vector register is two registers of 64 bits: `v0.lo` has bits 63 to 0 of V0, and
   `v0.hi` bits 127 to 64. An instruction that writes one writes both, the low one
   first.
+- A Q register in memory is reported as two accesses of 8 bytes, the lower address
+  first, but aligned as one: where alignment is required, the address is a multiple of
+  16, for each register of a pair as well. A load or store of two vector registers that
+  faults changes nothing, neither registers nor memory, whichever of the two caused it.
+  The architecture lets a store have written the first one.
 - FPCR keeps AHP, DN, FZ and RMode, and FPSR keeps QC, IDC, IXC, UFC, OFC, DZC and IOC.
   The other bits read as zero: those of optional features and of AArch32, vectors of
   another length, and the enables for traps, since no exception for floating point is
