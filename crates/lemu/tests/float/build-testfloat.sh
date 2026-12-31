@@ -6,7 +6,7 @@
 #   testfloat_gen-RISCV                   in TESTFLOAT_GEN
 #   testfloat_gen-ARM-VFPv2               in TESTFLOAT_GEN_ARM
 #   testfloat_gen-ARM-VFPv2-defaultNaN    in TESTFLOAT_GEN_ARM_DN
-# Needs GCC and Make.
+# All know the option -shard of testfloat.patch. Needs GCC, Make and patch.
 set -eu
 softfloat=5c06db33fc1e2130f67c045327b0ec949032df1d
 softfloat_sha256=15ad5841e88fe09422a8e31a0ef3fe126ecf678f52c9a3882f3373d47752aebe
@@ -15,6 +15,7 @@ testfloat_sha256=38ea6ca7727ba5f22f53cf35128bb74cc5fde9ffbb02d87b01a7499e9e25f12
 
 mkdir -p "$1"
 out=$(cd "$1" && pwd)
+shards=$(cd "$(dirname "$0")" && pwd)/testfloat.patch
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
@@ -29,6 +30,7 @@ fetch berkeley-testfloat-3 "$testfloat" "$testfloat_sha256"
 
 softfloat_dir=$work/berkeley-softfloat-3-$softfloat
 testfloat_dir=$work/berkeley-testfloat-3-$testfloat
+patch -d "$testfloat_dir" -p1 < "$shards"
 platform=build/Linux-x86_64-GCC
 for rules in RISCV ARM-VFPv2 ARM-VFPv2-defaultNaN; do
   # The objects do not depend on the rules, so none may be left from the last ones.

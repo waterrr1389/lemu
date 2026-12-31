@@ -79,7 +79,7 @@ jobs:
         id: testfloat
         with:
           path: target/testfloat
-          key: testfloat-${{ runner.arch }}-${{ hashFiles('crates/lemu/tests/float/build-testfloat.sh') }}
+          key: testfloat-${{ runner.arch }}-${{ hashFiles('crates/lemu/tests/float/*') }}
       - if: steps.testfloat.outputs.cache-hit != 'true'
         run: crates/lemu/tests/float/build-testfloat.sh target/testfloat
       - run: cargo test --release --test float --locked -- --ignored

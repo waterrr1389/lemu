@@ -107,10 +107,38 @@ struct Case<'a> {
 /// Whether a line, with these operands, is left out.
 type Skip = fn(&str, &[u64]) -> bool;
 
-/// Compares every line that the programs print. Gives for each case the number of
-/// lines, and how many of them were left out.
-fn compare(tininess: &str, cases: &[Case]) -> Vec<(u64, u64)> {
-    let level = std::env::var("TESTFLOAT_LEVEL").unwrap_or("1".into());
+/// Part `number`, counted from 1, of `count` consecutive parts of what TestFloat prints
+/// for a function. The first parts have a line more if they cannot all be equal.
+#[derive(Clone, Copy)]
+struct Shard {
+    number: u64,
+    count: u64,
+}
+
+impl Shard {
+    fn parse(text: &str) -> Option<Shard> {
+        let (number, count) = text.split_once('/')?;
+        let (number, count) = (number.parse().ok()?, count.parse().ok()?);
+        (1..=count)
+            .contains(&number)
+            .then_some(Shard { number, count })
+    }
+
+    fn lines(self, all: u64) -> u64 {
+        all / self.count + u64::from(self.number <= all % self.count)
+    }
+}
+
+fn level() -> String {
+    std::env::var("TESTFLOAT_LEVEL").unwrap_or("1".into())
+}
+
+/// Compares every line that the programs print, or those of the shard. Gives for each
+/// case the number of lines, and how many of them were left out.
+fn compare(tininess: &str, cases: &[Case], shard: Option<Shard>) -> Vec<(u64, u64)> {
+    let level = level();
+    let part = shard.map(|shard| format!("{}/{}", shard.number, shard.count));
+    let part: Vec<&str> = part.iter().flat_map(|part| ["-shard", part]).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let work: Vec<_> = cases
         .iter()
@@ -128,7 +156,9 @@ fn compare(tininess: &str, cases: &[Case]) -> Vec<(u64, u64)> {
                 };
                 let name = case.name;
                 let mut child = Command::new(case.program)
-                    .args(["-level", &level, tininess, "-exact", option, name])
+                    .args(["-level", &level, tininess, "-exact", option])
+                    .args(&part)
+                    .arg(name)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .spawn()
@@ -201,7 +231,7 @@ fn results_and_flags_are_those_of_testfloat() {
             skip: |_, _| false,
         })
         .collect();
-    let counts = compare("-tininessafter", &cases);
+    let counts = compare("-tininessafter", &cases, None);
     let count: u64 = counts.iter().map(|c| c.0).sum();
     println!("{count} cases of {} functions", functions.len());
 }
@@ -329,7 +359,7 @@ fn results_and_flags_are_those_of_testfloat_for_arm() {
             })
         })
         .collect();
-    let counts = compare("-tininessbefore", &cases);
+    let counts = compare("-tininessbefore", &cases, None);
     let count: u64 = counts.iter().map(|c| c.0).sum();
     println!("{count} cases of {} functions", sets[0].1.len());
 }
@@ -345,7 +375,9 @@ fn takes_a_factor(name: &str, operands: &[u64]) -> bool {
 }
 
 /// With the variables of the test above. `TESTFLOAT_ROUNDING` is an option of
-/// TestFloat, such as `-rmin`, to run only that mode: at level 2, one takes hours.
+/// TestFloat, such as `-rmin`, to run only that mode: at level 2, one takes days.
+/// `TESTFLOAT_SHARD` is `K/N`, from `1/N` to `N/N`, to compare only the Kth of N parts
+/// of the lines of each function; together the parts are all lines.
 #[test]
 #[ignore = "needs Berkeley TestFloat"]
 fn fused_results_and_flags_are_those_of_testfloat_for_arm() {
@@ -356,6 +388,10 @@ fn fused_results_and_flags_are_those_of_testfloat_for_arm() {
         .filter(|(option, _)| only.as_ref().is_none_or(|only| only == option))
         .collect();
     assert!(!roundings.is_empty(), "{only:?} is no mode of Arm");
+    let shard = std::env::var("TESTFLOAT_SHARD").ok().map(|text| {
+        Shard::parse(&text)
+            .unwrap_or_else(|| panic!("TESTFLOAT_SHARD is {text:?}, not K/N with K from 1 to N"))
+    });
     let sets = ARM.map(|(variable, nan_result)| {
         let program = std::env::var(variable).expect(variable);
         let rules = arm(nan_result);
@@ -382,13 +418,25 @@ fn fused_results_and_flags_are_those_of_testfloat_for_arm() {
             })
         })
         .collect();
-    let counts = compare("-tininessbefore", &cases);
+    let counts = compare("-tininessbefore", &cases, shard);
     let sum = |counts: &[(u64, u64)]| {
         let counts = counts.iter();
         counts.fold((0, 0), |all, some| (all.0 + some.0, all.1 + some.1))
     };
+    // TestFloat takes each operand from 22 exponents with 4 fractions, or with 88 or 204
+    // at level 2, and adds random cases: 8 to each of these at level 1, 1 at level 2.
+    let all = match &level()[..] {
+        "1" => [9 * 88u64.pow(3); 2],
+        _ => [88, 204].map(|fractions| 2 * (22u64 * fractions).pow(3)),
+    };
+    for ((lines, _), all) in counts.iter().zip(all.into_iter().cycle()) {
+        let expected = shard.map_or(all, |shard| shard.lines(all));
+        assert_eq!(*lines, expected * roundings.len() as u64, "lines");
+    }
     let (propagated, default) = counts.split_at(FORMATS.len());
-    assert!(sum(propagated).1 > 0, "SoftFloat has the same rule now");
+    // A small shard may have no such line.
+    let some = shard.is_some() || sum(propagated).1 > 0;
+    assert!(some, "SoftFloat has the same rule now");
     assert_eq!(sum(default).1, 0, "lines skipped");
     let (count, skipped) = sum(&counts);
     println!("{count} cases of 2 functions, {skipped} lines skipped");

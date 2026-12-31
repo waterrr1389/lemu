@@ -1,0 +1,478 @@
+Lets testfloat_gen generate one part of the cases of f32_mulAdd and f64_mulAdd:
+"-shard K/N" is the Kth of N consecutive parts, which together are what it writes
+without the option. The cases before the part are skipped without computing them.
+
+How many random numbers a case takes depended on the order in which the compiler
+evaluates operands. The skipping has to know it, so that order is written out, as
+GCC has it.
+
+The lines from TestFloat are under its licence, which is in LICENSE beside this file.
+
+--- a/source/genCases_f32.c
++++ b/source/genCases_f32.c
+@@ -328,21 +328,26 @@
+
+ static float32_t f32RandomQOutP3( void )
+ {
++    int expNum, sigNum1, sigNum2;
+     union ui32_f32 uZ;
+
++    expNum = randomN_ui8( f32NumQOut );
++    sigNum1 = randomN_ui8( f32NumP2 );
++    sigNum2 = randomN_ui8( f32NumP2 );
+     uZ.ui =
+-          f32QOut[randomN_ui8( f32NumQOut )]
+-        | ((f32P2[randomN_ui8( f32NumP2 )] + f32P2[randomN_ui8( f32NumP2 )])
+-               & 0x007FFFFF);
++          f32QOut[expNum]
++        | ((f32P2[sigNum1] + f32P2[sigNum2]) & 0x007FFFFF);
+     return uZ.f;
+
+ }
+
+ static float32_t f32RandomQOutPInf( void )
+ {
++    int expNum;
+     union ui32_f32 uZ;
+
+-    uZ.ui = f32QOut[randomN_ui8( f32NumQOut )] | (random_ui32() & 0x007FFFFF);
++    expNum = randomN_ui8( f32NumQOut );
++    uZ.ui = f32QOut[expNum] | (random_ui32() & 0x007FFFFF);
+     return uZ.f;
+
+ }
+@@ -369,16 +374,18 @@
+
+ static float32_t f32RandomQInfP3( void )
+ {
+-    int weightMaskNum;
++    int weightMaskNum, sigNum1, sigNum2;
++    uint_fast32_t expBits;
+     union ui32_f32 uZ;
+
+     weightMaskNum = randomN_ui8( f32NumQInfWeightMasks );
++    expBits = (uint_fast32_t) random_ui16()<<16;
++    sigNum1 = randomN_ui8( f32NumP2 );
++    sigNum2 = randomN_ui8( f32NumP2 );
+     uZ.ui =
+-          (((uint_fast32_t) random_ui16()<<16
+-                & f32QInfWeightMasks[weightMaskNum])
++          ((expBits & f32QInfWeightMasks[weightMaskNum])
+                + f32QInfWeightOffsets[weightMaskNum])
+-        | ((f32P2[randomN_ui8( f32NumP2 )] + f32P2[randomN_ui8( f32NumP2 )])
+-               & 0x007FFFFF);
++        | ((f32P2[sigNum1] + f32P2[sigNum2]) & 0x007FFFFF);
+     return uZ.f;
+
+ }
+@@ -662,3 +669,54 @@
+
+ }
+
++/*----------------------------------------------------------------------------
++| Puts a sequence behind its first `count' numbers, at least one, and returns
++| the last of them.
++*----------------------------------------------------------------------------*/
++static float32_t f32SeekQIn( struct sequence *sequencePtr, uint_fast64_t count )
++{
++    int numP;
++    uint_fast64_t num;
++
++    numP = (genCases_level == 1) ? f32NumP1 : f32NumP2;
++    num = (count - 1) % (f32NumQIn * numP);
++    sequencePtr->expNum = num / numP;
++    sequencePtr->term1Num = num % numP;
++    sequencePtr->done = false;
++    return
++        (genCases_level == 1) ? f32NextQInP1( sequencePtr )
++            : f32NextQInP2( sequencePtr );
++
++}
++
++/*----------------------------------------------------------------------------
++| After `genCases_f32_abc_init', does what `count' calls of
++| `genCases_f32_abc_next' do, but faster.  The subcases repeat after 9 or 2
++| calls, with 15 or 3 calls of `f32Random' among them.
++*----------------------------------------------------------------------------*/
++void genCases_f32_abc_skip( uint_fast64_t count )
++{
++    int period;
++    uint_fast64_t numQIn, rounds;
++
++    period = (genCases_level == 1) ? 9 : 2;
++    numQIn = (genCases_level == 1) ? f32NumQInP1 : f32NumQInP2;
++    rounds = count / period;
++    if ( rounds ) {
++        random_skipFloats(
++            rounds * ((genCases_level == 1) ? 15 : 3),
++            f32NumQOut,
++            f32NumQInfWeightMasks,
++            f32NumP2,
++            4
++        );
++        f32SeekQIn( &sequenceC, rounds );
++        rounds = (rounds - 1) / numQIn + 1;
++        currentB = f32SeekQIn( &sequenceB, rounds );
++        rounds = (rounds - 1) / numQIn + 1;
++        currentA = f32SeekQIn( &sequenceA, rounds );
++    }
++    for ( count %= period; count; --count ) genCases_f32_abc_next();
++
++}
++
+--- a/source/genCases_f64.c
++++ b/source/genCases_f64.c
+@@ -460,23 +460,26 @@
+
+ static float64_t f64RandomQOutP3( void )
+ {
++    int expNum, sigNum1, sigNum2;
+     union ui64_f64 uZ;
+
++    expNum = randomN_ui8( f64NumQOut );
++    sigNum1 = randomN_ui8( f64NumP2 );
++    sigNum2 = randomN_ui8( f64NumP2 );
+     uZ.ui =
+-          f64QOut[randomN_ui8( f64NumQOut )]
+-        | ((f64P2[randomN_ui8( f64NumP2 )] + f64P2[randomN_ui8( f64NumP2 )])
+-               & UINT64_C( 0x000FFFFFFFFFFFFF ));
++          f64QOut[expNum]
++        | ((f64P2[sigNum1] + f64P2[sigNum2]) & UINT64_C( 0x000FFFFFFFFFFFFF ));
+     return uZ.f;
+
+ }
+
+ static float64_t f64RandomQOutPInf( void )
+ {
++    int expNum;
+     union ui64_f64 uZ;
+
+-    uZ.ui =
+-        f64QOut[randomN_ui8( f64NumQOut )]
+-            | (random_ui64() & UINT64_C( 0x000FFFFFFFFFFFFF ));
++    expNum = randomN_ui8( f64NumQOut );
++    uZ.ui = f64QOut[expNum] | (random_ui64() & UINT64_C( 0x000FFFFFFFFFFFFF ));
+     return uZ.f;
+
+ }
+@@ -509,16 +512,18 @@
+
+ static float64_t f64RandomQInfP3( void )
+ {
+-    int weightMaskNum;
++    int weightMaskNum, sigNum1, sigNum2;
++    uint_fast64_t expBits;
+     union ui64_f64 uZ;
+
+     weightMaskNum = randomN_ui8( f64NumQInfWeightMasks );
++    expBits = (uint_fast64_t) random_ui16()<<48;
++    sigNum1 = randomN_ui8( f64NumP2 );
++    sigNum2 = randomN_ui8( f64NumP2 );
+     uZ.ui =
+-          (((uint_fast64_t) random_ui16()<<48
+-                & f64QInfWeightMasks[weightMaskNum])
++          ((expBits & f64QInfWeightMasks[weightMaskNum])
+                + f64QInfWeightOffsets[weightMaskNum])
+-        | ((f64P2[randomN_ui8( f64NumP2 )] + f64P2[randomN_ui8( f64NumP2 )])
+-               & UINT64_C( 0x000FFFFFFFFFFFFF ));
++        | ((f64P2[sigNum1] + f64P2[sigNum2]) & UINT64_C( 0x000FFFFFFFFFFFFF ));
+     return uZ.f;
+
+ }
+@@ -804,5 +809,56 @@
+
+ }
+
++/*----------------------------------------------------------------------------
++| Puts a sequence behind its first `count' numbers, at least one, and returns
++| the last of them.
++*----------------------------------------------------------------------------*/
++static float64_t f64SeekQIn( struct sequence *sequencePtr, uint_fast64_t count )
++{
++    int numP;
++    uint_fast64_t num;
++
++    numP = (genCases_level == 1) ? f64NumP1 : f64NumP2;
++    num = (count - 1) % (f64NumQIn * numP);
++    sequencePtr->expNum = num / numP;
++    sequencePtr->term1Num = num % numP;
++    sequencePtr->done = false;
++    return
++        (genCases_level == 1) ? f64NextQInP1( sequencePtr )
++            : f64NextQInP2( sequencePtr );
++
++}
++
++/*----------------------------------------------------------------------------
++| After `genCases_f64_abc_init', does what `count' calls of
++| `genCases_f64_abc_next' do, but faster.  The subcases repeat after 9 or 2
++| calls, with 15 or 3 calls of `f64Random' among them.
++*----------------------------------------------------------------------------*/
++void genCases_f64_abc_skip( uint_fast64_t count )
++{
++    int period;
++    uint_fast64_t numQIn, rounds;
++
++    period = (genCases_level == 1) ? 9 : 2;
++    numQIn = (genCases_level == 1) ? f64NumQInP1 : f64NumQInP2;
++    rounds = count / period;
++    if ( rounds ) {
++        random_skipFloats(
++            rounds * ((genCases_level == 1) ? 15 : 3),
++            f64NumQOut,
++            f64NumQInfWeightMasks,
++            f64NumP2,
++            8
++        );
++        f64SeekQIn( &sequenceC, rounds );
++        rounds = (rounds - 1) / numQIn + 1;
++        currentB = f64SeekQIn( &sequenceB, rounds );
++        rounds = (rounds - 1) / numQIn + 1;
++        currentA = f64SeekQIn( &sequenceA, rounds );
++    }
++    for ( count %= period; count; --count ) genCases_f64_abc_next();
++
++}
++
+ #endif
+
+--- a/source/genCases.h
++++ b/source/genCases.h
+@@ -78,6 +78,7 @@
+ void genCases_f32_ab_next( void );
+ void genCases_f32_abc_init( void );
+ void genCases_f32_abc_next( void );
++void genCases_f32_abc_skip( uint_fast64_t );
+ extern float32_t genCases_f32_a, genCases_f32_b, genCases_f32_c;
+
+ #ifdef FLOAT64
+@@ -87,6 +88,7 @@
+ void genCases_f64_ab_next( void );
+ void genCases_f64_abc_init( void );
+ void genCases_f64_abc_next( void );
++void genCases_f64_abc_skip( uint_fast64_t );
+ extern float64_t genCases_f64_a, genCases_f64_b, genCases_f64_c;
+ #endif
+
+--- a/source/genLoops.c
++++ b/source/genLoops.c
+@@ -52,6 +52,7 @@
+ bool genLoops_forever;
+ bool genLoops_givenCount;
+ uint_fast64_t genLoops_count;
++uint_fast64_t genLoops_shard, genLoops_shardCount;
+ uint_fast8_t *genLoops_trueFlagsPtr;
+
+ #ifdef FLOAT16
+@@ -81,6 +82,26 @@
+
+ }
+
++/*----------------------------------------------------------------------------
++| Makes the loop end after the cases of the shard, and returns the number of
++| cases before them.  The shards are consecutive; the first ones have a case
++| more than the others if the number of cases is not a multiple of theirs.
++*----------------------------------------------------------------------------*/
++static uint_fast64_t startShard( void )
++{
++    uint_fast64_t before, size, rest;
++
++    before = genLoops_shard - 1;
++    size = genCases_total / genLoops_shardCount;
++    rest = genCases_total % genLoops_shardCount;
++    if ( ! size ) fail( "More shards than cases" );
++    genLoops_forever = true;
++    genLoops_givenCount = true;
++    genLoops_count = size + (before < rest);
++    return before * size + ((before < rest) ? before : rest);
++
++}
++
+ static void writeGenOutput_flags( uint_fast8_t flags )
+ {
+     uint_fast8_t commonFlags;
+@@ -1736,6 +1757,7 @@
+
+     genCases_f32_abc_init();
+     checkEnoughCases();
++    if ( genLoops_shardCount ) genCases_f32_abc_skip( startShard() );
+     while ( ! genLoops_stop && (! genCases_done || genLoops_forever) ) {
+         genCases_f32_abc_next();
+         u.f = genCases_f32_a;
+@@ -2125,6 +2147,7 @@
+
+     genCases_f64_abc_init();
+     checkEnoughCases();
++    if ( genLoops_shardCount ) genCases_f64_abc_skip( startShard() );
+     while ( ! genLoops_stop && (! genCases_done || genLoops_forever) ) {
+         genCases_f64_abc_next();
+         u.f = genCases_f64_a;
+--- a/source/genLoops.h
++++ b/source/genLoops.h
+@@ -45,6 +45,7 @@
+ extern bool genLoops_forever;
+ extern bool genLoops_givenCount;
+ extern uint_fast64_t genLoops_count;
++extern uint_fast64_t genLoops_shard, genLoops_shardCount;    /* 0 for none */
+ extern uint_fast8_t *genLoops_trueFlagsPtr;
+
+ void gen_a_ui32( void );
+--- a/source/random.c
++++ b/source/random.c
+@@ -38,6 +38,7 @@
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include "platform.h"
++#include "fail.h"
+ #include "random.h"
+
+ uint_fast8_t random_ui8( void )
+@@ -136,3 +137,86 @@
+
+ }
+
++/*----------------------------------------------------------------------------
++| Fills the 256 entries of `state', one for each result of `random_ui8':  one
++| that `randomN_ui8( N )' accepts leads to `newState', and any other is repeated.
++| With N = 0 all are accepted.
++*----------------------------------------------------------------------------*/
++static void
++ setNext( uint16_t *nextPtr, int state, uint_fast8_t N, int newState )
++{
++    int limit, z;
++
++    limit = N ? N : 0x100;
++    while ( limit < 0x80 ) limit <<= 1;
++    for ( z = 0; z < 0x100; ++z ) {
++        nextPtr[state<<8 | z] = ((z < limit) ? newState : state)<<8;
++    }
++
++}
++
++/*----------------------------------------------------------------------------
++| Leaves `rand' as `count' calls of `f32Random' or `f64Random' do.  How often
++| those call `rand' depends on what it returns, so each result has to be looked
++| at, but not the numbers made of it:  a table leads from one draw to the next.
++| `wideDraws' is the number of calls of `rand' for a random significand.
++| No branch depends on a draw, since it would be mispredicted.
++|   To avoid a function call for each draw, this works on the state of `rand' in
++| the GNU C library:  a word with 5 * index + 3, and 31 words of an additive
++| feedback generator.
++*----------------------------------------------------------------------------*/
++void
++ random_skipFloats(
++     uint_fast64_t count,
++     uint_fast8_t numQOut,
++     uint_fast8_t numQInf,
++     uint_fast8_t numP2,
++     int wideDraws
++ )
++{
++    enum {
++        first, qOutP3, qOutPInf, qInfP3, qInfPInf, exp1, exp2, p2_1, p2_2, wide
++    };
++    static uint16_t next[(wide + 8)<<8];
++    static int32_t otherState[32];
++    int i, back, front;
++    int32_t *statePtr;
++    uint32_t *words, word;
++    uint_fast16_t state;
++
++    for ( i = 0; i < 0x100; ++i ) {
++        next[first<<8 | i] =
++            ((i & 4) ? ((i & 3) == 3) ? qInfPInf : qInfP3
++                 : ((i & 3) == 3) ? qOutPInf : qOutP3)<<8;
++    }
++    setNext( next, qOutP3, numQOut, p2_1 );
++    setNext( next, qOutPInf, numQOut, wide );
++    setNext( next, qInfP3, numQInf, exp1 );
++    setNext( next, qInfPInf, numQInf, wide );
++    setNext( next, exp1, 0, exp2 );
++    setNext( next, exp2, 0, p2_1 );
++    setNext( next, p2_1, numP2, p2_2 );
++    setNext( next, p2_2, numP2, first );
++    for ( i = 1; i < wideDraws; ++i ) {
++        setNext( next, wide + i - 1, 0, wide + i );
++    }
++    setNext( next, wide + wideDraws - 1, 0, first );
++    statePtr =
++        (int32_t *) initstate( 1, (char *) otherState, sizeof otherState );
++    if ( statePtr[0] % 5 != 3 ) fail( "Unknown state of `rand'" );
++    words = (uint32_t *) statePtr + 1;
++    back = statePtr[0] / 5;
++    front = (back + 3) % 31;
++    state = first<<8;
++    while ( count ) {
++        word = words[front] += words[back];
++        if ( ++front == 31 ) front = 0;
++        if ( ++back == 31 ) back = 0;
++        state = next[state | (word>>5 & 0xFF)];
++        count -= (state == first<<8);
++    }
++    statePtr[0] = 5 * back + 3;
++    setstate( (char *) statePtr );
++
++}
++
+--- a/source/random.h
++++ b/source/random.h
+@@ -47,3 +47,7 @@
+ uint_fast32_t randomN_ui32( uint_fast32_t );
+ uint_fast64_t randomN_ui64( uint_fast64_t );
+
++void
++ random_skipFloats(
++     uint_fast64_t, uint_fast8_t, uint_fast8_t, uint_fast8_t, int );
++
+--- a/source/testfloat_gen.c
++++ b/source/testfloat_gen.c
+@@ -129,6 +129,7 @@
+     genLoops_trueFlagsPtr = &softfloat_exceptionFlags;
+     genLoops_forever = false;
+     genLoops_givenCount = false;
++    genLoops_shardCount = 0;
+     functionCode = 0;
+     for (;;) {
+         --argc;
+@@ -152,6 +153,8 @@
+ " *  -level 1\n"
+ "    -n <num>         --Generate <num> test cases.\n"
+ "    -forever         --Generate test cases indefinitely (implies '-level 2').\n"
++"    -shard <K>/<N>   --Generate only the <K>th of <N> consecutive parts, for\n"
++"                         f32_mulAdd or f64_mulAdd.\n"
+ #ifdef EXTFLOAT80
+ "    -precision32     --For extF80, rounding precision is 32 bits.\n"
+ "    -precision64     --For extF80, rounding precision is 64 bits.\n"
+@@ -240,6 +243,19 @@
+             genLoops_count = i;
+             --argc;
+             ++argv;
++        } else if ( ! strcmp( argPtr, "shard" ) ) {
++            if ( argc < 2 ) goto optionError;
++            genLoops_shard = strtoul( argv[1], (char **) &argPtr, 10 );
++            if ( *argPtr != '/' ) goto optionError;
++            genLoops_shardCount = strtoul( argPtr + 1, (char **) &argPtr, 10 );
++            if (
++                *argPtr || ! genLoops_shard
++                    || (genLoops_shardCount < genLoops_shard)
++            ) {
++                goto optionError;
++            }
++            --argc;
++            ++argv;
+         } else if ( ! strcmp( argPtr, "forever" ) ) {
+             genCases_setLevel( 2 );
+             genLoops_forever = true;
+@@ -372,6 +388,12 @@
+         }
+     }
+     if ( ! functionCode ) fail( "Type or function argument required" );
++    if (
++        genLoops_shardCount
++            && (functionCode != F32_MULADD) && (functionCode != F64_MULADD)
++    ) {
++        fail( "Only f32_mulAdd and f64_mulAdd have shards" );
++    }
+     /*------------------------------------------------------------------------
+     *------------------------------------------------------------------------*/
+     if ( prefixTextPtr ) {
