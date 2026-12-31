@@ -71,6 +71,23 @@ jobs:
       - run: cargo test --release --test lockstep --test devices --test aarch64_lockstep --test aarch64_virt --locked -- --ignored
       - run: cargo test --release --test xv6 --test aarch64_xv6 --locked
 
+  testfloat:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: testfloat
+        with:
+          path: target/testfloat
+          key: testfloat-${{ runner.arch }}-${{ hashFiles('crates/lemu/tests/float/build-testfloat.sh') }}
+      - if: steps.testfloat.outputs.cache-hit != 'true'
+        run: crates/lemu/tests/float/build-testfloat.sh target/testfloat
+      - run: cargo test --release --test float --locked -- --ignored
+        env:
+          TESTFLOAT_GEN: ${{ github.workspace }}/target/testfloat/testfloat_gen-RISCV
+          TESTFLOAT_GEN_ARM: ${{ github.workspace }}/target/testfloat/testfloat_gen-ARM-VFPv2
+          TESTFLOAT_GEN_ARM_DN: ${{ github.workspace }}/target/testfloat/testfloat_gen-ARM-VFPv2-defaultNaN
+
   python:
     runs-on: ubuntu-latest
     steps:
