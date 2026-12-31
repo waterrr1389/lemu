@@ -1,7 +1,6 @@
 //! Random programs, made so that most of their instructions complete.
 
 use crate::{
-    Model,
     random::Random,
     space::{Space, translated},
 };
@@ -20,6 +19,24 @@ pub const DATA_SIZE: u64 = 0x2000;
 /// Page tables, one page behind the data.
 pub const TABLES: u64 = 0x6000;
 pub const SIZE: usize = 0x10000;
+
+/// The model of QEMU's processor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Model {
+    /// Armv8.0 without LSE.
+    A57,
+    /// Armv8.2 with it. Programs have nothing of what else it has.
+    A76,
+}
+
+impl Model {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::A57 => "cortex-a57",
+            Self::A76 => "cortex-a76",
+        }
+    }
+}
 
 /// Registers that usually point into the data. Number 31 is the stack pointer.
 const POINTERS: [u32; 5] = [19, 20, 21, 22, 31];
@@ -285,7 +302,7 @@ fn random_state(random: &mut Random) -> u64 {
 
 /// Whether the architecture leaves open what the instruction does: it is
 /// CONSTRAINED UNPREDICTABLE.
-fn is_unpredictable(raw: u32, inst: &Inst) -> bool {
+pub fn is_unpredictable(raw: u32, inst: &Inst) -> bool {
     let Inst { rd, rn, rm, ra, .. } = *inst;
     // Bits that should be 1, where other instructions have a register.
     let (no_status, no_second) = (raw >> 16 & 31 != 31, raw >> 10 & 31 != 31);
@@ -333,6 +350,20 @@ pub fn is_comparable(model: Model, raw: u32) -> bool {
         Op::Atomic { .. } | Op::CompareSwap { .. } => model == Model::A76,
         _ => !is_unpredictable(raw, &inst),
     }
+}
+
+/// An instruction of a program that translates nothing, before any is left out. Only
+/// the comparison with a processor uses it.
+#[allow(dead_code)]
+pub fn random_instruction(model: Model, random: &mut Random) -> u32 {
+    let mut writer = Writer {
+        model,
+        random,
+        space: Space::physical(),
+        image: vec![],
+        pool: 0,
+    };
+    writer.any_instruction()
 }
 
 /// `SP_EL1`, the system registers that begin with random values, `SPSR_EL1` and

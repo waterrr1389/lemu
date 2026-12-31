@@ -30,7 +30,8 @@ use lemu::{
     },
 };
 use program::{
-    BASE, CODE, CODE_SIZE, Control, Program, SIZE, TABLES, TRANSLATION, WORDS_OF_SETUP, control,
+    BASE, CODE, CODE_SIZE, Control, Model, Program, SIZE, TABLES, TRANSLATION, WORDS_OF_SETUP,
+    control,
 };
 use qemu::{Qemu, Registers};
 use random::Random;
@@ -39,24 +40,6 @@ use std::{collections::BTreeMap, ops::Range};
 
 /// How many steps of a program are compared.
 const STEPS: usize = 300;
-
-/// The model of QEMU's processor.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Model {
-    /// Armv8.0 without LSE.
-    A57,
-    /// Armv8.2 with it. Programs have nothing of what else it has.
-    A76,
-}
-
-impl Model {
-    fn name(self) -> &'static str {
-        match self {
-            Self::A57 => "cortex-a57",
-            Self::A76 => "cortex-a76",
-        }
-    }
-}
 
 /// What the step did, as our machine reports it.
 #[derive(Default, Debug)]
