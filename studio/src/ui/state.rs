@@ -1,7 +1,6 @@
 //! Registers of the three kinds, each in a panel of its own.
 
 use super::{widgets::*, *};
-use lemu::riscv::float;
 
 impl<C: Shown> Studio<C> {
     pub(super) fn registers_panel(&self, panel: Panel, cx: &mut Context<Self>) -> impl IntoElement {
@@ -128,7 +127,7 @@ impl<C: Shown> Studio<C> {
             .child(
                 match w.is_float(location) {
                     // The number says more than its bits, which selecting it shows.
-                    true => text(float::text(value), color).min_w_0().truncate(),
+                    true => text(C::float_text(value), color).min_w_0().truncate(),
                     false => text(w.hex(value), color).flex_shrink_0(),
                 }
                 .font_weight(weight),

@@ -1,7 +1,7 @@
 //! Floating point against two judges: the arithmetic of the host, and Berkeley
 //! TestFloat where it is installed.
 
-use lemu::riscv::float::{self, Flags, Format, Integer, Rounding};
+use lemu::float::{self, Flags, Format, Integer, Rounding};
 use std::{
     io::{BufRead, BufReader},
     process::{Command, Stdio},
@@ -69,7 +69,6 @@ fn functions() -> Vec<(String, Function)> {
             );
         }
         for (integer, i) in INTEGERS {
-            // Registers have 32-bit integers sign-extended.
             let narrow = matches!(i, Integer::I32 | Integer::U32);
             push(
                 format!("{integer}_to_{name}"),
@@ -79,10 +78,8 @@ fn functions() -> Vec<(String, Function)> {
                 format!("{name}_to_{integer}"),
                 Box::new(move |r, v| {
                     let (value, flags) = float::to_integer(x, r, i, v[0]);
-                    if narrow {
-                        assert_eq!(value, value as i32 as u64);
-                    }
-                    (if narrow { value & 0xffff_ffff } else { value }, flags)
+                    assert!(!narrow || value >> 32 == 0, "{value:#x}");
+                    (value, flags)
                 }),
             );
         }
@@ -347,52 +344,17 @@ fn the_smaller_and_the_larger_number_are_found() {
 }
 
 #[test]
-fn every_kind_of_number_has_its_bit() {
-    for (format, one) in [(Format::Single, ONE), (Format::Double, 1.0f64.to_bits())] {
-        let sign = float::negate(format, 0);
-        let infinity = format.nan() & (format.nan() << 1);
-        let kinds = [
-            infinity | sign,
-            one | sign,
-            1 | sign,
-            sign,
-            0,
-            1,
-            one,
-            infinity,
-            infinity | 1,
-            format.nan(),
-        ];
-        for (bit, number) in kinds.into_iter().enumerate() {
-            assert_eq!(float::classify(format, number), 1 << bit, "{number:#x}");
-        }
-    }
-}
-
-#[test]
-fn a_single_in_a_register_has_ones_above_it() {
-    const S: Format = Format::Single;
-    assert_eq!(S.boxed(ONE), 0xffff_ffff_3f80_0000);
-    assert_eq!(S.unboxed(S.boxed(ONE)), ONE);
-    assert_eq!(S.unboxed(ONE), S.nan());
-    assert_eq!(S.unboxed(0xffff_fffe_3f80_0000), S.nan());
-    assert_eq!(Format::Double.unboxed(ONE), ONE);
-}
-
-#[test]
-fn a_register_is_shown_as_the_number_it_holds() {
-    let single = |number: f32| Format::Single.boxed(number.to_bits().into());
-    for (register, text) in [
-        (0, "0.0"),
-        ((-0.0f64).to_bits(), "-0.0"),
-        (2f64.sqrt().to_bits(), "1.4142135623730951"),
-        (1e300f64.to_bits(), "1e300"),
-        (f64::NEG_INFINITY.to_bits(), "-inf"),
-        (f64::NAN.to_bits(), "NaN"),
-        (single(1.5), "1.5f"),
-        (single(0.1), "0.1f"),
-        (single(f32::INFINITY), "inf"),
+fn an_integer_of_32_bits_has_zeros_above_it() {
+    for (integer, number, expected) in [
+        (Integer::I32, -2.0f64, 0xffff_fffe),
+        (Integer::U32, 3e9, 0xb2d0_5e00),
     ] {
-        assert_eq!(float::text(register), text);
+        let found = float::to_integer(
+            Format::Double,
+            Rounding::NearestEven,
+            integer,
+            number.to_bits(),
+        );
+        assert_eq!(found, (expected, Flags::NONE), "{number}");
     }
 }

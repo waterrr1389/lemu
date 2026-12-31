@@ -51,7 +51,7 @@ numbers or environment. Time inside a machine follows from the step count.
 
 Two things of the host are used to be faster, and neither can change an answer:
 
-- *Its arithmetic for floating point.* `riscv/float/exact.rs` defines every result
+- *Its arithmetic for floating point.* `float/exact.rs` defines every result
   with integers alone. The interpreter takes a shortcut through the host only
   where it can prove result and flags, and never for a NaN. At its first
   instruction for floating point, each run computes a few numbers whose results

@@ -84,6 +84,11 @@ may change the interface.
 - Breaking: `Saved::new`, `open` and `opening` work for any kind of machine, which
   `Opening` has as a parameter. The inputs in `Saved::events` and
   `Saved::scheduled` are of the type `SavedInput`, which is the same for all.
+- Breaking: `riscv::float` is `lemu::float`, since its arithmetic is that of IEEE
+  754 and not of one instruction set. `to_integer` gives zeros above an integer of
+  32 bits, where it extended the sign. `text`, `classify`, `Format::boxed`,
+  `Format::unboxed` and `Rounding::numbered`, which only RISC-V needs, are no longer
+  public; `Inspect::float_text` gives the text of a register.
 - Breaking: `InstructionSet` has a variant for AArch64.
 - Breaking: `screen` is a method of the new trait `Inspect` instead of
   `Computer`, which keeps only what the library itself calls. Bring

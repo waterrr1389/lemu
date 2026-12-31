@@ -9,7 +9,7 @@ use super::{
     },
     device::{Clint, Device},
     device_tree::device_tree,
-    float,
+    fpu,
     hart::HartState,
     inst::{Xlen, instruction_len},
     paging::Mode,
@@ -1023,7 +1023,7 @@ impl Inspect for Machine {
     }
 
     fn float_text(bits: u64) -> String {
-        float::text(bits)
+        fpu::text(bits)
     }
 
     fn fault(trap: Trap) -> Exception {

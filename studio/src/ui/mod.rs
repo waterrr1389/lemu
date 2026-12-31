@@ -937,7 +937,7 @@ impl<C: Shown> Studio<C> {
                     self.field = Some(Field {
                         purpose: Purpose::Change(location),
                         input: TextInput::selected(match w.is_float(location) {
-                            true => float_text(value),
+                            true => float_text::<C>(value),
                             false => format!("{value:#x}"),
                         }),
                         problem: None,

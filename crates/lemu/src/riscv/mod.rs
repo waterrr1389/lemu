@@ -8,7 +8,7 @@ mod csr;
 pub mod device;
 mod device_tree;
 mod explain;
-pub mod float;
+mod fpu;
 mod hart;
 pub mod inst;
 mod interpreter;

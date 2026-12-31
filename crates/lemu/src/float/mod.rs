@@ -5,11 +5,11 @@
 //! through the arithmetic of the host, for the interpreter, which asks first
 //! whether that can be relied on.
 //!
-//! What IEEE 754 leaves open is decided as RISC-V does: a NaN result is always
-//! the canonical one, and a number is tiny if it is so after rounding.
+//! What IEEE 754 leaves open is the same for every operation: a NaN result is
+//! always the canonical one, and a number is tiny if it is so after rounding.
 
 mod exact;
-pub(super) mod host;
+pub(crate) mod host;
 
 pub use exact::{
     add, convert, divide, from_integer, multiply, multiply_add, square_root, to_integer,
@@ -40,46 +40,7 @@ pub enum Rounding {
     NearestAway,
 }
 
-/// The number in a floating point register, for people: a double, or with the
-/// suffix `f` a single, which has ones above it. The digits are as many as it
-/// takes to tell the number from others.
-pub fn text(register: u64) -> String {
-    /// `{:?}` compares the number with others, and a host that takes subnormal
-    /// ones for zero would choose the long form for them.
-    macro_rules! shortest {
-        ($number:expr) => {{
-            let number = $number;
-            if number.is_subnormal() {
-                format!("{number:e}")
-            } else {
-                format!("{number:?}")
-            }
-        }};
-    }
-    if Format::Single.boxed(register) == register {
-        let number = f32::from_bits(register as u32);
-        let suffix = if number.is_finite() { "f" } else { "" };
-        shortest!(number) + suffix
-    } else {
-        shortest!(f64::from_bits(register))
-    }
-}
-
-impl Rounding {
-    /// The mode with this number in an instruction or in `frm`.
-    pub const fn numbered(number: u8) -> Option<Self> {
-        Some(match number {
-            0 => Self::NearestEven,
-            1 => Self::TowardZero,
-            2 => Self::Down,
-            3 => Self::Up,
-            4 => Self::NearestAway,
-            _ => return None,
-        })
-    }
-}
-
-/// Exceptions that an operation raised, as bits of `fflags`.
+/// Exceptions that an operation raised, a bit for each.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Flags(pub u8);
 
@@ -155,11 +116,11 @@ impl Format {
         1 - (self.special() / 2) as i32 - (self.precision() as i32 - 1)
     }
 
-    const fn sign_bit(self) -> u64 {
+    pub(crate) const fn sign_bit(self) -> u64 {
         1 << (self.bits() - 1)
     }
 
-    const fn infinity(self) -> u64 {
+    pub(crate) const fn infinity(self) -> u64 {
         (self.special() as u64) << (self.precision() - 1)
     }
 
@@ -168,7 +129,7 @@ impl Format {
         self.infinity() | self.quiet_bit()
     }
 
-    const fn quiet_bit(self) -> u64 {
+    pub(crate) const fn quiet_bit(self) -> u64 {
         1 << (self.precision() - 2)
     }
 
@@ -185,31 +146,12 @@ impl Format {
         bits & (self.sign_bit() - 1) > self.infinity()
     }
 
-    const fn is_signaling(self, bits: u64) -> bool {
+    pub(crate) const fn is_signaling(self, bits: u64) -> bool {
         self.is_nan(bits) && bits & self.quiet_bit() == 0
     }
 
-    const fn is_negative(self, bits: u64) -> bool {
+    pub(crate) const fn is_negative(self, bits: u64) -> bool {
         bits & self.sign_bit() != 0
-    }
-
-    /// What a register holds that has this number: a narrower one has ones
-    /// above it.
-    pub const fn boxed(self, bits: u64) -> u64 {
-        match self {
-            Self::Single => bits | 0xffff_ffff_0000_0000,
-            Self::Double => bits,
-        }
-    }
-
-    /// The number in a register, which is a NaN if it was not
-    /// [boxed](Self::boxed).
-    pub const fn unboxed(self, register: u64) -> u64 {
-        match self {
-            Self::Single if register >> 32 == 0xffff_ffff => register & 0xffff_ffff,
-            Self::Single => self.nan(),
-            Self::Double => register,
-        }
     }
 }
 
@@ -298,30 +240,6 @@ fn choose(format: Format, a: u64, b: u64, wanted: Ordering) -> Rounded {
     (chosen, flags)
 }
 
-/// One bit for the kind of number, as FCLASS gives it.
-pub fn classify(format: Format, a: u64) -> u64 {
-    let negative = format.is_negative(a);
-    let magnitude = a & (format.sign_bit() - 1);
-    let signed = |if_negative: u32, if_positive: u32| match negative {
-        true => if_negative,
-        false => if_positive,
-    };
-    let kind = if format.is_signaling(a) {
-        8
-    } else if format.is_nan(a) {
-        9
-    } else if magnitude == format.infinity() {
-        signed(0, 7)
-    } else if magnitude >= format.quiet_bit() * 2 {
-        signed(1, 6)
-    } else if magnitude != 0 {
-        signed(2, 5)
-    } else {
-        signed(3, 4)
-    };
-    1 << kind
-}
-
 impl Integer {
     /// The value of an integer in the low bits of a register.
     fn value(self, bits: u64) -> i128 {
@@ -333,11 +251,11 @@ impl Integer {
         }
     }
 
-    /// The register that holds a value of this type. All 32-bit integers are
-    /// sign-extended, also unsigned ones.
+    /// The register that holds a value of this type, with zeros above one of
+    /// 32 bits.
     fn register(self, value: i128) -> u64 {
         match self {
-            Self::I32 | Self::U32 => value as i32 as u64,
+            Self::I32 | Self::U32 => (value as u32).into(),
             Self::I64 | Self::U64 => value as u64,
         }
     }

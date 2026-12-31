@@ -2,7 +2,7 @@
 //! enough for numbers and names; the platform's input methods are not used.
 
 use gpui::{App, KeyDownEvent};
-use lemu::riscv::float;
+use lemu::Inspect;
 
 #[derive(Default)]
 pub struct TextInput {
@@ -91,10 +91,10 @@ pub fn parse_value(text: &str, bits: u32) -> Result<u64, String> {
     })
 }
 
-/// What [`parse_float`] understands as this value.
-pub fn float_text(value: u64) -> String {
+/// What [`parse_float`] understands as this value of a register of `C`.
+pub fn float_text<C: Inspect>(value: u64) -> String {
     // Infinities look the same in both widths, and there are many NaNs.
-    let text = float::text(value);
+    let text = C::float_text(value);
     match parse_float(&text) {
         Ok(same) if same == value => text,
         _ => format!("{value:#x}"),
@@ -122,6 +122,7 @@ pub fn parse_float(text: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::{float_text, parse_float, parse_value};
+    use lemu::riscv::Machine;
 
     #[test]
     fn values_are_checked_against_the_location_width() {
@@ -151,10 +152,10 @@ mod tests {
             single(f32::NAN),
             u64::MAX,
         ] {
-            let text = float_text(value);
+            let text = float_text::<Machine>(value);
             assert_eq!(parse_float(&text), Ok(value), "{text}");
         }
-        assert_eq!(float_text(single(1.5)), "1.5f");
+        assert_eq!(float_text::<Machine>(single(1.5)), "1.5f");
     }
 
     #[test]

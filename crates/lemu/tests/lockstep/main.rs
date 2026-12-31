@@ -18,9 +18,9 @@ mod shared;
 
 use lemu::{
     Access, AccessKind, Computer, Observer, Stop, Trap, Turns,
+    float::Format,
     riscv::{
         Config, Input, Machine, RAM_BASE, Xlen, csr_name, disassemble,
-        float::Format,
         inst::{Inst, Op, System, TABLE},
     },
 };
@@ -79,10 +79,10 @@ impl Random {
         let sign = self.below(2) << (exponent + fraction);
         let number = sign | power << fraction | digits;
         // Without ones above it, a single is not a number for the hart.
-        if self.one_in(16) {
+        if self.one_in(16) || format == Format::Double {
             number
         } else {
-            format.boxed(number)
+            number | 0xffff_ffff << 32
         }
     }
 

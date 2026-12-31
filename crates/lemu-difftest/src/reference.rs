@@ -1,7 +1,7 @@
 use lemu::{
-    Access, AccessKind, Computer, Step, Stop, Trap, Wait,
+    Access, AccessKind, Computer, Inspect, Step, Stop, Trap, Wait,
     riscv::{
-        Config, Exception, Input, Machine, Xlen, float,
+        Config, Exception, Input, Machine, Xlen,
         inst::{Inst, Op},
         instruction_len,
     },
@@ -476,9 +476,9 @@ impl Reference {
         if self.single_only {
             // Text for a single needs the ones that a wider register has.
             let single = value | 0xffff_ffff << 32;
-            return format!("{:#010x} ({})", value as u32, float::text(single));
+            return format!("{:#010x} ({})", value as u32, Machine::float_text(single));
         }
-        format!("{value:#018x} ({})", float::text(value))
+        format!("{value:#018x} ({})", Machine::float_text(value))
     }
 
     fn narrow(&self, value: u64) -> u64 {

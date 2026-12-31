@@ -8,7 +8,6 @@ use super::{
         SEPC, SIE, SIP, SPIE, SPP, STVAL, SUPERVISOR, TSR, TVM, TW, USER,
     },
     device::Device,
-    float::{Flags, Format, Rounding, host},
     hart::Reservation,
     inst::{Alu, CsrOp, Fpu, Inst, System, Test, Width, instruction_len},
     machine::{Ebreak, Misaligned},
@@ -19,6 +18,7 @@ use super::{
 use crate::{
     Access, AccessKind, Observer, Stop, Trap, Wait,
     device::{Loaded, Stored},
+    float::{Flags, Format, Rounding, host},
     memory::PAGE,
     translation::{Translation, find, remember, slot},
     virtio::QUEUE,
@@ -1094,6 +1094,7 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
         let Some(mode) = Rounding::numbered(mode) else {
             return self.illegal();
         };
+        // `Flags` has the bits of `fflags`.
         let raised = Flags(self.machine.hart.csrs.fcsr as u8 & 0x1f);
         let host = *self.host_floats.get_or_insert_with(host::is_usable);
         let (value, flags) = f.on(format, mode, raised, &operands, host);

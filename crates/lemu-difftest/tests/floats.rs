@@ -4,8 +4,8 @@
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
 use lemu::{
-    Computer, Stop,
-    riscv::{Config, Machine, RAM_BASE, Xlen, float},
+    Computer, Inspect, Stop,
+    riscv::{Config, Machine, RAM_BASE, Xlen},
 };
 use std::{arch::asm, hint::black_box};
 
@@ -155,7 +155,7 @@ fn a_machine_computes_the_same_however_the_thread_does() {
         ]
         .map(f64::to_bits);
         let results = compute(&machine);
-        let texts = [1, 1 | 0xffff_ffff << 32].map(float::text);
+        let texts = [1, 1 | 0xffff_ffff << 32].map(Machine::float_text);
         set(host::DEFAULT);
         let default = [1.0, 1.0, f64::MIN_POSITIVE / 2.5, f64::from_bits(1) * 1e300];
         assert_ne!(probe, default.map(f64::to_bits), "{how} has no effect");

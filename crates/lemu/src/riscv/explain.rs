@@ -3,11 +3,10 @@
 
 use super::{
     csr::FCSR,
-    float::Format,
     inst::{Alu, CsrOp, Fpu, Inst, Op, System, Test, Width, Xlen},
     semantics::{Hart, execute_any},
 };
-use crate::{Access, AccessKind, Derivation, Explanation, Flow, Location, Step};
+use crate::{Access, AccessKind, Derivation, Explanation, Flow, Location, Step, float::Format};
 use std::convert::Infallible;
 
 /// Registers that calls leave their return address in, by ABI convention.

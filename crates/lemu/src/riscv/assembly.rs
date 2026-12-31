@@ -3,10 +3,9 @@
 use super::{
     Xlen,
     csr::csr_name,
-    float,
     inst::{Alu, CsrOp, Format, Fpu, Inst, Op, Sources, System, Test, Width, instruction_len},
 };
-use crate::Asm;
+use crate::{Asm, float};
 
 /// ABI names of the registers, by number.
 pub const REGISTERS: [&str; 32] = [

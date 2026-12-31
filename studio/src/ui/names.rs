@@ -8,7 +8,6 @@ use super::*;
 use lemu::{
     Scope, Symbol, Symbols,
     history::{Frame, Recording},
-    riscv::float,
 };
 use std::{
     cell::{OnceCell, RefCell},
@@ -259,7 +258,7 @@ impl<'a, C: Shown> View<'a, C> {
     /// [`readable`](Self::readable).
     pub fn shown(&self, location: Location, value: u64) -> String {
         match self.is_float(location) {
-            true => float::text(value),
+            true => C::float_text(value),
             false => self.readable(value),
         }
     }
@@ -267,7 +266,7 @@ impl<'a, C: Shown> View<'a, C> {
     /// The value as it can be typed again: an address as a number.
     pub fn digits(&self, location: Location, value: u64) -> String {
         match self.is_float(location) {
-            true => float::text(value),
+            true => C::float_text(value),
             false => readable(value, |_| None),
         }
     }
@@ -280,7 +279,7 @@ impl<'a, C: Shown> View<'a, C> {
         };
         let label = |value| self.names.label(life, position, hart, value);
         match self.is_float(location) {
-            true => float::text(value),
+            true => C::float_text(value),
             false => readable(value, label),
         }
     }

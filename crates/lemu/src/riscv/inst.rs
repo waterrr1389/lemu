@@ -4,7 +4,7 @@
 //! disassembler and everything that acts on instructions work from it, and
 //! the module `semantics` gives an [`Op`] its meaning.
 
-use super::float::{Format as Number, Integer};
+use crate::float::{Format as Number, Integer};
 use std::sync::OnceLock;
 
 /// Two-operand functions on integers. Division never traps: dividing by zero

@@ -580,7 +580,7 @@ fn a_machine_tells_those_who_show_it_what_its_type_tells() {
     assert!(machine(Config::virt(), &[]).disk().is_none());
 
     let one = 1.0_f64.to_bits();
-    assert_eq!(Machine::float_text(one), lemu::riscv::float::text(one));
+    assert_eq!(Machine::float_text(one), "1.0");
     let trap = Trap {
         interrupt: false,
         cause: 2,

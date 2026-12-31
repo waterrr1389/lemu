@@ -70,6 +70,7 @@ mod computer;
 mod device;
 mod device_tree;
 mod elf;
+pub mod float;
 pub mod history;
 mod memory;
 mod observe;

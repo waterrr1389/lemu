@@ -6,11 +6,12 @@
 //! analyses cannot disagree with execution about what an instruction does.
 
 use super::{
-    float::{
-        self, Flags, Format, Rounded, Rounding,
-        host::{self, value},
-    },
+    fpu,
     inst::{Alu, CsrOp, Fpu, Inst, Op, ROWS, Sources, System, Test, Width},
+};
+use crate::float::{
+    self, Flags, Format, Integer, Rounded, Rounding,
+    host::{self, value},
 };
 
 /// What instructions act on.
@@ -325,9 +326,31 @@ impl Alu {
     }
 }
 
+/// The integer for a number, as a register holds it: all of 32 bits are
+/// sign-extended, also unsigned ones. Not inlined, so that the loop of the interpreter
+/// stays small.
+#[inline(never)]
+fn to_integer(format: Format, rounding: Rounding, to: Integer, number: u64, host: bool) -> Rounded {
+    let shortcut = if host {
+        host::to_integer(format, rounding, to, number)
+    } else {
+        None
+    };
+    let (bits, flags) = match shortcut {
+        Some(result) => result,
+        None => float::to_integer(format, rounding, to, number),
+    };
+    let bits = match to {
+        Integer::I32 | Integer::U32 => bits as i32 as u64,
+        Integer::I64 | Integer::U64 => bits,
+    };
+    (bits, flags)
+}
+
 impl Fpu {
     /// The result by the arithmetic of the host, if there is a shortcut for it.
-    /// Flags that are `raised` already may be missing.
+    /// Flags that are `raised` already may be missing. The one for integers is in
+    /// [`to_integer`].
     #[inline(always)]
     fn shortcut(
         self,
@@ -380,7 +403,6 @@ impl Fpu {
                 host::multiply_add(format, rounding, a, number(1), c)
             }
             Self::Convert(from) => host::convert(from, format, rounding, from.unboxed(operands[0])),
-            Self::ToInteger(to) => host::to_integer(format, rounding, to, number(0)),
             Self::FromInteger(from) => host::from_integer(format, rounding, from, operands[0]),
             _ => None,
         }
@@ -429,11 +451,11 @@ impl Fpu {
             Self::Equal => truth(float::equal(format, number(0), number(1))),
             Self::Less => truth(float::less(format, number(0), number(1))),
             Self::LessOrEqual => truth(float::less_or_equal(format, number(0), number(1))),
-            Self::Classify => exact(float::classify(format, number(0))),
+            Self::Classify => exact(fpu::classify(format, number(0))),
             Self::Convert(from) => {
                 float::convert(from, format, rounding, from.unboxed(operands[0]))
             }
-            Self::ToInteger(to) => float::to_integer(format, rounding, to, number(0)),
+            Self::ToInteger(to) => to_integer(format, rounding, to, number(0), host),
             Self::FromInteger(from) => float::from_integer(format, rounding, from, operands[0]),
             // Whatever the register holds, boxed or not.
             Self::BitsToInteger | Self::BitsFromInteger => exact(match format {
@@ -456,6 +478,29 @@ impl Test {
             Self::Ge => a as i64 >= b as i64,
             Self::Ltu => a < b,
             Self::Geu => a >= b,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integers_of_32_bits_are_sign_extended_with_and_without_the_host() {
+        for (to, number, expected) in [
+            (Integer::U32, 3e9, 0xffff_ffff_b2d0_5e00),
+            (Integer::I32, -2.0, 0xffff_ffff_ffff_fffe),
+        ] {
+            let single = Format::Single.boxed((number as f32).to_bits().into());
+            let double = f64::to_bits(number);
+            for (format, operand) in [(Format::Single, single), (Format::Double, double)] {
+                for host in [true, false] {
+                    let f = Fpu::ToInteger(to);
+                    let found = f.on(format, Rounding::TowardZero, Flags::NONE, &[operand], host);
+                    assert_eq!(found, (expected, Flags::NONE), "{to:?} {format:?} {host}");
+                }
+            }
         }
     }
 }

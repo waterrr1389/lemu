@@ -1,7 +1,6 @@
 //! The selected value, and where the machine stops.
 
 use super::{widgets::*, *};
-use lemu::riscv::float;
 use lemu_studio::engine::session::Run;
 
 #[derive(Default)]
@@ -263,7 +262,7 @@ fn value_lines<C: Shown>(w: &View<C>, value: u64, location: Location) -> Div {
         return column()
             .pt_1()
             .child(
-                mono(float::text(value), TEXT)
+                mono(C::float_text(value), TEXT)
                     .text_size(px(17.))
                     .line_height(px(24.)),
             )

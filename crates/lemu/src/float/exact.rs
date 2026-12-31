@@ -321,9 +321,9 @@ pub fn from_integer(format: Format, rounding: Rounding, from: Integer, bits: u64
     round(format, rounding, exact)
 }
 
-/// An integer as a register holds it. What does not fit becomes the closest one
-/// that does, and a NaN the largest one. That is invalid, and then nothing else
-/// is raised.
+/// The integer, with zeros above one of 32 bits. What does not fit becomes the
+/// closest one that does, and a NaN the largest one. That is invalid, and then
+/// nothing else is raised.
 pub fn to_integer(format: Format, rounding: Rounding, to: Integer, a: u64) -> Rounded {
     let (least, most) = to.range();
     let (value, inexact) = match unpack(format, a) {
