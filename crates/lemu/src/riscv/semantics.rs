@@ -430,18 +430,18 @@ impl Fpu {
         let signed = |by: u64| exact(number(0) & !sign | by & sign);
         let truth = |(holds, flags): (bool, Flags)| (u64::from(holds), flags);
         match self {
-            Self::Add => float::add(FLOAT_RULES, format, rounding, number(0), number(1)),
-            Self::Sub => float::subtract(FLOAT_RULES, format, rounding, number(0), number(1)),
-            Self::Mul => float::multiply(FLOAT_RULES, format, rounding, number(0), number(1)),
-            Self::Div => float::divide(FLOAT_RULES, format, rounding, number(0), number(1)),
-            Self::Sqrt => float::square_root(FLOAT_RULES, format, rounding, number(0)),
+            Self::Add => fpu::add(format, rounding, number(0), number(1)),
+            Self::Sub => fpu::subtract(format, rounding, number(0), number(1)),
+            Self::Mul => fpu::multiply(format, rounding, number(0), number(1)),
+            Self::Div => fpu::divide(format, rounding, number(0), number(1)),
+            Self::Sqrt => fpu::square_root(format, rounding, number(0)),
             Self::MulAdd {
                 negate_product,
                 negate_sum,
             } => {
                 let a = number(0) ^ if negate_product { sign } else { 0 };
                 let c = number(2) ^ if negate_sum { sign } else { 0 };
-                float::multiply_add(FLOAT_RULES, format, rounding, a, number(1), c)
+                fpu::multiply_add(format, rounding, a, number(1), c)
             }
             Self::Sign => signed(number(1)),
             Self::SignNot => signed(!number(1)),
@@ -457,19 +457,12 @@ impl Fpu {
                 number(1),
             )),
             Self::Classify => exact(fpu::classify(format, number(0))),
-            Self::Convert(from) => float::convert(
-                FLOAT_RULES,
-                from,
-                format,
-                rounding,
-                from.unboxed(operands[0]),
-            ),
+            Self::Convert(from) => fpu::convert(from, format, rounding, from.unboxed(operands[0])),
             Self::ToInteger(to) => to_integer(format, rounding, to, number(0), host),
-            Self::FromInteger(from) => {
-                float::from_integer(FLOAT_RULES, format, rounding, from, operands[0])
-            }
+            Self::FromInteger(from) => fpu::from_integer(format, rounding, from, operands[0]),
             // Whatever the register holds, boxed or not.
             Self::BitsToInteger | Self::BitsFromInteger => exact(match format {
+                Format::Half => unreachable!("no instruction has a half"),
                 Format::Single => operands[0] as i32 as u64,
                 Format::Double => operands[0],
             }),

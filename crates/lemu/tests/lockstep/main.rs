@@ -53,6 +53,7 @@ impl Random {
     fn float(&mut self) -> u64 {
         let format = self.pick(&[Format::Single, Format::Double]);
         let (exponent, fraction) = match format {
+            Format::Half => (5, 10),
             Format::Single => (8, 23),
             Format::Double => (11, 52),
         };

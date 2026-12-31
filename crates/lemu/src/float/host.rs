@@ -133,6 +133,7 @@ pub mod value {
         }
         // Sums that are small are exact.
         match format {
+            Format::Half => None,
             Format::Single => {
                 let sum = single(a) + single(b);
                 sum.is_finite().then(|| sum.to_bits().into())
@@ -150,6 +151,7 @@ pub mod value {
             return None;
         }
         match format {
+            Format::Half => None,
             Format::Single => normal!(f32, single(a) * single(b)),
             Format::Double => normal!(f64, f64::from_bits(a) * f64::from_bits(b)),
         }
@@ -169,6 +171,7 @@ pub mod value {
             return None;
         }
         match format {
+            Format::Half => None,
             Format::Single => normal!(f32, single(a).mul_add(single(b), single(c))),
             Format::Double => {
                 let [a, b, c] = [a, b, c].map(f64::from_bits);
@@ -183,6 +186,7 @@ pub mod value {
             return None;
         }
         match format {
+            Format::Half => None,
             Format::Single => normal!(f32, single(a) / single(b)),
             Format::Double => normal!(f64, f64::from_bits(a) / f64::from_bits(b)),
         }
@@ -194,6 +198,7 @@ pub mod value {
             return None;
         }
         match format {
+            Format::Half => None,
             Format::Single => normal!(f32, single(a).sqrt()),
             Format::Double => normal!(f64, f64::from_bits(a).sqrt()),
         }
@@ -205,6 +210,7 @@ pub fn add(format: Format, rounding: Rounding, a: u64, b: u64) -> Option<Rounded
         return None;
     }
     match format {
+        Format::Half => None,
         Format::Single => {
             let (a, b) = (single(a), single(b));
             // Sums of small numbers are exact, so only large ones matter.
@@ -236,6 +242,7 @@ pub fn multiply(format: Format, rounding: Rounding, a: u64, b: u64) -> Option<Ro
         return None;
     }
     match format {
+        Format::Half => None,
         // A double has room for every product of singles.
         Format::Single => narrow(f64::from(single(a)) * f64::from(single(b)), false),
         Format::Double => {
@@ -254,6 +261,7 @@ pub fn multiply_add(format: Format, rounding: Rounding, a: u64, b: u64, c: u64) 
         return None;
     }
     match format {
+        Format::Half => None,
         Format::Single => {
             let product = f64::from(single(a)) * f64::from(single(b));
             let (sum, inexact) = sum_to_odd(product, single(c).into());
@@ -281,6 +289,7 @@ pub fn divide(format: Format, rounding: Rounding, a: u64, b: u64) -> Option<Roun
         return None;
     }
     match format {
+        Format::Half => None,
         Format::Single => {
             let (a, b) = (single(a), single(b));
             let result = a / b;
@@ -308,6 +317,7 @@ pub fn square_root(format: Format, rounding: Rounding, a: u64) -> Option<Rounded
         return None;
     }
     match format {
+        Format::Half => None,
         Format::Single => {
             let a = single(a);
             if !(a > 0.0 && a.is_finite()) {
@@ -352,6 +362,7 @@ pub fn from_integer(
     }
     let value = value as f64;
     match format {
+        Format::Half => None,
         Format::Double => give(value, false),
         Format::Single if value == 0.0 => Some((0, Flags::NONE)),
         Format::Single if applies(rounding) => narrow(value, false),
@@ -367,6 +378,7 @@ fn step(rounding: Rounding, cut: i64, rest: f64) -> i64 {
         Rounding::Up => rest > 0.0,
         Rounding::NearestEven => rest.abs() > 0.5 || rest.abs() == 0.5 && cut & 1 == 1,
         Rounding::NearestAway => rest.abs() >= 0.5,
+        Rounding::Odd => rest != 0.0 && cut & 1 == 0,
     };
     match away {
         true if rest < 0.0 => -1,
@@ -379,6 +391,7 @@ fn step(rounding: Rounding, cut: i64, rest: f64) -> i64 {
 /// converting it, and back with [`from_integer`].
 pub fn to_integer(format: Format, rounding: Rounding, to: Integer, a: u64) -> Option<Rounded> {
     let a = match format {
+        Format::Half => return None,
         Format::Single => single(a).into(),
         Format::Double => f64::from_bits(a),
     };

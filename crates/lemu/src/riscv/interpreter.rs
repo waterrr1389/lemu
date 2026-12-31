@@ -1094,7 +1094,8 @@ impl<O: Observer<Machine>, const RV64: bool> Hart for Active<'_, O, RV64> {
         let Some(mode) = Rounding::numbered(mode) else {
             return self.illegal();
         };
-        // `Flags` has the bits of `fflags`.
+        // `Flags` has the bits of `fflags`, and `FLUSHED` above them, where `frm` is.
+        // `FLOAT_RULES` keep subnormal numbers, so nothing raises that one.
         let raised = Flags(self.machine.hart.csrs.fcsr as u8 & 0x1f);
         let host = *self.host_floats.get_or_insert_with(host::is_usable);
         let (value, flags) = f.on(format, mode, raised, &operands, host);

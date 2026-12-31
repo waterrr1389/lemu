@@ -222,6 +222,7 @@ impl Inst {
                     (Fpu::SignNot, float::Format::Double) => "fneg.d",
                     (_, float::Format::Single) => "fabs.s",
                     (_, float::Format::Double) => "fabs.d",
+                    (_, float::Format::Half) => unreachable!("no instruction has a half"),
                 };
                 let operands = [self.rd, self.rs1].map(float_name);
                 (mnemonic, operands.join(", "))

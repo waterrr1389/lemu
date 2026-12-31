@@ -91,6 +91,11 @@ may change the interface.
   RISC-V. `text`, `classify`, `Format::boxed`, `Format::unboxed` and
   `Rounding::numbered`, which only RISC-V needs, are no longer public;
   `Inspect::float_text` gives the text of a register.
+  `Rules` can be those of Arm, too: a NaN that is propagated, tininess before rounding,
+  zero for a NaN as an integer, and, in the new fields `subnormals` and `half`,
+  subnormal numbers that are flushed to zero and the alternative half precision.
+  `Format::Half` is for conversions, `Rounding::Odd` rounds to odd, and
+  `Flags::FLUSHED` says that an operand was flushed.
 - Breaking: `InstructionSet` has a variant for AArch64.
 - Breaking: `screen` is a method of the new trait `Inspect` instead of
   `Computer`, which keeps only what the library itself calls. Bring

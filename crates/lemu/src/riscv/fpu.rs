@@ -2,20 +2,48 @@
 //! singles in registers of 64 bits, and the numbers that its instructions have for
 //! rounding modes and kinds of numbers.
 
-use crate::float::{Format, NanResult, NanToInteger, Rounding, Rules, Tininess};
+use crate::float::{
+    self, Format, HalfPrecision, Integer, NanResult, NanToInteger, Rounded, Rounding, Rules,
+    Subnormals, Tininess,
+};
 
 /// How RISC-V decides what IEEE 754 leaves open.
 pub const FLOAT_RULES: Rules = Rules {
     nan_result: NanResult::Canonical,
     tininess: Tininess::AfterRounding,
     nan_to_integer: NanToInteger::Largest,
+    subnormals: Subnormals::Kept,
+    half: HalfPrecision::Ieee,
 };
+
+/// Operations of the core with the rules of RISC-V. The core inlines them, so that
+/// each is compiled here for these rules alone. They are not inlined any further,
+/// because the loop of the interpreter has to stay small.
+macro_rules! operations {
+    ($($name:ident($($operand:ident: $type:ty),*);)*) => {$(
+        #[inline(never)]
+        pub(super) fn $name($($operand: $type),*) -> Rounded {
+            float::$name(FLOAT_RULES, $($operand),*)
+        }
+    )*};
+}
+operations! {
+    add(format: Format, rounding: Rounding, a: u64, b: u64);
+    subtract(format: Format, rounding: Rounding, a: u64, b: u64);
+    multiply(format: Format, rounding: Rounding, a: u64, b: u64);
+    multiply_add(format: Format, rounding: Rounding, a: u64, b: u64, c: u64);
+    divide(format: Format, rounding: Rounding, a: u64, b: u64);
+    square_root(format: Format, rounding: Rounding, a: u64);
+    convert(from: Format, to: Format, rounding: Rounding, a: u64);
+    from_integer(format: Format, rounding: Rounding, from: Integer, bits: u64);
+}
 
 impl Format {
     /// What a register holds that has this number: a narrower one has ones
     /// above it.
     pub(super) const fn boxed(self, bits: u64) -> u64 {
         match self {
+            Self::Half => bits | 0xffff_ffff_ffff_0000,
             Self::Single => bits | 0xffff_ffff_0000_0000,
             Self::Double => bits,
         }
@@ -25,8 +53,9 @@ impl Format {
     /// [boxed](Self::boxed).
     pub(super) const fn unboxed(self, register: u64) -> u64 {
         match self {
+            Self::Half if register >> 16 == 0xffff_ffff_ffff => register & 0xffff,
             Self::Single if register >> 32 == 0xffff_ffff => register & 0xffff_ffff,
-            Self::Single => self.nan(),
+            Self::Half | Self::Single => self.nan(),
             Self::Double => register,
         }
     }
@@ -98,7 +127,6 @@ pub(super) fn classify(format: Format, a: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::float;
 
     const ONE: u64 = 0x3f80_0000;
 

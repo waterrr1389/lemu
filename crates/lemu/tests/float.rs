@@ -156,6 +156,7 @@ impl Random {
     /// Numbers of all kinds, often close to a limit or to `other`.
     fn number(&mut self, format: Format, other: u64) -> u64 {
         let (bits, fraction) = match format {
+            Format::Half => (16, 10),
             Format::Single => (32, 23),
             Format::Double => (64, 52),
         };
@@ -258,6 +259,7 @@ fn results_are_those_of_the_host() {
         for _ in 0..50_000 {
             let bits = random.next() >> (random.next() % 64);
             let expected = match (format, i) {
+                (Format::Half, _) => unreachable!("not among the formats here"),
                 (Format::Single, Integer::I32) => (bits as i32 as f32).to_bits().into(),
                 (Format::Single, Integer::U32) => (bits as u32 as f32).to_bits().into(),
                 (Format::Single, Integer::I64) => (bits as i64 as f32).to_bits().into(),

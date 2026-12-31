@@ -20,6 +20,9 @@ use std::cmp::Ordering;
 /// A binary interchange format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Format {
+    /// `binary16`, only for [`convert`]. The other functions are neither specified
+    /// nor tested for it.
+    Half,
     /// `binary32`, a `float` in C.
     Single,
     /// `binary64`, a `double` in C.
@@ -39,6 +42,9 @@ pub enum Rounding {
     Up,
     /// To the nearest, and from the middle away from zero.
     NearestAway,
+    /// To the one whose lowest bit is set. Rounding that once more, to at least two
+    /// bits less, gives what rounding the exact result gives.
+    Odd,
 }
 
 /// How a machine decides what IEEE 754 leaves open.
@@ -50,6 +56,10 @@ pub struct Rules {
     pub tininess: Tininess,
     /// What a NaN is as an integer.
     pub nan_to_integer: NanToInteger,
+    /// Whether there are numbers below those of full precision.
+    pub subnormals: Subnormals,
+    /// What the largest exponent of a half means.
+    pub half: HalfPrecision,
 }
 
 /// The NaN that an operation gives because one of its operands is one.
@@ -57,6 +67,9 @@ pub struct Rules {
 pub enum NanResult {
     /// The [canonical](Format::nan) one, whatever the operands are.
     Canonical,
+    /// The first operand that is a signaling NaN, made quiet, or else the first
+    /// that is a quiet one. For `a * b + c`, `c` counts as the first operand.
+    Propagated,
 }
 
 /// When a result is compared with the smallest number of full precision.
@@ -64,6 +77,8 @@ pub enum NanResult {
 pub enum Tininess {
     /// After it was rounded as if exponents had no limit.
     AfterRounding,
+    /// Before it is rounded.
+    BeforeRounding,
 }
 
 /// The integer that a NaN is converted to.
@@ -71,6 +86,30 @@ pub enum Tininess {
 pub enum NanToInteger {
     /// The largest one of the type.
     Largest,
+    /// Zero.
+    Zero,
+}
+
+/// What becomes of singles and doubles that are too small for full precision.
+/// Halves are always kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Subnormals {
+    /// They are numbers like all others.
+    Kept,
+    /// They become zeros of their sign. An operand raises [`Flags::FLUSHED`]. A
+    /// result, which is compared before it is rounded, raises
+    /// [`Flags::UNDERFLOW`] alone, even if it is exact.
+    Flushed,
+}
+
+/// The meaning of the largest exponent of [`Format::Half`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HalfPrecision {
+    /// Infinities and NaNs, as in the other formats.
+    Ieee,
+    /// Numbers, as for every other exponent. A NaN becomes a zero of its sign, and
+    /// what is too large the largest number, which is invalid and nothing else.
+    Alternative,
 }
 
 /// Exceptions that an operation raised, a bit for each.
@@ -82,7 +121,8 @@ impl Flags {
     pub const NONE: Self = Self(0);
     /// The result was rounded.
     pub const INEXACT: Self = Self(1);
-    /// It was rounded, and is too small for full precision.
+    /// It was rounded, and is too small for full precision. Or it was
+    /// [flushed](Subnormals::Flushed).
     pub const UNDERFLOW: Self = Self(2);
     /// It was too large for the format.
     pub const OVERFLOW: Self = Self(4);
@@ -90,6 +130,9 @@ impl Flags {
     pub const DIVIDE_BY_ZERO: Self = Self(8);
     /// There is no meaningful result.
     pub const INVALID: Self = Self(16);
+    /// An operand was subnormal and counted as zero, which only
+    /// [`Subnormals::Flushed`] does.
+    pub const FLUSHED: Self = Self(32);
 
     fn when(self, raised: bool) -> Self {
         if raised { self } else { Self::NONE }
@@ -120,6 +163,7 @@ impl Format {
     /// Bits of a significand, with the first one that is not stored.
     const fn precision(self) -> u32 {
         match self {
+            Self::Half => 11,
             Self::Single => 24,
             Self::Double => 53,
         }
@@ -128,6 +172,7 @@ impl Format {
     /// Bits of the whole number.
     const fn bits(self) -> u32 {
         match self {
+            Self::Half => 16,
             Self::Single => 32,
             Self::Double => 64,
         }
@@ -193,18 +238,51 @@ pub fn negate(format: Format, a: u64) -> u64 {
     a ^ format.sign_bit()
 }
 
-/// A NaN because one of the operands is one.
+/// A NaN because one of the operands is one, of which the first counts most.
 fn nan_from(rules: Rules, format: Format, operands: &[u64]) -> Rounded {
-    let signaling = operands.iter().any(|&bits| format.is_signaling(bits));
+    let first = |is: fn(Format, u64) -> bool| {
+        let mut operands = operands.iter().copied();
+        operands.find(|&bits| is(format, bits))
+    };
+    let signaling = first(Format::is_signaling);
     let result = match rules.nan_result {
         NanResult::Canonical => format.nan(),
+        NanResult::Propagated => match signaling.or_else(|| first(Format::is_nan)) {
+            Some(nan) => nan | format.quiet_bit(),
+            None => format.nan(),
+        },
     };
-    (result, Flags::INVALID.when(signaling))
+    (result, Flags::INVALID.when(signaling.is_some()))
+}
+
+/// The operands as an operation sees them, and the flag if one was flushed.
+fn operands<const N: usize>(
+    rules: Rules,
+    format: Format,
+    mut operands: [u64; N],
+) -> ([u64; N], Flags) {
+    let mut raised = Flags::NONE;
+    if rules.subnormals == Subnormals::Flushed && format != Format::Half {
+        for bits in &mut operands {
+            let sign = *bits & format.sign_bit();
+            // Below the lowest bit of the exponent.
+            if (1..format.quiet_bit() * 2).contains(&(*bits ^ sign)) {
+                *bits = sign;
+                raised = Flags::FLUSHED;
+            }
+        }
+    }
+    (operands, raised)
 }
 
 /// `a - b`.
 pub fn subtract(rules: Rules, format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
-    add(rules, format, rounding, a, negate(format, b))
+    // A NaN keeps its sign, for it is not subtracted.
+    let b = match format.is_nan(b) {
+        true => b,
+        false => negate(format, b),
+    };
+    add(rules, format, rounding, a, b)
 }
 
 /// How `a` compares with `b`, which nothing does with a NaN.
@@ -224,27 +302,30 @@ fn compare(format: Format, a: u64, b: u64) -> Option<Ordering> {
     Some(ordered(a).cmp(&ordered(b)))
 }
 
-/// Only a signaling NaN is invalid here.
+/// Whether `a` equals `b`. Only a signaling NaN is invalid here.
 pub fn equal(rules: Rules, format: Format, a: u64, b: u64) -> (bool, Flags) {
+    let ([a, b], raised) = operands(rules, format, [a, b]);
     let equal = compare(format, a, b) == Some(Ordering::Equal);
-    (equal, nan_from(rules, format, &[a, b]).1)
+    (equal, nan_from(rules, format, &[a, b]).1.and(raised))
 }
 
 /// Any NaN is invalid here.
-pub fn less(_: Rules, format: Format, a: u64, b: u64) -> (bool, Flags) {
+pub fn less(rules: Rules, format: Format, a: u64, b: u64) -> (bool, Flags) {
+    let ([a, b], raised) = operands(rules, format, [a, b]);
     let order = compare(format, a, b);
     (
         order.is_some_and(Ordering::is_lt),
-        Flags::INVALID.when(order.is_none()),
+        Flags::INVALID.when(order.is_none()).and(raised),
     )
 }
 
 /// Any NaN is invalid here.
-pub fn less_or_equal(_: Rules, format: Format, a: u64, b: u64) -> (bool, Flags) {
+pub fn less_or_equal(rules: Rules, format: Format, a: u64, b: u64) -> (bool, Flags) {
+    let ([a, b], raised) = operands(rules, format, [a, b]);
     let order = compare(format, a, b);
     (
         order.is_some_and(Ordering::is_le),
-        Flags::INVALID.when(order.is_none()),
+        Flags::INVALID.when(order.is_none()).and(raised),
     )
 }
 
@@ -260,6 +341,7 @@ pub fn maximum(rules: Rules, format: Format, a: u64, b: u64) -> Rounded {
 }
 
 fn choose(rules: Rules, format: Format, a: u64, b: u64, wanted: Ordering) -> Rounded {
+    let ([a, b], raised) = operands(rules, format, [a, b]);
     let (nan, flags) = nan_from(rules, format, &[a, b]);
     let chosen = match compare(format, a, b) {
         Some(Ordering::Equal) => {
@@ -273,7 +355,7 @@ fn choose(rules: Rules, format: Format, a: u64, b: u64, wanted: Ordering) -> Rou
         None if !format.is_nan(b) => b,
         None => nan,
     };
-    (chosen, flags)
+    (chosen, flags.and(raised))
 }
 
 impl Integer {
@@ -315,6 +397,8 @@ mod tests {
         nan_result: NanResult::Canonical,
         tininess: Tininess::AfterRounding,
         nan_to_integer: NanToInteger::Largest,
+        subnormals: Subnormals::Kept,
+        half: HalfPrecision::Ieee,
     };
 
     /// A small generator, so that every failure can be repeated.
@@ -353,12 +437,13 @@ mod tests {
     }
 
     /// All of them, with the number that the test counts conversions to integers by.
-    const MODES: [(usize, Rounding); 5] = [
+    const MODES: [(usize, Rounding); 6] = [
         (7, Rounding::TowardZero),
         (12, Rounding::NearestEven),
         (13, Rounding::Down),
         (14, Rounding::Up),
         (15, Rounding::NearestAway),
+        (17, Rounding::Odd),
     ];
 
     /// Where rounding to an integer is decided: zeros, halves and the ends of the ranges,
@@ -366,7 +451,7 @@ mod tests {
     #[test]
     fn integers_are_rounded_alike_where_it_is_decided() {
         use Format::{Double, Single};
-        let mut fractions = [0u32; 5];
+        let mut fractions = [0u32; 6];
         for to in [Integer::I32, Integer::U32, Integer::I64, Integer::U64] {
             let (least, most) = to.range();
             let ends = [least, most].map(|end| end as f64);
@@ -400,7 +485,7 @@ mod tests {
         use Format::{Double, Single};
         let mut random = Random(3);
         // How often each function took its shortcut, of how many tries.
-        let mut taken = [(0u32, 0u32); 17];
+        let mut taken = [(0u32, 0u32); 18];
         let mut check = |i: usize, host: Option<Rounded>, exact: Rounded, of: [u64; 3]| {
             taken[i].1 += 1;
             if let Some(host) = host {
