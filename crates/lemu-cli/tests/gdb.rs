@@ -9,6 +9,7 @@
 //! and are for release builds.
 
 use std::{
+    ffi::OsStr,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStderr, ChildStdin, Command, Stdio},
@@ -119,13 +120,17 @@ impl Server {
         if is_qemu() {
             return Self::start_qemu(program, disk, &harts);
         }
+        let mut options = vec!["--harts".as_ref(), harts.as_ref()];
+        if let Some(disk) = disk {
+            options.extend(["--disk".as_ref(), disk.as_os_str()]);
+        }
+        Self::with_options(program, &options)
+    }
+
+    fn with_options(program: &Path, options: &[&OsStr]) -> Self {
         let mut lemu = Command::new(env!("CARGO_BIN_EXE_lemu"));
         lemu.arg("gdb").arg(program).args(["--port", "0"]);
-        lemu.args(["--harts", &harts]);
-        if let Some(disk) = disk {
-            lemu.arg("--disk").arg(disk);
-        }
-        Self::spawn(&mut lemu, |line| {
+        Self::spawn(lemu.args(options), |line| {
             line.strip_prefix("Waiting for gdb on 127.0.0.1:")
         })
     }
@@ -3604,6 +3609,68 @@ fn a_kernel_for_aarch64_goes_back_over_timer_interrupts() {
             "$2 = 1",
             "$3 = 0",
             "$4 = 3",
+        ],
+    );
+}
+
+/// Two cores add 1 to a balance without a lock, and one overwrites what the other had
+/// added.
+#[test]
+#[ignore = "needs GDB"]
+fn the_cores_of_aarch64_are_threads_that_go_back_together() {
+    if only_lemu("it does not choose the order of the cores") {
+        return;
+    }
+    let program = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let program = program.join("../lemu/tests/aarch64-programs/race.elf");
+    let order = ["--harts", "2", "--seed", "2", "--turns", "30"];
+    let server = Server::with_options(&program, &order.map(OsStr::new));
+    let commands = [
+        "break wrong",
+        "continue",
+        "info threads",
+        "break *(char *) deposit + 12",
+        "reverse-continue",
+        "print $_thread",
+        "print $x9",
+        "reverse-continue",
+        "print $_thread",
+        "print $x9",
+        "info threads",
+        "thread 1",
+        "print balance",
+        "print before",
+        "watch balance",
+        "continue",
+        "print $_thread",
+        "delete 2-3",
+        "continue",
+    ];
+    let (text, _) = Gdb::start(&server, &program, &commands).finish();
+    assert_order(
+        &text,
+        &[
+            "hit Breakpoint 1, wrong (found=5)",
+            "* 1 ",
+            "(hart 0)",
+            "wrong (found=5)",
+            "(hart 1, off)",
+            "+reverse-continue",
+            "$1 = 1",
+            "$2 = 5",
+            "+reverse-continue",
+            "$3 = 2",
+            "$4 = 5",
+            "* 2 ",
+            // It has loaded the balance, and stores its sum after the other core.
+            "+thread 1",
+            "$5 = 4",
+            "$6 = 4",
+            "Old value = 4",
+            "New value = 5",
+            "$7 = 2",
+            "+continue",
+            "Thread 1 hit Breakpoint 1, wrong (found=5)",
         ],
     );
 }

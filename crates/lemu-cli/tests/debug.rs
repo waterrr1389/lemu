@@ -1045,3 +1045,74 @@ fn a_wrong_argument_of_a_system_call_is_followed_and_corrected() {
         ],
     );
 }
+
+/// Two cores add 1 to a balance three times each, without a lock. It ends at 5, and
+/// `last` leads to the store of the one core that overwrote what the other had added.
+#[test]
+fn an_update_that_two_cores_make_at_once_is_found_going_back() {
+    let path = PathBuf::from(format!("{AARCH64}/race.elf"));
+    let order = ["--harts", "2", "--seed", "2", "--turns", "30"];
+    let commands = "break wrong\ncontinue\nprint x0\nharts\nlast balance\ngoto last\n\
+                    last balance\ngoto last\nharts\nhart 0\nlast x9\nprint x9\n\
+                    continue\nharts\n";
+    let (text, output) = debug_with(&order, &path, commands);
+    assert_order(
+        &text,
+        &[
+            "Stopped at 1: wrong\nhart 0 ",
+            "0x5 = 5",
+            "* 0  ",
+            "<wrong>",
+            "  1  ",
+            "(off)",
+            // The store that made it wrong, and the one before it, which had already
+            // stored the same.
+            "> last balance\nAt 87: hart 0 ",
+            "wrote 0x5 to ",
+            "> last balance\nAt 70: hart 1 ",
+            "wrote 0x5 to ",
+            "> goto last\nLooking at hart 1 now, no longer at hart 0.",
+            // The first core is between its load and its store there.
+            "> harts\n  0  ",
+            "<deposit+0x8>",
+            "* 1  ",
+            "<deposit+0xc>",
+            "(steps next)",
+            "> last x9\nAt 64: hart 0 ",
+            "read 0x4 from ",
+            "> print x9\n0x4 = 4",
+            "> continue\nStopped at 1: wrong\nhart 0 ",
+            "(off)",
+        ],
+    );
+    assert!(output.status.success());
+}
+
+#[test]
+fn a_core_is_followed_from_off_to_on_and_off_again() {
+    let path = PathBuf::from(format!("{AARCH64}/race.elf"));
+    let start = "until 0x40201128\n";
+    let commands = format!("{start}harts\nstep\nharts\nhart 1\nlast x0\n");
+    let (text, _) = debug_with(&["--harts", "2"], &path, &commands);
+    assert_order(
+        &text,
+        &[
+            "> harts\n* 0  0x40201128 <main+0x28>",
+            "  1  0x00000000",
+            "(off)",
+            "> step\n",
+            "hvc #0x0",
+            "started hart 1 at 0x40200fa8 <core_start>",
+            "> harts\n* 0  0x4020112c",
+            "  1  0x40200fa8 <core_start>",
+            // Its first argument comes from the core that started it.
+            "> last x0\nAt 16: hart 0 ",
+        ],
+    );
+
+    // The same call turns the only core off, with another number.
+    let commands = format!("{start}set x0 = 0x84000002\nstep\nharts\ncontinue\n");
+    let (text, _) = debug(&path, &commands);
+    let expected = ["(off)", "The program has turned the hart off."];
+    assert_order(&text, &expected);
+}
