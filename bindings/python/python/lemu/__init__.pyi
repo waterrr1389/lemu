@@ -21,8 +21,10 @@ __all__ = [
     "Write",
 ]
 
-BOARDS: dict[str, str]
-"""The machines there are, with what each of them has."""
+BOARDS: dict[str, dict[str, str]]
+"""The boards there are for each instruction set, "riscv" and "aarch64", with
+what each of them has. `BOARDS[machine.instruction_set]` are those that a
+machine could have."""
 
 _Address = int | str
 """A number, or the name of a symbol, as in "main" or "table+0x10"."""
@@ -34,14 +36,17 @@ _Range = _Address | tuple[_Address, int]
 class Machine:
     """A computer that remembers its past.
 
-    `program` is the path of an ELF file or flat image, or its contents.
-    Without a `board`, the one that the program seems to be built for is taken.
-    `disk` is what the disk of the board `virt` contains; the file itself is
-    never changed.
+    `program` is the path of an ELF file for RISC-V or AArch64, or of a flat
+    image for RISC-V, or its contents. The kind of machine follows from it.
+    Without a `board`, the one that a RISC-V program seems to be built for is
+    taken; for AArch64 there is `virt`. A board of the other instruction set is
+    refused. `disk` is what the disk of the board `virt` contains; the file
+    itself is never changed. `rv64` makes a flat image a 64-bit program.
 
     A machine has 1 to 8 `harts`, which share its memory and take turns, one step
     at a time. `turns` is how many steps a turn has on average, 300 if not given.
-    Each `seed` gives another order, and the same one always the same.
+    Each `seed` gives another order, and the same one always the same. Those of
+    AArch64 but the first are off until the program starts them.
 
     With several harts, `harts[1].registers` are those of hart 1. What means the
     only hart of a machine, such as `registers` and `pc`, raises ValueError then.
@@ -66,6 +71,10 @@ class Machine:
     @property
     def board(self) -> str: ...
     @property
+    def instruction_set(self) -> Literal["riscv", "aarch64"]:
+        """What its instructions are, as a saved execution names it. `bits`
+        tells how wide its registers are."""
+    @property
     def bits(self) -> int:
         """Bits of a register: 32 or 64."""
     @property
@@ -87,10 +96,12 @@ class Machine:
     def pc(self, value: _Address) -> None: ...
     @property
     def registers(self) -> Registers:
-        """The registers by name: `machine.registers["a0"] = 1`."""
+        """The registers by name: `machine.registers["a0"] = 1`. Those of
+        AArch64 are "x0" to "x30" and "sp"."""
     @property
     def controls(self) -> Registers:
-        """The control and status registers by name, such as "mepc"."""
+        """The control and status registers by name, such as "mepc", or the
+        system registers of AArch64, such as "elr_el1"."""
 
     def read(self, addr: _Address, size: int) -> bytes:
         """Memory, without side effects. Raises IndexError outside of RAM.
@@ -136,12 +147,16 @@ class Machine:
     def send_serial(self, data: bytes | str, *, at: int | None = None) -> None:
         """Characters for the serial line, now or at a later position."""
     def send_key(self, name: str, down: bool = True, *, at: int | None = None) -> None:
-        """A key is pressed or released, such as "A", "RETURN" or "UP"."""
+        """A key is pressed or released, such as "A", "RETURN" or "UP". Raises
+        ValueError on a board without a keyboard."""
     def send_interrupt(
         self, cause: int, *, hart: int | None = None, at: int | None = None
     ) -> None:
-        """Makes an interrupt pending, such as 7, the machine timer. With
-        several harts it needs the `hart` that gets it."""
+        """Makes an interrupt pending. For RISC-V `cause` is its number in
+        `mip`, such as 7, the machine timer, and with several harts it needs the
+        `hart` that gets it. For AArch64 it is a shared peripheral interrupt
+        from 0 to 63, such as 1, the serial line: the interrupt controller
+        decides which hart gets it, so a `hart` is refused."""
     def give_turn(self, hart: int, steps: int = ..., *, at: int | None = None) -> None:
         """Lets a hart make the next `steps` steps, or go on until it sleeps.
         The turn ends early if the hart sleeps or finds a lock taken. Then the
@@ -157,7 +172,8 @@ class Machine:
     @property
     def output(self) -> bytes:
         """What the program has printed; of very much output only the end."""
-    def screen(self) -> Screen | None: ...
+    def screen(self) -> Screen | None:
+        """What the screen shows, or None on a board without one."""
 
     def fork(self, at: int | None = None) -> Machine:
         """An independent machine with the same past, here or at an earlier
@@ -204,7 +220,8 @@ class Machine:
         """What the step from a past position did."""
     def compare(self, other: Machine) -> Difference:
         """How the present states of two machines with as many harts differ.
-        Registers that only one of them has are not listed."""
+        Registers that only one of them has are not listed. Machines of
+        different instruction sets or widths are refused."""
 
     def address(self, name: str) -> int:
         """The address of a symbol. Raises KeyError if there is none."""
@@ -242,10 +259,12 @@ class Hart:
     def controls(self) -> Registers: ...
     @property
     def privilege(self) -> int:
-        """0 for user mode, 1 for supervisor mode, 3 for machine mode."""
+        """0 for user mode, 1 for supervisor mode, 3 for machine mode. For
+        AArch64 the exception level, 0 or 1."""
     @property
     def asleep(self) -> bool:
-        """Whether it waits for an interrupt and makes no steps."""
+        """Whether it makes no steps: it waits for an interrupt or, on AArch64,
+        for an event, or is off."""
     def translate(self, addr: _Address) -> int | None:
         """As `Machine.translate`, for what this hart would load."""
     def disassemble(self, count: int = 1) -> list[Instruction]:
@@ -315,12 +334,16 @@ class Step:
     def registers(self) -> dict[str, int]:
         """Registers that got a value, perhaps the one they had."""
     @property
-    def controls(self) -> dict[str, int]: ...
+    def controls(self) -> dict[str, int]:
+        """Control registers that got a value. One without a name has its
+        number, as in "0x7c0"."""
     @property
     def accesses(self) -> list[Access]: ...
     @property
     def trap(self) -> tuple[Literal["exception", "interrupt"], int, int] | None:
-        """What was trapped: its kind, cause and further value."""
+        """What was trapped: its kind, cause and further value. For AArch64
+        the cause of an exception is the whole `esr_el1`, whose bits 31 to 26
+        are its class, and that of an interrupt its INTID."""
     @property
     def next(self) -> int:
         """Where execution continues."""

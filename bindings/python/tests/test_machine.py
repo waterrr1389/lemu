@@ -53,7 +53,7 @@ def test_a_program_comes_from_a_path_or_from_bytes():
     from_bytes = lemu.Machine(SYSTEM.read_bytes(), board="nemu", name="other")
     assert from_path == from_text == from_bytes
     assert (from_path.name, from_bytes.name) == ("system-nemu.elf", "other")
-    assert set(lemu.BOARDS) >= {"basic", "nemu", "npc"}
+    assert set(lemu.BOARDS["riscv"]) >= {"basic", "nemu", "npc"}
 
 
 def test_what_cannot_be_loaded_is_refused():

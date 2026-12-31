@@ -25,6 +25,14 @@ other.registers["a0"] = 0
 print(machine.compare(other))
 ```
 
+- The program decides the kind of machine: an ELF file for RISC-V or AArch64, or
+  a flat image for RISC-V. `machine.instruction_set` is `"riscv"` or `"aarch64"`,
+  and `lemu.BOARDS[machine.instruction_set]` are the boards it could have. A
+  machine for AArch64 has the board `virt`, the registers `x0` to `x30` and `sp`,
+  and its system registers as `controls`, such as `controls["esr_el1"]`; it has
+  no keyboard and no screen. `send_interrupt(1)` makes a shared peripheral
+  interrupt pending, here that of the serial line, for whichever hart the
+  interrupt controller chooses.
 - A `Machine` always remembers its past. `fork(at=position)` goes back;
   what arrived later arrives there again, unless `forget_schedule()` is called.
 - Its past is kept as snapshots, which may take 1 GiB for each machine that runs
@@ -38,6 +46,8 @@ print(machine.compare(other))
 - `Machine(..., harts=2, seed=1)` has several harts. `machine.harts[1].registers`
   are those of one of them, and `Step.hart` tells which one made a step. Forks with
   `set_turns(seed=...)` try other orders, and `give_turn(1, 50)` decides about one.
+  The harts of an AArch64 machine other than the first are off until the program
+  starts them.
 
 All of it is described in
 [`__init__.pyi`](python/lemu/__init__.pyi). `examples/fuzz.py` forks 400

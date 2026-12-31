@@ -2,203 +2,71 @@
 
 use crate::{
     arguments::{self, Address, File, OneOrMany, Range},
-    results::{Difference, Instruction, Screen, Step, Stop, Stopped, Write},
+    inner::{Inner, refuse},
+    results::{Difference, Instruction, Screen, Step, Stop, Write},
 };
-use lemu::{
-    Breakpoints, Computer, Edit, Execution, Inspect, Location, Lookout, Observer, OnHart, Program,
-    Saved, Source, Turns,
-    riscv::{Input, csr_number, disassemble, instruction_len, nemu::key_code},
-};
+use lemu::{Computer, Inspect, InstructionSet, Program, Saved, Source, Turns, aarch64, riscv};
 use pyo3::{
-    exceptions::{PyIndexError, PyKeyError, PyValueError},
     prelude::*,
     types::{PyBytes, PyString, PyTuple},
 };
-use std::sync::Arc;
 
-/// Steps between two looks for signals such as Ctrl-C, some tenths of a second.
-const SLICE: u64 = 1 << 25;
+/// A Python class cannot have a type parameter, so one class holds a machine of
+/// either kind.
+#[derive(Clone)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "each is in an object of Python, and none is moved in a loop"
+)]
+enum Of {
+    Riscv(Inner<riscv::Machine>),
+    Aarch64(Inner<aarch64::Machine>),
+}
+
+/// Does the same with the machine of either kind. The kind was chosen when the
+/// machine was made; the code that this leads to is written for any.
+macro_rules! each {
+    ($of:expr, $inner:ident => $body:expr) => {
+        match $of {
+            Of::Riscv($inner) => $body,
+            Of::Aarch64($inner) => $body,
+        }
+    };
+}
 
 #[pyclass(module = "lemu", eq)]
 #[derive(Clone)]
 pub struct Machine {
-    source: Arc<Source>,
-    program: Arc<Program>,
-    run: Execution<lemu::riscv::Machine>,
-    /// Where a run with these breakpoints ended because the machine waits. What comes
-    /// next may wake a hart that stands at one of them, which only this lookout counts.
-    waited: Option<(u64, Breakpoints, Lookout)>,
+    of: Of,
 }
 
 impl PartialEq for Machine {
     fn eq(&self, other: &Self) -> bool {
-        self.run.machine() == other.run.machine()
+        match (&self.of, &other.of) {
+            (Of::Riscv(a), Of::Riscv(b)) => a.machine() == b.machine(),
+            (Of::Aarch64(a), Of::Aarch64(b)) => a.machine() == b.machine(),
+            _ => false,
+        }
     }
 }
 
-fn refuse(error: String) -> PyErr {
-    PyValueError::new_err(error)
+impl From<Inner<riscv::Machine>> for Machine {
+    fn from(inner: Inner<riscv::Machine>) -> Self {
+        let of = Of::Riscv(inner);
+        Self { of }
+    }
+}
+
+impl From<Inner<aarch64::Machine>> for Machine {
+    fn from(inner: Inner<aarch64::Machine>) -> Self {
+        let of = Of::Aarch64(inner);
+        Self { of }
+    }
 }
 
 impl Machine {
-    fn machine(&self) -> &lemu::riscv::Machine {
-        self.run.machine()
-    }
-
-    fn on(&self, hart: u8) -> OnHart<'_, lemu::riscv::Machine> {
-        OnHart::new(self.machine(), hart)
-    }
-
-    /// The hart that is meant if nobody says which. The one that makes the next step
-    /// is another one after every turn, so with several harts there is none.
     fn only_hart(&self) -> PyResult<u8> {
-        match self.machine().harts() {
-            1 => Ok(0),
-            harts => Err(refuse(format!(
-                "this machine has {harts} harts: say which one, as in machine.harts[0]"
-            ))),
-        }
-    }
-
-    fn known_hart(&self, hart: Option<u8>) -> PyResult<u8> {
-        let harts = self.machine().harts();
-        match hart {
-            Some(hart) if hart >= harts => {
-                Err(PyIndexError::new_err(format!("there is no hart {hart}")))
-            }
-            Some(hart) => Ok(hart),
-            None => self.only_hart(),
-        }
-    }
-
-    fn resolve(&self, addr: Address) -> PyResult<u64> {
-        addr.resolve(&self.program.symbols)
-    }
-
-    /// The register with this name.
-    fn register(&self, name: &str) -> Option<u8> {
-        let names = self.machine().isa().registers;
-        names.iter().position(|&n| n == name).map(|i| i as u8)
-    }
-
-    fn edit(&mut self, edit: Edit) -> PyResult<()> {
-        // The next run starts where a hart is put, and does not count a breakpoint there.
-        if matches!(edit, Edit::Pc { .. }) {
-            self.waited = None;
-        }
-        self.run.edit(edit).map_err(refuse)
-    }
-
-    fn place(&self, on: &OnHart<lemu::riscv::Machine>) -> String {
-        let label = self.program.symbols.label(on.pc());
-        label.unwrap_or_else(|| format!("{:#x}", on.pc()))
-    }
-
-    /// Runs in slices, so that the interpreter can react to signals and other
-    /// threads can work.
-    fn drive(
-        &mut self,
-        py: Python<'_>,
-        limit: Option<u64>,
-        observer: &mut (impl Observer<lemu::riscv::Machine> + Send),
-    ) -> PyResult<lemu::Stop<lemu::riscv::Exception>> {
-        let end = limit.map_or(u64::MAX, |limit| self.run.position().saturating_add(limit));
-        loop {
-            let left = end - self.run.position();
-            let run = &mut self.run;
-            let stop = py.detach(|| run.run_with(left.min(SLICE), observer));
-            if stop != lemu::Stop::Limit || self.run.position() == end {
-                return Ok(stop);
-            }
-            py.check_signals()?;
-        }
-    }
-
-    /// Lets arrive what was scheduled for this position. A turn that is given to a
-    /// hart decides whose step comes next.
-    fn receive(&mut self) {
-        let _ = self.run.run(0);
-    }
-
-    fn send(&mut self, input: Input, at: Option<u64>) -> PyResult<()> {
-        let now = self.run.position();
-        let taken = match at {
-            Some(at) if at < now => {
-                let message = format!("position {at} is past; fork the machine there");
-                return Err(refuse(message));
-            }
-            Some(at) => self.run.schedule(at, input),
-            None => self.run.send(input),
-        };
-        if taken {
-            Ok(())
-        } else {
-            let board = &self.source.board;
-            Err(refuse(format!("nothing on the {board} board takes this")))
-        }
-    }
-
-    fn text(&self, raw: u32, addr: u64) -> String {
-        let symbols = &self.program.symbols;
-        let label = |to| symbols.label(to);
-        disassemble(raw, addr, self.machine().xlen(), label).to_string()
-    }
-
-    fn describe(&self, step: lemu::Step, position: u64) -> Step {
-        let text = step.inst.map(|(raw, _)| self.text(raw, step.pc));
-        Step::new(step, position, text, self.machine())
-    }
-
-    /// Instructions from `addr` on, or those that a hart sees at its program counter.
-    fn instructions(&self, from: Result<Address, u8>, count: usize) -> PyResult<Vec<Instruction>> {
-        let machine = self.machine();
-        let on = from.as_ref().err().map(|&hart| self.on(hart));
-        let mut addr = match from {
-            Ok(addr) => self.resolve(addr)?,
-            Err(hart) => self.on(hart).pc(),
-        };
-        // Halves of an instruction may be in different pages.
-        let half = |addr: u64, bytes: &mut [u8]| {
-            let place = match on {
-                Some(on) => on.page(addr).map(|page| page.addr),
-                None => Some(addr),
-            };
-            place.is_some_and(|place| machine.read(place, bytes))
-        };
-        let mut found = vec![];
-        while found.len() < count {
-            let mut bytes = [0; 4];
-            let mut read = half(addr, &mut bytes[..2]);
-            let size = instruction_len(u16::from_le_bytes([bytes[0], bytes[1]]));
-            if read && size == 4 {
-                read = half(addr.wrapping_add(2), &mut bytes[2..]);
-            }
-            if !read {
-                return Err(PyIndexError::new_err(format!(
-                    "there is no instruction at {addr:#x}"
-                )));
-            }
-            let raw = u32::from_le_bytes(bytes);
-            found.push(Instruction {
-                addr,
-                size,
-                raw,
-                text: self.text(raw, addr),
-            });
-            addr = addr.wrapping_add(size.into());
-        }
-        Ok(found)
-    }
-
-    /// `before`, or the present, if it is not later than that.
-    fn past(&self, before: Option<u64>) -> PyResult<u64> {
-        let now = self.run.position();
-        match before {
-            Some(before) if before > now => Err(PyIndexError::new_err(format!(
-                "the machine has not reached position {before}"
-            ))),
-            before => Ok(before.unwrap_or(now)),
-        }
+        each!(&self.of, inner => inner.only_hart())
     }
 }
 
@@ -233,15 +101,9 @@ impl Machine {
         let file = program.read()?;
         let disk = disk.map(File::read).transpose()?;
         let name = name.unwrap_or(own_name);
-        let board = match board {
-            Some(board) => board,
-            None if disk.is_some() => "virt".into(),
-            None => {
-                let program = Program::load(&name, &file).map_err(refuse)?;
-                program.board().name.into()
-            }
-        };
-        let source = Source {
+        let program = Program::load(&name, &file).map_err(refuse)?;
+        let has_disk = disk.is_some();
+        let source = |board: String| Source {
             name,
             file,
             board,
@@ -251,42 +113,58 @@ impl Machine {
             harts,
             turns,
         };
-        let (program, machine) = source.machine().map_err(refuse)?;
-        Ok(Self {
-            source: Arc::new(source),
-            program: Arc::new(program),
-            run: Execution::new(machine),
-            waited: None,
-        })
+        // With a saved execution in `open`, the one place that chooses the kind of
+        // machine.
+        match program.instruction_set() {
+            InstructionSet::Riscv(_) => {
+                let board = board.unwrap_or_else(|| match has_disk {
+                    // Only one board has a disk.
+                    true => "virt".into(),
+                    false => program.board().name.into(),
+                });
+                Inner::<riscv::Machine>::new(source(board)).map(Self::from)
+            }
+            InstructionSet::Aarch64 if rv64 => Err(refuse(
+                "rv64 is for flat images of RISC-V; this program is for AArch64".into(),
+            )),
+            InstructionSet::Aarch64 => {
+                let board = board.unwrap_or_else(|| aarch64::Board::ALL[0].name.into());
+                Inner::<aarch64::Machine>::new(source(board)).map(Self::from)
+            }
+        }
     }
 
     #[getter]
     fn name(&self) -> &str {
-        &self.source.name
+        each!(&self.of, inner => &inner.source.name)
     }
     #[getter]
     fn board(&self) -> &str {
-        &self.source.board
+        each!(&self.of, inner => &inner.source.board)
+    }
+    #[getter]
+    fn instruction_set(&self) -> &'static str {
+        each!(&self.of, inner => inner.instruction_set())
     }
     #[getter]
     fn bits(&self) -> u32 {
-        self.machine().bits()
+        each!(&self.of, inner => inner.bits())
     }
     #[getter]
     fn position(&self) -> u64 {
-        self.run.position()
+        each!(&self.of, inner => inner.position())
     }
     #[getter]
     fn time(&self) -> u64 {
-        self.machine().time()
+        each!(&self.of, inner => inner.machine().time())
     }
     #[getter]
     fn hart(&self) -> u8 {
-        self.machine().hart()
+        each!(&self.of, inner => inner.machine().hart())
     }
     #[getter]
     fn harts(this: Bound<'_, Self>) -> PyResult<Bound<'_, PyTuple>> {
-        let harts = 0..this.borrow().machine().harts();
+        let harts = 0..each!(&this.borrow().of, inner => inner.machine().harts());
         let harts = harts.map(|number| Hart {
             machine: this.clone().unbind(),
             number,
@@ -295,12 +173,13 @@ impl Machine {
     }
     #[getter]
     fn pc(&self) -> PyResult<u64> {
-        Ok(self.on(self.only_hart()?).pc())
+        let hart = self.only_hart()?;
+        Ok(each!(&self.of, inner => inner.pc_of(hart)))
     }
     #[setter]
     fn set_pc(&mut self, value: Address) -> PyResult<()> {
-        let (hart, value) = (self.only_hart()?, self.resolve(value)?);
-        self.edit(Edit::Pc { hart, value })
+        let hart = self.only_hart()?;
+        each!(&mut self.of, inner => inner.set_pc_of(hart, value))
     }
     #[getter]
     fn registers(this: &Bound<'_, Self>) -> PyResult<Registers> {
@@ -319,37 +198,25 @@ impl Machine {
         addr: Address,
         size: usize,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let addr = self.resolve(addr)?;
-        let outside = || PyIndexError::new_err(format!("{size} bytes at {addr:#x} are not RAM"));
-        // Before room is made for them.
-        let end = addr.checked_add(size as u64).ok_or_else(outside)?;
-        let mut memory = self.machine().memory();
-        if !memory.any(|ram| ram.start <= addr && end <= ram.end) {
-            return Err(outside());
-        }
-        let mut bytes = vec![0; size];
-        if !self.machine().read(addr, &mut bytes) {
-            return Err(outside());
-        }
+        let bytes = each!(&self.of, inner => inner.read(addr, size))?;
         Ok(PyBytes::new(py, &bytes))
     }
 
     fn translate(&self, addr: Address) -> PyResult<Option<u64>> {
-        Ok(self.on(self.only_hart()?).translate(self.resolve(addr)?))
+        let hart = self.only_hart()?;
+        each!(&self.of, inner => inner.translate_of(hart, addr))
     }
 
     fn write(&mut self, addr: Address, data: Vec<u8>) -> PyResult<()> {
-        let addr = self.resolve(addr)?;
-        let edit = Edit::Memory { addr, bytes: data };
-        self.run.edit(edit).map_err(PyIndexError::new_err)
+        each!(&mut self.of, inner => inner.write(addr, data))
     }
 
     #[pyo3(signature = (addr, size=4))]
-    fn read_int(&self, py: Python<'_>, addr: Address, size: usize) -> PyResult<u64> {
+    fn read_int(&self, addr: Address, size: usize) -> PyResult<u64> {
         let size = arguments::number_size(size)?;
-        let bytes = self.read(py, addr, size)?;
+        let bytes = each!(&self.of, inner => inner.read(addr, size))?;
         let mut number = [0; 8];
-        number[..size].copy_from_slice(bytes.as_bytes());
+        number[..size].copy_from_slice(&bytes);
         Ok(u64::from_le_bytes(number))
     }
 
@@ -359,21 +226,7 @@ impl Machine {
     }
 
     fn step(&mut self) -> PyResult<Step> {
-        self.receive();
-        let position = self.run.position();
-        let hart = self.machine().hart();
-        let mut step = lemu::Step {
-            hart,
-            pc: self.machine().pc_of(hart),
-            ..Default::default()
-        };
-        match self.run.run_with(1, &mut step) {
-            lemu::Stop::Limit => {
-                step.next = self.machine().pc_of(step.hart);
-                Ok(self.describe(step, position))
-            }
-            stop => Err(Stopped::new_err(Stop::new(stop, self.run.position()))),
-        }
+        each!(&mut self.of, inner => inner.step())
     }
 
     /// Runs until the program ends, cannot go on or reaches one of the places.
@@ -390,25 +243,7 @@ impl Machine {
         reads: OneOrMany<Range>,
         writes: OneOrMany<Range>,
     ) -> PyResult<Stop> {
-        let places = arguments::breakpoints(&self.program.symbols, code, reads, writes)?;
-        if places.is_empty() {
-            let stop = self.drive(py, limit, &mut ())?;
-            return Ok(Stop::new(stop, self.run.position()));
-        }
-        self.receive();
-        let here = self.run.position();
-        let mut lookout = match self.waited.take() {
-            Some((at, before, lookout)) if at == here && before == places => lookout,
-            _ => places.lookout(self.machine()),
-        };
-        let stop = self.drive(py, limit, &mut lookout)?;
-        if lookout.hit().is_none() && matches!(stop, lemu::Stop::Waiting(_)) {
-            self.waited = Some((self.run.position(), places, lookout.clone()));
-        }
-        Ok(match lookout.hit() {
-            Some(hit) => Stop::hit(hit),
-            None => Stop::new(stop, self.run.position()),
-        })
+        each!(&mut self.of, inner => inner.run(py, limit, code, reads, writes))
     }
 
     #[pyo3(signature = (condition, limit=None))]
@@ -417,24 +252,15 @@ impl Machine {
         condition: &Bound<'_, PyAny>,
         limit: Option<u64>,
     ) -> PyResult<Stop> {
-        let start = this.borrow().run.position();
+        let start = this.borrow().position();
         loop {
-            this.borrow_mut().receive();
+            each!(&mut this.borrow_mut().of, inner => inner.receive());
             // Without a borrow, so that the condition may look at the machine.
             let met = condition.call1((this,))?.is_truthy()?;
-            let run = &mut this.borrow_mut().run;
-            let position = run.position();
-            let stop = if met {
-                lemu::Stop::Met
-            } else if limit.is_some_and(|limit| position.saturating_sub(start) >= limit) {
-                lemu::Stop::Limit
-            } else {
-                match run.run(1) {
-                    lemu::Stop::Limit => continue,
-                    stop => stop,
-                }
-            };
-            return Ok(Stop::new(stop, run.position()));
+            let stop = each!(&mut this.borrow_mut().of, inner => inner.advance(met, start, limit));
+            if let Some(stop) = stop {
+                return Ok(stop);
+            }
         }
     }
 
@@ -444,30 +270,22 @@ impl Machine {
             Ok(text) => text.to_cow()?.as_bytes().into(),
             Err(_) => data.extract()?,
         };
-        let mut bytes = bytes.into_iter();
-        bytes.try_for_each(|byte| self.send(Input::Serial(byte), at))
+        each!(&mut self.of, inner => inner.send_serial(bytes, at))
     }
 
     #[pyo3(signature = (name, down=true, *, at=None))]
     fn send_key(&mut self, name: &str, down: bool, at: Option<u64>) -> PyResult<()> {
-        let code = key_code(name).ok_or_else(|| refuse(format!("there is no key {name}")))?;
-        self.send(Input::Key { code, down }, at)
+        each!(&mut self.of, inner => inner.send_key(name, down, at))
     }
 
     #[pyo3(signature = (cause, *, hart=None, at=None))]
     fn send_interrupt(&mut self, cause: u8, hart: Option<u8>, at: Option<u64>) -> PyResult<()> {
-        let hart = self.known_hart(hart)?;
-        self.send(Input::Interrupt { hart, cause }, at)
+        each!(&mut self.of, inner => inner.send_interrupt(cause, hart, at))
     }
 
     #[pyo3(signature = (hart, steps=u64::MAX, *, at=None))]
     fn give_turn(&mut self, hart: u8, steps: u64, at: Option<u64>) -> PyResult<()> {
-        let hart = self.known_hart(Some(hart))?;
-        arguments::turns(self.machine().harts(), None, None)?;
-        if steps == 0 {
-            return Err(refuse("a turn has at least one step".into()));
-        }
-        self.send(Input::Turn { hart, steps }, at)
+        each!(&mut self.of, inner => inner.give_turn(hart, steps, at))
     }
 
     #[pyo3(signature = (turns=None, seed=None, *, at=None))]
@@ -477,46 +295,26 @@ impl Machine {
         seed: Option<u64>,
         at: Option<u64>,
     ) -> PyResult<()> {
-        let turns = arguments::turns(self.machine().harts(), turns, seed)?;
-        self.send(Input::Turns(turns), at)
+        each!(&mut self.of, inner => inner.set_turns(turns, seed, at))
     }
 
     #[pyo3(signature = (*values))]
     fn answer(&mut self, values: Vec<i128>) -> PyResult<()> {
-        for value in values {
-            let bytes = arguments::number_bytes(value, 8)?;
-            let value = u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
-            if !self.run.provide(Input::Answer(value)) {
-                return Err(refuse("nothing in this machine asks for values".into()));
-            }
-        }
-        Ok(())
+        each!(&mut self.of, inner => inner.answer(values))
     }
 
     #[getter]
     fn output<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, self.run.recording().output())
+        PyBytes::new(py, each!(&self.of, inner => inner.output()))
     }
 
     fn screen(&self) -> Option<Screen> {
-        self.machine().screen().map(Screen)
+        each!(&self.of, inner => inner.screen())
     }
 
     #[pyo3(signature = (at=None))]
     fn fork(&self, py: Python<'_>, at: Option<u64>) -> PyResult<Self> {
-        let run = match at {
-            None => self.run.clone(),
-            Some(at) => py.detach(|| self.run.fork_at(at)).ok_or_else(|| {
-                let now = self.run.position();
-                PyIndexError::new_err(format!("the past of the machine is 0 to {now}, not {at}"))
-            })?,
-        };
-        Ok(Self {
-            source: self.source.clone(),
-            program: self.program.clone(),
-            waited: self.waited.clone().filter(|w| w.0 == run.position()),
-            run,
-        })
+        each!(&self.of, inner => inner.fork(py, at).map(Self::from))
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -524,25 +322,16 @@ impl Machine {
     }
 
     fn forget_schedule(&mut self) {
-        self.run.forget_schedule();
+        each!(&mut self.of, inner => inner.forget_schedule());
     }
 
     fn set_snapshot_memory(&mut self, bytes: u64) {
-        self.run.set_memory(bytes);
+        each!(&mut self.of, inner => inner.set_snapshot_memory(bytes));
     }
 
-    /// What `Recording::set_memory` limits: for each snapshot of the past but the
-    /// first, what it does not share with the one before it.
     #[getter]
     fn snapshot_bytes(&self) -> u64 {
-        let mut snapshots = self.run.recording().snapshots();
-        let mut before = snapshots.next();
-        let mut bytes = 0;
-        for snapshot in snapshots {
-            bytes += before.map_or(0, |before| snapshot.unshared(before));
-            before = Some(snapshot);
-        }
-        bytes
+        each!(&self.of, inner => inner.snapshot_bytes())
     }
 
     #[pyo3(signature = (place, before=None, *, hart=None))]
@@ -553,34 +342,7 @@ impl Machine {
         before: Option<u64>,
         hart: Option<u8>,
     ) -> PyResult<Write> {
-        let before = self.past(before)?;
-        let location = match place {
-            Range::Byte(Address::Name(ref name)) if self.register(name).is_some() => {
-                Location::Register {
-                    hart: self.known_hart(hart)?,
-                    index: self.register(name).unwrap_or_default(),
-                }
-            }
-            _ if hart.is_some() => {
-                return Err(refuse("all harts have the same memory".into()));
-            }
-            place => {
-                let (addr, size) = place.resolve(&self.program.symbols)?;
-                let size = u8::try_from(size)
-                    .map_err(|_| refuse("last_write looks at up to 255 bytes".into()))?;
-                Location::Memory { addr, size }
-            }
-        };
-        let recording = self.run.recording();
-        let found = py.detach(|| recording.last_write(location, before));
-        let (kind, position) = match found {
-            Some(lemu::WrittenBy::Step(position)) => ("step", position),
-            Some(lemu::WrittenBy::Edit(position)) => ("edit", position),
-            Some(lemu::WrittenBy::Initial | lemu::WrittenBy::Earlier) | None => {
-                ("start", recording.start())
-            }
-        };
-        Ok(Write { kind, position })
+        each!(&self.of, inner => inner.last_write(py, place, before, hart))
     }
 
     #[pyo3(signature = (*, code=Default::default(), reads=Default::default(),
@@ -593,72 +355,57 @@ impl Machine {
         writes: OneOrMany<Range>,
         before: Option<u64>,
     ) -> PyResult<Option<u64>> {
-        let before = self.past(before)?;
-        let places = arguments::breakpoints(&self.program.symbols, code, reads, writes)?;
-        let recording = self.run.recording();
-        let hit = py.detach(|| recording.last_hit(before, &places));
-        Ok(hit.map(|hit| hit.step))
+        each!(&self.of, inner => inner.last_hit(py, code, reads, writes, before))
     }
 
     fn step_at(&self, py: Python<'_>, position: u64) -> PyResult<Step> {
-        let recording = self.run.recording();
-        let step = (position < recording.end())
-            .then(|| py.detach(|| recording.at(position)))
-            .flatten()
-            .and_then(|mut machine| lemu::Step::take(&mut machine).ok());
-        step.map(|step| self.describe(step, position))
-            .ok_or_else(|| PyIndexError::new_err(format!("no step was made from {position}")))
+        each!(&self.of, inner => inner.step_at(py, position))
     }
 
     fn compare(&self, py: Python<'_>, other: &Self) -> PyResult<Difference> {
-        let (a, b) = (self.machine(), other.machine());
-        if a.bits() != b.bits() {
-            return Err(refuse(
-                "a 32-bit and a 64-bit machine cannot be compared".into(),
-            ));
+        match (&self.of, &other.of) {
+            (Of::Riscv(a), Of::Riscv(b)) => a.compare(py, b),
+            (Of::Aarch64(a), Of::Aarch64(b)) => a.compare(py, b),
+            _ => Err(refuse(
+                "a machine for RISC-V and one for AArch64 cannot be compared".into(),
+            )),
         }
-        if a.harts() != b.harts() {
-            return Err(refuse(
-                "machines with different numbers of harts cannot be compared".into(),
-            ));
-        }
-        Ok(py.detach(|| Difference::between(a, b)))
     }
 
     fn address(&self, name: &str) -> PyResult<u64> {
-        arguments::find(&self.program.symbols, name)
+        each!(&self.of, inner => inner.address(name))
     }
 
     fn label(&self, addr: u64) -> Option<String> {
-        self.program.symbols.label(addr)
+        each!(&self.of, inner => inner.label(addr))
     }
 
     #[pyo3(signature = (addr=None, count=1))]
     fn disassemble(&self, addr: Option<Address>, count: usize) -> PyResult<Vec<Instruction>> {
         let from = addr.map_or_else(|| self.only_hart().map(Err), |addr| Ok(Ok(addr)))?;
-        self.instructions(from, count)
+        each!(&self.of, inner => inner.instructions(from, count))
     }
 
     #[pyo3(signature = (position=None))]
     fn save<'py>(&self, py: Python<'py>, position: Option<u64>) -> PyResult<Bound<'py, PyBytes>> {
-        let position = self.past(position)?;
-        let saved = Saved::new((*self.source).clone(), &self.run, position);
-        Ok(PyBytes::new(py, &saved.to_bytes()))
+        let bytes = each!(&self.of, inner => inner.save(position))?;
+        Ok(PyBytes::new(py, &bytes))
     }
 
     #[staticmethod]
     #[pyo3(signature = (data, limit=10_000_000_000))]
     fn open(py: Python<'_>, data: Vec<u8>, limit: u64) -> PyResult<Self> {
         let saved = Saved::from_bytes(&data).map_err(refuse)?;
-        let (program, run) = py.detach(|| saved.open(limit)).map_err(refuse)?;
-        let position = saved.position;
-        let machine = Self {
-            source: Arc::new(saved.source),
-            program: Arc::new(program),
-            run,
-            waited: None,
-        };
-        machine.fork(py, Some(position))
+        let source = &saved.source;
+        let program = Program::load(&source.name, &source.file).map_err(refuse)?;
+        match program.instruction_set() {
+            InstructionSet::Riscv(_) => {
+                Inner::<riscv::Machine>::open(py, saved, limit).map(Self::from)
+            }
+            InstructionSet::Aarch64 => {
+                Inner::<aarch64::Machine>::open(py, saved, limit).map(Self::from)
+            }
+        }
     }
 
     fn __copy__(&self) -> Self {
@@ -668,13 +415,7 @@ impl Machine {
         self.clone()
     }
     fn __repr__(&self) -> String {
-        let on = OnHart::next(self.machine());
-        let whose = match on.harts() {
-            1 => String::new(),
-            _ => format!("hart {} at ", on.hart()),
-        };
-        let (name, position) = (&self.source.name, self.run.position());
-        format!("<Machine {name} at {position}, {whose}{}>", self.place(&on))
+        each!(&self.of, inner => inner.repr())
     }
 }
 
@@ -685,7 +426,7 @@ pub struct Snapshot(Machine);
 impl Snapshot {
     #[getter]
     fn position(&self) -> u64 {
-        self.0.run.position()
+        self.0.position()
     }
     fn fork(&self) -> Machine {
         self.0.clone()
@@ -710,14 +451,12 @@ impl Hart {
     }
     #[getter]
     fn pc(&self, py: Python<'_>) -> u64 {
-        self.machine.borrow(py).on(self.number).pc()
+        each!(&self.machine.borrow(py).of, inner => inner.pc_of(self.number))
     }
     #[setter]
     fn set_pc(&self, py: Python<'_>, value: Address) -> PyResult<()> {
         let mut machine = self.machine.borrow_mut(py);
-        let value = machine.resolve(value)?;
-        let hart = self.number;
-        machine.edit(Edit::Pc { hart, value })
+        each!(&mut machine.of, inner => inner.set_pc_of(self.number, value))
     }
     #[getter]
     fn registers(&self, py: Python<'_>) -> Registers {
@@ -729,24 +468,23 @@ impl Hart {
     }
     #[getter]
     fn privilege(&self, py: Python<'_>) -> u8 {
-        self.machine.borrow(py).on(self.number).privilege()
+        each!(&self.machine.borrow(py).of, inner => inner.machine().level_of(self.number))
     }
     #[getter]
     fn asleep(&self, py: Python<'_>) -> bool {
-        self.machine.borrow(py).machine().is_asleep(self.number)
+        let machine = self.machine.borrow(py);
+        each!(&machine.of, inner => inner.machine().idle_of(self.number).is_some())
     }
     fn translate(&self, py: Python<'_>, addr: Address) -> PyResult<Option<u64>> {
-        let machine = self.machine.borrow(py);
-        Ok(machine.on(self.number).translate(machine.resolve(addr)?))
+        each!(&self.machine.borrow(py).of, inner => inner.translate_of(self.number, addr))
     }
     #[pyo3(signature = (count=1))]
     fn disassemble(&self, py: Python<'_>, count: usize) -> PyResult<Vec<Instruction>> {
         let machine = self.machine.borrow(py);
-        machine.instructions(Err(self.number), count)
+        each!(&machine.of, inner => inner.instructions(Err(self.number), count))
     }
     fn __repr__(&self, py: Python<'_>) -> String {
-        let machine = self.machine.borrow(py);
-        let place = machine.place(&machine.on(self.number));
+        let place = each!(&self.machine.borrow(py).of, inner => inner.place(self.number));
         format!("<Hart {} at {place}>", self.number)
     }
 }
@@ -769,60 +507,20 @@ impl Registers {
     }
 }
 
-fn unknown(name: &str) -> PyErr {
-    PyKeyError::new_err(format!("there is no register {name}"))
-}
-
 #[pymethods]
 impl Registers {
     fn __getitem__(&self, py: Python<'_>, name: &str) -> PyResult<u64> {
-        let this = self.machine.borrow(py);
-        let value = if self.controls {
-            csr_number(name).and_then(|index| this.on(self.hart).control(index))
-        } else {
-            this.register(name).map(|i| this.on(self.hart).register(i))
-        };
-        value.ok_or_else(|| unknown(name))
+        let machine = self.machine.borrow(py);
+        each!(&machine.of, inner => inner.get(self.hart, self.controls, name))
     }
 
     fn __setitem__(&self, py: Python<'_>, name: &str, value: i128) -> PyResult<()> {
-        let mut this = self.machine.borrow_mut(py);
-        let is_float = |index| this.machine().isa().is_float(index);
-        let size = match this.register(name).filter(|_| !self.controls) {
-            // As wide on every machine.
-            Some(index) if is_float(index) => 8,
-            _ => this.machine().bits() as usize / 8,
-        };
-        let mut bytes = arguments::number_bytes(value, size)?;
-        bytes.resize(8, 0);
-        let value = u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
-        let hart = self.hart;
-        let edit = if self.controls {
-            let known = csr_number(name).filter(|&i| this.on(hart).control(i).is_some());
-            Edit::Control {
-                hart,
-                index: known.ok_or_else(|| unknown(name))?,
-                value,
-            }
-        } else {
-            Edit::Register {
-                hart,
-                index: this.register(name).ok_or_else(|| unknown(name))?,
-                value,
-            }
-        };
-        this.edit(edit)
+        let mut machine = self.machine.borrow_mut(py);
+        each!(&mut machine.of, inner => inner.set(self.hart, self.controls, name, value))
     }
 
     fn keys(&self, py: Python<'_>) -> Vec<String> {
-        let this = self.machine.borrow(py);
-        let machine = this.machine();
-        if self.controls {
-            machine.controls().into_iter().map(|c| c.1).collect()
-        } else {
-            let names = machine.isa().registers.iter();
-            names.map(|&name| name.into()).collect()
-        }
+        each!(&self.machine.borrow(py).of, inner => inner.names(self.controls))
     }
 
     fn items(&self, py: Python<'_>) -> PyResult<Vec<(String, u64)>> {

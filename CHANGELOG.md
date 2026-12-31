@@ -41,6 +41,13 @@ may change the interface.
   one was refused.
 - `aarch64::Pl011::unread` gives the characters that a program has not read
   from its serial line.
+- The Python bindings take programs for AArch64 and saved executions of them.
+  `lemu.Machine` makes the kind of machine that its program is for, for AArch64 on
+  the board `virt`, and `Machine.instruction_set` tells which: `riscv` or
+  `aarch64`. Of a machine for AArch64 the registers are `x0` to `x30` and `sp`,
+  `controls` are its system registers by name, `Hart.privilege` is the exception
+  level, and `send_interrupt` takes the number of a shared peripheral interrupt
+  and no hart.
 - `Computer::resumed_stack_pointer_of`, for machines whose traps change the
   stack pointer: calls are followed by the one that the return from a trap
   restores.
@@ -75,6 +82,10 @@ may change the interface.
   `aarch64::disassemble` gives one instead of a string.
 - Breaking: `Inspect::disassemble` gives an `Asm` instead of a string, and
   `Inspect::disk` gives the disk where `has_disk` told whether there is one.
+- Breaking: `BOARDS` of the Python bindings has the boards by instruction set,
+  as a `dict[str, dict[str, str]]`, since both sets have a board `virt`. Its keys
+  are the values of `Machine.instruction_set`, and `lemu.BOARDS["riscv"]` is what
+  `lemu.BOARDS` was.
 
 ## 0.2.1 - 2026-12-30
 

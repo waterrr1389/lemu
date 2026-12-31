@@ -1,6 +1,7 @@
 //! What the methods return.
 
-use lemu::{AccessKind, Computer, OnHart, Wait, riscv::Exception};
+use crate::kind::Kind;
+use lemu::{AccessKind, Computer, OnHart, Wait};
 use pyo3::{
     create_exception,
     exceptions::{PyException, PyValueError},
@@ -64,7 +65,7 @@ pub struct Stop {
 }
 
 impl Stop {
-    pub fn new(stop: lemu::Stop<Exception>, position: u64) -> Self {
+    pub fn new(stop: lemu::Stop<impl std::fmt::Display>, position: u64) -> Self {
         let plain = |kind, text: &str| Self {
             kind,
             code: None,
@@ -139,16 +140,16 @@ pub struct Step {
 }
 
 impl Step {
-    pub fn new(
+    pub fn new<C: Kind>(
         step: lemu::Step,
         position: u64,
         text: Option<String>,
-        machine: &lemu::riscv::Machine,
+        machine: &C,
     ) -> Self {
         let names = machine.isa().registers;
         let registers = step.registers.iter();
         let controls = step.controls.iter().map(|&(index, value)| {
-            let name = lemu::riscv::csr_name(index);
+            let name = machine.control_name(index);
             (name.unwrap_or_else(|| format!("{index:#x}")), value)
         });
         Self {
@@ -254,14 +255,14 @@ pub struct HartDifference {
 }
 
 impl HartDifference {
-    fn between(a: OnHart<lemu::riscv::Machine>, b: OnHart<lemu::riscv::Machine>) -> Self {
+    fn between<C: Computer>(a: OnHart<C>, b: OnHart<C>) -> Self {
         type Values = Vec<(String, u64)>;
-        let registers = |on: OnHart<lemu::riscv::Machine>| -> Values {
+        let registers = |on: OnHart<C>| -> Values {
             let names = on.isa().registers.iter().map(|&name| name.into());
             let named = names.zip((0..).map(|index| on.register(index)));
             named.chain([("pc".into(), on.pc())]).collect()
         };
-        let controls = |on: OnHart<lemu::riscv::Machine>| -> Values {
+        let controls = |on: OnHart<C>| -> Values {
             let all = on.controls().into_iter();
             all.filter_map(|(index, name)| Some((name, on.control(index)?)))
                 .collect()
@@ -309,7 +310,7 @@ pub struct Difference {
 
 impl Difference {
     /// Of two machines with the same number of harts.
-    pub fn between(a: &lemu::riscv::Machine, b: &lemu::riscv::Machine) -> Self {
+    pub fn between<C: Computer>(a: &C, b: &C) -> Self {
         let harts = (0..a.harts())
             .map(|hart| HartDifference::between(OnHart::new(a, hart), OnHart::new(b, hart)));
         let harts: Vec<_> = harts.collect();
@@ -339,11 +340,7 @@ impl Difference {
 
 /// Narrows a range in which two machines differ down to the bytes that do.
 /// Memory that only one of them has differs as a whole.
-fn differing_bytes(
-    a: &lemu::riscv::Machine,
-    b: &lemu::riscv::Machine,
-    range: std::ops::Range<u64>,
-) -> Vec<(u64, u64)> {
+fn differing_bytes<C: Computer>(a: &C, b: &C, range: std::ops::Range<u64>) -> Vec<(u64, u64)> {
     const PART: u64 = 1 << 16;
     let mut found: Vec<(u64, u64)> = vec![];
     let mut start = range.start;
