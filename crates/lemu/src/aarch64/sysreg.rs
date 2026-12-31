@@ -19,7 +19,10 @@ pub const NZCV: u16 = number(3, 3, 4, 2, 0);
 pub const DAIF: u16 = number(3, 3, 4, 2, 1);
 pub const SP_EL0: u16 = number(3, 0, 4, 1, 0);
 pub const SP_EL1: u16 = number(3, 4, 4, 1, 0);
+pub const FPCR: u16 = number(3, 3, 4, 4, 0);
+pub const FPSR: u16 = number(3, 3, 4, 4, 1);
 pub const SCTLR: u16 = number(3, 0, 1, 0, 0);
+const CPACR: u16 = number(3, 0, 1, 0, 2);
 pub const TTBR0: u16 = number(3, 0, 2, 0, 0);
 pub const TTBR1: u16 = number(3, 0, 2, 0, 1);
 pub const TCR: u16 = number(3, 0, 2, 0, 2);
@@ -86,6 +89,13 @@ const SCTLR_KEPT: u64 = SCTLR_M
     | SCTLR_NTWE
     | SCTLR_WXN
     | SCTLR_UCI;
+
+/// The bits of `FPCR` that have a meaning without optional features: AHP, DN, FZ and
+/// RMode. No exception for floating point can be trapped, and there are no vectors of
+/// AArch32 whose length could be told.
+const FPCR_KEPT: u64 = 0x1f << 22;
+/// The same for `FPSR`: QC, and what has happened, IDC, IXC, UFC, OFC, DZC and IOC.
+const FPSR_KEPT: u64 = 1 << 27 | 1 << 7 | 0x1f;
 
 // Bits of CNTKCTL_EL1, which let EL0 use the physical and virtual counters and
 // timers.
@@ -234,6 +244,8 @@ const ROWS: &[Register] = {
         row((3, 3, 0, 0, 7),   "dczid_el0", RO, Read, 4, 0),
         row((3, 3, 4, 2, 0),   "nzcv", Both, Same, 0, FLAGS),
         row((3, 3, 4, 2, 1),   "daif", Both, If(SCTLR_UMA), MASKS, MASKS),
+        row((3, 3, 4, 4, 0),   "fpcr", Both, Same, 0, FPCR_KEPT),
+        row((3, 3, 4, 4, 1),   "fpsr", Both, Same, 0, FPSR_KEPT),
         row((3, 3, 13, 0, 2),  "tpidr_el0", Both, Same, 0, ALL),
         row((3, 3, 13, 0, 3),  "tpidrro_el0", Both, Read, 0, ALL),
         // The counters and what is left of a timer follow from the clock.
@@ -284,6 +296,18 @@ pub enum Refusal {
     Undefined,
     /// EL1 has not allowed EL0 to.
     Trapped,
+    /// It belongs to floating point and vectors, which are [off](has_vectors).
+    NoVectors,
+}
+
+/// Whether the present exception level may use floating point and vectors, as
+/// `CPACR_EL1.FPEN` says: `AArch64.CheckFPEnabled`.
+pub fn has_vectors(core: &Core) -> bool {
+    match core.control::<CPACR>() >> 20 & 3 {
+        0b01 => core.el == 1,
+        0b11 => true,
+        _ => false,
+    }
 }
 
 /// Lets EL0 do what one of these bits of a register, such as `SCTLR_EL1`, allows it.
@@ -312,6 +336,9 @@ pub fn check(core: &Core, number: u16, writes: bool) -> Result<(), Refusal> {
     // The stack pointer in use has no other name.
     if !exists || number == SP_EL0 && core.spsel == 0 {
         return Err(Refusal::Undefined);
+    }
+    if matches!(number, FPCR | FPSR) && !has_vectors(core) {
+        return Err(Refusal::NoVectors);
     }
     match row.el0 {
         El0::If(bit) => allowed::<SCTLR>(core, bit),

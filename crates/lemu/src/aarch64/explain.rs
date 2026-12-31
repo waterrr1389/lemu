@@ -3,7 +3,7 @@
 
 use super::{
     inst::{Alu, Exception, Inst, Jump, Op, Update, Width},
-    machine::SP,
+    machine::{REGISTERS, SP},
     semantics::{Hart, Made, Way, execute_any},
     sysreg::{CURRENT_EL, ELR, NZCV, PAR, SP_EL0, SP_EL1, SPSEL, SPSR},
 };
@@ -362,7 +362,7 @@ impl Hart for Tracker<'_> {
         if let Some((hart, _)) = self.step.started {
             let argument = self.register(3);
             self.write(Location::Register { hart, index: 0 }, argument);
-            for index in 1..=SP {
+            for index in 1..REGISTERS.len() as u8 {
                 let place = Location::Register { hart, index };
                 self.write(place, Derivation::Constant.into());
             }

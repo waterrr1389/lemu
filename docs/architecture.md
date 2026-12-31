@@ -131,6 +131,14 @@ For AArch64 also:
   of the same register twice, writeback to a register that is loaded or stored, an
   exclusive store whose status register is one of its operands. Bits that should
   be 0 or 1 are ignored instead.
+- A vector register is two registers of 64 bits: `v0.lo` has bits 63 to 0 of V0, and
+  `v0.hi` bits 127 to 64. An instruction that writes one writes both, the low one
+  first.
+- FPCR keeps AHP, DN, FZ and RMode, and FPSR keeps QC, IDC, IXC, UFC, OFC, DZC and IOC.
+  The other bits read as zero: those of optional features and of AArch32, vectors of
+  another length, and the enables for traps, since no exception for floating point is
+  trapped. Both registers begin with 0, as the vector registers do, where the
+  architecture leaves them UNKNOWN.
 - `LDXR` and its variants leave a mark, and `STXR` succeeds with the mark of the
   same virtual address, size and place in memory. Exceptions, `ERET`, `CLREX`,
   every `STXR` and a change of memory from outside end it; stores of the same

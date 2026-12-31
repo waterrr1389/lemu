@@ -1,6 +1,9 @@
 //! QEMU as AArch64 processors that execute one instruction at a time.
 
-use crate::gdb::{Gdb, connect, number, socket};
+use crate::{
+    gdb::{Gdb, connect, number, socket},
+    program::Vectors,
+};
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Write},
@@ -27,6 +30,9 @@ pub struct Qemu {
     gdb: Gdb,
     /// The numbers of the system registers by their names in capitals.
     controls: HashMap<String, usize>,
+    /// The same for `V0` to `V31`, `FPSR` and `FPCR`, which are not among the registers
+    /// that every step is compared by.
+    vectors: HashMap<String, usize>,
     /// Takes commands for the whole computer.
     monitor: BufReader<UnixStream>,
     socket: PathBuf,
@@ -66,7 +72,8 @@ impl Qemu {
         gdb.use_physical_addresses();
         let mut qemu = Self {
             hart: 0,
-            controls: controls(&mut gdb),
+            controls: described(&mut gdb, "system-registers.xml"),
+            vectors: described(&mut gdb, "aarch64-fpu.xml"),
             gdb,
             monitor: BufReader::new(connect(&socket)),
             socket,
@@ -145,6 +152,36 @@ impl Qemu {
         self.gdb.set_register(self.hart, 33, &pstate.to_le_bytes());
     }
 
+    /// The halves of a vector register, the low one first.
+    pub fn vector(&mut self, index: u8) -> [u64; 2] {
+        let index = self.vectors[&format!("V{index}")];
+        let text = self.gdb.register(self.hart, index);
+        [&text[..16], &text[16..]].map(number)
+    }
+
+    pub fn set_vector(&mut self, index: u8, halves: [u64; 2]) {
+        let index = self.vectors[&format!("V{index}")];
+        let bytes = halves.map(u64::to_le_bytes);
+        self.gdb
+            .set_register(self.hart, index, bytes.as_flattened());
+    }
+
+    pub fn fpsr(&mut self) -> u64 {
+        let index = self.vectors["FPSR"];
+        number(&self.gdb.register(self.hart, index))
+    }
+
+    pub fn set_vectors(&mut self, vectors: &Vectors) {
+        for (index, halves) in (0..).zip(vectors.halves) {
+            self.set_vector(index, halves);
+        }
+        for (name, value) in [("FPSR", vectors.fpsr), ("FPCR", vectors.fpcr)] {
+            let index = self.vectors[name];
+            let bytes = (value as u32).to_le_bytes();
+            self.gdb.set_register(self.hart, index, &bytes);
+        }
+    }
+
     /// Forgets what it remembers of page tables. A program would have to ask for that by
     /// `TLBI` after each change: until then the architecture allows a processor to use
     /// the old tables as well as the new ones.
@@ -162,16 +199,15 @@ impl Qemu {
     }
 }
 
-/// Reads which system registers QEMU shows to a debugger.
-fn controls(gdb: &mut Gdb) -> HashMap<String, usize> {
+/// Reads the numbers of registers from a part of QEMU's description for a debugger. One
+/// that has none follows the one before it.
+fn described(gdb: &mut Gdb, part: &str) -> HashMap<String, usize> {
     let mut description = String::new();
     loop {
         let from = description.len();
-        let part = gdb.ask(&format!(
-            "qXfer:features:read:system-registers.xml:{from:x},1000"
-        ));
-        description.push_str(&part[1..]);
-        if part.starts_with('l') {
+        let answer = gdb.ask(&format!("qXfer:features:read:{part}:{from:x},1000"));
+        description.push_str(&answer[1..]);
+        if answer.starts_with('l') {
             break;
         }
     }
@@ -179,12 +215,14 @@ fn controls(gdb: &mut Gdb) -> HashMap<String, usize> {
         let (_, rest) = reg.split_once(&format!(" {name}=\""))?;
         Some(rest.split_once('"')?.0.to_owned())
     };
+    let mut next = 0;
     let registers = description.split("<reg ").skip(1);
     registers
-        .filter_map(|reg| {
+        .map(|reg| {
             let reg = format!(" {reg}");
-            let number = attribute(&reg, "regnum")?.parse().ok()?;
-            Some((attribute(&reg, "name")?.to_uppercase(), number))
+            let number = attribute(&reg, "regnum").map_or(next, |text| text.parse().unwrap());
+            next = number + 1;
+            (attribute(&reg, "name").unwrap().to_uppercase(), number)
         })
         .collect()
 }

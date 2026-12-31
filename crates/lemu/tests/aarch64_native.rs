@@ -38,8 +38,8 @@ use lemu::{
 };
 // The generator expects `Model` and `control` here, as in the comparison with QEMU.
 use program::{
-    BASE, CODE, CODE_SIZE, DATA, DATA_SIZE, Model, SIZE, TABLES, control, is_unpredictable,
-    random_instruction,
+    BASE, CODE, CODE_SIZE, DATA, DATA_SIZE, FPCR, FPCR_BITS, FPSR, FPSR_BITS, Model, SIZE, TABLES,
+    Vectors, control, is_unpredictable, random_instruction,
 };
 use random::Random;
 use space::Space;
@@ -168,12 +168,15 @@ fn empty_machine() -> Machine {
     let sizes = 1 << 37 | 2 << 32 | 0b10 << 30 | 1 << 23 | 16 << 16 | 16;
     // SA0, C and M, and not A.
     let system = 1 << 4 | 1 << 2 | 1;
+    // FPEN: Linux lets every program use floating point and vectors.
+    let vectors = 0b11 << 20;
     for (number, value) in [
         (program::TTBR0, BASE + TABLES),
         (program::TCR, sizes),
         (program::MAIR, 0xff),
         (program::VBAR, 0),
         (program::SCTLR, system),
+        (program::CPACR, vectors),
         (program::CURRENT_EL, 0),
     ] {
         assert!(machine.set_control(number, value));
@@ -243,6 +246,7 @@ fn some_program(random: &mut Random, features: Features) -> Machine {
     for index in 0..32 {
         machine.set_register(index, first_value(random, index));
     }
+    Vectors::random(random).give_to(&mut machine);
     machine.set_control(program::NZCV, random.next() & 0xf << 28);
     machine.set_pc(CODE_AT);
     machine
@@ -420,6 +424,33 @@ impl Round {
             recent: self.history[old..].to_vec(),
             different,
         }
+    }
+
+    /// Takes bits out of the register that the next instruction writes to `FPCR` or `FPSR`
+    /// which only processors with later or optional features keep, and which would change
+    /// what follows: `FZ16`, `AH`, `FIZ`, `NEP`, `EBF`, `Len`, `Stride` and enabled traps;
+    /// N, Z, C and V for AArch32. Whether there were any.
+    fn clean_source(&mut self) -> bool {
+        let mut word = [0; 4];
+        let pc = self.machine.pc();
+        if !(CODE_AT..DATA_AT).contains(&pc) || !self.machine.read(pc, &mut word) {
+            return false;
+        }
+        let Some(inst) = Inst::decode(u32::from_le_bytes(word)) else {
+            return false;
+        };
+        let bits = match (inst.op, inst.imm as u16) {
+            (Op::WriteControl, FPCR) => FPCR_BITS,
+            (Op::WriteControl, FPSR) => FPSR_BITS,
+            _ => return false,
+        };
+        // Number 31 is zero there.
+        let is_unclean = inst.rd != 31 && self.machine.register(inst.rd) & !bits != 0;
+        if is_unclean {
+            let value = self.machine.register(inst.rd) & bits;
+            self.machine.set_register(inst.rd, value);
+        }
+        is_unclean
     }
 
     /// Attempts the next instruction. `None` if the processor must not, in which case
@@ -607,6 +638,7 @@ fn programs_reach_every_instruction() {
     for seed in 1..=200 {
         let mut round = Round::new(seed, features);
         for _ in 0..STEPS {
+            round.clean_source();
             match round.attempt() {
                 Ok(Some(made)) if made.fault.is_some() => round.go_on(),
                 Ok(_) => {}
@@ -640,7 +672,9 @@ mod native {
     const PC: usize = 32;
     const FLAGS: usize = 33;
     /// The halves of V0 to V31, FPSR and FPCR.
-    type Vectors = [u64; 66];
+    type VectorState = [u64; 66];
+    const STATUS: usize = 64;
+    const SETTINGS: usize = 65;
 
     const SIGBUS: u64 = 7;
     const SIGSEGV: u64 = 11;
@@ -711,11 +745,11 @@ mod native {
             assert_eq!(self.ask(&with_numbers("set", registers)), "ok");
         }
 
-        fn set_vectors(&mut self, vectors: &Vectors) {
+        fn set_vectors(&mut self, vectors: &VectorState) {
             assert_eq!(self.ask(&with_numbers("set-vectors", vectors)), "ok");
         }
 
-        fn vectors(&mut self) -> Vectors {
+        fn vectors(&mut self) -> VectorState {
             numbers(&self.ask("vectors")).try_into().unwrap()
         }
 
@@ -788,8 +822,6 @@ mod native {
     struct Comparison<'a> {
         round: Round,
         stepper: &'a mut Stepper,
-        /// What the processor has there from the start.
-        vectors: Vectors,
     }
 
     fn memory(machine: &Machine, range: Range<u64>) -> Vec<u8> {
@@ -806,6 +838,14 @@ mod native {
         })
     }
 
+    fn vectors(machine: &Machine) -> VectorState {
+        std::array::from_fn(|i| match i {
+            STATUS => machine.control(FPSR).unwrap(),
+            SETTINGS => machine.control(FPCR).unwrap(),
+            _ => machine.register(32 + i as u8),
+        })
+    }
+
     impl<'a> Comparison<'a> {
         fn new(seed: u64, features: Features, stepper: &'a mut Stepper) -> Self {
             let mut round = Round::new(seed, features);
@@ -814,16 +854,7 @@ mod native {
                 (DATA_AT, "rw", memory(&round.machine, DATA_AT..END)),
             ]);
             round.others = others(process);
-            let mut vectors: Vectors = std::array::from_fn(|_| round.random.value());
-            // QC, IDC, IXC, UFC, OFC, DZC and IOC; AHP, DN, FZ and RMode.
-            vectors[64] = round.random.next() & (1 << 27 | 1 << 7 | 0x1f);
-            vectors[65] = round.random.next() & 0x1f << 22;
-            stepper.set_vectors(&vectors);
-            let mut comparison = Self {
-                round,
-                stepper,
-                vectors,
-            };
+            let mut comparison = Self { round, stepper };
             comparison.follow();
             comparison
         }
@@ -831,11 +862,15 @@ mod native {
         /// Gives the processor all registers of our machine.
         fn follow(&mut self) {
             self.stepper.set(&registers(&self.round.machine));
+            self.stepper.set_vectors(&vectors(&self.round.machine));
         }
 
         /// One step of both. `change` may change our machine between its step and the
         /// comparison.
         fn step(&mut self, change: impl FnOnce(&mut Machine, &Made)) -> Result<(), Failure> {
+            if self.round.clean_source() {
+                self.follow();
+            }
             let Some(made) = self.round.attempt()? else {
                 self.follow();
                 return Ok(());
@@ -878,6 +913,21 @@ mod native {
                     different.push(format!("{name}: {ours:#x}, processor {theirs:#x}"));
                 }
             }
+            let ours = vectors(&self.round.machine);
+            for (i, (ours, mut theirs)) in ours.into_iter().zip(self.stepper.vectors()).enumerate()
+            {
+                let name = match i {
+                    STATUS => "fpsr",
+                    SETTINGS => "fpcr",
+                    _ => self.round.machine.isa().registers[32 + i],
+                };
+                if i == STATUS {
+                    theirs &= FPSR_BITS;
+                }
+                if ours != theirs {
+                    different.push(format!("{name}: {ours:#x}, processor {theirs:#x}"));
+                }
+            }
             for stored in &made.stored {
                 self.compare_memory(stored.clone(), &mut different);
             }
@@ -913,12 +963,6 @@ mod native {
             }
             let mut different = vec![];
             self.compare_memory(CODE_AT..END, &mut different);
-            // No instruction of these programs writes them.
-            let vectors = self.stepper.vectors();
-            if vectors != self.vectors {
-                let before = self.vectors;
-                different.push(format!("vectors: {before:x?}, processor {vectors:x?}"));
-            }
             self.outcome(different)
         }
     }
@@ -1012,9 +1056,9 @@ mod native {
         registers[SP] = DATA_AT + 16;
         registers[PC] = at(0);
         registers[FLAGS] = 0b1001 << 28;
-        let vectors: Vectors = std::array::from_fn(|i| match i {
-            64 => 0x0800_0095,
-            65 => 0x0540_0000,
+        let vectors: VectorState = std::array::from_fn(|i| match i {
+            STATUS => 0x0800_0095,
+            SETTINGS => 0x0540_0000,
             _ => 0x0123_4567_89ab_cdef_u64.rotate_left(i as u32) ^ i as u64,
         });
         stepper.set_vectors(&vectors);
@@ -1092,6 +1136,14 @@ mod native {
         is_found(3, "stored", |machine, addr| {
             let byte = memory(machine, addr..addr + 1)[0];
             assert!(machine.write(addr, &[byte ^ 0x10]));
+        });
+        const V5_HI: u8 = 32 + 2 * 5 + 1;
+        is_found(4, "v5.hi", |machine, _| {
+            machine.set_register(V5_HI, machine.register(V5_HI) ^ 1 << 60);
+        });
+        is_found(5, "fpsr", |machine, _| {
+            let status = machine.control(FPSR).unwrap();
+            machine.set_control(FPSR, status ^ 1 << 4);
         });
     }
 }

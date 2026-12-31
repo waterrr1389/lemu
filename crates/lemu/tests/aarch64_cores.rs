@@ -43,6 +43,8 @@ const TCR: u16 = 0xc102;
 const MAIR: u16 = 0xc510;
 const DAIF: u16 = 0xda11;
 const VBAR: u16 = 0xc600;
+const FPCR: u16 = 0xda20;
+const FPSR: u16 = 0xda21;
 const I: u64 = 1 << 7;
 const F: u64 = 1 << 6;
 
@@ -354,6 +356,29 @@ fn a_core_turns_itself_off_and_can_be_started_again() {
         // Whoever looks at the machine can let one go on.
         m.set_pc_of(harts - 1, CODE + 4);
         assert_eq!(order(&mut m, 3), [harts - 1; 3]);
+    }
+}
+
+#[test]
+fn a_core_begins_with_empty_vector_registers_each_time() {
+    let mut m = machine(2, equal(100), &[HVC, STAY]);
+    m.set_pc_of(0, CODE + 4);
+    for _ in 0..2 {
+        for register in 32..96 {
+            m.set_register_of(1, register, u64::MAX);
+        }
+        for control in [FPCR, FPSR] {
+            assert!(m.set_control_of(1, control, u64::MAX));
+            assert_ne!(m.control_of(1, control), Some(0));
+        }
+        m.set_register_of(1, 0, CPU_OFF);
+        m.set_pc_of(1, CODE);
+        steps(&mut m, 1, 1);
+        assert_eq!(m.idle_of(1), Some(Idle::Off));
+        assert_eq!(call(&mut m, 0, [CPU_ON, 1, CODE + 4, 0]), 0);
+        assert_eq!(m.idle_of(1), None);
+        assert!((32..96).all(|register| m.register_of(1, register) == 0));
+        assert_eq!([FPCR, FPSR].map(|c| m.control_of(1, c)), [Some(0); 2]);
     }
 }
 
@@ -976,8 +1001,9 @@ fn the_past_of_a_core_begins_where_it_was_started() {
     // All of its registers have got their values there, and none of the other one.
     let last = |hart, index| past.last_write(Location::Register { hart, index }, on + 1);
     assert_eq!(
-        [0, 9, 31].map(|index| last(1, index)),
-        [Some(WrittenBy::Step(on)); 3]
+        // `v0.lo` and `v31.hi` are the last two.
+        [0, 9, 31, 32, 95].map(|index| last(1, index)),
+        [Some(WrittenBy::Step(on)); 5]
     );
     assert_eq!(last(0, 9), Some(WrittenBy::Initial));
     let vectors = Location::Control {
@@ -993,7 +1019,7 @@ fn the_past_of_a_core_begins_where_it_was_started() {
     assert_eq!(found, Some(Some(on)));
     for position in 0..40 {
         for hart in 0..2 {
-            for index in 0..32 {
+            for index in 0..96 {
                 let state = trace.state(position).unwrap();
                 let machine = past.at(position).unwrap();
                 assert_eq!(

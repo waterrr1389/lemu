@@ -21,12 +21,20 @@ use lemu::{Computer, Edit, Inspect, InstructionSet, Location, Program, Saved, aa
 use std::cell::RefCell;
 
 /// A session with the kind of machine that its program is for.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a page has one, which stays where it is"
+)]
 enum Open {
     Riscv(Session<riscv::Machine>),
     Aarch64(Session<aarch64::Machine>),
 }
 
 /// A saved session that is being opened, likewise.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a page has one, which stays where it is"
+)]
 enum Opening {
     Riscv(Reopening<riscv::Machine>),
     Aarch64(Reopening<aarch64::Machine>),
@@ -460,7 +468,9 @@ mod tests {
             result()
         );
         rv_registers();
-        assert!(result().starts_with(r#"["x0","x1","#) && result().ends_with(r#""x30","sp"]"#));
+        assert!(
+            result().starts_with(r#"["x0","x1","#) && result().ends_with(r#""v31.lo","v31.hi"]"#)
+        );
         assert!(!rv_advance(1 << 20, u64::MAX));
         rv_state();
         assert!(result().contains("exit code 31"), "{}", result());

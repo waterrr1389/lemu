@@ -29,10 +29,11 @@ print(machine.compare(other))
   a flat image for RISC-V. `machine.instruction_set` is `"riscv"` or `"aarch64"`,
   and `lemu.BOARDS[machine.instruction_set]` are the boards it could have. A
   machine for AArch64 has the board `virt`, the registers `x0` to `x30` and `sp`,
-  and its system registers as `controls`, such as `controls["esr_el1"]`; it has
-  no keyboard and no screen. `send_interrupt(1)` makes a shared peripheral
-  interrupt pending, here that of the serial line, for whichever hart the
-  interrupt controller chooses.
+  the vector registers V0 to V31 as halves of 64 bits, `v0.lo` and `v0.hi` to
+  `v31.lo` and `v31.hi`, and its system registers as `controls`, such as
+  `controls["esr_el1"]` or `controls["fpcr"]`; it has no keyboard and no screen.
+  `send_interrupt(1)` makes a shared peripheral interrupt pending, here that of
+  the serial line, for whichever hart the interrupt controller chooses.
 - A `Machine` always remembers its past. `fork(at=position)` goes back;
   what arrived later arrives there again, unless `forget_schedule()` is called.
 - Its past is kept as snapshots, which may take 1 GiB for each machine that runs

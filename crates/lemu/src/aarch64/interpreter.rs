@@ -1135,9 +1135,12 @@ impl<O: Observer<Machine>> Active<'_, O> {
     /// The exception for an instruction that may not do what it wants to.
     #[cold]
     fn refuse(&mut self, refusal: Refusal) -> Stopped {
-        let Refusal::Trapped = refusal else {
-            return self.undefined();
-        };
+        match refusal {
+            Refusal::Undefined => return self.undefined(),
+            // Any condition, as for each instruction of AArch64.
+            Refusal::NoVectors => return exception(0x07, 0x1e << 20, None),
+            Refusal::Trapped => {}
+        }
         let raw = u64::from(self.encoding());
         // op0, op2, op1, CRn, Rt, CRm, and whether it reads.
         let iss = (raw >> 19 & 3) << 20

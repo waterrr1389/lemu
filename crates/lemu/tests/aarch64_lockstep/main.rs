@@ -230,6 +230,7 @@ fn begin(model: Model, random: &mut Random) -> (Machine, Program) {
     for (index, &value) in (0..).zip(&program.general) {
         machine.set_register(index, value);
     }
+    program.vectors.give_to(&mut machine);
     (machine, program)
 }
 
@@ -296,6 +297,7 @@ impl<'a> Round<'a> {
         let Program {
             image,
             general,
+            vectors,
             space,
         } = program;
         qemu.restart(BASE);
@@ -304,6 +306,7 @@ impl<'a> Round<'a> {
             qemu.step(0);
         }
         qemu.set_general(&general);
+        qemu.set_vectors(&vectors);
         Self {
             model,
             random,
@@ -540,6 +543,7 @@ impl<'a> Round<'a> {
         self.note(&before, inst);
         let theirs = self.agree(last.trap.is_some(), inst, &mut different);
         compare_registers(OnHart::next(&self.machine), theirs, &mut different);
+        self.compare_status(&mut different);
         if let Some(trap) = last.trap {
             for name in ["esr_el1", "elr_el1", "spsr_el1", "far_el1"] {
                 self.compare_control(name, &mut different);
@@ -634,6 +638,25 @@ impl<'a> Round<'a> {
         theirs
     }
 
+    fn compare_status(&mut self, different: &mut Vec<String>) {
+        let ours = self.machine.control(program::FPSR).unwrap();
+        let theirs = self.qemu.fpsr();
+        if ours != theirs {
+            different.push(format!("fpsr: {ours:#x}, QEMU {theirs:#x}"));
+        }
+    }
+
+    fn compare_vector(&mut self, index: u8, different: &mut Vec<String>) {
+        let theirs = self.qemu.vector(index);
+        for (register, theirs) in (32 + 2 * index..).zip(theirs) {
+            let ours = self.machine.register(register);
+            if ours != theirs {
+                let name = self.machine.isa().registers[usize::from(register)];
+                different.push(format!("{name}: {ours:#x}, QEMU {theirs:#x}"));
+            }
+        }
+    }
+
     fn compare_control(&mut self, name: &str, different: &mut Vec<String>) {
         let controls = self.machine.controls();
         let (number, _) = controls.iter().find(|control| control.1 == name).unwrap();
@@ -681,6 +704,9 @@ impl<'a> Round<'a> {
             if name != "il" && name != used {
                 self.compare_control(&name, &mut different);
             }
+        }
+        for index in 0..32 {
+            self.compare_vector(index, &mut different);
         }
         let all = BASE..BASE + SIZE as u64;
         compare_memory(&self.machine, self.qemu, all, &mut different);

@@ -105,7 +105,8 @@ pub struct Isa {
 
 impl Isa {
     /// Whether a register is for floating point. Those come after the others,
-    /// and hold 64 bits however wide the others are.
+    /// and hold 64 bits however wide the others are. A vector register of 128 bits is
+    /// two of them.
     pub fn is_float(&self, register: u8) -> bool {
         register >= self.first_float
     }
@@ -360,7 +361,8 @@ pub trait Inspect: Computer {
     fn level_of(&self, hart: u8) -> u8;
     /// Why a hart makes no step when it would be its turn. `None` if it does.
     fn idle_of(&self, hart: u8) -> Option<Idle>;
-    /// The number that the bits of a register for floating point stand for.
+    /// What the bits of a register for floating point stand for: a number, or the bits
+    /// themselves where nothing tells what they mean, as in a vector register.
     fn float_text(bits: u64) -> String;
     /// The name for a trap that was no interrupt.
     fn fault(trap: Trap) -> Self::Trap;

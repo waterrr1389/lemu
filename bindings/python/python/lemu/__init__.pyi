@@ -97,7 +97,9 @@ class Machine:
     @property
     def registers(self) -> Registers:
         """The registers by name: `machine.registers["a0"] = 1`. Those of
-        AArch64 are "x0" to "x30" and "sp"."""
+        AArch64 are "x0" to "x30" and "sp", and the halves of the vector
+        registers: "v0.lo" has the low 64 bits of V0 and "v0.hi" the high ones,
+        up to "v31.lo" and "v31.hi"."""
     @property
     def controls(self) -> Registers:
         """The control and status registers by name, such as "mepc", or the

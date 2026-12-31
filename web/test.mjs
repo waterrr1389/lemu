@@ -640,8 +640,8 @@ const scenarios = {
     assert.equal(await position(), 0);
     const names = await evaluate(`[...document.querySelectorAll("#registers .cell .name")]
       .map((name) => name.textContent).join()`);
-    assert.match(names, /^pc,x0,x1,x2,.*,x30,sp$/);
-    assert.equal(names.split(",").length, 33);
+    assert.match(names, /^pc,x0,x1,x2,.*,x30,sp,v0.lo,v0.hi,.*,v31.lo,v31.hi$/);
+    assert.equal(names.split(",").length, 97);
     await click("#run");
     await until("the end", `document.querySelector("#message").textContent.includes("exit code 31")`);
     assert.equal(await text("#console"), "1 5 15 31\n");

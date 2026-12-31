@@ -17,6 +17,8 @@ const PROGRAMS: u64 = 60;
 /// For what a machine remembers, which takes a while to matter.
 const MORE_PROGRAMS: u64 = 400;
 const STEPS: usize = 200;
+/// `x0` to `x30`, the stack pointer, and the halves of `V0` to `V31`.
+const REGISTERS: u8 = 96;
 
 /// Calls `check` with a machine before each step of random programs, one after
 /// it, and what the step reported.
@@ -54,7 +56,7 @@ fn every_step(programs: u64, mut check: impl FnMut(&mut Random, &Machine, &Machi
 
 /// Compares everything that has a name.
 fn assert_same(one: &Machine, other: &Machine, step: &Step) {
-    for index in 0..32 {
+    for index in 0..REGISTERS {
         let values = (one.register(index), other.register(index));
         assert_eq!(values.0, values.1, "register {index} after {step:x?}");
     }
@@ -71,7 +73,7 @@ fn a_step_reports_everything_that_it_changes() {
     every_step(PROGRAMS, |_, before, after, step| {
         // `SPSel` selects the stack pointer in a copy as well, so that only this
         // shows whether another one was reported.
-        for index in 0..32 {
+        for index in 0..REGISTERS {
             let value = after.register(index);
             if before.register(index) != value {
                 assert!(step.registers.contains(&(index, value)), "{step:x?}");
@@ -142,7 +144,7 @@ fn somewhere(random: &mut Random, machine: &Machine, step: &Step) -> Location {
     match random.below(3) {
         0 => Location::Register {
             hart,
-            index: random.below(32) as u8,
+            index: random.below(REGISTERS.into()) as u8,
         },
         1 => Location::Control {
             hart,

@@ -4,7 +4,10 @@ use crate::{
     random::Random,
     space::{Space, translated},
 };
-use lemu::aarch64::inst::{Exception, Inst, Mode, Op, TABLE};
+use lemu::aarch64::{
+    Machine,
+    inst::{Exception, Inst, Mode, Op, TABLE},
+};
 
 /// Where a program is loaded, out of the way of what QEMU puts into RAM.
 pub const BASE: u64 = 0x4020_0000;
@@ -58,6 +61,9 @@ pub const DAIF: u16 = number(3, 3, 4, 2, 1);
 pub const SPSEL: u16 = number(3, 0, 4, 2, 0);
 pub const CURRENT_EL: u16 = number(3, 0, 4, 2, 2);
 pub const SCTLR: u16 = number(3, 0, 1, 0, 0);
+pub const CPACR: u16 = number(3, 0, 1, 0, 2);
+pub const FPCR: u16 = number(3, 3, 4, 4, 0);
+pub const FPSR: u16 = number(3, 3, 4, 4, 1);
 /// An operation, not a register.
 pub const DC_ZVA: u16 = number(1, 3, 7, 4, 1);
 /// `AT S1E1R`, before `S1E1W`, `S1E0R` and `S1E0W`.
@@ -90,6 +96,10 @@ const SCTLR_BITS: u64 = 1 << 26 | 0xd << 16 | 0x3 << 14 | 1 << 12 | 1 << 9 | 0x1
 const SCTLR_ONES: u64 = 0x30d0_0980;
 const SPSR_BITS: u64 = 0xf030_03cf;
 const TCR_BITS: u64 = 0x77_ffff_ffbf;
+/// The bits of `FPCR` and `FPSR` that Armv8.0 has without AArch32: AHP, DN, FZ and RMode;
+/// QC, IDC, IXC, UFC, OFC, DZC and IOC.
+pub const FPCR_BITS: u64 = 0x1f << 22;
+pub const FPSR_BITS: u64 = 1 << 27 | 1 << 7 | 0x1f;
 /// `PAR_EL1` without NS, which is UNKNOWN in Non-secure state, and a bit that is
 /// IMPLEMENTATION DEFINED.
 const PAR_BITS: u64 = !(3 << 9);
@@ -139,10 +149,22 @@ const CONTROLS: &[Control] = &[
         }),
     },
     Control {
-        number: number(3, 0, 1, 0, 2), // CPACR_EL1
+        number: CPACR,
         comparable: 3 << 20,
         valid: |_, value| value & !(3 << 20) == 0,
         value: Some(|_, random| random.below(4) << 20),
+    },
+    Control {
+        number: FPCR,
+        comparable: u64::MAX,
+        valid: |_, value| value & !FPCR_BITS == 0,
+        value: Some(|_, random| random.next() & FPCR_BITS),
+    },
+    Control {
+        number: FPSR,
+        comparable: u64::MAX,
+        valid: |_, value| value & !FPSR_BITS == 0,
+        value: Some(|_, random| random.next() & FPSR_BITS),
     },
     Control {
         number: TTBR0,
@@ -369,12 +391,13 @@ pub fn random_instruction(model: Model, random: &mut Random) -> u32 {
 /// `SP_EL1`, the system registers that begin with random values, `SPSR_EL1` and
 /// `ELR_EL1`, and `ERET`.
 pub const WORDS_OF_SETUP: usize = 2 + 2 * STARTING.len() + 1;
-const STARTING: [u16; 11] = [
+const STARTING: [u16; 12] = [
     TTBR0,
     TTBR1,
     TCR,
     MAIR,
     SCTLR,
+    CPACR,
     VBAR,
     SP_EL0,
     number(3, 0, 13, 0, 4),
@@ -383,10 +406,38 @@ const STARTING: [u16; 11] = [
     ELR,
 ];
 
+/// The registers for floating point and vectors.
+#[derive(Clone, Copy)]
+pub struct Vectors {
+    /// `V0` to `V31`, the low half of each first.
+    pub halves: [[u64; 2]; 32],
+    pub fpcr: u64,
+    pub fpsr: u64,
+}
+
+impl Vectors {
+    pub fn random(random: &mut Random) -> Self {
+        Self {
+            halves: std::array::from_fn(|_| [random.value(), random.value()]),
+            fpcr: random.next() & FPCR_BITS,
+            fpsr: random.next() & FPSR_BITS,
+        }
+    }
+
+    pub fn give_to(&self, machine: &mut Machine) {
+        for (index, &value) in (32..).zip(self.halves.as_flattened()) {
+            machine.set_register(index, value);
+        }
+        assert!(machine.set_control(FPCR, self.fpcr));
+        assert!(machine.set_control(FPSR, self.fpsr));
+    }
+}
+
 pub struct Program {
     pub image: Vec<u8>,
     /// What the registers have after the start of the program.
     pub general: [u64; 32],
+    pub vectors: Vectors,
     pub space: Space,
 }
 
@@ -787,9 +838,11 @@ impl Program {
                 _ => random.value(),
             },
         });
+        let vectors = Vectors::random(random);
         Self {
             image,
             general,
+            vectors,
             space,
         }
     }

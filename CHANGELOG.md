@@ -11,7 +11,10 @@ may change the interface.
 - `lemu::aarch64` has a machine for AArch64: the integer instructions of
   Armv8.0 with FEAT_CRC32 and FEAT_LSE, at EL0 and EL1, with exceptions and
   system registers, and with addresses that are translated by tables of 4 KiB
-  pages, and with the Generic Timer and interrupts. It has up to eight cores, which
+  pages, and with the Generic Timer and interrupts. It has the vector registers V0 to
+  V31, each as two halves of 64 bits, `v0.lo` and `v0.hi`, FPCR and FPSR, and traps
+  their use as `CPACR_EL1` says; instructions of floating point and vectors are
+  UNDEFINED. It has up to eight cores, which
   take turns as harts of RISC-V do. `Computer` and everything written against it,
   such as history, work with it.
 - Its board `virt` has a GICv2 interrupt controller, a PL011 serial line, places for
@@ -44,7 +47,8 @@ may change the interface.
 - The Python bindings take programs for AArch64 and saved executions of them.
   `lemu.Machine` makes the kind of machine that its program is for, for AArch64 on
   the board `virt`, and `Machine.instruction_set` tells which: `riscv` or
-  `aarch64`. Of a machine for AArch64 the registers are `x0` to `x30` and `sp`,
+  `aarch64`. Of a machine for AArch64 the registers are `x0` to `x30`, `sp` and the
+  halves of the vector registers, `v0.lo` to `v31.hi`,
   `controls` are its system registers by name, `Hart.privilege` is the exception
   level, and `send_interrupt` takes the number of a shared peripheral interrupt
   and no hart.

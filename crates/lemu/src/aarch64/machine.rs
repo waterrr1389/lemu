@@ -28,15 +28,24 @@ const RAM_LIMIT: u64 = 1 << 36;
 /// Bits of a physical address, as `ID_AA64MMFR0_EL1.PARange` tells.
 pub(super) const PHYSICAL_BITS: u32 = 40;
 
-/// The registers that instructions name, `x0` to `x30`, and the stack pointer
-/// in use.
-static REGISTERS: [&str; 32] = [
+/// The registers that instructions name, `x0` to `x30`, the stack pointer in use,
+/// and `V0` to `V31`, each as two halves.
+pub(super) static REGISTERS: [&str; 96] = [
     "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
     "x15", "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27",
-    "x28", "x29", "x30", "sp",
+    "x28", "x29", "x30", "sp", "v0.lo", "v0.hi", "v1.lo", "v1.hi", "v2.lo", "v2.hi", "v3.lo",
+    "v3.hi", "v4.lo", "v4.hi", "v5.lo", "v5.hi", "v6.lo", "v6.hi", "v7.lo", "v7.hi", "v8.lo",
+    "v8.hi", "v9.lo", "v9.hi", "v10.lo", "v10.hi", "v11.lo", "v11.hi", "v12.lo", "v12.hi",
+    "v13.lo", "v13.hi", "v14.lo", "v14.hi", "v15.lo", "v15.hi", "v16.lo", "v16.hi", "v17.lo",
+    "v17.hi", "v18.lo", "v18.hi", "v19.lo", "v19.hi", "v20.lo", "v20.hi", "v21.lo", "v21.hi",
+    "v22.lo", "v22.hi", "v23.lo", "v23.hi", "v24.lo", "v24.hi", "v25.lo", "v25.hi", "v26.lo",
+    "v26.hi", "v27.lo", "v27.hi", "v28.lo", "v28.hi", "v29.lo", "v29.hi", "v30.lo", "v30.hi",
+    "v31.lo", "v31.hi",
 ];
 /// The number of the stack pointer among them.
 pub(super) const SP: u8 = 31;
+/// The number of the first half of a vector register.
+pub(super) const FIRST_VECTOR: u8 = 32;
 
 /// What a machine is made of.
 #[derive(Clone, Debug)]
@@ -155,6 +164,10 @@ impl fmt::Display for Exception {
         match (class, status) {
             (0x00, _) => write!(f, "undefined instruction"),
             (0x01, _) => write!(f, "instruction that EL0 may not wait with"),
+            (0x07, _) => write!(
+                f,
+                "use of floating point or vectors that FPEN in CPACR_EL1 does not allow"
+            ),
             (0x0e, _) => write!(f, "illegal execution state"),
             (0x15, _) => write!(f, "system call without a handler"),
             (0x18, _) => write!(f, "access to a system register that EL0 may not use"),
@@ -221,6 +234,8 @@ pub(super) struct Core {
     pub pc: u64,
     /// `x0` to `x30`, and the stack pointer in use.
     pub regs: [u64; 32],
+    /// The halves of `V0` to `V31`, the low one of each first.
+    pub vectors: [u64; 64],
     /// The one of `SP_EL0` and `SP_EL1` that is not in use.
     pub other_sp: u64,
     /// The exception level, 0 or 1.
@@ -260,6 +275,7 @@ impl Core {
             id,
             pc,
             regs: [0; 32],
+            vectors: [0; 64],
             other_sp: 0,
             el: 1,
             spsel: 1,
@@ -279,6 +295,23 @@ impl Core {
             *value = if elsewhere { 0 } else { row.reset };
         }
         core
+    }
+
+    /// The value of a register by its number in [`REGISTERS`]. Panics if there is
+    /// none.
+    #[inline]
+    fn register(&self, index: u8) -> u64 {
+        match index.checked_sub(FIRST_VECTOR) {
+            None => self.regs[usize::from(index)],
+            Some(half) => self.vectors[usize::from(half)],
+        }
+    }
+
+    fn register_mut(&mut self, index: u8) -> &mut u64 {
+        match index.checked_sub(FIRST_VECTOR) {
+            None => &mut self.regs[usize::from(index)],
+            Some(half) => &mut self.vectors[usize::from(half)],
+        }
     }
 
     /// The value of a register that has to be in the table, and has no other
@@ -766,8 +799,9 @@ impl Machine {
         self.set_pc_of(self.core.id, pc);
     }
 
-    /// The value of a register: `x0` to `x30`, and with number 31 the stack
-    /// pointer in use. Panics if there is no such register.
+    /// The value of a register: `x0` to `x30`, with number 31 the stack pointer in
+    /// use, and from 32 on the halves of `V0` to `V31`, the low one of each first.
+    /// Panics if there is no such register.
     pub fn register(&self, index: u8) -> u64 {
         self.register_of(self.core.id, index)
     }
@@ -799,7 +833,7 @@ impl Computer for Machine {
             name: "AArch64",
             word: 8,
             registers: &REGISTERS,
-            first_float: 32,
+            first_float: FIRST_VECTOR,
             stack_pointer: SP,
         };
         &AARCH64
@@ -830,11 +864,11 @@ impl Computer for Machine {
         });
     }
     fn register_of(&self, hart: u8, index: u8) -> u64 {
-        self.state(hart).regs[usize::from(index)]
+        self.state(hart).register(index)
     }
     fn set_register_of(&mut self, hart: u8, index: u8, value: u64) {
         self.change(hart, |machine| {
-            machine.core.regs[usize::from(index)] = value;
+            *machine.core.register_mut(index) = value;
         });
     }
     fn resumed_stack_pointer_of(&self, hart: u8) -> u64 {
@@ -1088,7 +1122,7 @@ impl Inspect for Machine {
         Self::idle_of(self, hart)
     }
 
-    // There are none.
+    // Half of a vector register, of which nothing tells what its bits stand for.
     fn float_text(bits: u64) -> String {
         format!("{bits:#x}")
     }

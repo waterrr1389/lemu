@@ -22,6 +22,11 @@ const SA: u64 = 1 << 3;
 const SA0: u64 = 1 << 4;
 const DZE: u64 = 1 << 14;
 
+/// What `CPACR_EL1` has in FPEN, for EL0 and EL1.
+const FPEN: u64 = 0b11 << 20;
+/// `ESR_EL1` after the trap of floating point and vectors: class 0x07, and any condition.
+const NO_VECTORS: u64 = 0x1fe0_0000;
+
 /// The flags N and C, to see that they stay.
 const FLAGS: u64 = 0b1010 << 28;
 const MASKS: u64 = 0xf << 6;
@@ -216,6 +221,55 @@ fn el0_may_do_what_its_own_bit_of_sctlr_allows() {
             assert_eq!(trapped, !allowed, "{raw:#x} with {sctlr:#x}");
         }
     }
+}
+
+#[test]
+fn floating_point_and_vectors_are_trapped_as_fpen_says() {
+    let rows = [
+        0xd53b_4400_u32, // mrs x0, fpcr
+        0xd51b_4420,     // msr fpsr, x0
+    ];
+    for (mode, fpen, allowed) in [
+        (El0, 0b00, false),
+        (El0, 0b01, false),
+        (El0, 0b10, false),
+        (El0, 0b11, true),
+        (El1h, 0b00, false),
+        (El1h, 0b01, true),
+        (El1h, 0b10, false),
+        (El1h, 0b11, true),
+    ] {
+        for raw in rows {
+            let mut machine = machine(mode, &[raw]);
+            machine.set("cpacr_el1", fpen << 20);
+            for register in 32..96 {
+                machine.set_register(register, 0x0101_0101_0101_0101 * u64::from(register));
+            }
+            let what = format!("{raw:#x} at {mode:?} with {fpen:#b}");
+            let before = machine.clone();
+            if allowed {
+                machine.step().unwrap();
+                assert_eq!(machine.pc(), CODE + 4, "{what}");
+                continue;
+            }
+            assert_eq!(syndrome(&mut machine), NO_VECTORS, "{what}");
+            assert_eq!(machine.get("elr_el1"), CODE, "{what}");
+            for register in (0..31).chain(32..96) {
+                let values = (machine.register(register), before.register(register));
+                assert_eq!(values.0, values.1, "register {register} after {what}");
+            }
+            for name in ["fpcr", "fpsr"] {
+                assert_eq!(machine.get(name), before.get(name), "{what}");
+            }
+            assert_eq!(machine.differing(&before), [], "{what}");
+        }
+    }
+    let trap = Trap {
+        interrupt: false,
+        cause: NO_VECTORS,
+        value: 0,
+    };
+    assert!(Exception(trap).to_string().contains("CPACR_EL1"));
 }
 
 #[test]
@@ -463,6 +517,9 @@ fn reserved_bits_of_system_registers_cannot_change() {
         ("vbar_el1", 0xffff_ffff_ffff_f800),
         ("nzcv", 0xf000_0000),
         ("daif", 0x3c0),
+        // Without FEAT_FP16, FEAT_AFP and AArch32, and no exception is trapped.
+        ("fpcr", 0x07c0_0000),
+        ("fpsr", 0x0800_009f),
     ] {
         let mut machine = machine(El1h, &[]);
         machine.set(name, u64::MAX);
@@ -471,6 +528,28 @@ fn reserved_bits_of_system_registers_cannot_change() {
         let always = if name == "sctlr_el1" { 0x30d0_0980 } else { 0 };
         assert_eq!(machine.get(name), always, "{name}");
     }
+}
+
+#[test]
+fn a_program_reads_what_fpcr_and_fpsr_have_kept() {
+    let mut machine = machine(
+        El0,
+        &[
+            0xd51b_4402, // msr fpcr, x2
+            0xd51b_4422, // msr fpsr, x2
+            0xd53b_4403, // mrs x3, fpcr
+            0xd53b_4424, // mrs x4, fpsr
+        ],
+    );
+    assert_eq!((machine.get("fpcr"), machine.get("fpsr")), (0, 0));
+    machine.set("cpacr_el1", FPEN);
+    machine.set_register(2, u64::MAX);
+    assert_eq!(machine.run(4), Stop::Limit);
+    let read = [3, 4].map(|index| machine.register(index));
+    assert_eq!(read, [0x07c0_0000, 0x0800_009f]);
+    // Nothing says that there is floating point before all of it is there.
+    const ID_AA64PFR0: u16 = 0xc020;
+    assert_eq!(machine.control(ID_AA64PFR0), Some(0x1100_0000_00ff_0011));
 }
 
 #[test]

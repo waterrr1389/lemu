@@ -200,7 +200,8 @@ impl Target for aarch64::Machine {
     const INTERRUPT: &'static str =
         "raise a shared peripheral interrupt: 0 to 63, 1 is the serial line";
 
-    // There is one board, and nothing to be turned on first.
+    // There is one board, and what has to be turned on first is in the words for the
+    // exception.
     fn hint(_: &aarch64::Exception, _: OnHart<Self>) -> Option<Hint> {
         None
     }

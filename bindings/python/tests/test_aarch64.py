@@ -50,6 +50,7 @@ def test_the_kind_of_machine_follows_from_the_program():
     assert machine.board == "virt" and machine.board in lemu.BOARDS[machine.instruction_set]
     assert machine.bits == 64
     names = [f"x{number}" for number in range(31)] + ["sp"]
+    names += [f"v{number}.{half}" for number in range(32) for half in ("lo", "hi")]
     assert list(machine.registers) == names
     assert machine.name == "calls.elf" and "calls.elf" in repr(machine)
     assert lemu.Machine(CALLS.read_bytes(), board="virt", name="calls.elf") == machine
