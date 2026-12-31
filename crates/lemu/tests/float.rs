@@ -1,7 +1,10 @@
 //! Floating point against two judges: the arithmetic of the host, and Berkeley
 //! TestFloat where it is installed.
 
-use lemu::float::{self, Flags, Format, Integer, Rounding};
+use lemu::{
+    float::{self, Flags, Format, Integer, Rounding, Rules},
+    riscv::FLOAT_RULES,
+};
 use std::{
     io::{BufRead, BufReader},
     process::{Command, Stdio},
@@ -31,31 +34,31 @@ fn functions() -> Vec<(String, Function)> {
     for (name, x) in FORMATS {
         push(
             format!("{name}_add"),
-            Box::new(move |r, v| float::add(x, r, v[0], v[1])),
+            Box::new(move |r, v| float::add(FLOAT_RULES, x, r, v[0], v[1])),
         );
         push(
             format!("{name}_sub"),
-            Box::new(move |r, v| float::subtract(x, r, v[0], v[1])),
+            Box::new(move |r, v| float::subtract(FLOAT_RULES, x, r, v[0], v[1])),
         );
         push(
             format!("{name}_mul"),
-            Box::new(move |r, v| float::multiply(x, r, v[0], v[1])),
+            Box::new(move |r, v| float::multiply(FLOAT_RULES, x, r, v[0], v[1])),
         );
         push(
             format!("{name}_div"),
-            Box::new(move |r, v| float::divide(x, r, v[0], v[1])),
+            Box::new(move |r, v| float::divide(FLOAT_RULES, x, r, v[0], v[1])),
         );
         push(
             format!("{name}_sqrt"),
-            Box::new(move |r, v| float::square_root(x, r, v[0])),
+            Box::new(move |r, v| float::square_root(FLOAT_RULES, x, r, v[0])),
         );
         push(
             format!("{name}_mulAdd"),
-            Box::new(move |r, v| float::multiply_add(x, r, v[0], v[1], v[2])),
+            Box::new(move |r, v| float::multiply_add(FLOAT_RULES, x, r, v[0], v[1], v[2])),
         );
-        let compare = |f: fn(Format, u64, u64) -> (bool, Flags)| {
+        let compare = |f: fn(Rules, Format, u64, u64) -> (bool, Flags)| {
             Box::new(move |_: Rounding, v: &[u64]| {
-                let (holds, flags) = f(x, v[0], v[1]);
+                let (holds, flags) = f(FLOAT_RULES, x, v[0], v[1]);
                 (u64::from(holds), flags)
             })
         };
@@ -65,19 +68,19 @@ fn functions() -> Vec<(String, Function)> {
         for (other, to) in FORMATS.into_iter().filter(|f| f.1 != x) {
             push(
                 format!("{name}_to_{other}"),
-                Box::new(move |r, v| float::convert(x, to, r, v[0])),
+                Box::new(move |r, v| float::convert(FLOAT_RULES, x, to, r, v[0])),
             );
         }
         for (integer, i) in INTEGERS {
             let narrow = matches!(i, Integer::I32 | Integer::U32);
             push(
                 format!("{integer}_to_{name}"),
-                Box::new(move |r, v| float::from_integer(x, r, i, v[0])),
+                Box::new(move |r, v| float::from_integer(FLOAT_RULES, x, r, i, v[0])),
             );
             push(
                 format!("{name}_to_{integer}"),
                 Box::new(move |r, v| {
-                    let (value, flags) = float::to_integer(x, r, i, v[0]);
+                    let (value, flags) = float::to_integer(FLOAT_RULES, x, r, i, v[0]);
                     assert!(!narrow || value >> 32 == 0, "{value:#x}");
                     (value, flags)
                 }),
@@ -264,7 +267,7 @@ fn results_are_those_of_the_host() {
                 (Format::Double, Integer::I64) => (bits as i64 as f64).to_bits(),
                 (Format::Double, Integer::U64) => (bits as f64).to_bits(),
             };
-            let found = float::from_integer(format, Rounding::NearestEven, i, bits).0;
+            let found = float::from_integer(FLOAT_RULES, format, Rounding::NearestEven, i, bits).0;
             assert_eq!(found, expected, "{integer} {bits:#x} to {name}");
         }
     }
@@ -290,38 +293,57 @@ fn flags_tell_what_was_lost() {
         (Down, largest, INFINITY),
         (Up, INFINITY, largest),
     ] {
-        let double = |a| float::add(S, rounding, a, a);
+        let double = |a| float::add(FLOAT_RULES, S, rounding, a, a);
         assert_eq!(double(largest), (positive, overflow));
         assert_eq!(double(largest | NEGATIVE), (negative | NEGATIVE, overflow));
     }
     // Half of the smallest number, and half of the smallest normal one, which
     // is small as well but exact.
     let half = 0x3f00_0000;
-    assert_eq!(float::multiply(S, NearestEven, 1, half), (0, underflow));
-    assert_eq!(float::multiply(S, Up, 1, half), (1, underflow));
     assert_eq!(
-        float::multiply(S, NearestEven, 0x0080_0000, half),
+        float::multiply(FLOAT_RULES, S, NearestEven, 1, half),
+        (0, underflow)
+    );
+    assert_eq!(float::multiply(FLOAT_RULES, S, Up, 1, half), (1, underflow));
+    assert_eq!(
+        float::multiply(FLOAT_RULES, S, NearestEven, 0x0080_0000, half),
         (0x0040_0000, Flags::NONE)
     );
     // Both round up to the smallest normal number. Only the first needs a bit
     // more than there is below it; the second is so close that it would round
     // up even if smaller exponents existed, so it is not tiny.
-    let product = float::multiply(S, NearestEven, 0x00ff_ffff, half);
+    let product = float::multiply(FLOAT_RULES, S, NearestEven, 0x00ff_ffff, half);
     assert_eq!(product, (0x0080_0000, underflow));
-    let close = float::multiply_add(S, NearestEven, 1 | NEGATIVE, 0x3080_0000, 0x0080_0000);
+    let close = float::multiply_add(
+        FLOAT_RULES,
+        S,
+        NearestEven,
+        1 | NEGATIVE,
+        0x3080_0000,
+        0x0080_0000,
+    );
     assert_eq!(close, (0x0080_0000, Flags::INEXACT));
-    let fused = float::multiply_add(S, NearestEven, 1, 0x3e80_0000, 0x007f_ffff);
+    let fused = float::multiply_add(FLOAT_RULES, S, NearestEven, 1, 0x3e80_0000, 0x007f_ffff);
     assert_eq!(fused, (0x007f_ffff, underflow));
 
     assert_eq!(
-        float::divide(S, Down, ONE, 0),
+        float::divide(FLOAT_RULES, S, Down, ONE, 0),
         (INFINITY, Flags::DIVIDE_BY_ZERO)
     );
-    assert_eq!(float::divide(S, Down, 0, 0), (S.nan(), Flags::INVALID));
-    let undefined = float::multiply_add(S, Down, INFINITY, 0, S.nan());
+    assert_eq!(
+        float::divide(FLOAT_RULES, S, Down, 0, 0),
+        (S.nan(), Flags::INVALID)
+    );
+    let undefined = float::multiply_add(FLOAT_RULES, S, Down, INFINITY, 0, S.nan());
     assert_eq!(undefined, (S.nan(), Flags::INVALID));
-    assert_eq!(float::subtract(S, Down, ONE, ONE), (NEGATIVE, Flags::NONE));
-    assert_eq!(float::subtract(S, Up, ONE, ONE), (0, Flags::NONE));
+    assert_eq!(
+        float::subtract(FLOAT_RULES, S, Down, ONE, ONE),
+        (NEGATIVE, Flags::NONE)
+    );
+    assert_eq!(
+        float::subtract(FLOAT_RULES, S, Up, ONE, ONE),
+        (0, Flags::NONE)
+    );
 }
 
 #[test]
@@ -338,8 +360,8 @@ fn the_smaller_and_the_larger_number_are_found() {
         (SIGNALING, nan, nan, nan, Flags::INVALID),
         (INFINITY | NEGATIVE, 1, INFINITY | NEGATIVE, 1, Flags::NONE),
     ] {
-        assert_eq!(float::minimum(S, a, b), (small, flags));
-        assert_eq!(float::maximum(S, a, b), (large, flags));
+        assert_eq!(float::minimum(FLOAT_RULES, S, a, b), (small, flags));
+        assert_eq!(float::maximum(FLOAT_RULES, S, a, b), (large, flags));
     }
 }
 
@@ -350,6 +372,7 @@ fn an_integer_of_32_bits_has_zeros_above_it() {
         (Integer::U32, 3e9, 0xb2d0_5e00),
     ] {
         let found = float::to_integer(
+            FLOAT_RULES,
             Format::Double,
             Rounding::NearestEven,
             integer,

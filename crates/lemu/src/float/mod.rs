@@ -5,8 +5,9 @@
 //! through the arithmetic of the host, for the interpreter, which asks first
 //! whether that can be relied on.
 //!
-//! What IEEE 754 leaves open is the same for every operation: a NaN result is
-//! always the canonical one, and a number is tiny if it is so after rounding.
+//! What IEEE 754 leaves open is decided by the [`Rules`] that every operation
+//! takes. The shortcuts take none, so only a machine for whose rules they are
+//! right may use them.
 
 mod exact;
 pub(crate) mod host;
@@ -38,6 +39,38 @@ pub enum Rounding {
     Up,
     /// To the nearest, and from the middle away from zero.
     NearestAway,
+}
+
+/// How a machine decides what IEEE 754 leaves open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Rules {
+    /// The result if an operand is a NaN.
+    pub nan_result: NanResult,
+    /// Which results are too small for full precision.
+    pub tininess: Tininess,
+    /// What a NaN is as an integer.
+    pub nan_to_integer: NanToInteger,
+}
+
+/// The NaN that an operation gives because one of its operands is one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NanResult {
+    /// The [canonical](Format::nan) one, whatever the operands are.
+    Canonical,
+}
+
+/// When a result is compared with the smallest number of full precision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tininess {
+    /// After it was rounded as if exponents had no limit.
+    AfterRounding,
+}
+
+/// The integer that a NaN is converted to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NanToInteger {
+    /// The largest one of the type.
+    Largest,
 }
 
 /// Exceptions that an operation raised, a bit for each.
@@ -124,7 +157,7 @@ impl Format {
         (self.special() as u64) << (self.precision() - 1)
     }
 
-    /// The NaN that every operation gives.
+    /// The canonical NaN: quiet, without a sign, and with zeros below.
     pub const fn nan(self) -> u64 {
         self.infinity() | self.quiet_bit()
     }
@@ -161,14 +194,17 @@ pub fn negate(format: Format, a: u64) -> u64 {
 }
 
 /// A NaN because one of the operands is one.
-fn nan_from(format: Format, operands: &[u64]) -> Rounded {
+fn nan_from(rules: Rules, format: Format, operands: &[u64]) -> Rounded {
     let signaling = operands.iter().any(|&bits| format.is_signaling(bits));
-    (format.nan(), Flags::INVALID.when(signaling))
+    let result = match rules.nan_result {
+        NanResult::Canonical => format.nan(),
+    };
+    (result, Flags::INVALID.when(signaling))
 }
 
 /// `a - b`.
-pub fn subtract(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
-    add(format, rounding, a, negate(format, b))
+pub fn subtract(rules: Rules, format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
+    add(rules, format, rounding, a, negate(format, b))
 }
 
 /// How `a` compares with `b`, which nothing does with a NaN.
@@ -189,13 +225,13 @@ fn compare(format: Format, a: u64, b: u64) -> Option<Ordering> {
 }
 
 /// Only a signaling NaN is invalid here.
-pub fn equal(format: Format, a: u64, b: u64) -> (bool, Flags) {
+pub fn equal(rules: Rules, format: Format, a: u64, b: u64) -> (bool, Flags) {
     let equal = compare(format, a, b) == Some(Ordering::Equal);
-    (equal, nan_from(format, &[a, b]).1)
+    (equal, nan_from(rules, format, &[a, b]).1)
 }
 
 /// Any NaN is invalid here.
-pub fn less(format: Format, a: u64, b: u64) -> (bool, Flags) {
+pub fn less(_: Rules, format: Format, a: u64, b: u64) -> (bool, Flags) {
     let order = compare(format, a, b);
     (
         order.is_some_and(Ordering::is_lt),
@@ -204,7 +240,7 @@ pub fn less(format: Format, a: u64, b: u64) -> (bool, Flags) {
 }
 
 /// Any NaN is invalid here.
-pub fn less_or_equal(format: Format, a: u64, b: u64) -> (bool, Flags) {
+pub fn less_or_equal(_: Rules, format: Format, a: u64, b: u64) -> (bool, Flags) {
     let order = compare(format, a, b);
     (
         order.is_some_and(Ordering::is_le),
@@ -214,17 +250,17 @@ pub fn less_or_equal(format: Format, a: u64, b: u64) -> (bool, Flags) {
 
 /// The smaller number; one that is a number, if there is one. -0 is smaller
 /// than +0.
-pub fn minimum(format: Format, a: u64, b: u64) -> Rounded {
-    choose(format, a, b, Ordering::Less)
+pub fn minimum(rules: Rules, format: Format, a: u64, b: u64) -> Rounded {
+    choose(rules, format, a, b, Ordering::Less)
 }
 
 /// The larger number, like [`minimum`].
-pub fn maximum(format: Format, a: u64, b: u64) -> Rounded {
-    choose(format, a, b, Ordering::Greater)
+pub fn maximum(rules: Rules, format: Format, a: u64, b: u64) -> Rounded {
+    choose(rules, format, a, b, Ordering::Greater)
 }
 
-fn choose(format: Format, a: u64, b: u64, wanted: Ordering) -> Rounded {
-    let (nan, flags) = nan_from(format, &[a, b]);
+fn choose(rules: Rules, format: Format, a: u64, b: u64, wanted: Ordering) -> Rounded {
+    let (nan, flags) = nan_from(rules, format, &[a, b]);
     let chosen = match compare(format, a, b) {
         Some(Ordering::Equal) => {
             // They differ at most in the sign of zero.
@@ -273,6 +309,13 @@ impl Integer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rules that the shortcuts are right for.
+    const RULES: Rules = Rules {
+        nan_result: NanResult::Canonical,
+        tininess: Tininess::AfterRounding,
+        nan_to_integer: NanToInteger::Largest,
+    };
 
     /// A small generator, so that every failure can be repeated.
     struct Random(u64);
@@ -338,7 +381,7 @@ mod tests {
                             // There is nothing below zero.
                             let a = if a == u64::MAX { 1 } else { a };
                             for ((_, r), found) in MODES.into_iter().zip(&mut fractions) {
-                                let exact = exact::to_integer(x, r, to, a);
+                                let exact = exact::to_integer(RULES, x, r, to, a);
                                 if let Some(host) = host::to_integer(x, r, to, a) {
                                     assert_eq!(host, exact, "{a:#x} {r:?} {to:?}");
                                     *found += u32::from(host.1 == Flags::INEXACT);
@@ -371,28 +414,33 @@ mod tests {
                 let a = random.number(x, 0);
                 let b = random.number(x, a);
                 // Often close to the product, so that most digits cancel.
-                let product = exact::multiply(x, r, a, b);
+                let product = exact::multiply(RULES, x, r, a, b);
                 let c = match random.next() % 3 {
                     0 => random.number(x, a),
                     1 => random.number(x, product.0),
                     _ => negate(x, product.0) ^ (random.next() % 4),
                 };
                 let of = [a, b, c];
-                check(0, host::add(x, r, a, b), exact::add(x, r, a, b), of);
+                check(0, host::add(x, r, a, b), exact::add(RULES, x, r, a, b), of);
                 check(1, host::multiply(x, r, a, b), product, of);
-                let fused = exact::multiply_add(x, r, a, b, c);
+                let fused = exact::multiply_add(RULES, x, r, a, b, c);
                 check(2, host::multiply_add(x, r, a, b, c), fused, of);
-                check(3, host::divide(x, r, a, b), exact::divide(x, r, a, b), of);
+                check(
+                    3,
+                    host::divide(x, r, a, b),
+                    exact::divide(RULES, x, r, a, b),
+                    of,
+                );
                 check(
                     4,
                     host::square_root(x, r, a),
-                    exact::square_root(x, r, a),
+                    exact::square_root(RULES, x, r, a),
                     of,
                 );
                 check(
                     5,
                     host::convert(x, other, r, a),
-                    exact::convert(x, other, r, a),
+                    exact::convert(RULES, x, other, r, a),
                     of,
                 );
                 // The same without the flag, of which nothing else may be raised.
@@ -401,7 +449,11 @@ mod tests {
                     assert!(host.is_none() || known, "function {i} of {of:#x?}");
                     check(i, host.map(|bits| (bits, exact.1)), exact, of);
                 };
-                value(8, host::value::add(x, r, a, b), exact::add(x, r, a, b));
+                value(
+                    8,
+                    host::value::add(x, r, a, b),
+                    exact::add(RULES, x, r, a, b),
+                );
                 value(9, host::value::multiply(x, r, a, b), product);
                 // Not every host has a shortcut for this one.
                 if let Some(host) = host::value::multiply_add(x, r, a, b, c) {
@@ -410,29 +462,29 @@ mod tests {
                 value(
                     10,
                     host::value::divide(x, r, a, b),
-                    exact::divide(x, r, a, b),
+                    exact::divide(RULES, x, r, a, b),
                 );
                 value(
                     11,
                     host::value::square_root(x, r, a),
-                    exact::square_root(x, r, a),
+                    exact::square_root(RULES, x, r, a),
                 );
                 let bits = random.next() >> (random.next() % 64);
                 for i in [Integer::I32, Integer::U32, Integer::I64, Integer::U64] {
-                    let number = exact::from_integer(x, r, i, bits);
+                    let number = exact::from_integer(RULES, x, r, i, bits);
                     check(6, host::from_integer(x, r, i, bits), number, [bits; 3]);
                     for (_, r) in MODES {
                         for bits in [bits, 0] {
-                            let exact = exact::from_integer(x, r, i, bits);
+                            let exact = exact::from_integer(RULES, x, r, i, bits);
                             check(16, host::from_integer(x, r, i, bits), exact, [bits; 3]);
                         }
                     }
                     // An eighth of an integer often has a fraction.
-                    let eight = exact::from_integer(x, r, i, 8).0;
-                    let eighth = exact::divide(x, r, number.0, eight).0;
+                    let eight = exact::from_integer(RULES, x, r, i, 8).0;
+                    let eighth = exact::divide(RULES, x, r, number.0, eight).0;
                     for (function, r) in MODES {
                         for a in [eighth, a] {
-                            let exact = exact::to_integer(x, r, i, a);
+                            let exact = exact::to_integer(RULES, x, r, i, a);
                             check(function, host::to_integer(x, r, i, a), exact, [a; 3]);
                         }
                     }

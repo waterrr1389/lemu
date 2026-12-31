@@ -3,7 +3,9 @@
 //! An operation finds its result exactly, or exactly enough to round it, and
 //! then [`round`] is the only place that rounds and raises flags.
 
-use super::{Flags, Format, Integer, Rounded, Rounding, nan_from};
+use super::{
+    Flags, Format, Integer, NanResult, NanToInteger, Rounded, Rounding, Rules, Tininess, nan_from,
+};
 
 /// `significand * 2^exponent`, with a sign. Zero has a sign, too.
 #[derive(Clone, Copy)]
@@ -81,7 +83,7 @@ fn to_multiple(rounding: Rounding, value: Exact, lowest: i32) -> (u128, bool) {
 /// The number of the format for `value`. If the lowest bit of the significand
 /// stands for something inexact, there must be at least two more bits than the
 /// format has.
-fn round(format: Format, rounding: Rounding, value: Exact) -> Rounded {
+fn round(rules: Rules, format: Format, rounding: Rounding, value: Exact) -> Rounded {
     let Exact {
         negative,
         significand,
@@ -95,12 +97,15 @@ fn round(format: Format, rounding: Rounding, value: Exact) -> Rounded {
     let unbounded = exponent + 127 - significand.leading_zeros() as i32 - (precision as i32 - 1);
     let mut lowest = unbounded.max(format.lowest());
     let (mut kept, inexact) = to_multiple(rounding, value, lowest);
-    let tiny = unbounded < format.lowest() && {
-        // One that rounds up to the smallest normal number is not tiny if it
-        // would do that without the limit on exponents.
-        let (free, _) = to_multiple(rounding, value, unbounded);
-        unbounded + 1 < format.lowest() || free >> precision == 0
-    };
+    let tiny = unbounded < format.lowest()
+        && match rules.tininess {
+            // One that rounds up to the smallest normal number is not tiny if it
+            // would do that without the limit on exponents.
+            Tininess::AfterRounding => {
+                let (free, _) = to_multiple(rounding, value, unbounded);
+                unbounded + 1 < format.lowest() || free >> precision == 0
+            }
+        };
     if kept >> precision != 0 {
         kept >>= 1;
         lowest += 1;
@@ -185,16 +190,18 @@ fn sum(rounding: Rounding, a: Exact, b: Exact) -> Exact {
 }
 
 /// `a + b`.
-pub fn add(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
+pub fn add(rules: Rules, format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
     match (unpack(format, a), unpack(format, b)) {
-        (Number::Nan, _) | (_, Number::Nan) => nan_from(format, &[a, b]),
+        (Number::Nan, _) | (_, Number::Nan) => nan_from(rules, format, &[a, b]),
         (Number::Infinite { negative: x }, Number::Infinite { negative: y }) if x != y => {
             invalid(format)
         }
         (Number::Infinite { negative }, _) | (_, Number::Infinite { negative }) => {
             infinity(format, negative)
         }
-        (Number::Finite(x), Number::Finite(y)) => round(format, rounding, sum(rounding, x, y)),
+        (Number::Finite(x), Number::Finite(y)) => {
+            round(rules, format, rounding, sum(rounding, x, y))
+        }
     }
 }
 
@@ -207,18 +214,25 @@ fn product(a: Exact, b: Exact) -> Exact {
 }
 
 /// `a * b`.
-pub fn multiply(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
+pub fn multiply(rules: Rules, format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
     let negative = format.is_negative(a) != format.is_negative(b);
     match (unpack(format, a), unpack(format, b)) {
-        (Number::Nan, _) | (_, Number::Nan) => nan_from(format, &[a, b]),
-        (Number::Finite(x), Number::Finite(y)) => round(format, rounding, product(x, y)),
+        (Number::Nan, _) | (_, Number::Nan) => nan_from(rules, format, &[a, b]),
+        (Number::Finite(x), Number::Finite(y)) => round(rules, format, rounding, product(x, y)),
         (Number::Finite(x), _) | (_, Number::Finite(x)) if x.significand == 0 => invalid(format),
         _ => infinity(format, negative),
     }
 }
 
 /// `a * b + c`, rounded once.
-pub fn multiply_add(format: Format, rounding: Rounding, a: u64, b: u64, c: u64) -> Rounded {
+pub fn multiply_add(
+    rules: Rules,
+    format: Format,
+    rounding: Rounding,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> Rounded {
     let negative = format.is_negative(a) != format.is_negative(b);
     let factors = (unpack(format, a), unpack(format, b));
     // Infinity times zero is invalid even if `c` is a quiet NaN.
@@ -231,9 +245,11 @@ pub fn multiply_add(format: Format, rounding: Rounding, a: u64, b: u64, c: u64) 
         return invalid(format);
     }
     match (factors, unpack(format, c)) {
-        ((Number::Nan, _) | (_, Number::Nan), _) | (_, Number::Nan) => nan_from(format, &[a, b, c]),
+        ((Number::Nan, _) | (_, Number::Nan), _) | (_, Number::Nan) => {
+            nan_from(rules, format, &[a, b, c])
+        }
         ((Number::Finite(x), Number::Finite(y)), Number::Finite(z)) => {
-            round(format, rounding, sum(rounding, product(x, y), z))
+            round(rules, format, rounding, sum(rounding, product(x, y), z))
         }
         ((Number::Finite(_), Number::Finite(_)), Number::Infinite { negative }) => {
             infinity(format, negative)
@@ -244,10 +260,10 @@ pub fn multiply_add(format: Format, rounding: Rounding, a: u64, b: u64, c: u64) 
 }
 
 /// `a / b`.
-pub fn divide(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
+pub fn divide(rules: Rules, format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
     let negative = format.is_negative(a) != format.is_negative(b);
     match (unpack(format, a), unpack(format, b)) {
-        (Number::Nan, _) | (_, Number::Nan) => nan_from(format, &[a, b]),
+        (Number::Nan, _) | (_, Number::Nan) => nan_from(rules, format, &[a, b]),
         (Number::Infinite { .. }, Number::Infinite { .. }) => invalid(format),
         (Number::Infinite { .. }, _) => infinity(format, negative),
         (_, Number::Infinite { .. }) => (format.signed(negative, 0), Flags::NONE),
@@ -271,15 +287,15 @@ pub fn divide(format: Format, rounding: Rounding, a: u64, b: u64) -> Rounded {
                 significand: quotient | u128::from(rest != 0),
                 exponent: x.exponent - by as i32 - y.exponent,
             };
-            round(format, rounding, value)
+            round(rules, format, rounding, value)
         }
     }
 }
 
 /// The square root, which is invalid for numbers below zero.
-pub fn square_root(format: Format, rounding: Rounding, a: u64) -> Rounded {
+pub fn square_root(rules: Rules, format: Format, rounding: Rounding, a: u64) -> Rounded {
     match unpack(format, a) {
-        Number::Nan => nan_from(format, &[a]),
+        Number::Nan => nan_from(rules, format, &[a]),
         Number::Finite(x) if x.significand == 0 => (a, Flags::NONE),
         Number::Finite(Exact { negative: true, .. }) | Number::Infinite { negative: true } => {
             invalid(format)
@@ -296,38 +312,57 @@ pub fn square_root(format: Format, rounding: Rounding, a: u64) -> Rounded {
                 significand: root | u128::from(root * root != square),
                 exponent: (x.exponent - by) / 2,
             };
-            round(format, rounding, value)
+            round(rules, format, rounding, value)
         }
     }
 }
 
 /// The number in another format.
-pub fn convert(from: Format, to: Format, rounding: Rounding, a: u64) -> Rounded {
+pub fn convert(rules: Rules, from: Format, to: Format, rounding: Rounding, a: u64) -> Rounded {
     match unpack(from, a) {
-        Number::Nan => (to.nan(), nan_from(from, &[a]).1),
+        Number::Nan => {
+            let result = match rules.nan_result {
+                NanResult::Canonical => to.nan(),
+            };
+            (result, nan_from(rules, from, &[a]).1)
+        }
         Number::Infinite { negative } => infinity(to, negative),
-        Number::Finite(x) => round(to, rounding, x),
+        Number::Finite(x) => round(rules, to, rounding, x),
     }
 }
 
 /// The number for an integer in the low bits of a register.
-pub fn from_integer(format: Format, rounding: Rounding, from: Integer, bits: u64) -> Rounded {
+pub fn from_integer(
+    rules: Rules,
+    format: Format,
+    rounding: Rounding,
+    from: Integer,
+    bits: u64,
+) -> Rounded {
     let value = from.value(bits);
     let exact = Exact {
         negative: value < 0,
         significand: value.unsigned_abs(),
         exponent: 0,
     };
-    round(format, rounding, exact)
+    round(rules, format, rounding, exact)
 }
 
 /// The integer, with zeros above one of 32 bits. What does not fit becomes the
-/// closest one that does, and a NaN the largest one. That is invalid, and then
+/// closest one that does, and a NaN what the rules say. That is invalid, and then
 /// nothing else is raised.
-pub fn to_integer(format: Format, rounding: Rounding, to: Integer, a: u64) -> Rounded {
+pub fn to_integer(
+    rules: Rules,
+    format: Format,
+    rounding: Rounding,
+    to: Integer,
+    a: u64,
+) -> Rounded {
     let (least, most) = to.range();
     let (value, inexact) = match unpack(format, a) {
-        Number::Nan => (i128::MAX, false),
+        Number::Nan => match rules.nan_to_integer {
+            NanToInteger::Largest => (i128::MAX, false),
+        },
         Number::Infinite { negative } => (if negative { i128::MIN } else { i128::MAX }, false),
         // At least 2^64, too large for each of them.
         Number::Finite(x) if x.significand != 0 && x.exponent > 64 => {

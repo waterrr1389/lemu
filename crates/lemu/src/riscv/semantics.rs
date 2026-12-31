@@ -6,7 +6,7 @@
 //! analyses cannot disagree with execution about what an instruction does.
 
 use super::{
-    fpu,
+    fpu::{self, FLOAT_RULES},
     inst::{Alu, CsrOp, Fpu, Inst, Op, ROWS, Sources, System, Test, Width},
 };
 use crate::float::{
@@ -338,7 +338,7 @@ fn to_integer(format: Format, rounding: Rounding, to: Integer, number: u64, host
     };
     let (bits, flags) = match shortcut {
         Some(result) => result,
-        None => float::to_integer(format, rounding, to, number),
+        None => float::to_integer(FLOAT_RULES, format, rounding, to, number),
     };
     let bits = match to {
         Integer::I32 | Integer::U32 => bits as i32 as u64,
@@ -430,33 +430,44 @@ impl Fpu {
         let signed = |by: u64| exact(number(0) & !sign | by & sign);
         let truth = |(holds, flags): (bool, Flags)| (u64::from(holds), flags);
         match self {
-            Self::Add => float::add(format, rounding, number(0), number(1)),
-            Self::Sub => float::subtract(format, rounding, number(0), number(1)),
-            Self::Mul => float::multiply(format, rounding, number(0), number(1)),
-            Self::Div => float::divide(format, rounding, number(0), number(1)),
-            Self::Sqrt => float::square_root(format, rounding, number(0)),
+            Self::Add => float::add(FLOAT_RULES, format, rounding, number(0), number(1)),
+            Self::Sub => float::subtract(FLOAT_RULES, format, rounding, number(0), number(1)),
+            Self::Mul => float::multiply(FLOAT_RULES, format, rounding, number(0), number(1)),
+            Self::Div => float::divide(FLOAT_RULES, format, rounding, number(0), number(1)),
+            Self::Sqrt => float::square_root(FLOAT_RULES, format, rounding, number(0)),
             Self::MulAdd {
                 negate_product,
                 negate_sum,
             } => {
                 let a = number(0) ^ if negate_product { sign } else { 0 };
                 let c = number(2) ^ if negate_sum { sign } else { 0 };
-                float::multiply_add(format, rounding, a, number(1), c)
+                float::multiply_add(FLOAT_RULES, format, rounding, a, number(1), c)
             }
             Self::Sign => signed(number(1)),
             Self::SignNot => signed(!number(1)),
             Self::SignXor => signed(number(0) ^ number(1)),
-            Self::Min => float::minimum(format, number(0), number(1)),
-            Self::Max => float::maximum(format, number(0), number(1)),
-            Self::Equal => truth(float::equal(format, number(0), number(1))),
-            Self::Less => truth(float::less(format, number(0), number(1))),
-            Self::LessOrEqual => truth(float::less_or_equal(format, number(0), number(1))),
+            Self::Min => float::minimum(FLOAT_RULES, format, number(0), number(1)),
+            Self::Max => float::maximum(FLOAT_RULES, format, number(0), number(1)),
+            Self::Equal => truth(float::equal(FLOAT_RULES, format, number(0), number(1))),
+            Self::Less => truth(float::less(FLOAT_RULES, format, number(0), number(1))),
+            Self::LessOrEqual => truth(float::less_or_equal(
+                FLOAT_RULES,
+                format,
+                number(0),
+                number(1),
+            )),
             Self::Classify => exact(fpu::classify(format, number(0))),
-            Self::Convert(from) => {
-                float::convert(from, format, rounding, from.unboxed(operands[0]))
-            }
+            Self::Convert(from) => float::convert(
+                FLOAT_RULES,
+                from,
+                format,
+                rounding,
+                from.unboxed(operands[0]),
+            ),
             Self::ToInteger(to) => to_integer(format, rounding, to, number(0), host),
-            Self::FromInteger(from) => float::from_integer(format, rounding, from, operands[0]),
+            Self::FromInteger(from) => {
+                float::from_integer(FLOAT_RULES, format, rounding, from, operands[0])
+            }
             // Whatever the register holds, boxed or not.
             Self::BitsToInteger | Self::BitsFromInteger => exact(match format {
                 Format::Single => operands[0] as i32 as u64,

@@ -1,7 +1,15 @@
-//! Floating point as only RISC-V has it: singles in registers of 64 bits, and the
-//! numbers that its instructions have for rounding modes and kinds of numbers.
+//! Floating point as only RISC-V has it: its rules for what IEEE 754 leaves open,
+//! singles in registers of 64 bits, and the numbers that its instructions have for
+//! rounding modes and kinds of numbers.
 
-use crate::float::{Format, Rounding};
+use crate::float::{Format, NanResult, NanToInteger, Rounding, Rules, Tininess};
+
+/// How RISC-V decides what IEEE 754 leaves open.
+pub const FLOAT_RULES: Rules = Rules {
+    nan_result: NanResult::Canonical,
+    tininess: Tininess::AfterRounding,
+    nan_to_integer: NanToInteger::Largest,
+};
 
 impl Format {
     /// What a register holds that has this number: a narrower one has ones

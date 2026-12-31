@@ -86,9 +86,11 @@ may change the interface.
   `Saved::scheduled` are of the type `SavedInput`, which is the same for all.
 - Breaking: `riscv::float` is `lemu::float`, since its arithmetic is that of IEEE
   754 and not of one instruction set. `to_integer` gives zeros above an integer of
-  32 bits, where it extended the sign. `text`, `classify`, `Format::boxed`,
-  `Format::unboxed` and `Rounding::numbered`, which only RISC-V needs, are no longer
-  public; `Inspect::float_text` gives the text of a register.
+  32 bits, where it extended the sign. Every operation takes `Rules` as its first
+  argument, which decide what IEEE 754 leaves open; `riscv::FLOAT_RULES` are those of
+  RISC-V. `text`, `classify`, `Format::boxed`, `Format::unboxed` and
+  `Rounding::numbered`, which only RISC-V needs, are no longer public;
+  `Inspect::float_text` gives the text of a register.
 - Breaking: `InstructionSet` has a variant for AArch64.
 - Breaking: `screen` is a method of the new trait `Inspect` instead of
   `Computer`, which keeps only what the library itself calls. Bring
