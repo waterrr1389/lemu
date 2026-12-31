@@ -1,6 +1,7 @@
 # Linux for AArch64
 
-`build.sh` makes a small Linux for the board `virt`, as a boot loader would find it:
+`build.sh` makes a small Linux for the boards `virt` and `virt-gicv3`, as a boot loader
+would find it:
 
 | | |
 | --- | --- |
@@ -28,7 +29,10 @@ echo "392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5  linux-6.
 crates/lemu/tests/aarch64-linux/build.sh ~/linux-6.12.123 /tmp/aarch64-linux
 lemu run /tmp/aarch64-linux/Image --initrd /tmp/aarch64-linux/initrd.cpio \
     --append console=ttyAMA0
-# as a test, with one and with four cores, here and in QEMU
+# the same with a GICv3, of which the kernel finds the redistributors
+lemu run /tmp/aarch64-linux/Image --machine virt-gicv3 \
+    --initrd /tmp/aarch64-linux/initrd.cpio --append console=ttyAMA0
+# as a test on both boards, with one and with four cores, here and in QEMU
 LEMU_AARCH64_LINUX=/tmp/aarch64-linux \
     cargo test --release -p lemu-emulator --test aarch64_linux -- --ignored --nocapture
 ```
