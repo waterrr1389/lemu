@@ -1,7 +1,7 @@
 //! Programs as loaded from a file, with their symbols.
 
 use crate::{
-    Computer, Saved, SavedInput, Source, Symbols,
+    Computer, Saved, SavedInput, Source, Symbols, aarch64,
     elf::{self, Elf},
     riscv::{BuiltFor, Config, Machine, RAM_BASE, Xlen},
 };
@@ -19,9 +19,11 @@ pub struct Program {
     /// What to put into memory before it starts.
     pub segments: Vec<Segment>,
     /// Names for its addresses as the program uses them, which are virtual ones
-    /// if it translates addresses. A flat image has none.
+    /// if it translates addresses. A flat image has none, nor has a kernel image.
     pub symbols: Arc<Symbols>,
     instruction_set: InstructionSet,
+    /// Whether it is a kernel image, which has the RAM in front of it for itself.
+    is_kernel: bool,
 }
 
 /// The instruction set that a program is for, and with it the kind of machine
@@ -59,14 +61,16 @@ pub struct Segment {
 }
 
 impl Program {
-    /// Loads an ELF executable, recognized by its magic number, or else a flat
-    /// image for the start of RAM. A [saved execution](crate::Saved) is refused, as
-    /// its bytes are no code.
+    /// Loads an ELF executable or the `Image` of a Linux kernel for AArch64, both
+    /// recognized by their magic numbers, or else a flat image for the start of RAM.
+    /// A [saved execution](crate::Saved) is refused, as its bytes are no code.
     pub fn load(name: &str, file: &[u8]) -> Result<Self, String> {
         if Self::is_elf(file) {
             Self::from_elf(name, file)
         } else if Saved::is_saved(file) {
             Err("this is a saved execution, not a program".into())
+        } else if let Some(header) = KernelHeader::find(file) {
+            Self::from_kernel(name, file, header)
         } else {
             Self::flat(name, file, RAM_BASE)
         }
@@ -96,6 +100,44 @@ impl Program {
             }],
             symbols: Arc::new(Symbols::new([], code)),
             instruction_set: InstructionSet::Riscv(None),
+            is_kernel: false,
+        })
+    }
+
+    fn from_kernel(name: &str, image: &[u8], header: KernelHeader) -> Result<Self, String> {
+        if header.flags & 1 != 0 {
+            return Err("the kernel is big-endian, and the machine is not".into());
+        }
+        if let page @ (2 | 3) = header.flags >> 1 & 3 {
+            let size = if page == 2 { 16 } else { 64 };
+            return Err(format!(
+                "the kernel needs pages of {size} KiB, and the machine has those of 4 KiB only"
+            ));
+        }
+        // Images from before Linux 3.17 do not tell their size, and what they
+        // have as the offset may be of the other byte order.
+        let offset = match header.image_size {
+            0 => 0x8_0000,
+            _ => header.text_offset,
+        };
+        let len = image.len() as u64;
+        let size = header.image_size.max(len);
+        let addr = aarch64::RAM_BASE.checked_add(offset);
+        let addr = addr.filter(|addr| addr.checked_add(size).is_some());
+        let addr = addr.ok_or_else(|| {
+            format!("the kernel of {size:#x} bytes at the offset {offset:#x} wraps around")
+        })?;
+        Ok(Self {
+            name: name.into(),
+            entry: addr,
+            segments: vec![Segment {
+                addr,
+                data: image.into(),
+                size,
+            }],
+            symbols: Arc::new(Symbols::unnamed(elf::AARCH64, addr..addr + len)),
+            instruction_set: InstructionSet::Aarch64,
+            is_kernel: true,
         })
     }
 
@@ -148,10 +190,12 @@ impl Program {
                 .collect(),
             symbols: Arc::new(Symbols::from_elf(&elf, 0)?),
             instruction_set,
+            is_kernel: false,
         })
     }
 
-    /// The instruction set it is for. A flat image is taken for RISC-V.
+    /// The instruction set it is for. A flat image is taken for RISC-V, unless it is
+    /// a kernel image.
     pub fn instruction_set(&self) -> InstructionSet {
         self.instruction_set
     }
@@ -219,24 +263,40 @@ impl Program {
         Ok(machine)
     }
 
+    /// The memory that nothing else may be put into, by address and size, on a
+    /// machine whose first RAM begins at `first`. A kernel has all from there on.
+    pub(crate) fn taken(&self, first: u64) -> Vec<(u64, u64)> {
+        let segments = self.segments.iter();
+        let taken = segments.map(|&Segment { addr, size, .. }| match self.is_kernel {
+            true if first < addr => (first, (addr - first).saturating_add(size)),
+            _ => (addr, size),
+        });
+        taken.collect()
+    }
+
+    /// An error if the program is not within these RAMs.
+    pub(crate) fn check_place(&self, ram: &[Range<u64>]) -> Result<(), String> {
+        let outside = |segment: &&Segment| {
+            let end = segment.addr.saturating_add(segment.size);
+            !ram.iter()
+                .any(|ram| ram.start <= segment.addr && end <= ram.end)
+        };
+        match self.segments.iter().find(outside) {
+            Some(segment) => Err(segment.is_outside(ram)),
+            None => Ok(()),
+        }
+    }
+
     /// Puts the program into the memory of a new computer that has this RAM.
     pub(crate) fn fill(
         &self,
         computer: &mut impl Computer,
         ram: &[Range<u64>],
     ) -> Result<(), String> {
-        for Segment { addr, data, size } in &self.segments {
-            let end = addr.saturating_add(*size);
-            let fits = |ram: &Range<u64>| ram.start <= *addr && end <= ram.end;
-            if !ram.iter().any(fits) || !computer.write(*addr, data) {
-                let ram: Vec<_> = ram
-                    .iter()
-                    .map(|ram| format!("{:#x} to {:#x}", ram.start, ram.end))
-                    .collect();
-                return Err(format!(
-                    "{size} bytes of the program at {addr:#010x} are outside RAM, which spans {}",
-                    ram.join(", ")
-                ));
+        self.check_place(ram)?;
+        for segment in &self.segments {
+            if !computer.write(segment.addr, &segment.data) {
+                return Err(segment.is_outside(ram));
             }
         }
         Ok(())
@@ -245,5 +305,49 @@ impl Program {
     pub(crate) fn wrong_entry(&self) -> String {
         let entry = self.entry;
         format!("the entry point {entry:#010x} is not an instruction in RAM")
+    }
+}
+
+impl Segment {
+    fn is_outside(&self, ram: &[Range<u64>]) -> String {
+        let ram: Vec<_> = ram
+            .iter()
+            .map(|ram| format!("{:#x} to {:#x}", ram.start, ram.end))
+            .collect();
+        format!(
+            "{} bytes of the program at {:#010x} are outside RAM, which spans {}",
+            self.size,
+            self.addr,
+            ram.join(", ")
+        )
+    }
+}
+
+/// What a kernel image says at its start, by `Documentation/arch/arm64/booting.rst`
+/// of Linux. All of it is little-endian.
+struct KernelHeader {
+    /// Where the image belongs, from the start of RAM.
+    text_offset: u64,
+    /// The memory that the kernel needs from there on; 0 if it does not tell.
+    image_size: u64,
+    /// Bit 0: big-endian. Bits 2:1: pages of 4, 16 or 64 KiB, or 0 if it does not
+    /// tell.
+    flags: u64,
+}
+
+impl KernelHeader {
+    fn find(file: &[u8]) -> Option<Self> {
+        const SIZE: usize = 64;
+        const MAGIC: &[u8] = b"ARM\x64";
+        let header = file.get(..SIZE)?;
+        let number = |at: usize| {
+            let bytes = header[at..at + 8].try_into().expect("eight bytes");
+            u64::from_le_bytes(bytes)
+        };
+        header[56..].starts_with(MAGIC).then(|| Self {
+            text_offset: number(8),
+            image_size: number(16),
+            flags: number(24),
+        })
     }
 }

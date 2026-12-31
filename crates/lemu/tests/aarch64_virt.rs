@@ -2,8 +2,8 @@
 //! debugger, and what a program finds at its start.
 
 use lemu::{
-    AccessKind, Computer, Derivation, Edit, Execution, Inspect, Location, Program, STEPS_PER_TICK,
-    Saved, Source, Step, Stop, Symbols, Trace, Turns, Wait,
+    AccessKind, Computer, Derivation, Edit, Execution, Inspect, InstructionSet, Location, Program,
+    STEPS_PER_TICK, Saved, Source, Step, Stop, Symbols, Trace, Turns, Wait,
     aarch64::{Board, Config, Device, Input, Machine, RAM_BASE},
 };
 use std::{
@@ -436,6 +436,113 @@ fn a_program_starts_with_the_devicetree_beside_it() {
     let (_, machine) = small(RAM_BASE + 0x1_0000).machine::<Machine>().unwrap();
     assert!(machine.read(RAM_BASE + MIB - 1, &mut [0]));
     assert!(!machine.read(RAM_BASE + MIB, &mut [0]));
+}
+
+const KIB_4: u64 = 1 << 1;
+
+/// A kernel image of 100 bytes with this header, which does nothing.
+fn image(text_offset: u64, image_size: u64, flags: u64) -> Vec<u8> {
+    let mut file = 0x1400_0000_u64.to_le_bytes().to_vec(); // b .
+    for field in [text_offset, image_size, flags] {
+        file.extend(field.to_le_bytes());
+    }
+    file.resize(56, 0);
+    file.extend(b"ARM\x64");
+    file.resize(100, 7);
+    file
+}
+
+#[test]
+fn a_kernel_image_is_placed_as_its_header_says() {
+    let load = |file: &[u8]| Program::load("Image", file).unwrap();
+    // The offset, the size and the flags in the header, and where the kernel is with
+    // how much memory. Without a size, the offset has no meaning. The file has 100
+    // bytes, and pages of an unknown size are taken for the only ones there are.
+    for (offset, size, flags, addr, taken) in [
+        (0, 0x1000, KIB_4, RAM_BASE, 0x1000),
+        (0x20_0000, 0x1000, 0, RAM_BASE + 0x20_0000, 0x1000),
+        (0x1234, 0, KIB_4, RAM_BASE + 0x8_0000, 100),
+        (0, 10, KIB_4 | 1 << 3, RAM_BASE, 100),
+    ] {
+        let file = image(offset, size, flags);
+        let program = load(&file);
+        assert_eq!(program.instruction_set(), InstructionSet::Aarch64);
+        assert_eq!(program.entry, addr);
+        let [segment] = &program.segments[..] else {
+            panic!("{:?}", program.segments);
+        };
+        assert_eq!((segment.addr, segment.size), (addr, taken));
+        assert_eq!(segment.data, file);
+    }
+    for (file, reason) in [
+        (image(0, 0x1000, KIB_4 | 1), "big-endian"),
+        (image(0, 0x1000, 2 << 1), "pages of 16 KiB"),
+        (image(0, 0x1000, 3 << 1), "pages of 64 KiB"),
+        (image(u64::MAX - 0x1000, 0x1000, KIB_4), "wraps around"),
+        (image(0, u64::MAX, KIB_4), "wraps around"),
+    ] {
+        let error = Program::load("Image", &file).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+    let mut other = image(0, 0x1000, KIB_4);
+    other[59] = b'e';
+    for file in [&image(0, 0x1000, KIB_4)[..63], &other] {
+        assert_eq!(load(file).instruction_set(), InstructionSet::Riscv(None));
+    }
+    // A saved execution can have the magic number at the same place by chance.
+    let mut saved = image(0, 0x1000, KIB_4);
+    saved[..4].copy_from_slice(b"LEMU");
+    let error = Program::load("Image", &saved).unwrap_err();
+    assert!(error.contains("saved execution"), "{error}");
+}
+
+#[test]
+fn the_names_of_a_kernel_image_are_those_of_an_elf_file_for_aarch64() {
+    let mut program = Program::load("Image", &image(0, 0x1000, KIB_4)).unwrap();
+    let symbols = Arc::make_mut(&mut program.symbols);
+    assert_eq!(symbols.functions().count(), 0);
+    let mut elf = std::fs::read(file("calls.elf")).unwrap();
+    symbols.add(&elf, 0).unwrap();
+    assert!(symbols.functions().any(|symbol| symbol.name == "main"));
+    let mut program = Program::load("Image", &image(0, 0x1000, KIB_4)).unwrap();
+    let symbols = Arc::make_mut(&mut program.symbols);
+    elf[18] = 243; // RISC-V
+    let error = symbols.add(&elf, 0).unwrap_err();
+    assert!(error.contains("another instruction set"), "{error}");
+}
+
+#[test]
+fn a_kernel_image_has_the_start_of_ram_for_itself() {
+    let boot = |file, memory| {
+        let source = Source {
+            memory: Some(memory),
+            ..source(file)
+        };
+        source.machine::<Machine>()
+    };
+    const MIB: u64 = 1 << 20;
+    // The devicetree is near the end, also if there is a gap in front of the kernel.
+    for (memory, offset, kernel, tree) in [
+        (128 * MIB, 0, 0x4000_0000, 0x47e0_0000),
+        (1024 * MIB, 0, 0x4000_0000, 0x7fe0_0000),
+        (128 * MIB, MIB, 0x4010_0000, 0x47e0_0000),
+    ] {
+        let (_, machine) = boot(image(offset, 0x1000, KIB_4), memory).unwrap();
+        assert_eq!((machine.pc(), machine.register(0)), (kernel, tree));
+        assert!((1..32).all(|register| machine.register(register) == 0));
+        assert_eq!(machine.exception_level(), 1);
+        assert_eq!(control(&machine, "daif"), 0xf << 6);
+    }
+    let refused = |file, reason: &str| {
+        let error = boot(file, 128 * MIB).err().unwrap();
+        assert!(error.contains(reason), "{error}");
+    };
+    // What the kernel needs behind the file counts.
+    boot(image(0, 126 * MIB, KIB_4), 128 * MIB).unwrap();
+    refused(image(0, 126 * MIB + 1, KIB_4), "no room for the");
+    refused(image(0, 128 * MIB + 1, KIB_4), "are outside RAM");
+    refused(image(128 * MIB, 1, KIB_4), "are outside RAM");
+    refused(image(2, 0x1000, KIB_4), "not an instruction in RAM");
 }
 
 #[test]

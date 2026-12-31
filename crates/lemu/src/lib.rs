@@ -37,8 +37,8 @@
 //!
 //! # Where to start
 //!
-//! - [`Program`] loads an ELF file or a flat image and makes the RISC-V machine it
-//!   was built for. [`Board`](riscv::Board) lists the machines that are ready, and
+//! - [`Program`] loads an ELF file, a Linux kernel for AArch64 or a flat image, and
+//!   makes the RISC-V machine it was built for. [`Board`](riscv::Board) lists the machines that are ready, and
 //!   [`Config`](riscv::Config) describes any other. For a program for AArch64,
 //!   [`with_program`](aarch64::Machine::with_program) makes the machine.
 //! - [`Machine`](riscv::Machine) runs, and its [`Snapshot`] starts any number of futures from one

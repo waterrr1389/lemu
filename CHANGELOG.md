@@ -23,6 +23,9 @@ may change the interface.
   `virt` machine of QEMU.
 - `Program` loads ELF files for AArch64, and `Boot`, `Inspect` and saved
   executions work with their machine.
+- `Program::load` takes the `Image` of a Linux kernel for AArch64, which it knows by
+  its header, and places it as the boot protocol says. Kernels that are big-endian or
+  have pages of another size than 4 KiB are refused.
 - `lemu run`, `debug`, `serve` and `gdb` take programs for AArch64 and executions
   of them that were saved. `--machine` names a board of the instruction set of the
   program; for AArch64 there is `virt`. `--harts`, `--turns` and `--seed` are for

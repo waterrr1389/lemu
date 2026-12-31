@@ -64,7 +64,8 @@ pub struct Config {
     pub devices: Vec<(u64, u64, Device)>,
     /// Puts a devicetree into the first RAM, whose address is in `x0` at the
     /// start. It is where that RAM begins if the program leaves the place free,
-    /// or else near its end, at a multiple of 2 MiB.
+    /// or else near its end, at a multiple of 2 MiB. For a kernel image it is always
+    /// there.
     pub device_tree: bool,
     /// Whether `HVC` at EL1 calls the firmware, by the Power State Coordination
     /// Interface: `PSCI_VERSION`, `PSCI_FEATURES`, `CPU_ON`, `CPU_OFF`,
@@ -424,7 +425,7 @@ impl Machine {
     /// pointer and interrupts masked. Registers and memory are zero, but for the
     /// [devicetree](Config::device_tree).
     pub fn new(config: Config) -> Result<Self, String> {
-        Self::beside(config, &[])
+        Self::beside(config, None)
     }
 
     /// A machine about to execute a program.
@@ -432,8 +433,7 @@ impl Machine {
         if program.instruction_set() != InstructionSet::Aarch64 {
             return Err("the program is not for AArch64".into());
         }
-        let taken: Vec<_> = program.segments.iter().map(|s| (s.addr, s.size)).collect();
-        let mut machine = Self::beside(config, &taken)?;
+        let mut machine = Self::beside(config, Some(program))?;
         let ram: Vec<_> = machine.memory().collect();
         program.fill(&mut machine, &ram)?;
         if !program.entry.is_multiple_of(4) || !machine.read(program.entry, &mut [0; 4]) {
@@ -443,9 +443,9 @@ impl Machine {
         Ok(machine)
     }
 
-    /// A new machine, whose devicetree lies beside what a program takes, given by
-    /// address and size.
-    fn beside(config: Config, taken: &[(u64, u64)]) -> Result<Self, String> {
+    /// A new machine, whose devicetree lies beside a program, which is not in memory
+    /// yet.
+    fn beside(config: Config, program: Option<&Program>) -> Result<Self, String> {
         let first = config.ram.first().ok_or("the machine has no RAM")?.0;
         let limit = RAM_LIMIT.min(usize::MAX as u64);
         if config.ram.iter().any(|&(_, size)| size > limit) {
@@ -468,11 +468,7 @@ impl Machine {
         }
         check_interrupts(&config)?;
         let order = Order::new(config.harts, config.turns)?;
-        let tree = match config.device_tree {
-            true => Some(place_tree(&config, taken)?),
-            false => None,
-        };
-        let mut ram = config.ram;
+        let mut ram = config.ram.clone();
         ram.sort_unstable();
         // Adjoining RAMs are one, so that an access may span them.
         ram.dedup_by(|next, last| {
@@ -480,8 +476,17 @@ impl Machine {
             last.1 += if adjoin { next.1 } else { 0 };
             adjoin
         });
-        let program = ram.iter().rposition(|r| r.0 <= first).expect("a RAM");
-        ram.swap(0, program);
+        let main = ram.iter().rposition(|r| r.0 <= first).expect("a RAM");
+        ram.swap(0, main);
+        let ram = Ram::new(ram);
+        if let Some(program) = program {
+            program.check_place(&ram.ranges().collect::<Vec<_>>())?;
+        }
+        let taken = program.map_or(vec![], |program| program.taken(first));
+        let tree = match config.device_tree {
+            true => Some(place_tree(&config, &taken)?),
+            false => None,
+        };
         let devices = config.devices.into_iter();
         let others = if config.harts > 1 { config.harts } else { 0 };
         let mut core = Core::new(0, first);
@@ -492,7 +497,7 @@ impl Machine {
                 .map(|id| (id > 0).then(|| Box::new(Core::new(id, 0))))
                 .collect(),
             order,
-            ram: Ram::new(ram),
+            ram,
             steps: 0,
             clock: 0,
             devices: devices

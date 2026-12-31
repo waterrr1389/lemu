@@ -256,6 +256,12 @@ What the board `virt` for AArch64 does:
 - The devicetree is at the start of RAM, or if the program needs that place, near
   the end of the first RAM at a multiple of 2 MiB. If the program needs both, it is
   refused. `x0` has the address at the start.
+- The `Image` of a Linux kernel is placed as its header says: `text_offset` behind the
+  start of RAM, or 0x80000 if it has no `image_size`. The rest of `image_size` behind
+  the file is zero. The devicetree is always near the end of RAM then, even where the
+  offset leaves a gap. A header that says big-endian, or pages of 16 or 64 KiB, is
+  refused, and so are values with which the kernel would wrap around. The bit for the
+  placement is ignored. A compressed image is no kernel image.
 - The PL011 sends and receives whether it is enabled or not, as there is no firmware
   that could have enabled it. Sending takes no time. No received character is lost.
   The timeout for received characters is over at once, so that a program that

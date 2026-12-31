@@ -190,6 +190,14 @@ impl Symbols {
         }
     }
 
+    /// No names yet, for a program of this architecture with its code there.
+    pub(crate) fn unnamed(machine: u16, code: Range<u64>) -> Self {
+        Self {
+            machine: Some(machine),
+            ..Self::new([], std::iter::once(code).collect())
+        }
+    }
+
     /// The names in a file whose addresses are all moved by `offset`.
     pub(crate) fn from_elf(elf: &Elf, offset: u64) -> Result<Self, String> {
         // An offset may be negative.
