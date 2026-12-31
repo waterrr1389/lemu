@@ -134,6 +134,12 @@ impl Pl011 {
         signal(11, 0) | signal(10, 1) | signal(12, 2) | signal(13, 8)
     }
 
+    /// The characters that the program has not read, the oldest first.
+    pub fn unread(&self) -> impl Iterator<Item = u8> {
+        // The upper bits tell of errors.
+        self.received.iter().map(|&character| character as u8)
+    }
+
     /// A character arrives from outside.
     pub(super) fn receive(&mut self, byte: u8) {
         self.received.push_back(byte.into());
@@ -363,6 +369,16 @@ mod tests {
         assert_eq!(load(&mut uart, DR), b'b'.into());
         assert_eq!(load(&mut uart, FR), NOTHING);
         assert_eq!(load(&mut uart, DR), 0);
+    }
+
+    #[test]
+    fn what_the_program_has_not_read_can_be_seen() {
+        let mut uart = Pl011::default();
+        uart.receive(b'a');
+        uart.receive(b'b');
+        assert_eq!(uart.unread().collect::<Vec<_>>(), b"ab");
+        assert_eq!(load(&mut uart, DR), b'a'.into());
+        assert_eq!(uart.unread().collect::<Vec<_>>(), b"b");
     }
 
     #[test]

@@ -39,6 +39,8 @@ may change the interface.
   zero, the level of a hart and why it rests, the clock, the RAM, the disk,
   whether there is a serial line, the inputs that every machine takes, and why
   one was refused.
+- `aarch64::Pl011::unread` gives the characters that a program has not read
+  from its serial line.
 - `Computer::resumed_stack_pointer_of`, for machines whose traps change the
   stack pointer: calls are followed by the one that the return from a trap
   restores.
