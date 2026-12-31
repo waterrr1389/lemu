@@ -6,7 +6,7 @@ use super::{
     cache::Caches,
     device::Accessor,
     device_tree::device_tree,
-    gic::{Gic, SPIS, Signal},
+    interrupts::{Controller, SPIS, Signal},
     paging::{EXTERNAL, Leaf, Use},
     sysreg::{
         self, CNTP_CVAL, CNTP_TVAL, CNTV_CVAL, CNTV_TVAL, COUNT, CURRENT_EL, DAIF, ELR, ESR, FAR,
@@ -689,20 +689,15 @@ impl Machine {
 
 /// Interrupts.
 impl Machine {
-    pub(super) fn gic(&self) -> Option<&Gic> {
-        self.devices.iter().find_map(|(_, device)| match device {
-            Device::Gic(gic) => Some(gic),
-            _ => None,
-        })
+    /// The interrupt controller, of whatever version.
+    pub(super) fn gic(&self) -> Option<&dyn Controller> {
+        let mut devices = self.devices.iter();
+        devices.find_map(|(_, device)| device.controller())
     }
 
-    fn gic_mut(&mut self) -> Option<&mut Gic> {
-        self.devices
-            .iter_mut()
-            .find_map(|(_, device)| match device {
-                Device::Gic(gic) => Some(gic),
-                _ => None,
-            })
+    fn gic_mut(&mut self) -> Option<&mut dyn Controller> {
+        let mut devices = self.devices.iter_mut();
+        devices.find_map(|(_, device)| device.controller_mut())
     }
 
     /// What a device may want to know about the core that accesses it.
@@ -732,7 +727,7 @@ impl Machine {
             let mut devices = devices.iter();
             devices.any(|(range, device)| range.start == addr && device.interrupt())
         };
-        let wires = self.gic().map_or(&[][..], |gic| &gic.wires);
+        let wires = self.gic().map_or(&[][..], |gic| gic.wires());
         let asking = wires.iter().filter(|wire| asks(wire.1));
         let asking = asking.fold(0, |all: u64, wire| all | 1 << wire.0);
         if let Some(gic) = self.gic_mut() {
@@ -771,11 +766,9 @@ impl Machine {
 
 /// Whether the interrupt controller of a machine can be made as asked for.
 fn check_interrupts(config: &Config) -> Result<(), String> {
-    let mut gics = config.devices.iter().filter_map(|device| match &device.2 {
-        Device::Gic(gic) => Some(gic),
-        _ => None,
-    });
-    let wires = gics.next().map_or(&[][..], |gic| &gic.wires);
+    let devices = config.devices.iter();
+    let mut gics = devices.filter_map(|(_, _, device)| device.controller());
+    let wires = gics.next().map_or(&[][..], |gic| gic.wires());
     if wires.iter().any(|wire| wire.0 >= SPIS) {
         return Err(format!("a GIC has the SPIs 0 to {}", SPIS - 1));
     }

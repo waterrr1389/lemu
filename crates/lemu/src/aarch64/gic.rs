@@ -15,32 +15,14 @@
 //!   the same SGI that from the lowest processor.
 //! - Halfwords can be accessed where bytes can. Any other size is an error.
 
+use super::interrupts::{
+    COUNT, Controller, FIRST_SPI, LEAST_POINT, NONE, PRIORITY, PRIVATE_SET, Priorities, SGI_SET,
+    SPI_SET, SPIS, Signal, States, bit, word,
+};
 use crate::device::{Loaded, Stored};
 
-/// Interrupts: 16 SGIs, 16 PPIs and 64 SPIs.
-const COUNT: u32 = 96;
-/// The first SPI.
-const FIRST_SPI: u32 = 32;
-/// How many SPIs there are.
-pub(super) const SPIS: u8 = (COUNT - FIRST_SPI) as u8;
-
-// Sets of interrupts are numbers with a bit for each.
-const SGI_SET: u128 = 0xffff;
-/// Those that each processor has for itself.
-const PRIVATE_SET: u128 = 0xffff_ffff;
-const SPI_SET: u128 = ((1 << COUNT) - 1) & !PRIVATE_SET;
-
-/// There is no interrupt to acknowledge.
-const NONE: u32 = 1023;
 /// There is one of group 1, which the register is not for.
 const OTHER_GROUP: u32 = 1022;
-
-/// Bits of a priority that exist.
-const PRIORITY: u8 = 0xf8;
-/// The priority of a processor that handles no interrupt.
-const IDLE: u8 = 0xff;
-/// The least binary point.
-const LEAST_POINT: u8 = 2;
 
 // Offsets in the distributor. Registers with a bit for each interrupt take 0x80
 // bytes each.
@@ -103,7 +85,7 @@ const INTERFACE_BITS: u32 = 0x3ff;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Gic {
     /// Number of the SPI and address of the device, for each that is connected.
-    pub(super) wires: Vec<(u8, u64)>,
+    wires: Vec<(u8, u64)>,
     /// The groups that are forwarded to the processors.
     control: u32,
     /// The SPIs, which all processors have in common.
@@ -120,18 +102,6 @@ pub struct Gic {
     cores: Vec<Core>,
 }
 
-/// States of interrupts, as sets.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct States {
-    /// Those in group 1.
-    groups: u128,
-    enabled: u128,
-    /// Those that stay pending until they are acknowledged, whatever the device
-    /// does: after an edge, or because a program said so.
-    latched: u128,
-    active: u128,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Core {
     /// The SGIs and PPIs.
@@ -141,12 +111,7 @@ struct Core {
     senders: [u8; 16],
     /// GICC_CTLR.
     control: u32,
-    /// Only what is more important than this is signalled.
-    mask: u8,
-    /// The binary points for group 0 and group 1.
-    points: [u8; 2],
-    /// The priorities in use for each group, with a bit for each.
-    running: [u32; 2],
+    interface: Priorities,
 }
 
 impl Default for Core {
@@ -159,56 +124,21 @@ impl Default for Core {
             priorities: [0; FIRST_SPI as usize],
             senders: [0; 16],
             control: 0,
-            mask: 0,
-            points: [LEAST_POINT, LEAST_POINT + 1],
-            running: [0; 2],
+            interface: Priorities::default(),
         }
     }
-}
-
-/// What a processor is told.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Signal {
-    /// The interrupt.
-    pub id: u8,
-    /// It is an FIQ, and not an IRQ.
-    pub fast: bool,
-}
-
-fn bit(id: u32) -> u128 {
-    1 << id
-}
-
-/// The bits of 32 interrupts, of those that begin at the `index`th such group.
-fn word(set: u128, index: u64) -> u32 {
-    set.checked_shr(32 * index as u32).unwrap_or(0) as u32
 }
 
 impl Core {
-    /// The bits of a priority that count for whether an interrupt can come during
-    /// another one (`GIC_PriorityMask`).
-    fn grouping(&self, group: usize) -> u8 {
-        let point = match group {
-            1 if self.control & CBPR == 0 => self.points[1] - 1,
-            _ => self.points[0],
-        };
-        (0xff00_u16 >> (7 - point)) as u8
-    }
-
-    /// The priority of what the processor handles.
-    fn running(&self) -> u8 {
-        match self.running[0] | self.running[1] {
-            0 => IDLE,
-            running => (running.trailing_zeros() as u8) << PRIORITY.trailing_zeros(),
-        }
+    /// The binary point of group 0 is that of both groups.
+    fn has_common_point(&self) -> bool {
+        self.control & CBPR != 0
     }
 
     /// Whether an interrupt of this group and priority is signalled.
     fn signals(&self, group: usize, priority: u8) -> bool {
-        let running = self.running();
-        self.control >> group & 1 == 1
-            && priority < self.mask
-            && (running == IDLE || priority < running & self.grouping(group))
+        let common = self.has_common_point();
+        self.control >> group & 1 == 1 && self.interface.signals(group, priority, common)
     }
 }
 
@@ -236,19 +166,6 @@ impl Gic {
     /// The processors that there are, with a bit for each.
     fn present(&self) -> u8 {
         u8::MAX >> (8 - self.cores.len())
-    }
-
-    /// Takes note of the devices that ask for an interrupt now, with a bit for
-    /// each SPI.
-    pub(super) fn look(&mut self, asking: u64) {
-        let asking = u128::from(asking) << FIRST_SPI;
-        self.shared.latched |= asking & !self.asking & self.edges;
-        self.asking = asking;
-    }
-
-    /// Makes an SPI pending until it is acknowledged.
-    pub(super) fn raise(&mut self, spi: u8) {
-        self.shared.latched |= bit(FIRST_SPI + u32::from(spi));
     }
 
     /// The interrupts that are pending, active or not, with the SGIs and PPIs of one
@@ -302,16 +219,6 @@ impl Gic {
         (self.control >> group & 1 == 1).then_some((id, group, priority))
     }
 
-    /// What a processor is told now.
-    pub(super) fn signal(&self, core: usize, timers: u128) -> Option<Signal> {
-        let (id, group, priority) = self.best(core, timers)?;
-        let core = &self.cores[core];
-        core.signals(group, priority).then_some(Signal {
-            id: id as u8,
-            fast: group == 0 && core.control & FIQ_EN != 0,
-        })
-    }
-
     /// What GICC_IAR or GICC_HPPIR show of an interrupt, or their aliases for
     /// group 1. The first of the two is whether that is the interrupt itself.
     fn shown(core: &Core, id: u32, group: usize, alias: bool) -> (bool, u32) {
@@ -343,8 +250,8 @@ impl Gic {
         let (is_it, shown) = Self::shown(state, id, group, alias);
         if is_it {
             let core = &mut self.cores[core];
-            let level = (priority & core.grouping(group)) >> PRIORITY.trailing_zeros();
-            core.running[group] |= 1 << level;
+            let common = core.has_common_point();
+            core.interface.begin(group, priority, common);
             if let Some(senders) = core.senders.get_mut(id as usize) {
                 *senders &= *senders - 1;
             }
@@ -375,8 +282,7 @@ impl Gic {
         if alias && group == 0 {
             return;
         }
-        let running = &mut state.running[group];
-        *running &= running.wrapping_sub(1);
+        state.interface.end(group);
         if state.control & EOI_MODE == 0 {
             self.deactivate(core, id);
         }
@@ -549,13 +455,13 @@ impl Gic {
         let state = &self.cores[core];
         match offset {
             CTLR => state.control,
-            PMR => state.mask.into(),
-            BPR => state.points[0].into(),
-            ABPR => state.points[1].into(),
-            RPR => state.running().into(),
+            PMR => state.interface.mask.into(),
+            BPR => state.interface.points[0].into(),
+            ABPR => state.interface.points[1].into(),
+            RPR => state.interface.running().into(),
             // Group 1 would have registers of its own, which there are only with
             // the Security Extensions.
-            APR0 => state.running[0],
+            APR0 => state.interface.running[0],
             // Version 2, of nobody.
             IIDR => 2 << 16,
             IAR | AIAR => self.acknowledge(core, timers, offset == AIAR),
@@ -568,15 +474,40 @@ impl Gic {
         let state = &mut self.cores[core];
         match offset {
             CTLR => state.control = value & INTERFACE_BITS,
-            PMR => state.mask = value as u8 & PRIORITY,
-            BPR => state.points[0] = (value as u8 & 7).max(LEAST_POINT),
-            ABPR => state.points[1] = (value as u8 & 7).max(LEAST_POINT + 1),
-            APR0 => state.running[0] = value,
+            PMR => state.interface.mask = value as u8 & PRIORITY,
+            BPR => state.interface.points[0] = (value as u8 & 7).max(LEAST_POINT),
+            ABPR => state.interface.points[1] = (value as u8 & 7).max(LEAST_POINT + 1),
+            APR0 => state.interface.running[0] = value,
             EOIR | AEOIR => self.end(core, value, offset == AEOIR),
             // Without EOImode this is UNPREDICTABLE, and does nothing.
             DIR if state.control & EOI_MODE != 0 => self.deactivate(core, value & 0x3ff),
             _ => {}
         }
+    }
+}
+
+impl Controller for Gic {
+    fn wires(&self) -> &[(u8, u64)] {
+        &self.wires
+    }
+
+    fn signal(&self, core: usize, timers: u128) -> Option<Signal> {
+        let (id, group, priority) = self.best(core, timers)?;
+        let core = &self.cores[core];
+        core.signals(group, priority).then_some(Signal {
+            id: id as u8,
+            fast: group == 0 && core.control & FIQ_EN != 0,
+        })
+    }
+
+    fn look(&mut self, asking: u64) {
+        let asking = u128::from(asking) << FIRST_SPI;
+        self.shared.latched |= asking & !self.asking & self.edges;
+        self.asking = asking;
+    }
+
+    fn raise(&mut self, spi: u8) {
+        self.shared.latched |= bit(FIRST_SPI + u32::from(spi));
     }
 }
 

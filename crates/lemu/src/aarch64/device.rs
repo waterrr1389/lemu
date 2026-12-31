@@ -1,6 +1,7 @@
 //! Devices as plain state. Copying a machine copies them, and what they learn
 //! from outside comes through [`Input`](super::Input).
 
+use super::interrupts::Controller;
 pub use super::{gic::Gic, pl011::Pl011};
 use crate::{
     Disk,
@@ -35,6 +36,21 @@ impl Device {
     pub(super) fn connect(&mut self, cores: u8) {
         if let Self::Gic(gic) = self {
             gic.connect(cores);
+        }
+    }
+
+    /// It as an interrupt controller, if it is one.
+    pub(super) fn controller(&self) -> Option<&dyn Controller> {
+        match self {
+            Self::Gic(gic) => Some(gic),
+            Self::External | Self::Uart(_) | Self::Disk(_) => None,
+        }
+    }
+
+    pub(super) fn controller_mut(&mut self) -> Option<&mut dyn Controller> {
+        match self {
+            Self::Gic(gic) => Some(gic),
+            Self::External | Self::Uart(_) | Self::Disk(_) => None,
         }
     }
 

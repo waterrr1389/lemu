@@ -13,6 +13,7 @@ mod explain;
 mod gic;
 pub mod inst;
 mod interpreter;
+mod interrupts;
 mod machine;
 mod paging;
 mod pl011;

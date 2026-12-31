@@ -20,10 +20,8 @@ pub(super) fn device_tree(config: &Config, initrd: Option<&Range<u64>>) -> Vec<u
         let is_uart = |device: &&_| matches!(device, (_, _, Device::Uart(_)));
         config.devices.iter().filter(is_uart)
     };
-    let wires = config.devices.iter().find_map(|device| match &device.2 {
-        Device::Gic(gic) => Some(&gic.wires[..]),
-        _ => None,
-    });
+    let mut devices = config.devices.iter();
+    let wires = devices.find_map(|(_, _, device)| Some(device.controller()?.wires()));
     let interrupt = |tree: &mut Tree, addr: u64| {
         let mut wires = wires.unwrap_or_default().iter();
         if let Some(&(spi, _)) = wires.find(|wire| wire.1 == addr) {
