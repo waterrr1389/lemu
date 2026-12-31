@@ -90,9 +90,9 @@ fn functions() -> Vec<(String, Function)> {
     all
 }
 
-/// Set `TESTFLOAT_GEN` to the program `testfloat_gen` of Release 3e, built with
-/// SoftFloat for RISC-V (`SPECIALIZE_TYPE=RISCV`), and `TESTFLOAT_LEVEL` to 2
-/// for its long run.
+/// Set `TESTFLOAT_GEN` to the absolute path of the program that
+/// `float/build-testfloat.sh` builds, `testfloat_gen` with the rules of RISC-V,
+/// and `TESTFLOAT_LEVEL` to 2 for its long run.
 #[test]
 #[ignore = "needs Berkeley TestFloat"]
 fn results_and_flags_are_those_of_testfloat() {
