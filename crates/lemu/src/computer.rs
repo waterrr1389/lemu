@@ -6,7 +6,7 @@
 //! to people or takes from them is in [`Inspect`], and a machine's own type
 //! offers more.
 
-use crate::{Observer, Step, Trap};
+use crate::{Disk, Observer, Step, Trap};
 use std::ops::Range;
 
 /// Why a machine is not running.
@@ -62,6 +62,28 @@ pub struct Screen {
     pub pixels: Vec<u32>,
     /// How many pictures the program has declared complete so far.
     pub frames: u64,
+}
+
+/// An instruction as assembly text, in its parts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asm {
+    /// The operation, such as `addi`. Common special cases have the names that
+    /// assemblers know, such as `li` or `ret`.
+    pub mnemonic: String,
+    /// Its operands, separated by commas; may be empty.
+    pub operands: String,
+    /// Destination of a direct branch or jump.
+    pub target: Option<u64>,
+}
+
+impl std::fmt::Display for Asm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.mnemonic)?;
+        if !self.operands.is_empty() {
+            write!(f, " {}", self.operands)?;
+        }
+        Ok(())
+    }
 }
 
 /// Names and conventions of an instruction set, for those who show a machine or
@@ -328,9 +350,12 @@ pub trait Inspect: Computer {
     /// Bytes of the instruction whose lowest 16 bits are `first`. What is no
     /// instruction has the length of one, too.
     fn instruction_len(&self, first: u16) -> u8;
-    /// The instruction `raw` at `pc` in assembly. `name` tells what the
-    /// address that it jumps to is called.
-    fn disassemble(&self, raw: u32, pc: u64, name: impl FnOnce(u64) -> Option<String>) -> String;
+    /// The instruction `raw` at `pc` in assembly, or its bytes as data if there
+    /// is no such instruction. `name` tells what the address that it jumps to
+    /// is called.
+    fn disassemble(&self, raw: u32, pc: u64, name: impl FnOnce(u64) -> Option<String>) -> Asm;
+    /// The register that is always zero, if the instruction set has one.
+    fn zero_register(&self) -> Option<u8>;
     /// The level of privilege that a hart is in. A higher one may do more.
     fn level_of(&self, hart: u8) -> u8;
     /// Why a hart makes no step when it would be its turn. `None` if it does.
@@ -344,8 +369,11 @@ pub trait Inspect: Computer {
     fn time(&self) -> u64;
     /// Whether it has a serial line, which takes characters one by one.
     fn has_serial(&self) -> bool;
-    /// Whether it has a disk with something on it.
-    fn has_disk(&self) -> bool;
+    /// The disk, if the machine has one with something on it. Of several, the
+    /// first.
+    fn disk(&self) -> Option<&Disk>;
+    /// The RAM, as ascending ranges of addresses.
+    fn memory(&self) -> impl Iterator<Item = Range<u64>>;
     /// The input that is the value for a load that waits.
     fn answer(value: u64) -> Self::Input;
     /// The input that is a character for the serial line.

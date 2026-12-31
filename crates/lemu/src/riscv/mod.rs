@@ -21,7 +21,7 @@ mod semantics;
 mod uart;
 mod virt;
 
-pub use assembly::{Asm, FLOAT_REGISTERS, REGISTERS, disassemble};
+pub use assembly::{FLOAT_REGISTERS, REGISTERS, disassemble};
 pub use board::Board;
 pub use csr::{csr_name, csr_number};
 pub use device::Device;

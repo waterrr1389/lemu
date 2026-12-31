@@ -38,7 +38,7 @@ pub fn instruction<C: Target>(
     }
     let raw = u32::from_le_bytes(bytes);
     let asm = machine.disassemble(raw, addr, |to| symbols.label(to));
-    Some((raw, len, asm))
+    Some((raw, len, asm.to_string()))
 }
 
 /// `0x80000010 <main+0x4>  addi sp, sp, -16`
@@ -148,7 +148,8 @@ pub fn step<C: Target>(done: &Done<C>, symbols: &Symbols) -> String {
     let machine = done.machine();
     let symbols = machine.scope(symbols);
     let asm = step.inst.map_or(String::new(), |(raw, _)| {
-        machine.disassemble(raw, step.pc, |to| symbols.label(to))
+        let asm = machine.disassemble(raw, step.pc, |to| symbols.label(to));
+        asm.to_string()
     });
     let place = place(step.pc, &symbols);
     let effects = effects(step, machine, &symbols);

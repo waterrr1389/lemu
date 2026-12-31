@@ -516,7 +516,9 @@ impl<'a> Round<'a> {
             Stop::Fault(_) => Stop::Fault(()),
             _ => Stop::Limit,
         };
-        let text = last.inst.map(|raw| disassemble(raw, pc, |_| None));
+        let text = last
+            .inst
+            .map(|raw| disassemble(raw, pc, |_| None).to_string());
         self.history.push(format!(
             "EL{} {pc:#x}: {:32} {:x?}",
             before.exception_level(),

@@ -6,6 +6,7 @@ use super::{
     float,
     inst::{Alu, CsrOp, Format, Fpu, Inst, Op, Sources, System, Test, Width, instruction_len},
 };
+use crate::Asm;
 
 /// ABI names of the registers, by number.
 pub const REGISTERS: [&str; 32] = [
@@ -32,28 +33,6 @@ pub(super) const ALL_REGISTERS: [&str; 64] = {
     }
     all
 };
-
-/// A disassembled instruction.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Asm {
-    /// The operation, such as `addi`. Common special cases have the names that
-    /// assemblers know, such as `li` or `ret`.
-    pub mnemonic: String,
-    /// Its operands, separated by commas; may be empty.
-    pub operands: String,
-    /// Destination of a direct branch or jump.
-    pub target: Option<u64>,
-}
-
-impl std::fmt::Display for Asm {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.mnemonic)?;
-        if !self.operands.is_empty() {
-            write!(f, " {}", self.operands)?;
-        }
-        Ok(())
-    }
-}
 
 /// The instruction in the low bits of `raw`, or its bytes as data if there is
 /// no such instruction. See [`Inst::disassemble`].

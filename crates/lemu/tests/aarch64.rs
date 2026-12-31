@@ -664,7 +664,7 @@ fn agrees_with_other_disassemblers() {
     let mut wrong = vec![];
     let theirs = objdump.into_iter().zip(llvm_ours).zip(llvm_all);
     for (i, (&raw, ((objdump, llvm), llvm_all))) in words.iter().zip(theirs).enumerate() {
-        let ours = disassemble(raw, BASE + i as u64 * 4, |_| None);
+        let ours = disassemble(raw, BASE + i as u64 * 4, |_| None).to_string();
         let case = Case {
             raw,
             ours: Some(ours).filter(|text| *text != format!(".word {raw:#010x}")),

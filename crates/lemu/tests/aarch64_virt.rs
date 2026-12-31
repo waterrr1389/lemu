@@ -478,7 +478,7 @@ fn inputs_that_nothing_takes_change_nothing() {
         assert!(!virt.send(input) && virt == before);
         assert!(virt.refusal(&input).contains(reason));
     }
-    assert!(virt.has_serial() && !virt.has_disk());
+    assert!(virt.has_serial() && virt.disk().is_none());
     let mut bare = machine(&[]);
     assert!(!bare.has_serial() && !bare.send(Input::Serial(1)));
     assert!(bare.refusal(&Input::Serial(1)).contains("no serial line"));

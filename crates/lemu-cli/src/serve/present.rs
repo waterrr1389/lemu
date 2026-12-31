@@ -152,7 +152,7 @@ pub fn step<C: Target>(subject: &Subject<C>, done: &Done<C>) -> Value {
     if let Some((raw, _)) = step.inst {
         let label = |to| symbols.label(to);
         let text = machine.disassemble(raw, step.pc, label);
-        result.insert("instruction".into(), text.into());
+        result.insert("instruction".into(), text.to_string().into());
     }
     let values = |values: Vec<(String, u64)>| -> Value {
         let values = values.into_iter().map(|(name, value)| (name, hex(value)));

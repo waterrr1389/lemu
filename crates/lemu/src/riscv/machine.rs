@@ -17,9 +17,9 @@ use super::{
     pmp::Use,
 };
 use crate::{
-    Boot, Computer, Explanation, Flow, Idle, Inspect, Isa, Observer, OnHart, Page, Program,
-    STEPS_PER_TICK, SavedInput, Screen, Snapshot, Source, Step, Stop, Trap, Turns, aside::Aside,
-    memory::Ram, turns::Order,
+    Asm, Boot, Computer, Disk, Explanation, Flow, Idle, Inspect, Isa, Observer, OnHart, Page,
+    Program, STEPS_PER_TICK, SavedInput, Screen, Snapshot, Source, Step, Stop, Trap, Turns,
+    aside::Aside, memory::Ram, turns::Order,
 };
 use std::{collections::VecDeque, fmt, ops::Range};
 
@@ -1006,8 +1006,12 @@ impl Inspect for Machine {
         instruction_len(first)
     }
 
-    fn disassemble(&self, raw: u32, pc: u64, name: impl FnOnce(u64) -> Option<String>) -> String {
-        disassemble(raw, pc, self.xlen, name).to_string()
+    fn disassemble(&self, raw: u32, pc: u64, name: impl FnOnce(u64) -> Option<String>) -> Asm {
+        disassemble(raw, pc, self.xlen, name)
+    }
+
+    fn zero_register(&self) -> Option<u8> {
+        Some(0)
     }
 
     fn level_of(&self, hart: u8) -> u8 {
@@ -1037,9 +1041,16 @@ impl Inspect for Machine {
         devices.any(|(_, device)| matches!(device, Device::Uart(_)))
     }
 
-    fn has_disk(&self) -> bool {
+    fn disk(&self) -> Option<&Disk> {
         let mut devices = self.devices();
-        devices.any(|(_, device)| matches!(device, Device::Disk(disk) if disk.size().is_some()))
+        devices.find_map(|(_, device)| match device {
+            Device::Disk(disk) if disk.size().is_some() => Some(disk),
+            _ => None,
+        })
+    }
+
+    fn memory(&self) -> impl Iterator<Item = Range<u64>> {
+        Self::memory(self)
     }
 
     fn answer(value: u64) -> Input {

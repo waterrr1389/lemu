@@ -43,7 +43,7 @@ fn with_harts(harts: u8) -> Machine {
     };
     assert!(config.insert_disk(&image));
     let mut machine = Machine::new(config).unwrap();
-    assert!(machine.has_disk());
+    assert!(machine.disk().is_some());
     for (offset, value) in [
         (0x70, 0),
         (0x70, 3),

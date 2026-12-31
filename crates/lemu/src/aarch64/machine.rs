@@ -15,9 +15,9 @@ use super::{
     },
 };
 use crate::{
-    Boot, Computer, Explanation, Flow, Idle, Inspect, InstructionSet, Isa, Observer, Page, Program,
-    STEPS_PER_TICK, SavedInput, Snapshot, Source, Step, Stop, Trap, Turns, aside::Aside,
-    memory::Ram, turns::Order,
+    Asm, Boot, Computer, Disk, Explanation, Flow, Idle, Inspect, InstructionSet, Isa, Observer,
+    Page, Program, STEPS_PER_TICK, SavedInput, Snapshot, Source, Step, Stop, Trap, Turns,
+    aside::Aside, memory::Ram, turns::Order,
 };
 use std::{collections::VecDeque, fmt, ops::Range};
 
@@ -1070,8 +1070,14 @@ impl Inspect for Machine {
         4
     }
 
-    fn disassemble(&self, raw: u32, pc: u64, name: impl FnOnce(u64) -> Option<String>) -> String {
-        disassemble(raw, pc, name).to_string()
+    fn disassemble(&self, raw: u32, pc: u64, name: impl FnOnce(u64) -> Option<String>) -> Asm {
+        disassemble(raw, pc, name)
+    }
+
+    // Register 31 is the stack pointer here; where an instruction means zero
+    // by that number, no register is read.
+    fn zero_register(&self) -> Option<u8> {
+        None
     }
 
     fn level_of(&self, hart: u8) -> u8 {
@@ -1101,9 +1107,16 @@ impl Inspect for Machine {
         devices.any(|(_, device)| matches!(device, Device::Uart(_)))
     }
 
-    fn has_disk(&self) -> bool {
+    fn disk(&self) -> Option<&Disk> {
         let mut devices = self.devices();
-        devices.any(|(_, device)| matches!(device, Device::Disk(disk) if disk.size().is_some()))
+        devices.find_map(|(_, device)| match device {
+            Device::Disk(disk) if disk.size().is_some() => Some(disk),
+            _ => None,
+        })
+    }
+
+    fn memory(&self) -> impl Iterator<Item = Range<u64>> {
+        Self::memory(self)
     }
 
     fn answer(value: u64) -> Input {

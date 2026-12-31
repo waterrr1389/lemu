@@ -8,13 +8,18 @@ use super::{
     },
     sysreg,
 };
+use crate::Asm;
 
 /// The instruction `raw` at address `pc`, or its bytes as data if there is no
 /// such instruction. `name` may give a name to the destination of a branch,
 /// which is otherwise shown as a number.
-pub fn disassemble(raw: u32, pc: u64, name: impl FnOnce(u64) -> Option<String>) -> String {
+pub fn disassemble(raw: u32, pc: u64, name: impl FnOnce(u64) -> Option<String>) -> Asm {
     let Some(inst) = Inst::decode(raw) else {
-        return format!(".word {raw:#010x}");
+        return Asm {
+            mnemonic: ".word".into(),
+            operands: format!("{raw:#010x}"),
+            target: None,
+        };
     };
     let branches = matches!(
         inst.op,
@@ -27,7 +32,13 @@ pub fn disassemble(raw: u32, pc: u64, name: impl FnOnce(u64) -> Option<String>) 
     .wrapping_add(inst.imm);
     let label = branches.then(|| name(target)).flatten();
     let label = label.unwrap_or_else(|| format!("{target:#x}"));
-    inst.alias().unwrap_or_else(|| inst.plain(&label))
+    let text = inst.alias().unwrap_or_else(|| inst.plain(&label));
+    let (mnemonic, operands) = text.split_once(' ').unwrap_or((&text, ""));
+    Asm {
+        mnemonic: mnemonic.into(),
+        operands: operands.into(),
+        target: branches.then_some(target),
+    }
 }
 
 /// Conditions, by number.
@@ -657,13 +668,16 @@ mod tests {
             (0xd538_0440, "mrs x0, s3_0_c0_c4_2"),
             (0x0000_0000, ".word 0x00000000"),
         ] {
-            assert_eq!(disassemble(raw, 0x8000_0000, |_| None), expected);
+            assert_eq!(
+                disassemble(raw, 0x8000_0000, |_| None).to_string(),
+                expected
+            );
         }
     }
 
     #[test]
     fn branches_name_their_destination() {
-        let show = |raw, pc| disassemble(raw, pc, |to| Some(format!("<{to:x}>")));
+        let show = |raw, pc| disassemble(raw, pc, |to| Some(format!("<{to:x}>"))).to_string();
         assert_eq!(show(0x97ff_ffff, 0x8000_0000), "bl <7ffffffc>");
         assert_eq!(show(0xb400_0040, 0), "cbz x0, <8>");
         assert_eq!(show(0x17ff_ffff, 0), "b <fffffffffffffffc>");

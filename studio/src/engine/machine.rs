@@ -1,8 +1,8 @@
 //! Questions a window asks a RISC-V machine.
 
 use lemu::{
-    Computer, OnHart,
-    riscv::{self, Asm, Board, Device, Machine},
+    Asm, Computer, OnHart,
+    riscv::{self, Board, Device, Machine},
 };
 use std::time::Duration;
 

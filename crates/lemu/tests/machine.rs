@@ -546,13 +546,15 @@ fn a_machine_answers_for_its_harts_only() {
 
 /// What somebody learns who shows a machine without knowing its instruction set.
 fn shown<C: Inspect>(machine: &C) -> (u8, Option<Idle>, u64, bool, bool, String) {
-    let add = machine.disassemble(0x0015_0513, RAM_BASE, |_| None);
+    let add = machine
+        .disassemble(0x0015_0513, RAM_BASE, |_| None)
+        .to_string();
     (
         machine.level_of(0),
         machine.idle_of(0),
         machine.time(),
         machine.has_serial(),
-        machine.has_disk(),
+        machine.disk().is_some(),
         add,
     )
 }
@@ -575,7 +577,7 @@ fn a_machine_tells_those_who_show_it_what_its_type_tells() {
     assert!(config.insert_disk(&[1; 512]));
     let m = machine(config, &[]);
     assert_eq!(shown(&m), (3, None, 0, true, true, add));
-    assert!(!machine(Config::virt(), &[]).has_disk());
+    assert!(machine(Config::virt(), &[]).disk().is_none());
 
     let one = 1.0_f64.to_bits();
     assert_eq!(Machine::float_text(one), lemu::riscv::float::text(one));

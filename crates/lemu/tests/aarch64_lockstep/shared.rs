@@ -409,7 +409,9 @@ impl Round<'_> {
         let pc = before.pc();
         let mut last = Last::default();
         let stop = self.machine.run_with(1, &mut last);
-        let text = last.inst.map(|raw| disassemble(raw, pc, |_| None));
+        let text = last
+            .inst
+            .map(|raw| disassemble(raw, pc, |_| None).to_string());
         self.history.push(format!(
             "{hart} {pc:#x}: {:32} {:x?}",
             text.as_deref().unwrap_or("-"),

@@ -358,7 +358,7 @@ impl Console {
         let serial = run.machine().has_serial();
         // An operating system never ends, and its timer never lets it wait. Without
         // a terminal, nothing may depend on how fast the host is.
-        let system = run.machine().has_disk() && open && io::stdin().is_terminal();
+        let system = run.machine().disk().is_some() && open && io::stdin().is_terminal();
         let pace = if options.realtime || options.screen {
             Some(Pace::Everything)
         } else {

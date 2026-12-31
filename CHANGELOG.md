@@ -35,9 +35,10 @@ may change the interface.
 - `Observer::start_hart` and `Step::started` tell that a step has started another
   hart, of which the registers begin there.
 - `Inspect` tells what those need who show and drive any kind of machine: the
-  length and the assembly of an instruction, the level of a hart and why it rests,
-  the clock, whether there is a serial line or a disk, the inputs that every
-  machine takes, and why one was refused.
+  length of an instruction and its assembly in parts, the register that is always
+  zero, the level of a hart and why it rests, the clock, the RAM, the disk,
+  whether there is a serial line, the inputs that every machine takes, and why
+  one was refused.
 - `Computer::resumed_stack_pointer_of`, for machines whose traps change the
   stack pointer: calls are followed by the one that the return from a trap
   restores.
@@ -67,6 +68,11 @@ may change the interface.
 - Breaking: `screen` is a method of the new trait `Inspect` instead of
   `Computer`, which keeps only what the library itself calls. Bring
   `lemu::Inspect` into scope to call it.
+- Breaking: `riscv::Asm` is `lemu::Asm`, since an instruction of every kind of
+  machine has a mnemonic, operands and, if it branches, a destination.
+  `aarch64::disassemble` gives one instead of a string.
+- Breaking: `Inspect::disassemble` gives an `Asm` instead of a string, and
+  `Inspect::disk` gives the disk where `has_disk` told whether there is one.
 
 ## 0.2.1 - 2026-12-30
 
