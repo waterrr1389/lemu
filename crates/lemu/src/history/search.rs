@@ -63,6 +63,14 @@ impl Location {
         }
     }
 
+    /// Whether it belongs to this hart.
+    fn is_of(&self, of: u8) -> bool {
+        match *self {
+            Self::Register { hart, .. } | Self::Control { hart, .. } => hart == of,
+            Self::Memory { .. } => false,
+        }
+    }
+
     /// Whether an edit gives this location a value, perhaps the one it had.
     pub fn changed_by<C: Computer>(&self, edit: &Edit, computer: &C) -> bool {
         match (self, edit) {
@@ -109,6 +117,8 @@ enum Effect<'a> {
     /// Hart and number.
     Register(u8, u8),
     Control(u8, u16),
+    /// The hart that was started. All of its registers have new values.
+    Start(u8),
     Access(&'a Access),
     Disk(&'a DiskTransfer),
 }
@@ -127,6 +137,10 @@ impl<C: Computer, F: Fn(Effect) -> bool> Observer<C> for LastStep<F> {
     #[inline]
     fn fetch(&mut self, pc: u64, _: u32, _: u8) {
         self.does |= (self.matches)(Effect::Fetch(pc));
+    }
+    #[inline]
+    fn start_hart(&mut self, hart: u8, _: u64) {
+        self.does |= (self.matches)(Effect::Start(hart));
     }
     #[inline]
     fn trap(&mut self, trap: Trap, _: u64) {
@@ -430,6 +444,7 @@ impl<C: Computer> Recording<C> {
             Effect::Control(hart, index) => {
                 location == Location::Control { hart, index }.whole(computer)
             }
+            Effect::Start(hart) => location.is_of(hart),
             Effect::Access(access) => location.written_by(access),
             _ => false,
         });
@@ -557,6 +572,7 @@ impl<C: Computer> Search<C> {
             Sought::Write(location) => self.run_for(steps, |effect| match effect {
                 Effect::Register(hart, index) => location == Location::Register { hart, index },
                 Effect::Control(hart, index) => location == Location::Control { hart, index },
+                Effect::Start(hart) => location.is_of(hart),
                 Effect::Access(access) => location.written_by(access),
                 _ => false,
             }),

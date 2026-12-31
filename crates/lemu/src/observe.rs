@@ -30,6 +30,11 @@ pub trait Observer<C: ?Sized> {
     fn hart(&mut self, hart: u8, pc: u64) {
         let _ = (hart, pc);
     }
+    /// The step has started another hart, which was off and goes on at `pc`. All of its
+    /// registers and control registers have new values, which nothing else tells.
+    fn start_hart(&mut self, hart: u8, pc: u64) {
+        let _ = (hart, pc);
+    }
     /// The instruction at `pc` is executed. `raw` holds its first bytes, as
     /// many as it has up to four, in the low bits.
     fn fetch(&mut self, pc: u64, raw: u32, len: u8) {
@@ -163,6 +168,9 @@ pub struct Step {
     pub controls: Vec<(u16, u64)>,
     /// The exception that ended it, or the interrupt that it consisted of.
     pub trap: Option<Trap>,
+    /// The hart that it started, and the address at which that one goes on. See
+    /// [`Observer::start_hart`].
+    pub started: Option<(u8, u64)>,
     /// Where execution continues.
     pub next: u64,
 }
@@ -191,6 +199,9 @@ impl Step {
 impl<C: ?Sized> Observer<C> for Step {
     fn hart(&mut self, hart: u8, pc: u64) {
         (self.hart, self.pc) = (hart, pc);
+    }
+    fn start_hart(&mut self, hart: u8, pc: u64) {
+        self.started = Some((hart, pc));
     }
     fn fetch(&mut self, _: u64, raw: u32, len: u8) {
         self.inst = Some((raw, len));

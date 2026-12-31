@@ -257,6 +257,10 @@ impl<C: Computer> Observer<C> for Digests {
     fn fetch(&mut self, _: u64, raw: u32, _: u8) {
         self.add(raw.into());
     }
+    fn start_hart(&mut self, hart: u8, pc: u64) {
+        self.add(hart.into());
+        self.add(pc);
+    }
     fn register(&mut self, index: u8, value: u64) {
         self.add(index.into());
         self.add(value);

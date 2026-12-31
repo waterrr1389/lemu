@@ -120,6 +120,8 @@ struct Index {
     disk: Vec<(u32, DiskTransfer)>,
     controls: Vec<(u32, u16, u64)>,
     traps: Vec<(u32, Trap)>,
+    /// The harts that were started, and where they go on, by step.
+    starts: Vec<(u32, (u8, u64))>,
     /// Steps whose next record does not tell where they continued, because an
     /// edit moved the program counter or another hart came next, with that
     /// address.
@@ -200,6 +202,7 @@ impl Index {
             controls: vec![],
             disk: vec![],
             traps: vec![],
+            starts: vec![],
             moved: vec![],
             register_values: vec![vec![]; usize::from(computer.harts()) * isa.registers.len()],
             registers_of_hart: isa.registers.len(),
@@ -286,6 +289,12 @@ impl Index {
         }
         self.visits.entry(self.pc).or_default().push(position);
 
+        let started = self.starts.last().copied();
+        let started = started.filter(|start| start.0 == step as u32);
+        if let Some((_, (hart, pc))) = started {
+            self.start_hart(computer, hart, pc);
+        }
+
         let inst = self.inst.take();
         let (raw, len) = inst.unwrap_or((0, 0));
         self.steps.push(Record {
@@ -333,6 +342,33 @@ impl Index {
         }
     }
 
+    /// Notes that the step that just completed has started a hart, and with it given
+    /// all of its registers a value.
+    fn start_hart<C: Computer>(&mut self, computer: &C, hart: u8, pc: u64) {
+        let step = self.steps.len();
+        let time = Time::after_step(step);
+        for register in 0..self.registers_of_hart as u8 {
+            let place = self.register_place(hart, register).expect("it exists");
+            let value = computer.register_of(hart, register);
+            self.register_values[place].push((time, value));
+        }
+        for (control, _) in computer.controls() {
+            let control = computer.whole(control);
+            let value = computer.control_of(hart, control).unwrap_or(0);
+            let values = self
+                .control_values
+                .entry(control_key(hart, control))
+                .or_default();
+            if values.last().is_none_or(|last| last.0 != time) {
+                values.push((time, value));
+            }
+        }
+        let stack_pointer = computer.register_of(hart, self.stack_pointer);
+        self.stacks.jump(hart, stack_pointer);
+        self.calls.start_hart(hart, pc, self.base + step as u64 + 1);
+        self.name(pc);
+    }
+
     /// Remembers an entered function that has no symbol.
     fn name(&mut self, func: u64) {
         if self.symbols.function_at(func).is_none()
@@ -375,6 +411,7 @@ impl Index {
         let controls = self.controls.partition_point(|c| c.0 < at);
         let disk = self.disk.partition_point(|d| d.0 < at);
         let trap = self.traps.binary_search_by_key(&at, |t| t.0).ok();
+        let started = self.starts.binary_search_by_key(&at, |s| s.0).ok();
         Step {
             hart: record.hart,
             pc: record.pc,
@@ -392,6 +429,7 @@ impl Index {
                 .map(|&(_, control, value)| (control, value))
                 .collect(),
             trap: trap.map(|t| self.traps[t].1),
+            started: started.map(|s| self.starts[s].1),
             next: match self.moved.binary_search_by_key(&at, |m| m.0) {
                 Ok(moved) => self.moved[moved].1,
                 Err(_) => self.steps.get(i + 1).map_or(self.pc, |s| s.pc),
@@ -512,6 +550,9 @@ impl<C: Computer> Observer<C> for Index {
     // before the question.
     fn fetch(&mut self, _: u64, raw: u32, len: u8) {
         self.inst = Some((raw, len));
+    }
+    fn start_hart(&mut self, hart: u8, pc: u64) {
+        self.starts.push((self.steps.len() as u32, (hart, pc)));
     }
     fn register(&mut self, index: u8, value: u64) {
         self.registers.push((index, value));

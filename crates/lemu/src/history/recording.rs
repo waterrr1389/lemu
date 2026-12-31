@@ -640,6 +640,10 @@ impl<C: Computer, O: Observer<C>> Observer<C> for Part<'_, O> {
         self.observer.hart(hart, pc);
     }
     #[inline(always)]
+    fn start_hart(&mut self, hart: u8, pc: u64) {
+        self.observer.start_hart(hart, pc);
+    }
+    #[inline(always)]
     fn fetch(&mut self, pc: u64, raw: u32, len: u8) {
         self.observer.fetch(pc, raw, len);
     }

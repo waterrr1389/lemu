@@ -148,6 +148,10 @@ harts sleep and an input wakes another one, `Observer::hart` tells whose step co
 now, and `Observer::stop` is asked again at the same position, about the step of that
 one. Otherwise an observer is asked only once about each position.
 
+One effect of a step is on another hart: a hart that was off can be started, which
+`Observer::start_hart` tells. All registers of the started one were last written by
+that step, and its calls begin there.
+
 Running, forking, replaying and searching work for any number of harts, and so do
 calls, traces, breakpoints, comparisons and saving.
 

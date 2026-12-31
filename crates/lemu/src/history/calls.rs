@@ -316,6 +316,17 @@ impl Calls {
         }
     }
 
+    /// A step has started a hart, which goes on at `pc` from position `end` on and has
+    /// no calls yet.
+    pub fn start_hart(&mut self, hart: u8, pc: u64, end: u64) {
+        let present = self.hart;
+        self.turn_to(hart);
+        self.unwind(0, end);
+        self.push_bottom(end, pc, false);
+        self.left |= self.stack.thread == self.home;
+        self.turn_to(present);
+    }
+
     /// Follows a completed step from `position`, with the computer as it is
     /// after the step.
     pub fn follow<C: Computer>(&mut self, position: u64, jump: &Jump, computer: &C) {
@@ -617,6 +628,8 @@ struct Listener {
     pc: u64,
     inst: Option<(u32, u8)>,
     trap: bool,
+    /// The hart that it has started, and where that goes on.
+    started: Option<(u8, u64)>,
 }
 
 impl Listener {
@@ -631,6 +644,7 @@ impl Listener {
             pc,
             inst: None,
             trap: false,
+            started: None,
         }
     }
 
@@ -658,6 +672,9 @@ impl Listener {
         if trap || jump.flow != Flow::Next {
             self.calls.follow(self.position, &jump, computer);
         }
+        if let Some((hart, pc)) = self.started.take() {
+            self.calls.start_hart(hart, pc, self.position + 1);
+        }
         self.position = computer.position();
         self.go_on(computer);
         Some(jump)
@@ -676,6 +693,9 @@ impl<C: Computer> Observer<C> for Listener {
     }
     fn hart(&mut self, hart: u8, pc: u64) {
         (self.hart, self.pc) = (hart, pc);
+    }
+    fn start_hart(&mut self, hart: u8, pc: u64) {
+        self.started = Some((hart, pc));
     }
     fn fetch(&mut self, _: u64, raw: u32, len: u8) {
         self.inst = Some((raw, len));
@@ -737,6 +757,9 @@ impl<C: Computer> Observer<C> for Stepper {
     }
     fn hart(&mut self, hart: u8, pc: u64) {
         Observer::<C>::hart(&mut self.listener, hart, pc);
+    }
+    fn start_hart(&mut self, hart: u8, pc: u64) {
+        Observer::<C>::start_hart(&mut self.listener, hart, pc);
     }
     fn fetch(&mut self, pc: u64, raw: u32, len: u8) {
         Observer::<C>::fetch(&mut self.listener, pc, raw, len);
