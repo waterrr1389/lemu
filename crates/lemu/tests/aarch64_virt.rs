@@ -392,6 +392,8 @@ fn source(file: Vec<u8>) -> Source {
         rv64: false,
         memory: None,
         disk: None,
+        initrd: None,
+        arguments: None,
         harts: 1,
         turns: Default::default(),
     }
@@ -545,6 +547,182 @@ fn a_kernel_image_has_the_start_of_ram_for_itself() {
     refused(image(2, 0x1000, KIB_4), "not an instruction in RAM");
 }
 
+/// The devicetree that a machine has at its start.
+fn tree(machine: &Machine) -> Vec<u8> {
+    let mut header = [0; 8];
+    assert!(machine.read(machine.register(0), &mut header));
+    assert_eq!(header[..4], [0xd0, 0x0d, 0xfe, 0xed]);
+    let len = u32::from_be_bytes(header[4..].try_into().unwrap());
+    let mut tree = vec![0; len as usize];
+    assert!(machine.read(machine.register(0), &mut tree));
+    tree
+}
+
+#[test]
+fn a_ram_disk_lies_between_the_kernel_and_the_devicetree() {
+    const MIB: u64 = 1 << 20;
+    let boot = |file: Vec<u8>, memory, initrd: &[u8]| {
+        let source = Source {
+            memory: Some(memory),
+            initrd: Some(initrd.into()),
+            ..source(file)
+        };
+        source.machine::<Machine>().map(|(_, machine)| machine)
+    };
+    let linked = elf(RAM_BASE + 100 * MIB, 0x1234);
+    for (memory, file, start, disk, place) in [
+        (
+            128,
+            image(0, 0x1000, KIB_4),
+            0x4000_0000,
+            0x4400_0000,
+            0x47e0_0000,
+        ),
+        (
+            128,
+            image(0, 0x500_0001, KIB_4),
+            0x4000_0000,
+            0x4500_1000,
+            0x47e0_0000,
+        ),
+        (
+            1024,
+            image(0, 0x1000, KIB_4),
+            0x4000_0000,
+            0x4800_0000,
+            0x7fe0_0000,
+        ),
+        (
+            128,
+            image(0x10_0000, 0x1000, KIB_4),
+            0x4010_0000,
+            0x4400_0000,
+            0x47e0_0000,
+        ),
+        (
+            128,
+            image(0x1234, 0, KIB_4),
+            0x4008_0000,
+            0x4400_0000,
+            0x47e0_0000,
+        ),
+        // An ELF file leaves the start of RAM to the devicetree.
+        (128, linked, 0x4640_0004, 0x4640_2000, RAM_BASE),
+    ] {
+        let machine = boot(file, memory * MIB, b"abc").unwrap();
+        assert_eq!((machine.pc(), machine.register(0)), (start, place));
+        let mut found = [0; 5];
+        assert!(machine.read(disk - 1, &mut found));
+        assert_eq!(found, *b"\0abc\0", "{disk:#x}");
+        // The tree has both ends.
+        let tree = tree(&machine);
+        for value in [disk, disk + 3] {
+            let value = value.to_be_bytes();
+            assert!(tree.windows(8).any(|bytes| bytes == value), "{disk:#x}");
+        }
+    }
+
+    let kernel = || image(0, 0x1000, KIB_4);
+    let largest = vec![1; 62 << 20];
+    let machine = boot(kernel(), 128 * MIB, &largest).unwrap();
+    assert_eq!(machine.register(0), 0x47e0_0000);
+    let mut last = [0];
+    assert!(machine.read(0x47df_ffff, &mut last) && last == [1]);
+    let refused = |file, memory, disk: &[u8], reason: &str| {
+        let error = boot(file, memory, disk).err().unwrap();
+        assert!(error.contains(reason), "{error}");
+    };
+    let larger = [&largest[..], &[1]].concat();
+    refused(kernel(), 128 * MIB, &larger, "of the devicetree");
+    let larger = [&largest[..], &largest].concat();
+    refused(kernel(), 128 * MIB, &larger, "of the RAM disk");
+    let ends_late = elf(RAM_BASE + 127 * MIB, MIB);
+    refused(ends_late, 128 * MIB, b"abc", "of the RAM disk");
+    refused(kernel(), 128 * MIB, b"", "RAM disk is empty");
+}
+
+#[test]
+fn a_ram_disk_is_behind_a_program_that_begins_in_another_ram() {
+    const MIB: u64 = 1 << 20;
+    // The first RAM is the upper one. The two are next to each other, and the
+    // program is in both.
+    let first = RAM_BASE + 64 * MIB;
+    let config = Config {
+        ram: vec![(first, 64 * MIB), (RAM_BASE, 64 * MIB)],
+        device_tree: true,
+        initrd: Some(b"abc".into()),
+        ..Config::default()
+    };
+    let program = Program::load("both", &elf(first - 4 * MIB, 44 * MIB)).unwrap();
+    let machine = Machine::with_program(config, &program).unwrap();
+    let mut found = [0; 3];
+    assert!(machine.read(first + 40 * MIB, &mut found));
+    assert_eq!(found, *b"abc");
+}
+
+#[test]
+fn a_command_line_and_a_ram_disk_need_a_devicetree() {
+    let program = Program::load("Image", &image(0, 0x1000, KIB_4)).unwrap();
+    let text = |text: &str| Some(text.to_string());
+    let with = |config: Config| Machine::with_program(config, &program);
+    let machine = with(Config {
+        arguments: text("console=ttyAMA0"),
+        ..Config::virt()
+    });
+    let found = tree(&machine.unwrap());
+    let there = b"console=ttyAMA0\0";
+    assert!(found.windows(there.len()).any(|bytes| bytes == there));
+    for (config, reason) in [
+        (
+            Config {
+                arguments: text("a\0b"),
+                ..Config::virt()
+            },
+            "NUL character",
+        ),
+        (
+            Config {
+                device_tree: false,
+                arguments: text("a"),
+                ..Config::virt()
+            },
+            "only a devicetree",
+        ),
+        (
+            Config {
+                device_tree: false,
+                initrd: Some(vec![1]),
+                ..Config::virt()
+            },
+            "only a devicetree",
+        ),
+    ] {
+        let error = with(config).err().unwrap();
+        assert!(error.contains(reason), "{error}");
+    }
+    // No board for RISC-V passes them on.
+    let riscv = Source {
+        file: vec![0x73, 0, 0x10, 0],
+        ..source(vec![])
+    };
+    let initrd = Source {
+        initrd: Some(vec![1]),
+        ..riscv.clone()
+    };
+    let arguments = Source {
+        arguments: text("a"),
+        ..riscv.clone()
+    };
+    assert!(riscv.machine::<lemu::riscv::Machine>().is_ok());
+    for (source, reason) in [
+        (initrd, "the board virt takes no RAM disk"),
+        (arguments, "the board virt takes no command line"),
+    ] {
+        let error = source.machine::<lemu::riscv::Machine>().err().unwrap();
+        assert_eq!(error, reason);
+    }
+}
+
 #[test]
 fn a_board_refuses_what_it_does_not_have() {
     let program = || source(elf(RAM_BASE + (2 << 20), 8));
@@ -676,24 +854,39 @@ fn a_saved_run_has_the_vector_registers() {
 #[test]
 #[ignore = "needs dtc"]
 fn a_compiler_of_devicetrees_has_nothing_to_say() {
-    let config = Config {
+    let plain = Config {
         harts: 8,
         ..Config::virt()
     };
-    let machine = Machine::new(config).unwrap();
-    let mut header = [0; 8];
-    assert!(machine.read(machine.register(0), &mut header));
-    let len = u32::from_be_bytes(header[4..].try_into().unwrap());
-    let mut tree = vec![0; len as usize];
-    assert!(machine.read(machine.register(0), &mut tree));
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("virt.dtb");
-    std::fs::write(&path, tree).unwrap();
-    let dtc = Command::new("dtc")
-        .args(["-I", "dtb", "-O", "dts"])
-        .arg(&path)
-        .output()
-        .expect("dtc is installed");
-    assert!(dtc.status.success());
-    assert_eq!(String::from_utf8(dtc.stderr).unwrap(), "");
-    assert!(String::from_utf8(dtc.stdout).unwrap().contains("arm,pl011"));
+    let told = Config {
+        initrd: Some(vec![7; 5000]),
+        arguments: Some("console=ttyAMA0 quiet".into()),
+        ..plain.clone()
+    };
+    for (config, properties) in [
+        (plain, &["arm,pl011"][..]),
+        (
+            told,
+            &[
+                "bootargs = \"console=ttyAMA0 quiet\";",
+                "linux,initrd-start = <0x00 0x44000000>;",
+                "linux,initrd-end = <0x00 0x44001388>;",
+            ],
+        ),
+    ] {
+        let machine = Machine::new(config).unwrap();
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("virt.dtb");
+        std::fs::write(&path, tree(&machine)).unwrap();
+        let dtc = Command::new("dtc")
+            .args(["-I", "dtb", "-O", "dts"])
+            .arg(&path)
+            .output()
+            .expect("dtc is installed");
+        assert!(dtc.status.success());
+        assert_eq!(String::from_utf8(dtc.stderr).unwrap(), "");
+        let text = String::from_utf8(dtc.stdout).unwrap();
+        for property in properties {
+            assert!(text.contains(property), "{property}: {text}");
+        }
+    }
 }

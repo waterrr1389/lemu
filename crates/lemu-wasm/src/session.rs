@@ -123,6 +123,8 @@ impl<C: Kind> Session<C> {
             rv64: false,
             memory: None,
             disk: disk.map(Into::into),
+            initrd: None,
+            arguments: None,
             harts: 1,
             turns: Turns::default(),
         };

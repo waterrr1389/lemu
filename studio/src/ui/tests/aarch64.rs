@@ -69,6 +69,8 @@ fn calls_source() -> lemu::Source {
         rv64: false,
         memory: None,
         disk: None,
+        initrd: None,
+        arguments: None,
         harts: 1,
         turns: lemu::Turns::default(),
     }

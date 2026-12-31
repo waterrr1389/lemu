@@ -23,6 +23,8 @@ fn source(harts: u8) -> lemu::Source {
         rv64: true,
         memory: Some(64 << 20),
         disk: None,
+        initrd: None,
+        arguments: None,
         harts,
         turns: lemu::Turns {
             mean: 50,

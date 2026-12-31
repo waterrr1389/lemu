@@ -390,6 +390,8 @@ impl<C: Kind> Prepared<C> {
             rv64: false,
             memory: None,
             disk: source.disk.as_ref().map(|disk| disk.to_vec()),
+            initrd: None,
+            arguments: None,
             harts: source.harts,
             turns: Default::default(),
         };

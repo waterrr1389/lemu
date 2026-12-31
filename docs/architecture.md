@@ -262,6 +262,12 @@ What the board `virt` for AArch64 does:
   offset leaves a gap. A header that says big-endian, or pages of 16 or 64 KiB, is
   refused, and so are values with which the kernel would wrap around. The bit for the
   placement is ignored. A compressed image is no kernel image.
+- A RAM disk and a command line can be given to any program, and only the devicetree
+  tells of them: `linux,initrd-start`, `linux,initrd-end` and `bootargs` in `/chosen`. The
+  RAM disk begins at the first page behind the program, but not before half of the
+  first RAM or its first 128 MiB, whichever is less, as in QEMU. If program, RAM disk
+  and devicetree do not fit beside each other, the machine is refused. There is no
+  `kaslr-seed` and no `rng-seed`, since nothing here is random.
 - The PL011 sends and receives whether it is enabled or not, as there is no firmware
   that could have enabled it. Sending takes no time. No received character is lost.
   The timeout for received characters is over at once, so that a program that

@@ -44,6 +44,8 @@ fn boot(disk: Vec<u8>, harts: u8) -> Execution<Machine> {
         rv64: false,
         memory: None,
         disk: Some(disk),
+        initrd: None,
+        arguments: None,
         harts,
         turns: Turns::default(),
     };

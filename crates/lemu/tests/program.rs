@@ -338,6 +338,8 @@ fn a_saved_execution_is_no_program() {
         rv64: false,
         memory: None,
         disk: None,
+        initrd: None,
+        arguments: None,
         harts: 2,
         turns: Turns::default(),
     };

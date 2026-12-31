@@ -35,6 +35,8 @@ fn boot(harts: u8) -> Execution<Machine> {
         rv64: false,
         memory: None,
         disk: Some(read("disk.img")),
+        initrd: None,
+        arguments: None,
         harts,
         turns: Turns::default(),
     };

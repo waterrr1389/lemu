@@ -520,6 +520,8 @@ mod tests {
             rv64: false,
             memory: None,
             disk: None,
+            initrd: None,
+            arguments: None,
             harts: 2,
             turns: lemu::Turns::default(),
         };

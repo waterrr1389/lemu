@@ -133,6 +133,8 @@ fn load(options: &Options) -> Result<Loaded<Machine>, String> {
         rv64: told.config().xlen == Xlen::Rv64,
         memory: None,
         disk: None,
+        initrd: None,
+        arguments: None,
         harts: 1,
         turns: Turns::default(),
     };

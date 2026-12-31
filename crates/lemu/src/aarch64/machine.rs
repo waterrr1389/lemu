@@ -67,6 +67,12 @@ pub struct Config {
     /// or else near its end, at a multiple of 2 MiB. For a kernel image it is always
     /// there.
     pub device_tree: bool,
+    /// What the devicetree tells an operating system of as its RAM disk. It is put
+    /// into the first RAM at the start of a page: behind the first half of it or the
+    /// first 128 MiB, whichever is less, or behind the program if that ends later.
+    pub initrd: Option<Vec<u8>>,
+    /// What the devicetree has as the command line of an operating system.
+    pub arguments: Option<String>,
     /// Whether `HVC` at EL1 calls the firmware, by the Power State Coordination
     /// Interface: `PSCI_VERSION`, `PSCI_FEATURES`, `CPU_ON`, `CPU_OFF`,
     /// `AFFINITY_INFO`, `MIGRATE_INFO_TYPE`, `SYSTEM_OFF` and `SYSTEM_RESET`. The last
@@ -87,6 +93,8 @@ impl Default for Config {
             ram: vec![(RAM_BASE, 128 << 20)],
             devices: vec![],
             device_tree: false,
+            initrd: None,
+            arguments: None,
             psci: false,
             semihosting: false,
         }
@@ -423,7 +431,7 @@ pub struct Machine {
 impl Machine {
     /// A machine after a reset: at the start of RAM, at EL1 with its own stack
     /// pointer and interrupts masked. Registers and memory are zero, but for the
-    /// [devicetree](Config::device_tree).
+    /// [devicetree](Config::device_tree) and the [RAM disk](Config::initrd).
     pub fn new(config: Config) -> Result<Self, String> {
         Self::beside(config, None)
     }
@@ -443,8 +451,8 @@ impl Machine {
         Ok(machine)
     }
 
-    /// A new machine, whose devicetree lies beside a program, which is not in memory
-    /// yet.
+    /// A new machine, whose RAM disk and devicetree lie beside a program, which is
+    /// not in memory yet.
     fn beside(config: Config, program: Option<&Program>) -> Result<Self, String> {
         let first = config.ram.first().ok_or("the machine has no RAM")?.0;
         let limit = RAM_LIMIT.min(usize::MAX as u64);
@@ -482,9 +490,18 @@ impl Machine {
         if let Some(program) = program {
             program.check_place(&ram.ranges().collect::<Vec<_>>())?;
         }
-        let taken = program.map_or(vec![], |program| program.taken(first));
+        check_arguments(&config)?;
+        let mut taken = program.map_or(vec![], |program| program.taken(first));
+        let initrd = match &config.initrd {
+            Some(contents) => Some(place_initrd(&config, contents.len() as u64, &taken)?),
+            None => None,
+        };
+        // The tree tells where the RAM disk is, so that one is placed first.
+        if let Some(place) = &initrd {
+            taken.push((place.start, place.end - place.start));
+        }
         let tree = match config.device_tree {
-            true => Some(place_tree(&config, &taken)?),
+            true => Some(place_tree(&config, initrd.as_ref(), &taken)?),
             false => None,
         };
         let devices = config.devices.into_iter();
@@ -514,6 +531,9 @@ impl Machine {
             quiet_until: Aside::default(),
             caches: Aside::default(),
         };
+        if let (Some(place), Some(contents)) = (initrd, &config.initrd) {
+            machine.write(place.start, contents);
+        }
         if let Some((addr, tree)) = tree {
             machine.write(addr, &tree);
             machine.core.regs[0] = addr;
@@ -765,11 +785,50 @@ fn check_interrupts(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether what a machine should pass on to an operating system can be.
+fn check_arguments(config: &Config) -> Result<(), String> {
+    let (initrd, arguments) = (&config.initrd, &config.arguments);
+    if !config.device_tree && (initrd.is_some() || arguments.is_some()) {
+        return Err("only a devicetree can tell of a RAM disk or a command line".into());
+    }
+    if initrd.as_ref().is_some_and(Vec::is_empty) {
+        return Err("the RAM disk is empty".into());
+    }
+    if arguments.as_ref().is_some_and(|text| text.contains('\0')) {
+        return Err("a command line cannot have a NUL character".into());
+    }
+    Ok(())
+}
+
+/// Where a RAM disk of `len` bytes is, behind what is taken.
+fn place_initrd(config: &Config, len: u64, taken: &[(u64, u64)]) -> Result<Range<u64>, String> {
+    const PAGE: u64 = 4096;
+    // Room for a kernel that needs more than it says.
+    const FROM_START: u64 = 128 << 20;
+    let (base, size) = config.ram[0];
+    let end = base + size;
+    // A program can begin in another RAM that is next to this one.
+    let ends = taken.iter().filter(|range| range.0 < end);
+    let program = ends.map(|range| range.0 + range.1).max().unwrap_or(base);
+    let start = program.max(base + FROM_START.min(size / 2));
+    let start = start.next_multiple_of(PAGE);
+    match end.checked_sub(start) {
+        Some(room) if len <= room => Ok(start..start + len),
+        _ => Err(format!(
+            "there is no room for the {len} bytes of the RAM disk at {start:#x}"
+        )),
+    }
+}
+
 /// The devicetree of a machine and its address, beside what is taken.
-fn place_tree(config: &Config, taken: &[(u64, u64)]) -> Result<(u64, Vec<u8>), String> {
+fn place_tree(
+    config: &Config,
+    initrd: Option<&Range<u64>>,
+    taken: &[(u64, u64)],
+) -> Result<(u64, Vec<u8>), String> {
     /// Operating systems map the tree by blocks of this size.
     const ALIGNED: u64 = 2 << 20;
-    let tree = device_tree(config);
+    let tree = device_tree(config, initrd);
     let len = tree.len() as u64;
     let (base, size) = config.ram[0];
     let end = base + size;
@@ -1090,6 +1149,8 @@ impl Boot for Machine {
         let mut config = Config {
             harts: source.harts,
             turns: source.turns,
+            initrd: source.initrd.clone(),
+            arguments: source.arguments.clone(),
             ..board.config()
         };
         if let Some(disk) = &source.disk

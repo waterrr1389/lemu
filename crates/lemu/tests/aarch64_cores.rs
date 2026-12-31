@@ -1078,6 +1078,8 @@ fn a_run_with_several_cores_can_be_saved() {
         rv64: false,
         memory: None,
         disk: None,
+        initrd: None,
+        arguments: None,
         harts: 3,
         turns: equal(7),
     };

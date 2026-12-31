@@ -110,6 +110,8 @@ impl Machine {
             rv64,
             memory,
             disk,
+            initrd: None,
+            arguments: None,
             harts,
             turns,
         };

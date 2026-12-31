@@ -2,6 +2,7 @@
 
 use super::{Config, Device, gic};
 use crate::device_tree::Tree;
+use std::ops::Range;
 
 // Numbers by which nodes refer to each other.
 /// The clock of the serial line.
@@ -13,8 +14,8 @@ const HIGH: u32 = 4;
 /// Where the flags of a PPI have a bit for each processor that has it.
 const PROCESSORS: u32 = 8;
 
-/// The devicetree of a machine.
-pub(super) fn device_tree(config: &Config) -> Vec<u8> {
+/// The devicetree of a machine that has its RAM disk at `initrd`.
+pub(super) fn device_tree(config: &Config, initrd: Option<&Range<u64>>) -> Vec<u8> {
     let uarts = || {
         let is_uart = |device: &&_| matches!(device, (_, _, Device::Uart(_)));
         config.devices.iter().filter(is_uart)
@@ -38,9 +39,21 @@ pub(super) fn device_tree(config: &Config) -> Vec<u8> {
         if wires.is_some() {
             tree.numbers("interrupt-parent", &[GIC]);
         }
-        if let Some((addr, _, _)) = uarts().next() {
-            let path = format!("/pl011@{addr:x}");
-            tree.node("chosen", |tree| tree.texts("stdout-path", &[&path]));
+        let console = uarts().next();
+        let arguments = config.arguments.as_deref();
+        if console.is_some() || arguments.is_some() || initrd.is_some() {
+            tree.node("chosen", |tree| {
+                if let Some((addr, _, _)) = console {
+                    tree.texts("stdout-path", &[&format!("/pl011@{addr:x}")]);
+                }
+                if let Some(arguments) = arguments {
+                    tree.texts("bootargs", &[arguments]);
+                }
+                if let Some(initrd) = initrd {
+                    tree.property("linux,initrd-start", &initrd.start.to_be_bytes());
+                    tree.property("linux,initrd-end", &initrd.end.to_be_bytes());
+                }
+            });
         }
         for &(addr, size) in &config.ram {
             tree.node(&format!("memory@{addr:x}"), |tree| {
@@ -135,7 +148,7 @@ mod tests {
             |numbers: &[u32]| -> Vec<u8> { numbers.iter().flat_map(|n| n.to_be_bytes()).collect() };
         let mut config = Config::virt();
         config.ram[0].1 = 5 << 30;
-        let found = properties(&device_tree(&config));
+        let found = properties(&device_tree(&config, None));
         let clock = &found["/apb-pclk/phandle"];
         for (path, value) in [
             ("/memory@40000000/device_type", b"memory\0".to_vec()),
@@ -182,7 +195,7 @@ mod tests {
         assert_eq!(places.count(), 8);
 
         config.harts = 3;
-        let found = properties(&device_tree(&config));
+        let found = properties(&device_tree(&config, None));
         for (hart, there) in [(0, true), (1, true), (2, true), (3, false)] {
             let reg = found.get(&format!("/cpus/cpu@{hart}/reg"));
             assert_eq!(reg, there.then(|| numbers(&[hart])).as_ref());
@@ -192,7 +205,7 @@ mod tests {
 
         config.devices.clear();
         config.psci = false;
-        let found = properties(&device_tree(&config));
+        let found = properties(&device_tree(&config, None));
         for path in [
             "/chosen/stdout-path",
             "/apb-pclk/phandle",
@@ -203,5 +216,31 @@ mod tests {
             assert!(!found.contains_key(path), "{path}");
         }
         assert!(!found.contains_key("/cpus/cpu@0/enable-method"));
+    }
+
+    #[test]
+    fn it_tells_of_a_command_line_and_a_ram_disk() {
+        let start = 0x4_4000_0000_u64.to_be_bytes().to_vec();
+        let end = 0x4_4000_0003_u64.to_be_bytes().to_vec();
+        let mut virt = Config::virt();
+        virt.arguments = Some("console=ttyAMA0 a=\"b c\"".into());
+        let mut bare = Config::default();
+        bare.arguments.clone_from(&virt.arguments);
+        for (config, properties_there) in [(&virt, 4), (&bare, 3)] {
+            let initrd = 0x4_4000_0000..0x4_4000_0003;
+            let found = properties(&device_tree(config, Some(&initrd)));
+            let text = b"console=ttyAMA0 a=\"b c\"\0";
+            assert_eq!(found["/chosen/bootargs"], text);
+            assert_eq!(found["/chosen/linux,initrd-start"], start);
+            assert_eq!(found["/chosen/linux,initrd-end"], end);
+            let chosen = found.keys().filter(|path| path.starts_with("/chosen/"));
+            assert_eq!(chosen.count(), properties_there);
+        }
+        for config in [Config::virt(), Config::default()] {
+            let found = properties(&device_tree(&config, None));
+            for path in ["bootargs", "linux,initrd-start", "linux,initrd-end"] {
+                assert!(!found.contains_key(&format!("/chosen/{path}")), "{path}");
+            }
+        }
     }
 }

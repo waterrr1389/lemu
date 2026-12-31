@@ -12,6 +12,8 @@
 //! instruction set  name  file  board  rv64 (0 or 1; 0 if not RISC-V)
 //! memory (0: the board's)
 //! disk (0: none, 1: its contents follow)
+//! initrd (0: none, 1: its contents follow)
+//! arguments (0: none, 1: the text follows)
 //! number of harts  turns
 //! number of events, then for each:
 //!     steps since the event before, kind, and depending on the kind:
@@ -35,7 +37,8 @@
 //!
 //! Version 1 has no inputs that had not arrived, version 2 no disk, and version 3
 //! no harts: there is one, no event names it, and nothing is said about turns.
-//! Version 4 has no instruction set: it is `riscv`.
+//! Version 4 has no instruction set: it is `riscv`. Version 5 has no initrd and no
+//! arguments.
 
 use crate::{
     Boot, Edit, Event, Execution, Inspect, Program, Repeat, Turns, aarch64,
@@ -43,7 +46,7 @@ use crate::{
 };
 
 const MAGIC: &[u8] = b"LEMU";
-const VERSION: u64 = 5;
+const VERSION: u64 = 6;
 /// The instruction sets of the machines that can be saved.
 const INSTRUCTION_SETS: [&str; 2] = [
     riscv::Machine::INSTRUCTION_SET,
@@ -69,6 +72,12 @@ pub struct Source {
     /// What the disk contains at the start, for a board that has a place for
     /// one.
     pub disk: Option<Vec<u8>>,
+    /// The RAM disk that a kernel finds in memory. Only for AArch64, as
+    /// [`initrd`](aarch64::Config::initrd) of its machine.
+    pub initrd: Option<Vec<u8>>,
+    /// The command line of a kernel. Only for AArch64, as
+    /// [`arguments`](aarch64::Config::arguments) of its machine.
+    pub arguments: Option<String>,
     /// How many harts the machine has.
     pub harts: u8,
     /// How they take turns at the start.
@@ -111,6 +120,12 @@ impl Source {
             && !config.insert_disk(disk)
         {
             return Err(format!("the board {} has no place for a disk", self.board));
+        }
+        if self.initrd.is_some() {
+            return Err(format!("the board {} takes no RAM disk", self.board));
+        }
+        if self.arguments.is_some() {
+            return Err(format!("the board {} takes no command line", self.board));
         }
         Ok(config)
     }
@@ -263,6 +278,14 @@ impl Saved {
         out.number(self.source.disk.is_some().into());
         if let Some(disk) = &self.source.disk {
             out.bytes(disk);
+        }
+        out.number(self.source.initrd.is_some().into());
+        if let Some(initrd) = &self.source.initrd {
+            out.bytes(initrd);
+        }
+        out.number(self.source.arguments.is_some().into());
+        if let Some(arguments) = &self.source.arguments {
+            out.bytes(arguments.as_bytes());
         }
         out.number(self.source.harts.into());
         out.turns(self.source.turns);
@@ -578,6 +601,16 @@ impl<'a> Reader<'a> {
                 1 => Some(self.bytes()?.into()),
                 _ => return None,
             },
+            initrd: match if version >= 6 { self.number()? } else { 0 } {
+                0 => None,
+                1 => Some(self.bytes()?.into()),
+                _ => return None,
+            },
+            arguments: match if version >= 6 { self.number()? } else { 0 } {
+                0 => None,
+                1 => Some(self.text()?),
+                _ => return None,
+            },
             harts: if version >= 4 { self.small()? } else { 1 },
             turns: if version >= 4 {
                 self.turns()?
@@ -635,6 +668,8 @@ mod tests {
             rv64: true,
             memory: Some(1 << 20),
             disk: None,
+            initrd: None,
+            arguments: None,
             harts: 1,
             turns: Turns::default(),
         };
@@ -797,7 +832,7 @@ mod tests {
         for saved in [example().1, several().1] {
             let bytes = saved.to_bytes();
             let name = MAGIC.len() + 1;
-            assert_eq!(bytes[..name], *b"LEMU\x05");
+            assert_eq!(bytes[..name], *b"LEMU\x06");
             assert_eq!(bytes[name..name + 6], *b"\x05riscv");
             assert_eq!(Saved::from_bytes(&bytes).unwrap(), saved);
 
@@ -822,27 +857,49 @@ mod tests {
         }
     }
 
-    #[test]
-    fn version_four_names_no_instruction_set() {
-        // Written by the version that had format 4, from `several`.
-        const FOUR: &str = "\
+    // Written by the version that had format 4, from `several`.
+    const FOUR: &str = "\
         4c454d55040373756d18b702001003a3020083a30200330573002380a200730010000562\
         6173696301808040000302018080808080200b000a02020004010701001402001501050\
         109ac02000602c006050007008480808008000b03000100160100170100180a05020c0a\
         0101f3ffffffffffffffff010019b7964e16d951471a";
+
+    #[test]
+    fn version_four_names_no_instruction_set() {
         let bytes = hex(FOUR);
         assert_eq!(bytes[MAGIC.len()], 4);
+        assert_is_several(&bytes);
+
+        // The present format has the name, and says behind the memory, 2^20 in LEB128,
+        // and the disk, which is not there, that there is no RAM disk and no
+        // command line.
+        let rest = &bytes[MAGIC.len() + 1..];
+        let memory = rest.windows(4).position(|at| at == [0x80, 0x80, 0x40, 0]);
+        let (before, after) = rest.split_at(memory.unwrap() + 4);
+        let present = [b"LEMU\x06\x05riscv", before, &[0, 0], after].concat();
+        assert_eq!(several().1.to_bytes(), present);
+    }
+
+    #[test]
+    fn version_five_has_no_ram_disk_and_no_command_line() {
+        // It differs from version 4 by the name of the instruction set.
+        let rest = &hex(FOUR)[MAGIC.len() + 1..];
+        let five = [b"LEMU\x05\x05riscv", rest].concat();
+        let read = assert_is_several(&five);
+        assert_eq!((read.source.initrd, read.source.arguments), (None, None));
+    }
+
+    /// Bytes in a former format that hold the run of `several`.
+    #[track_caller]
+    fn assert_is_several(bytes: &[u8]) -> Saved {
         let (mut run, saved) = several();
-        let read = Saved::from_bytes(&bytes).unwrap();
+        let read = Saved::from_bytes(bytes).unwrap();
         assert_eq!(read, saved);
         let (_, mut opened) = read.open::<Machine>(1000).unwrap();
         assert!(opened.machine() == run.machine());
         assert_eq!(opened.run(100), run.run(100));
         assert!(opened.machine() == run.machine());
-
-        // The present format differs by the name alone.
-        let rest = &bytes[MAGIC.len() + 1..];
-        assert_eq!(saved.to_bytes(), [b"LEMU\x05\x05riscv", rest].concat());
+        read
     }
 
     #[test]
@@ -924,6 +981,8 @@ mod tests {
             rv64: false,
             memory: Some(4 << 20),
             disk: None,
+            initrd: None,
+            arguments: None,
             harts: 1,
             turns: Turns::default(),
         };
@@ -949,7 +1008,7 @@ mod tests {
         let (mut run, saved) = echo();
         assert_eq!((saved.events.len(), saved.scheduled.len()), (2, 1));
         let bytes = saved.to_bytes();
-        assert!(bytes.starts_with(b"LEMU\x05\x07aarch64\x04echo"));
+        assert!(bytes.starts_with(b"LEMU\x06\x07aarch64\x04echo"));
         let read = Saved::from_bytes(&bytes).unwrap();
         assert_eq!(read, saved);
         let (_, mut opened) = read.open::<aarch64::Machine>(1000).unwrap();
@@ -975,6 +1034,35 @@ mod tests {
         other.events.push((80, Event::Input(turns)));
         let error = other.open::<aarch64::Machine>(1000).err().unwrap();
         assert!(error.contains("cannot take Turns"), "{error}");
+    }
+
+    #[test]
+    fn a_ram_disk_and_a_command_line_are_part_of_the_origin() {
+        let initrd = || Some(vec![7; 5000]);
+        let arguments = || Some("console=ttyAMA0 \u{e9}".to_string());
+        let mut starts = vec![];
+        for (initrd, arguments) in [
+            (initrd(), arguments()),
+            (initrd(), None),
+            (None, arguments()),
+            (None, None),
+        ] {
+            let source = Source {
+                initrd,
+                arguments,
+                ..echo().1.source
+            };
+            let mut run = Execution::new(source.machine::<aarch64::Machine>().unwrap().1);
+            run.run(60);
+            let saved = Saved::new(source, &run, 40);
+            let read = Saved::from_bytes(&saved.to_bytes()).unwrap();
+            assert_eq!(read, saved);
+            let (_, opened) = read.open::<aarch64::Machine>(1000).unwrap();
+            assert!(opened.machine() == run.machine());
+            let start = opened.recording().at(0).unwrap();
+            assert!(!starts.contains(&start), "each has another memory");
+            starts.push(start);
+        }
     }
 
     #[test]
@@ -1042,9 +1130,29 @@ mod tests {
         saved
     }
 
+    /// A kernel image that is nothing but its header and goes round for ever, with
+    /// a RAM disk and a command line.
+    fn kernel() -> Saved {
+        let mut file = 0x1400_0000_u32.to_le_bytes().to_vec(); // b .
+        file.resize(56, 0);
+        file.extend(b"ARM\x64\0\0\0\0");
+        let source = Source {
+            file,
+            memory: Some(8 << 20),
+            initrd: Some(vec![1, 2, 3]),
+            arguments: Some("quiet".into()),
+            ..echo().1.source
+        };
+        let mut run = Execution::new(source.machine::<aarch64::Machine>().unwrap().1);
+        run.run(5);
+        let saved = Saved::new(source, &run, 5);
+        assert!(saved.open::<aarch64::Machine>(5).is_ok());
+        saved
+    }
+
     #[test]
     fn damaged_bytes_are_refused() {
-        for saved in [example().1, several().1, small()] {
+        for saved in [example().1, several().1, small(), kernel()] {
             damage(&saved.to_bytes());
         }
     }

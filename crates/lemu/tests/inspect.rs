@@ -13,6 +13,8 @@ fn boot<C: Boot>(name: &str, file: &[u8], board: &str) -> (Program, C) {
         rv64: false,
         memory: None,
         disk: None,
+        initrd: None,
+        arguments: None,
         harts: 1,
         turns: Turns::default(),
     };

@@ -455,6 +455,8 @@ fn read(
         rv64: options.rv64,
         memory: options.memory,
         disk,
+        initrd: None,
+        arguments: None,
         harts,
         turns,
     };

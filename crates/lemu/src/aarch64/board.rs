@@ -61,6 +61,8 @@ impl Config {
             ram: vec![(RAM_BASE, 128 << 20)],
             devices,
             device_tree: true,
+            initrd: None,
+            arguments: None,
             psci: true,
             semihosting: true,
         }

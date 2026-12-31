@@ -26,6 +26,9 @@ may change the interface.
 - `Program::load` takes the `Image` of a Linux kernel for AArch64, which it knows by
   its header, and places it as the boot protocol says. Kernels that are big-endian or
   have pages of another size than 4 KiB are refused.
+- `initrd` and `arguments` of `Source` and `aarch64::Config` give a program for AArch64
+  a RAM disk and a command line, which its devicetree tells of. A machine for RISC-V
+  refuses them.
 - `lemu run`, `debug`, `serve` and `gdb` take programs for AArch64 and executions
   of them that were saved. `--machine` names a board of the instruction set of the
   program; for AArch64 there is `virt`. `--harts`, `--turns` and `--seed` are for
@@ -81,9 +84,11 @@ may change the interface.
 
 ### Changed
 
-- Saved executions record their instruction set, `riscv` or `aarch64`, in format 5.
-  Files of earlier formats still open; earlier versions of LeMU refuse the new
-  ones as newer.
+- Saved executions record their instruction set, `riscv` or `aarch64`, and the RAM disk
+  and the command line of the machine, in format 6. Files of earlier formats still
+  open; earlier versions of LeMU refuse the new ones as newer.
+- Breaking: `Source` has the new fields `initrd` and `arguments`. `None` for both is
+  what it was before.
 - Breaking: `Machine`, `Config` and `Input` are no longer re-exported at the top
   of the library. They are in `lemu::riscv`, where another instruction set will
   not be mistaken for them. `OnHart` has no default machine type: write

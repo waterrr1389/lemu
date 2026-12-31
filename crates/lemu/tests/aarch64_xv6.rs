@@ -19,6 +19,8 @@ fn source() -> Source {
         rv64: false,
         memory: None,
         disk: Some(read("fs.img")),
+        initrd: None,
+        arguments: None,
         harts: 1,
         turns: Turns::default(),
     }

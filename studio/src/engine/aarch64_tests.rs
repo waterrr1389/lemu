@@ -44,6 +44,8 @@ fn rig(name: &str, file: &[u8], disk: Option<&[u8]>, harts: u8) -> Rig {
         rv64: false,
         memory: None,
         disk: disk.map(<[u8]>::to_vec),
+        initrd: None,
+        arguments: None,
         harts,
         turns: Turns::default(),
     };
