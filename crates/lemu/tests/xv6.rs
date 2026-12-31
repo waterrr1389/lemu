@@ -2,8 +2,8 @@
 //! page includes it.
 
 use lemu::{
-    Computer, Execution, Program, Saved, Source, Stop,
-    riscv::{Config, Input, Machine, Turns},
+    Computer, Execution, Program, Saved, Source, Stop, Turns,
+    riscv::{Config, Input, Machine},
 };
 use std::sync::Arc;
 

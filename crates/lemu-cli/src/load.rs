@@ -8,9 +8,9 @@ use crate::{
 use clap::Args;
 use lemu::{
     Boot, Computer, Edit, Execution, Inspect, InstructionSet, OnHart, Opening, Program, Saved,
-    Source, Symbols, aarch64,
+    Source, Symbols, Turns, aarch64,
     riscv::{
-        self, Board, Exception, Turns, Xlen,
+        self, Board, Exception, Xlen,
         inst::{Inst, Op, System},
     },
 };

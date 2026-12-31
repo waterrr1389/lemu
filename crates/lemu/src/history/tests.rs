@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::{
-    Access, AccessKind, Computer, Location, Observer, Stop, Trap, Wait,
-    riscv::{Config, Ebreak, Input, Machine, RAM_BASE, Turns, Xlen, inst},
+    Access, AccessKind, Computer, Location, Observer, Stop, Trap, Turns, Wait,
+    riscv::{Config, Ebreak, Input, Machine, RAM_BASE, Xlen, inst},
 };
 
 const DATA: u64 = RAM_BASE + 0x2000;

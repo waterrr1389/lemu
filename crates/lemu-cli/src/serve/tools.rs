@@ -16,10 +16,10 @@ use crate::{
     run::Run,
 };
 use lemu::{
-    Location, OnHart, aarch64,
+    Location, OnHart, Turns, aarch64,
     history::Stepper,
     riscv::{
-        self, Turns,
+        self,
         nemu::{KEYS, key_code},
     },
 };

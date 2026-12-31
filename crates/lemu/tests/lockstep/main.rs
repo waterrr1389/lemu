@@ -17,9 +17,9 @@ mod random;
 mod shared;
 
 use lemu::{
-    Access, AccessKind, Computer, Observer, Stop, Trap,
+    Access, AccessKind, Computer, Observer, Stop, Trap, Turns,
     riscv::{
-        Config, Input, Machine, RAM_BASE, Turns, Xlen, csr_name, disassemble,
+        Config, Input, Machine, RAM_BASE, Xlen, csr_name, disassemble,
         float::Format,
         inst::{Inst, Op, System, TABLE},
     },

@@ -1,6 +1,6 @@
 //! What the methods accept beyond plain numbers.
 
-use lemu::{Accesses, Breakpoints, Symbols, Watch, riscv::Turns};
+use lemu::{Accesses, Breakpoints, Symbols, Turns, Watch};
 use pyo3::{
     exceptions::{PyKeyError, PyOSError, PyOverflowError, PyValueError},
     prelude::*,

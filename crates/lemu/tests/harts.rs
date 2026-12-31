@@ -2,9 +2,9 @@
 
 use lemu::{
     Access, Computer, Edit, Execution, Location, Observer, OnHart, Page, Sought, Step, Stop, Trap,
-    Wait, WrittenBy,
+    Turns, Wait, WrittenBy,
     history::Nearby,
-    riscv::{Config, Ebreak, Input, Machine, RAM_BASE, Turns, Xlen},
+    riscv::{Config, Ebreak, Input, Machine, RAM_BASE, Xlen},
 };
 
 const DATA: u64 = RAM_BASE + 0x1000;

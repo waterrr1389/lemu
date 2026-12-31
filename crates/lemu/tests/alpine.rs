@@ -1,8 +1,8 @@
 //! Alpine Linux from its own packages. `alpine/README.md` says how to build it.
 
 use lemu::{
-    Computer, Execution, Observer, Source, Stop,
-    riscv::{Device, Input, Machine, Turns},
+    Computer, Execution, Observer, Source, Stop, Turns,
+    riscv::{Device, Input, Machine},
 };
 use std::process::Command;
 

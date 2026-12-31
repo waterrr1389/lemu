@@ -1,9 +1,9 @@
 //! Properties of the RISC-V machine that conformance programs do not reach.
 
 use lemu::{
-    Access, AccessKind, Computer, Inspect, Observer, STEPS_PER_TICK, Step, Stop, Trap, Wait,
+    Access, AccessKind, Computer, Inspect, Observer, STEPS_PER_TICK, Step, Stop, Trap, Turns, Wait,
     riscv::{
-        Config, Device, Ebreak, Exception, Input, Machine, Misaligned, RAM_BASE, Turns, Xlen,
+        Config, Device, Ebreak, Exception, Input, Machine, Misaligned, RAM_BASE, Xlen,
         device::{Clint, ClintHart},
     },
 };

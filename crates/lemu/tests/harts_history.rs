@@ -2,8 +2,8 @@
 
 use lemu::{
     Breakpoints, Computer, Edit, Execution, Frame, HartDifference, Location, Recording, Stepper,
-    Stop, Symbol, SymbolKind, Symbols, Trace, Via, compare, compare_machines,
-    riscv::{Config, Ebreak, Input, Machine, RAM_BASE, Turns, Xlen},
+    Stop, Symbol, SymbolKind, Symbols, Trace, Turns, Via, compare, compare_machines,
+    riscv::{Config, Ebreak, Input, Machine, RAM_BASE, Xlen},
 };
 use std::sync::Arc;
 

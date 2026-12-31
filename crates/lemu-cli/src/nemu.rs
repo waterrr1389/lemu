@@ -8,8 +8,8 @@ use crate::{
 };
 use clap::Args;
 use lemu::{
-    Execution, Observer, OnHart, Program, Source,
-    riscv::{Board, Machine, Turns, Xlen, disassemble},
+    Execution, Observer, OnHart, Program, Source, Turns,
+    riscv::{Board, Machine, Xlen, disassemble},
 };
 use std::{
     fs::File,

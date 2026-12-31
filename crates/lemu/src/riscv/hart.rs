@@ -9,40 +9,7 @@ use super::{
     Machine,
     csr::{Csrs, MACHINE},
 };
-use crate::{Computer, aside::Aside};
-
-/// Most harts that a machine can have.
-pub(super) const HARTS: u8 = 8;
-
-/// How the harts of a machine take turns. A turn also ends when its hart
-/// sleeps, or when an `amoswap` finds the value that it stores: somebody has the
-/// lock. Then the next one that is awake goes on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Turns {
-    /// Steps of a turn, on average. At least 1.
-    pub mean: u32,
-    /// Lets turns have random lengths, from one step to twice the mean less one.
-    /// They follow from this number, so the same one gives the same run.
-    ///
-    /// Without it every turn is as long as the others. That hides mistakes of
-    /// programs whose harts depend on each other, because their loops fall into
-    /// step with the turns.
-    pub seed: Option<u64>,
-}
-
-impl Default for Turns {
-    /// Random turns of 300 steps on average, always the same ones.
-    ///
-    /// A mistake that needs a switch in a short piece of a program shows the more
-    /// often the shorter turns are, but each switch takes time of the host. At this
-    /// length they cost a few percent more than very long turns.
-    fn default() -> Self {
-        Self {
-            mean: 300,
-            seed: Some(0),
-        }
-    }
-}
+use crate::{Computer, Turns, aside::Aside};
 
 /// What one hart has for itself, besides the memory and the devices that all
 /// of them share.
@@ -206,7 +173,7 @@ impl Machine {
     /// Whether the hart in place may not be the one that makes the next step.
     #[inline(always)]
     pub(super) fn turn_is_over(&self) -> bool {
-        self.hart.asleep || self.steps >= self.turn_end
+        self.hart.asleep || self.steps >= self.order.end()
     }
 
     /// Sees to it that the hart in place is the one that makes the next step. To
@@ -220,19 +187,17 @@ impl Machine {
         if !self.is_awake(&self.hart) {
             self.skip_sleep();
         }
-        let harts = self.harts();
-        let mut others = (1..=harts).map(|i| (self.hart.id + i) % harts);
-        if let Some(next) = others.find(|&hart| self.is_awake(self.state(hart))) {
-            let length = self.turn_length();
-            self.give_turn(next, length);
+        let awake = |hart| self.is_awake(self.state(hart));
+        if let Some(next) = self.order.next(self.hart.id, awake) {
+            self.order.begin(self.steps);
+            self.take_seat(next);
         }
     }
 
-    /// Lets a hart that is awake make the next `steps` steps.
-    pub(super) fn give_turn(&mut self, hart: u8, steps: u64) {
+    /// Lets a hart that is awake make the next steps.
+    fn take_seat(&mut self, hart: u8) {
         self.seat(hart);
         self.hart.asleep = false;
-        self.turn_end = self.steps.saturating_add(steps);
         self.reconsider_interrupts();
     }
 
@@ -240,8 +205,8 @@ impl Machine {
     /// only hart, or was told to go on alone.
     #[inline]
     pub(super) fn wait_for_others(&mut self) {
-        if self.turn_end != u64::MAX {
-            self.turn_end = self.steps;
+        if self.order.can_be_given_away() {
+            self.order.begin_with(self.steps, 0);
             self.reconsider_interrupts();
         }
     }
@@ -254,34 +219,16 @@ impl Machine {
         }
         let can = self.halted.is_none() && self.is_awake(self.state(hart));
         if can && steps > 0 {
-            self.give_turn(hart, steps);
+            self.order.begin_with(self.steps, steps);
+            self.take_seat(hart);
         }
         true
     }
 
     /// Lets harts take turns like this from the next step on.
     pub(super) fn set_turns(&mut self, turns: Turns) {
-        self.turns = turns;
-        self.random = turns.seed.unwrap_or(0);
-        let length = self.turn_length();
-        self.turn_end = self.steps.saturating_add(length);
+        self.order.set(turns, self.steps);
         self.reconsider_interrupts();
-    }
-
-    fn turn_length(&mut self) -> u64 {
-        if self.harts() == 1 {
-            return u64::MAX;
-        }
-        let mean = u64::from(self.turns.mean);
-        if self.turns.seed.is_none() {
-            return mean;
-        }
-        // SplitMix64, by Steele, Lea and Flood.
-        self.random = self.random.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut mixed = self.random;
-        mixed = (mixed ^ mixed >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        mixed = (mixed ^ mixed >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
-        1 + (mixed ^ mixed >> 31) % (2 * mean - 1)
     }
 
     /// Ends the reservations of parked harts for bytes that somebody stores to.

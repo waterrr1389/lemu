@@ -200,7 +200,7 @@ impl<O: Observer<Machine>, const RV64: bool> Active<'_, O, RV64> {
             return Err(Box::new(Stop::Waiting(Wait::Interrupt)));
         }
         let Some(cause) = machine.due_interrupt() else {
-            *machine.quiet_until = end.min(*machine.quiet_until).min(machine.turn_end);
+            *machine.quiet_until = end.min(*machine.quiet_until).min(machine.order.end());
             return Ok(false);
         };
         machine.hart.injected &= !(1 << cause);

@@ -6,8 +6,8 @@ use crate::{
 };
 use lemu::{
     Breakpoints, Computer, Edit, Execution, Inspect, Location, Lookout, Observer, OnHart, Program,
-    Saved, Source,
-    riscv::{Input, Turns, csr_number, disassemble, instruction_len, nemu::key_code},
+    Saved, Source, Turns,
+    riscv::{Input, csr_number, disassemble, instruction_len, nemu::key_code},
 };
 use pyo3::{
     exceptions::{PyIndexError, PyKeyError, PyValueError},

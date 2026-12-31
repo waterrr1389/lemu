@@ -2,9 +2,9 @@
 
 use lemu::{
     Computer, Disk, DiskTransfer, Edit, Event, Execution, Location, Observer, Program, Sought,
-    Step, Stop, Trap, Wait, WrittenBy,
+    Step, Stop, Trap, Turns, Wait, WrittenBy,
     history::{Trace, Via},
-    riscv::{Config, Device, Ebreak, Input, Machine, RAM_BASE, Turns, Xlen, csr_number},
+    riscv::{Config, Device, Ebreak, Input, Machine, RAM_BASE, Xlen, csr_number},
 };
 
 const PLIC: u64 = 0xc00_0000;

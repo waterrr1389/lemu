@@ -10,7 +10,7 @@ use super::{
     device::{Clint, Device},
     device_tree::device_tree,
     float,
-    hart::{HARTS, HartState, Turns},
+    hart::HartState,
     inst::{Xlen, instruction_len},
     paging::Mode,
     plic::SOURCES,
@@ -18,8 +18,8 @@ use super::{
 };
 use crate::{
     Boot, Computer, Explanation, Flow, Inspect, Isa, Observer, OnHart, Page, Program,
-    STEPS_PER_TICK, SavedInput, Screen, Snapshot, Source, Step, Stop, Trap, aside::Aside,
-    memory::Ram,
+    STEPS_PER_TICK, SavedInput, Screen, Snapshot, Source, Step, Stop, Trap, Turns, aside::Aside,
+    memory::Ram, turns::Order,
 };
 use std::{collections::VecDeque, fmt, ops::Range};
 
@@ -198,11 +198,7 @@ pub struct Machine {
     /// The others by number, with nothing in the place of that one. Empty if
     /// there is only one hart.
     pub(super) parked: Vec<Option<Box<HartState>>>,
-    pub(super) turns: Turns,
-    /// Decides about the lengths of the turns to come.
-    pub(super) random: u64,
-    /// The position before which the present turn does not end by itself.
-    pub(super) turn_end: u64,
+    pub(super) order: Order,
     pub(super) ram: Ram,
     pub(super) devices: Vec<(Range<u64>, Device)>,
     /// Values for loads from outside that have not happened yet, `None` for a
@@ -241,12 +237,7 @@ impl Machine {
         if let Some(pair) = ranges.windows(2).find(|pair| pair[0].end > pair[1].start) {
             return Err(format!("two ranges overlap at {:#x}", pair[1].start));
         }
-        if !(1..=HARTS).contains(&config.harts) {
-            return Err(format!("a machine has 1 to {HARTS} harts"));
-        }
-        if config.turns.mean == 0 {
-            return Err("a turn has at least one step".into());
-        }
+        let order = Order::new(config.harts, config.turns)?;
         if ![0, 16, 64].contains(&config.pmp) {
             return Err("a hart has 0, 16 or 64 PMP entries".into());
         }
@@ -294,9 +285,7 @@ impl Machine {
             parked: (0..others)
                 .map(|id| (id > 0).then(|| Box::new(hart(id))))
                 .collect(),
-            turns: config.turns,
-            random: 0,
-            turn_end: u64::MAX,
+            order,
             ram: Ram::new(ram),
             devices: config
                 .devices
@@ -320,7 +309,6 @@ impl Machine {
                 machine.set_register_of(hart, 11, addr);
             }
         }
-        machine.set_turns(config.turns);
         Ok(machine)
     }
 
@@ -725,7 +713,7 @@ impl Computer for Machine {
         self.steps
     }
     fn harts(&self) -> u8 {
-        self.parked.len().max(1) as u8
+        self.order.harts()
     }
     fn hart(&self) -> u8 {
         self.hart.id

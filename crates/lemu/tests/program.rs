@@ -2,8 +2,8 @@
 #![allow(clippy::single_range_in_vec_init)]
 
 use lemu::{
-    Computer, Execution, InstructionSet, Program, Saved, Source, Stop, Symbol, SymbolKind,
-    riscv::{BuiltFor, Config, Ebreak, Machine, RAM_BASE, Turns, Xlen},
+    Computer, Execution, InstructionSet, Program, Saved, Source, Stop, Symbol, SymbolKind, Turns,
+    riscv::{BuiltFor, Config, Ebreak, Machine, RAM_BASE, Xlen},
 };
 
 const CODE: [u32; 2] = [

@@ -24,7 +24,7 @@ fn source(harts: u8) -> lemu::Source {
         memory: Some(64 << 20),
         disk: None,
         harts,
-        turns: lemu::riscv::Turns {
+        turns: lemu::Turns {
             mean: 50,
             seed: Some(7),
         },

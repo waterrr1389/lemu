@@ -53,6 +53,8 @@ may change the interface.
   clock is the same for every kind of machine.
 - Breaking: `riscv::device::Disk` is `lemu::Disk`, since machines of both kinds
   have disks.
+- Breaking: `riscv::Turns` is `lemu::Turns`, since the harts of every kind of
+  machine take turns in the same way.
 - Breaking: `Saved::new`, `open` and `opening` work for any kind of machine, which
   `Opening` has as a parameter. The inputs in `Saved::events` and
   `Saved::scheduled` are of the type `SavedInput`, which is the same for all.

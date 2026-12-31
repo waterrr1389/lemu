@@ -79,6 +79,7 @@ pub mod riscv;
 mod saved;
 mod symbols;
 mod translation;
+mod turns;
 mod virtio;
 
 pub use computer::{
@@ -96,6 +97,7 @@ pub use on_hart::OnHart;
 pub use program::{Boot, InstructionSet, Program, Segment};
 pub use saved::{Opening, Saved, SavedInput, Source};
 pub use symbols::{Scope, Symbol, SymbolKind, Symbols, UserProgram};
+pub use turns::Turns;
 pub use virtio::Disk;
 
 /// Compiles the example in the README. The path is a symbolic link to the README of

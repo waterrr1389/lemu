@@ -1047,8 +1047,8 @@ impl<C: Target> Timeline<C> {
 mod tests {
     use super::{super::describe, super::expr, *};
     use lemu::{
-        Accesses, Computer, Program, Step, Symbols,
-        riscv::{Config, Input, Machine, Turns, Xlen},
+        Accesses, Computer, Program, Step, Symbols, Turns,
+        riscv::{Config, Input, Machine, Xlen},
     };
 
     // The machine that all of these are tried on.

@@ -2,9 +2,8 @@
 //! disk: a port of xv6.
 
 use lemu::{
-    Computer, Execution, Location, Saved, Source, Stop, WrittenBy,
+    Computer, Execution, Location, Saved, Source, Stop, Turns, WrittenBy,
     aarch64::{Input, Machine},
-    riscv::Turns,
 };
 use std::collections::BTreeMap;
 

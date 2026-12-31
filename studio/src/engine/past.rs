@@ -1036,7 +1036,7 @@ mod tests {
             let program = Program::flat("test", &bytes, BASE).unwrap();
             let config = lemu::riscv::Config {
                 harts: 3,
-                turns: lemu::riscv::Turns {
+                turns: lemu::Turns {
                     mean: 4,
                     seed: Some(1),
                 },
