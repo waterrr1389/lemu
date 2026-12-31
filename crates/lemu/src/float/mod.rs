@@ -13,7 +13,11 @@ mod exact;
 pub(crate) mod host;
 
 pub use exact::{
-    add, convert, divide, from_integer, multiply, multiply_add, square_root, to_integer,
+    add, convert, divide, from_fixed, from_integer, multiply, multiply_add, multiply_extended,
+    reciprocal_estimate, reciprocal_estimate_of_integer, reciprocal_exponent,
+    reciprocal_square_root_estimate, reciprocal_square_root_estimate_of_integer,
+    reciprocal_square_root_step, reciprocal_step, round_to_integral, square_root, to_fixed,
+    to_integer,
 };
 use std::cmp::Ordering;
 
@@ -302,31 +306,47 @@ fn compare(format: Format, a: u64, b: u64) -> Option<Ordering> {
     Some(ordered(a).cmp(&ordered(b)))
 }
 
+/// How `a` compares with `b`, and nothing if one of them is a NaN. Only a
+/// signaling one is invalid.
+#[inline(always)]
+pub fn compare_quiet(rules: Rules, format: Format, a: u64, b: u64) -> (Option<Ordering>, Flags) {
+    let ([a, b], raised) = operands(rules, format, [a, b]);
+    let signaling = format.is_signaling(a) || format.is_signaling(b);
+    (
+        compare(format, a, b),
+        Flags::INVALID.when(signaling).and(raised),
+    )
+}
+
+/// Like [`compare_quiet`], but any NaN is invalid.
+#[inline(always)]
+pub fn compare_signaling(
+    rules: Rules,
+    format: Format,
+    a: u64,
+    b: u64,
+) -> (Option<Ordering>, Flags) {
+    let ([a, b], raised) = operands(rules, format, [a, b]);
+    let order = compare(format, a, b);
+    (order, Flags::INVALID.when(order.is_none()).and(raised))
+}
+
 /// Whether `a` equals `b`. Only a signaling NaN is invalid here.
 pub fn equal(rules: Rules, format: Format, a: u64, b: u64) -> (bool, Flags) {
-    let ([a, b], raised) = operands(rules, format, [a, b]);
-    let equal = compare(format, a, b) == Some(Ordering::Equal);
-    (equal, nan_from(rules, format, &[a, b]).1.and(raised))
+    let (order, flags) = compare_quiet(rules, format, a, b);
+    (order == Some(Ordering::Equal), flags)
 }
 
 /// Any NaN is invalid here.
 pub fn less(rules: Rules, format: Format, a: u64, b: u64) -> (bool, Flags) {
-    let ([a, b], raised) = operands(rules, format, [a, b]);
-    let order = compare(format, a, b);
-    (
-        order.is_some_and(Ordering::is_lt),
-        Flags::INVALID.when(order.is_none()).and(raised),
-    )
+    let (order, flags) = compare_signaling(rules, format, a, b);
+    (order.is_some_and(Ordering::is_lt), flags)
 }
 
 /// Any NaN is invalid here.
 pub fn less_or_equal(rules: Rules, format: Format, a: u64, b: u64) -> (bool, Flags) {
-    let ([a, b], raised) = operands(rules, format, [a, b]);
-    let order = compare(format, a, b);
-    (
-        order.is_some_and(Ordering::is_le),
-        Flags::INVALID.when(order.is_none()).and(raised),
-    )
+    let (order, flags) = compare_signaling(rules, format, a, b);
+    (order.is_some_and(Ordering::is_le), flags)
 }
 
 /// The smaller number; one that is a number, if there is one. -0 is smaller
@@ -343,19 +363,64 @@ pub fn maximum(rules: Rules, format: Format, a: u64, b: u64) -> Rounded {
 fn choose(rules: Rules, format: Format, a: u64, b: u64, wanted: Ordering) -> Rounded {
     let ([a, b], raised) = operands(rules, format, [a, b]);
     let (nan, flags) = nan_from(rules, format, &[a, b]);
-    let chosen = match compare(format, a, b) {
-        Some(Ordering::Equal) => {
-            // They differ at most in the sign of zero.
-            let first = format.is_negative(a) == (wanted == Ordering::Less);
-            if first { a } else { b }
-        }
-        Some(order) if order == wanted => a,
-        Some(_) => b,
-        None if !format.is_nan(a) => a,
-        None if !format.is_nan(b) => b,
-        None => nan,
+    let chosen = match (format.is_nan(a), format.is_nan(b)) {
+        (false, false) => closest(format, a, b, wanted),
+        (false, true) => a,
+        (true, false) => b,
+        (true, true) => nan,
     };
     (chosen, flags.and(raised))
+}
+
+/// The one of two numbers, neither of them a NaN, that is on the `wanted` side.
+fn closest(format: Format, a: u64, b: u64, wanted: Ordering) -> u64 {
+    let first = match compare(format, a, b) {
+        // They differ at most in the sign of zero.
+        Some(Ordering::Equal) => format.is_negative(a) == (wanted == Ordering::Less),
+        order => order == Some(wanted),
+    };
+    if first { a } else { b }
+}
+
+/// The smaller number, or a NaN if one of the two is one. -0 is smaller than +0.
+pub fn minimum_or_nan(rules: Rules, format: Format, a: u64, b: u64) -> Rounded {
+    choose_or_nan(rules, format, a, b, Ordering::Less)
+}
+
+/// The larger number, like [`minimum_or_nan`].
+pub fn maximum_or_nan(rules: Rules, format: Format, a: u64, b: u64) -> Rounded {
+    choose_or_nan(rules, format, a, b, Ordering::Greater)
+}
+
+fn choose_or_nan(rules: Rules, format: Format, a: u64, b: u64, wanted: Ordering) -> Rounded {
+    let ([a, b], raised) = operands(rules, format, [a, b]);
+    let (chosen, flags) = match format.is_nan(a) || format.is_nan(b) {
+        true => nan_from(rules, format, &[a, b]),
+        false => (closest(format, a, b, wanted), Flags::NONE),
+    };
+    (chosen, flags.and(raised))
+}
+
+/// The smaller number, also if the other operand is a quiet NaN. A signaling one
+/// makes the result a NaN. -0 is smaller than +0.
+pub fn min_num(rules: Rules, format: Format, a: u64, b: u64) -> Rounded {
+    choose_number(rules, format, a, b, Ordering::Less)
+}
+
+/// The larger number, like [`min_num`].
+pub fn max_num(rules: Rules, format: Format, a: u64, b: u64) -> Rounded {
+    choose_number(rules, format, a, b, Ordering::Greater)
+}
+
+fn choose_number(rules: Rules, format: Format, a: u64, b: u64, wanted: Ordering) -> Rounded {
+    let is_quiet = |bits| format.is_nan(bits) && !format.is_signaling(bits);
+    // Whatever wins over a quiet NaN is compared with itself.
+    let (a, b) = match (is_quiet(a), is_quiet(b)) {
+        (true, false) => (b, b),
+        (false, true) => (a, a),
+        _ => (a, b),
+    };
+    choose_or_nan(rules, format, a, b, wanted)
 }
 
 impl Integer {

@@ -62,6 +62,12 @@ may change the interface.
 - `Computer::resumed_stack_pointer_of`, for machines whose traps change the
   stack pointer: calls are followed by the one that the return from a trap
   restores.
+- `lemu::float` has the functions of AArch64 that RISC-V lacks: `compare_quiet` and
+  `compare_signaling`; `minimum_or_nan`, `maximum_or_nan`, `min_num` and `max_num`;
+  `multiply_extended`; `round_to_integral`; `to_fixed` and `from_fixed`;
+  `reciprocal_estimate`, `reciprocal_square_root_estimate` and both
+  `_of_integer`; `reciprocal_step`, `reciprocal_square_root_step` and
+  `reciprocal_exponent`. No instruction for AArch64 uses them yet.
 
 ### Changed
 

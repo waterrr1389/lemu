@@ -9,7 +9,7 @@
 
 use super::{
     Flags, Format, HalfPrecision, Integer, NanResult, NanToInteger, Rounded, Rounding, Rules,
-    Subnormals, Tininess, nan_from, operands,
+    Subnormals, Tininess, nan_from, negate, operands,
 };
 
 /// `significand * 2^exponent`, with a sign. Zero has a sign, too.
@@ -269,6 +269,27 @@ fn is_undefined(factors: (Number, Number)) -> bool {
     }
 }
 
+/// `a * b`, but 2 with the sign of the product for infinity times zero, which is
+/// not invalid here.
+pub fn multiply_extended(
+    rules: Rules,
+    format: Format,
+    rounding: Rounding,
+    a: u64,
+    b: u64,
+) -> Rounded {
+    let ([x, y], raised) = operands(rules, format, [a, b]);
+    if !is_undefined((unpack(rules, format, x), unpack(rules, format, y))) {
+        return multiply(rules, format, rounding, a, b);
+    }
+    let two = Exact {
+        negative: format.is_negative(a) != format.is_negative(b),
+        significand: 2,
+        exponent: 0,
+    };
+    with(raised, round(rules, format, rounding, two))
+}
+
 /// `a * b + c`, rounded once.
 #[inline(always)]
 pub fn multiply_add(
@@ -403,11 +424,25 @@ pub fn from_integer(
     from: Integer,
     bits: u64,
 ) -> Rounded {
+    from_fixed(rules, format, rounding, from, 0, bits)
+}
+
+/// The number for an integer whose lowest `fraction_bits`, from 0 to 64, are behind
+/// the binary point.
+#[inline(always)]
+pub fn from_fixed(
+    rules: Rules,
+    format: Format,
+    rounding: Rounding,
+    from: Integer,
+    fraction_bits: u32,
+    bits: u64,
+) -> Rounded {
     let value = from.value(bits);
     let exact = Exact {
         negative: value < 0,
         significand: value.unsigned_abs(),
-        exponent: 0,
+        exponent: -(fraction_bits as i32),
     };
     round(rules, format, rounding, exact)
 }
@@ -423,8 +458,26 @@ pub fn to_integer(
     to: Integer,
     a: u64,
 ) -> Rounded {
+    to_fixed(rules, format, rounding, to, 0, a)
+}
+
+/// Like [`to_integer`], for the number times two to the power of `fraction_bits`,
+/// from 0 to 64: the integer has so many bits behind the binary point.
+#[inline(always)]
+pub fn to_fixed(
+    rules: Rules,
+    format: Format,
+    rounding: Rounding,
+    to: Integer,
+    fraction_bits: u32,
+    a: u64,
+) -> Rounded {
     let ([a], raised) = operands(rules, format, [a]);
     let (least, most) = to.range();
+    let scaled = |x: Exact| Exact {
+        exponent: x.exponent + fraction_bits as i32,
+        ..x
+    };
     let (value, inexact) = match unpack(rules, format, a) {
         Number::Nan => {
             let value = match rules.nan_to_integer {
@@ -435,11 +488,11 @@ pub fn to_integer(
         }
         Number::Infinite { negative } => (if negative { i128::MIN } else { i128::MAX }, false),
         // At least 2^64, too large for each of them.
-        Number::Finite(x) if x.significand != 0 && x.exponent > 64 => {
+        Number::Finite(x) if x.significand != 0 && scaled(x).exponent > 64 => {
             (if x.negative { i128::MIN } else { i128::MAX }, false)
         }
         Number::Finite(x) => {
-            let (magnitude, inexact) = to_multiple(rounding, x, 0);
+            let (magnitude, inexact) = to_multiple(rounding, scaled(x), 0);
             let magnitude = magnitude as i128;
             (if x.negative { -magnitude } else { magnitude }, inexact)
         }
@@ -450,4 +503,205 @@ pub fn to_integer(
         false => Flags::INVALID,
     };
     with(raised, (to.register(fitting), flags))
+}
+
+/// The number rounded to an integer, which stays a number of the format and keeps
+/// its sign, also as zero. Inexact is raised if that is another number.
+pub fn round_to_integral(rules: Rules, format: Format, rounding: Rounding, a: u64) -> Rounded {
+    let ([a], raised) = operands(rules, format, [a]);
+    let result = match unpack(rules, format, a) {
+        Number::Nan => nan_from(rules, format, &[a]),
+        // Numbers this large have no fraction.
+        Number::Finite(x) if x.exponent < 0 => {
+            let (significand, inexact) = to_multiple(rounding, x, 0);
+            let value = Exact {
+                significand,
+                exponent: 0,
+                ..x
+            };
+            let (bits, _) = round(rules, format, rounding, value);
+            (bits, Flags::INEXACT.when(inexact))
+        }
+        _ => (a, Flags::NONE),
+    };
+    with(raised, result)
+}
+
+/// `2 - a * b`, rounded once: how far `b` is from the reciprocal of `a`, for
+/// Newton's method. Infinity times zero counts as zero, and a NaN from `a` has the
+/// other sign.
+pub fn reciprocal_step(
+    rules: Rules,
+    format: Format,
+    rounding: Rounding,
+    a: u64,
+    b: u64,
+) -> Rounded {
+    let two = Exact {
+        negative: false,
+        significand: 2,
+        exponent: 0,
+    };
+    step(rules, format, rounding, a, b, two, 0)
+}
+
+/// `(3 - a * b) / 2`, rounded once: the step of Newton's method for the reciprocal
+/// of a square root. For the rest it is like [`reciprocal_step`].
+pub fn reciprocal_square_root_step(
+    rules: Rules,
+    format: Format,
+    rounding: Rounding,
+    a: u64,
+    b: u64,
+) -> Rounded {
+    let three = Exact {
+        negative: false,
+        significand: 3,
+        exponent: 0,
+    };
+    step(rules, format, rounding, a, b, three, 1)
+}
+
+/// `(from - a * b) / 2^halvings`.
+fn step(
+    rules: Rules,
+    format: Format,
+    rounding: Rounding,
+    a: u64,
+    b: u64,
+    from: Exact,
+    halvings: i32,
+) -> Rounded {
+    let ([a, b], raised) = operands(rules, format, [negate(format, a), b]);
+    let negative = format.is_negative(a) != format.is_negative(b);
+    let factors = (unpack(rules, format, a), unpack(rules, format, b));
+    let rounded = |value: Exact| {
+        let exponent = value.exponent - halvings;
+        round(rules, format, rounding, Exact { exponent, ..value })
+    };
+    let result = match factors {
+        (Number::Nan, _) | (_, Number::Nan) => nan_from(rules, format, &[a, b]),
+        _ if is_undefined(factors) => rounded(from),
+        (Number::Finite(x), Number::Finite(y)) => rounded(sum(rounding, from, product(x, y))),
+        _ => infinity(format, negative),
+    };
+    with(raised, result)
+}
+
+/// The exponent that undoes that of the number, as a number: with its sign, every bit
+/// of the exponent inverted, and no fraction. For zeros and subnormal numbers it is
+/// the largest exponent of a number.
+pub fn reciprocal_exponent(rules: Rules, format: Format, a: u64) -> Rounded {
+    let ([a], raised) = operands(rules, format, [a]);
+    if format.is_nan(a) {
+        return nan_from(rules, format, &[a]);
+    }
+    // Infinity has all bits of the exponent and no others.
+    let exponent = match a & format.infinity() {
+        0 => format.infinity() - format.quiet_bit() * 2,
+        field => format.infinity() - field,
+    };
+    (format.signed(format.is_negative(a), exponent), raised)
+}
+
+/// The upper nine bits of the significand, from 256 to 511, and the exponent of the
+/// lowest of them. The number must not be zero.
+fn upper_bits(x: Exact) -> (u32, i32) {
+    let by = x.significand.leading_zeros();
+    let bits = (x.significand << by >> (128 - 9)) as u32;
+    (bits, x.exponent + (128 - 9) - by as i32)
+}
+
+/// `256 / x` to the nearest integer, where `x` is the middle between `a / 512` and
+/// `(a + 1) / 512`, for `a` from 256 to 511.
+fn estimate_reciprocal(a: u32) -> u32 {
+    ((1 << 19) / (2 * a + 1)).div_ceil(2)
+}
+
+/// `256 / sqrt(x)` to the nearest integer, where `x` is the middle of an interval
+/// that begins at `a / 512`, for `a` from 128 to 511. It ends at `(a + 1) / 512`, but
+/// from 256 on it is twice as long and begins at an even `a`.
+fn estimate_reciprocal_square_root(a: u32) -> u32 {
+    let doubled = match a {
+        ..256 => 2 * a + 1,
+        _ => 2 * (a | 1),
+    };
+    // The largest integer whose square times `doubled` is below 2^28.
+    (((1 << 28) - 1) / doubled).isqrt().div_ceil(2)
+}
+
+/// An estimate of `1 / a` with eight correct bits, from the first nine bits of `a`.
+/// `rounding` says what it is when it is too large for the format, and only then is
+/// it inexact.
+pub fn reciprocal_estimate(rules: Rules, format: Format, rounding: Rounding, a: u64) -> Rounded {
+    let ([a], raised) = operands(rules, format, [a]);
+    let negative = format.is_negative(a);
+    let result = match unpack(rules, format, a) {
+        Number::Nan => nan_from(rules, format, &[a]),
+        Number::Infinite { .. } => (format.signed(negative, 0), Flags::NONE),
+        Number::Finite(x) if x.significand == 0 => {
+            (infinity(format, negative).0, Flags::DIVIDE_BY_ZERO)
+        }
+        Number::Finite(x) => {
+            let (upper, exponent) = upper_bits(x);
+            let value = Exact {
+                negative,
+                significand: estimate_reciprocal(upper).into(),
+                exponent: -17 - exponent,
+            };
+            // There is room for nine bits also in a subnormal result.
+            round(rules, format, rounding, value)
+        }
+    };
+    with(raised, result)
+}
+
+/// An estimate of `1 / sqrt(a)` with eight correct bits, from the first bits of `a`.
+/// It is not inexact, and invalid for numbers below zero.
+pub fn reciprocal_square_root_estimate(rules: Rules, format: Format, a: u64) -> Rounded {
+    let ([a], raised) = operands(rules, format, [a]);
+    let negative = format.is_negative(a);
+    let result = match unpack(rules, format, a) {
+        Number::Nan => nan_from(rules, format, &[a]),
+        Number::Finite(x) if x.significand == 0 => {
+            (infinity(format, negative).0, Flags::DIVIDE_BY_ZERO)
+        }
+        _ if negative => invalid(format),
+        Number::Infinite { .. } => (0, Flags::NONE),
+        Number::Finite(x) => {
+            // The root of the exponent has to be a power of two, too.
+            let (upper, exponent) = match upper_bits(x) {
+                (upper, exponent) if exponent & 1 == 0 => (upper >> 1, exponent + 1),
+                all => all,
+            };
+            let value = Exact {
+                negative: false,
+                significand: estimate_reciprocal_square_root(upper).into(),
+                exponent: -(exponent + 9) / 2 - 8,
+            };
+            // Far from every limit and exact, so the mode makes no difference.
+            round(rules, format, Rounding::NearestEven, value)
+        }
+    };
+    with(raised, result)
+}
+
+/// The estimate of [`reciprocal_estimate`] for a fraction of 32 bits from 1/2 to 1.
+/// The result, from 1 to 2, has 31 bits behind the binary point. It is all ones for
+/// smaller fractions.
+pub fn reciprocal_estimate_of_integer(a: u32) -> u32 {
+    match a >> 23 {
+        ..256 => u32::MAX,
+        upper => estimate_reciprocal(upper) << 23,
+    }
+}
+
+/// The estimate of [`reciprocal_square_root_estimate`] for a fraction of 32 bits from
+/// 1/4 to 1. The result, from 1 to 2, has 31 bits behind the binary point. It is all
+/// ones for smaller fractions.
+pub fn reciprocal_square_root_estimate_of_integer(a: u32) -> u32 {
+    match a >> 23 {
+        ..128 => u32::MAX,
+        upper => estimate_reciprocal_square_root(upper) << 23,
+    }
 }
