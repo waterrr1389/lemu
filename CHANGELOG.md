@@ -11,17 +11,20 @@ may change the interface.
 - `lemu::aarch64` has a machine for AArch64: the integer instructions of
   Armv8.0 with FEAT_CRC32 and FEAT_LSE, at EL0 and EL1, with exceptions and
   system registers, and with addresses that are translated by tables of 4 KiB
-  pages, and with the Generic Timer and interrupts. `Computer` and everything
-  written against it, such as history, work with it.
+  pages, and with the Generic Timer and interrupts. It has up to eight cores, which
+  take turns as harts of RISC-V do. `Computer` and everything written against it,
+  such as history, work with it.
 - Its board `virt` has a GICv2 interrupt controller, a PL011 serial line, places for
-  virtio disks, a devicetree, PSCI over `HVC`, and semihosting, by which a program
-  can print and end with an exit code. The addresses and interrupts are those of the
+  virtio disks, a devicetree, PSCI over `HVC`, by which a program starts the other
+  cores, and semihosting, by which it can print and end with an exit code. The addresses and interrupts are those of the
   `virt` machine of QEMU.
 - `Program` loads ELF files for AArch64, and `Boot`, `Inspect` and saved
   executions work with their machine.
 - `lemu run`, `debug`, `serve` and `gdb` take programs for AArch64 and executions
   of them that were saved. `--machine` names a board of the instruction set of the
-  program; for AArch64 there is `virt`. `lemu serve` keeps machines of both kinds at
+  program; for AArch64 there is `virt`. `--harts`, `--turns` and `--seed` are for
+  both. A hart that is off or waits for an event is shown as such, also as a thread of
+  GDB. `lemu serve` keeps machines of both kinds at
   the same time, and `load` says of which kind one is in `isa`.
 - `Symbols::add` and `add_program` take files for AArch64. A file for another
   instruction set than the program is refused.
@@ -32,7 +35,7 @@ may change the interface.
 - `Observer::start_hart` and `Step::started` tell that a step has started another
   hart, of which the registers begin there.
 - `Inspect` tells what those need who show and drive any kind of machine: the
-  length and the assembly of an instruction, the level and the sleep of a hart,
+  length and the assembly of an instruction, the level of a hart and why it rests,
   the clock, whether there is a serial line or a disk, the inputs that every
   machine takes, and why one was refused.
 - `Computer::resumed_stack_pointer_of`, for machines whose traps change the

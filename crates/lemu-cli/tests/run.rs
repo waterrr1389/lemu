@@ -462,9 +462,21 @@ fn a_program_for_aarch64_uses_the_terminal_and_can_be_saved() {
         (&*printed, Some(7))
     );
 
+    // The same with several cores, whose turns are part of the saved run.
+    let printed = std::fs::read_to_string(format!("{programs}/cores.txt")).unwrap();
+    let saved = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cores.lemu");
+    let options = ["--harts", "3", "--turns", "9", "--seed", "4"];
+    let save = ["--save", saved.to_str().unwrap()];
+    let output = run(&program("cores"), &[&options[..], &save].concat(), "");
+    assert_eq!(text(&output.stdout), printed);
+    let output = run(&saved, &[], "");
+    assert_eq!(
+        (text(&output.stdout), output.status.code()),
+        (&*printed, Some(0))
+    );
+
     for (options, reason) in [
         (["--machine", "nemu"], "no board for AArch64 called nemu"),
-        (["--harts", "2"], "only one hart"),
         (["--memory", "2T"], "too many"),
         (["--args", "x"], "not an AM program"),
     ] {

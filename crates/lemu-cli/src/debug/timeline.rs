@@ -316,6 +316,12 @@ impl<C: Target> Observer<C> for Listener<'_, C> {
             Observer::<C>::hart(&mut **stepper, hart, pc);
         }
     }
+    fn start_hart(&mut self, hart: u8, pc: u64) {
+        Observer::<C>::start_hart(&mut self.lookout, hart, pc);
+        if let Goal::Step(stepper) = &mut self.goal {
+            Observer::<C>::start_hart(&mut **stepper, hart, pc);
+        }
+    }
     #[inline]
     fn fetch(&mut self, pc: u64, raw: u32, len: u8) {
         if let Goal::Step(stepper) = &mut self.goal {

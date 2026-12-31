@@ -113,6 +113,8 @@ pub struct Lookout<'a, C: Target> {
     /// What was done since the values were looked at. Before the first time, that is
     /// everything.
     done: Reads,
+    /// Whether a hart was started since then, which gives its registers new values.
+    started: bool,
     access: Option<(usize, Access)>,
     pub hit: Option<Hit>,
 }
@@ -159,6 +161,7 @@ impl<'a, C: Target> Lookout<'a, C> {
             now: u64::MAX,
             hart: 0,
             done: Reads::REPORTED,
+            started: false,
             access: None,
             hit: None,
         };
@@ -222,12 +225,14 @@ impl<'a, C: Target> Lookout<'a, C> {
     /// this begins to listen, otherwise its position and hart.
     fn follow(&mut self, computer: &C, last: Option<(u64, u8)>, position: u64) {
         let done = std::mem::take(&mut self.done);
+        let started = std::mem::take(&mut self.started);
         let edited = self.edits.binary_search(&position).is_ok();
         let mut followed = std::mem::take(&mut self.followed);
         for value in &mut followed {
             let reads = value.reads;
             let concerned = last.is_none()
                 || edited
+                || started
                 || reads.other
                 || reads.memory && done.memory
                 || reads.mapping && done.mapping
@@ -306,7 +311,7 @@ impl<C: Target> Observer<C> for Lookout<'_, C> {
         if last == position && made == hart {
             return self.stops();
         }
-        let concerned = self.reads.concern(&self.done) || !self.edits.is_empty();
+        let concerned = self.reads.concern(&self.done) || self.started || !self.edits.is_empty();
         if self.access.is_some() || concerned {
             self.look_at_step(computer, (last < position).then_some((last, made)));
         }
@@ -317,6 +322,9 @@ impl<C: Target> Observer<C> for Lookout<'_, C> {
             self.look_for_places(OnHart::new(computer, hart));
         }
         self.stops()
+    }
+    fn start_hart(&mut self, _: u8, _: u64) {
+        self.started = true;
     }
     #[inline]
     fn register(&mut self, index: u8, _: u64) {

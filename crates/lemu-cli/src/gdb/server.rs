@@ -16,7 +16,7 @@ use crate::{
     load::Loaded,
     run::{BURST, Console, Due, Run},
 };
-use lemu::{Accesses, Edit, OnHart, Stop, Watch};
+use lemu::{Accesses, Edit, Idle, OnHart, Stop, Watch};
 use std::{
     ops::Range,
     sync::{
@@ -559,8 +559,12 @@ impl<C: Remote> Server<C> {
             let hart = self.thread(thread)?.ok_or("this is no hart")?;
             self.chosen = before.unwrap_or(self.chosen);
             self.listed |= 1 << hart;
-            let asleep = self.machine().is_asleep(hart);
-            let state = if asleep { ", asleep" } else { "" };
+            let state = match self.machine().idle_of(hart) {
+                Some(Idle::Interrupt) => ", asleep",
+                Some(Idle::Event) => ", waits for an event",
+                Some(Idle::Off) => ", off",
+                None => "",
+            };
             return Ok(hex(format!("hart {hart}{state}").as_bytes()).into());
         }
         Ok(match packet {

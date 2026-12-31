@@ -20,7 +20,7 @@ const CODE_PAGES: usize = 1024;
 const NO_PAGE: u64 = 4;
 
 /// Says which translations in [`Tables`] are valid now. It is apart from them
-/// because everything that changes the mode of the processor reaches it.
+/// because everything that changes the mode of a core reaches it.
 pub(super) struct Caches {
     /// The tag of the current mode, and of the one for `LDTR` and `STTR`. Zero if it
     /// has to be looked up.
@@ -123,6 +123,9 @@ pub(super) struct Tables {
     /// depend on. These pages are listed, too.
     is_walked: Vec<bool>,
     walked: Vec<usize>,
+    /// The pages in which parked cores have marks. A page stays here until the next
+    /// store to it.
+    marked: Vec<usize>,
 }
 
 impl Tables {
@@ -138,6 +141,7 @@ impl Tables {
             decoded: vec![0; pages],
             is_walked: vec![false; pages],
             walked: vec![],
+            marked: vec![],
         })
     }
 
@@ -188,6 +192,29 @@ impl Tables {
         }
     }
 
+    /// Notes that a parked core has a mark at `place`.
+    pub fn mark(&mut self, place: usize, ram: &mut Ram) {
+        let page = place / PAGE;
+        if !self.marked.contains(&page) {
+            self.marked.push(page);
+            self.guard(page, ram);
+        }
+    }
+
+    /// Notes that no parked core has a mark in a page. It stays guarded until it has
+    /// [changed](Self::changed).
+    pub fn unmark(&mut self, page: usize) {
+        self.marked.retain(|&marked| marked != page);
+    }
+
+    /// Lets writers to a page do without telling anybody, if nobody wants to know.
+    fn release(&mut self, page: usize, ram: &mut Ram) {
+        let is_marked = self.marked.contains(&page);
+        if !is_marked && !self.is_walked[page] && self.code(page).is_none() {
+            ram.release(page);
+        }
+    }
+
     fn guard(&mut self, page: usize, ram: &mut Ram) {
         ram.guard(page);
         translation::guarded(&mut self.store, page);
@@ -218,13 +245,10 @@ impl Tables {
                 caches.forget_translations();
                 for page in std::mem::take(&mut self.walked) {
                     self.is_walked[page] = false;
-                    if self.code(page).is_none() {
-                        ram.release(page);
-                    }
+                    self.release(page, ram);
                 }
-            } else if self.code(page).is_none() {
-                ram.release(page);
             }
+            self.release(page, ram);
         }
     }
 }

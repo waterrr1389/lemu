@@ -39,6 +39,18 @@ pub enum Wait {
     Interrupt,
 }
 
+/// Why a hart makes no steps while others could go on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Idle {
+    /// It sleeps until an interrupt.
+    Interrupt,
+    /// It waits until another hart tells it that something has happened. An
+    /// interrupt ends this, too, and so does that nobody else can go on.
+    Event,
+    /// It has not been started, or has turned itself off.
+    Off,
+}
+
 /// The picture a computer shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Screen {
@@ -321,8 +333,8 @@ pub trait Inspect: Computer {
     fn disassemble(&self, raw: u32, pc: u64, name: impl FnOnce(u64) -> Option<String>) -> String;
     /// The level of privilege that a hart is in. A higher one may do more.
     fn level_of(&self, hart: u8) -> u8;
-    /// Whether a hart sleeps until an interrupt, so that it makes no step.
-    fn is_asleep(&self, hart: u8) -> bool;
+    /// Why a hart makes no step when it would be its turn. `None` if it does.
+    fn idle_of(&self, hart: u8) -> Option<Idle>;
     /// The number that the bits of a register for floating point stand for.
     fn float_text(bits: u64) -> String;
     /// The name for a trap that was no interrupt.

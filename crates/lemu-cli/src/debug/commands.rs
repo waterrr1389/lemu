@@ -13,7 +13,7 @@ use crate::{
     number, picture,
 };
 use lemu::{
-    Accesses, Location, OnHart, Symbols, WrittenBy, history::Stepper, riscv::nemu::key_code,
+    Accesses, Idle, Location, OnHart, Symbols, WrittenBy, history::Stepper, riscv::nemu::key_code,
 };
 use std::{fmt::Write as _, path::Path, sync::Arc};
 
@@ -898,12 +898,12 @@ fn harts<C: Target>(debugger: &mut Debugger<C>, _: &str) -> Result<String, Strin
         let machine = OnHart::new(computer, hart);
         let marker = if hart == looked_at { '*' } else { ' ' };
         let line = describe::line(machine, machine.pc(), &machine.scope(subject.symbols()));
-        let state = if computer.is_asleep(hart) {
-            "  (asleep)"
-        } else if hart == computer.hart() {
-            "  (steps next)"
-        } else {
-            ""
+        let state = match computer.idle_of(hart) {
+            Some(Idle::Interrupt) => "  (asleep)",
+            Some(Idle::Event) => "  (waits for an event)",
+            Some(Idle::Off) => "  (off)",
+            None if hart == computer.hart() => "  (steps next)",
+            None => "",
         };
         let _ = writeln!(text, "{marker} {hart}  {line}{state}");
     }

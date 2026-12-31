@@ -1,7 +1,8 @@
 //! Properties of the RISC-V machine that conformance programs do not reach.
 
 use lemu::{
-    Access, AccessKind, Computer, Inspect, Observer, STEPS_PER_TICK, Step, Stop, Trap, Turns, Wait,
+    Access, AccessKind, Computer, Idle, Inspect, Observer, STEPS_PER_TICK, Step, Stop, Trap, Turns,
+    Wait,
     riscv::{
         Config, Device, Ebreak, Exception, Input, Machine, Misaligned, RAM_BASE, Xlen,
         device::{Clint, ClintHart},
@@ -544,11 +545,11 @@ fn a_machine_answers_for_its_harts_only() {
 }
 
 /// What somebody learns who shows a machine without knowing its instruction set.
-fn shown<C: Inspect>(machine: &C) -> (u8, bool, u64, bool, bool, String) {
+fn shown<C: Inspect>(machine: &C) -> (u8, Option<Idle>, u64, bool, bool, String) {
     let add = machine.disassemble(0x0015_0513, RAM_BASE, |_| None);
     (
         machine.level_of(0),
-        machine.is_asleep(0),
+        machine.idle_of(0),
         machine.time(),
         machine.has_serial(),
         machine.has_disk(),
@@ -561,7 +562,10 @@ fn a_machine_tells_those_who_show_it_what_its_type_tells() {
     let mut m = machine(Config::default(), &[NOP, WFI]);
     assert_eq!(m.run(STEPS_PER_TICK * 30), Stop::Waiting(Wait::Interrupt));
     let (time, add) = (m.time(), "addi a0, a0, 1".to_string());
-    assert_eq!(shown(&m), (3, true, time, false, false, add.clone()));
+    assert_eq!(
+        shown(&m),
+        (3, Some(Idle::Interrupt), time, false, false, add.clone())
+    );
     assert_eq!(
         (m.instruction_len(0x0001), m.instruction_len(0x0013)),
         (2, 4)
@@ -570,7 +574,7 @@ fn a_machine_tells_those_who_show_it_what_its_type_tells() {
     let mut config = Config::virt();
     assert!(config.insert_disk(&[1; 512]));
     let m = machine(config, &[]);
-    assert_eq!(shown(&m), (3, false, 0, true, true, add));
+    assert_eq!(shown(&m), (3, None, 0, true, true, add));
     assert!(!machine(Config::virt(), &[]).has_disk());
 
     let one = 1.0_f64.to_bits();

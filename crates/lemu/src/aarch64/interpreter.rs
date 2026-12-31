@@ -3,8 +3,9 @@
 use super::{
     Device,
     cache::{Decoded, Tables},
+    cores::NotStarted,
     inst::{Alu, Exception as Call, Inst, Update, Width},
-    machine::{Exception, Machine, Mark, ONE_WORD, SP, Syndrome},
+    machine::{Core, Exception, Machine, Mark, ONE_WORD, SP, Syndrome},
     paging::{ALIGNMENT, EXTERNAL, EXTERNAL_ON_WALK, Leaf, Use, failed_par},
     semantics::{Hart, Made, Way, execute, execute_any, extend},
     sysreg::{
@@ -50,11 +51,39 @@ fn exception(class: u64, iss: u64, far: Option<u64>) -> Stopped {
     Box::new(Break::Exception(syndrome(class, iss, far)))
 }
 
-// Functions of the firmware (PSCI, DEN 0022).
+// Functions of the firmware (PSCI, DEN 0022). Some take addresses and exist twice:
+// the second number is for arguments of 64 bits.
 const PSCI_VERSION: u32 = 0x8400_0000;
+const CPU_OFF: u32 = 0x8400_0002;
+const CPU_ON: u32 = 0x8400_0003;
+const CPU_ON_64: u32 = 0xc400_0003;
+const AFFINITY_INFO: u32 = 0x8400_0004;
+const AFFINITY_INFO_64: u32 = 0xc400_0004;
+const MIGRATE_INFO_TYPE: u32 = 0x8400_0006;
 const SYSTEM_OFF: u32 = 0x8400_0008;
 const SYSTEM_RESET: u32 = 0x8400_0009;
 const PSCI_FEATURES: u32 = 0x8400_000a;
+const FUNCTIONS: [u32; 10] = [
+    PSCI_VERSION,
+    CPU_OFF,
+    CPU_ON,
+    CPU_ON_64,
+    AFFINITY_INFO,
+    AFFINITY_INFO_64,
+    MIGRATE_INFO_TYPE,
+    SYSTEM_OFF,
+    SYSTEM_RESET,
+    PSCI_FEATURES,
+];
+// What they return.
+const SUCCESS: u64 = 0;
+const INVALID_PARAMETERS: u64 = -2_i64 as u64;
+const ALREADY_ON: u64 = -4_i64 as u64;
+const INVALID_ADDRESS: u64 = -9_i64 as u64;
+/// `AFFINITY_INFO`: the core is off.
+const OFF: u64 = 1;
+/// `MIGRATE_INFO_TYPE`: there is no Trusted OS that would have to be migrated.
+const NOTHING_TO_MIGRATE: u64 = 2;
 
 /// The immediate of the `HLT` that calls a debugger (semihosting for AArch64).
 const SEMIHOSTING: u16 = 0xf000;
@@ -115,6 +144,11 @@ impl Machine {
         let mut tables = tables.unwrap_or_else(|| Tables::new(self.ram.pages()));
         let end = self.steps.saturating_add(limit);
         self.reconsider_interrupts();
+        // A copy of a machine has the marks but no guards.
+        let marked: Vec<_> = self.parked_marks().collect();
+        for place in marked {
+            tables.mark(place, &mut self.ram);
+        }
         let mut hart = Active {
             machine: self,
             tables: &mut tables,
@@ -122,10 +156,18 @@ impl Machine {
             raw: 0,
         };
         let stop = loop {
-            if hart.observer.stop(hart.machine) {
-                break Stop::Met;
-            }
-            if hart.machine.steps >= *hart.machine.quiet_until {
+            if hart.machine.steps < *hart.machine.quiet_until {
+                if hart.observer.stop(hart.machine) {
+                    break Stop::Met;
+                }
+            } else {
+                // Before the observer looks, so that it sees who steps next.
+                if hart.machine.turn_is_over() {
+                    hart.change_turns();
+                }
+                if hart.observer.stop(hart.machine) {
+                    break Stop::Met;
+                }
                 match hart.attend(end) {
                     Ok(false) => {}
                     Ok(true) => {
@@ -169,6 +211,19 @@ fn is_within(at: usize, size: u8, count: usize) -> bool {
 }
 
 impl<O: Observer<Machine>> Active<'_, O> {
+    /// Lets another core go on if this turn is over.
+    #[cold]
+    #[inline(never)]
+    fn change_turns(&mut self) {
+        let Core { id, mark, .. } = self.machine.core;
+        self.machine.settle();
+        if self.machine.core.id != id
+            && let Some(mark) = mark
+        {
+            self.tables.mark(mark.place, &mut self.machine.ram);
+        }
+    }
+
     /// Does what is not part of every step. True if an interrupt was taken.
     #[cold]
     fn attend(&mut self, end: u64) -> Result<bool, Ended> {
@@ -176,11 +231,11 @@ impl<O: Observer<Machine>> Active<'_, O> {
         if machine.steps == end {
             return Err(Box::new(Stop::Limit));
         }
-        if machine.core.asleep {
+        if machine.core.asleep || !machine.core.on {
             return Err(Box::new(Stop::Waiting(Wait::Interrupt)));
         }
         let Some(signal) = machine.due_interrupt() else {
-            *machine.quiet_until = end.min(*machine.quiet_until);
+            *machine.quiet_until = end.min(*machine.quiet_until).min(machine.order.end());
             return Ok(false);
         };
         let trap = Trap {
@@ -324,7 +379,7 @@ impl<O: Observer<Machine>> Active<'_, O> {
 
     /// Reports the present value of a system register as a write of it.
     fn report_control(&mut self, number: u16) {
-        let value = self.machine.read_control(number);
+        let value = self.machine.read_control(&self.machine.core, number);
         let value = value.expect("it is in the table");
         self.observer.control(number, value);
     }
@@ -559,9 +614,8 @@ impl<O: Observer<Machine>> Active<'_, O> {
                 return self.write_device(spot, value);
             };
             let len = usize::from(spot.size);
-            let Machine { ram, caches, .. } = &mut *self.machine;
-            if ram.write(place, &value.to_le_bytes()[..len]) {
-                self.tables.changed(place, len, ram, caches);
+            if self.machine.ram.write(place, &value.to_le_bytes()[..len]) {
+                self.changed(place, len);
             }
             self.report(spot.phys, spot.virt, spot.size, value, AccessKind::Store);
             // There is a rest only if this was not all of 8 bytes.
@@ -625,24 +679,18 @@ impl<O: Observer<Machine>> Active<'_, O> {
     /// Lets the disk at `phys` do everything it has been asked for.
     fn serve(&mut self, phys: u64) {
         for _ in 0..QUEUE {
-            let Machine {
-                core,
-                ram,
-                caches,
-                devices,
-                ..
-            } = &mut *self.machine;
+            let Machine { ram, devices, .. } = &mut *self.machine;
             let served = devices.iter_mut().find_map(|(range, device)| match device {
                 Device::Disk(disk) if range.contains(&phys) => disk.serve(ram),
                 _ => None,
             });
             let Some(served) = served else { break };
             for (addr, bytes) in &served.writes {
-                let place = ram.offset(*addr, bytes.len());
+                let place = self.machine.ram.offset(*addr, bytes.len());
                 let place = place.expect("the disk checks this");
-                core.mark.take_if(|mark| mark.is_near(place, bytes.len()));
-                if ram.write(place, bytes) {
-                    self.tables.changed(place, bytes.len(), ram, caches);
+                self.machine.core.notice_store(place, bytes.len());
+                if self.machine.ram.write(place, bytes) {
+                    self.changed(place, bytes.len());
                 }
             }
             for &moved in &served.moved {
@@ -799,21 +847,56 @@ impl<O: Observer<Machine>> Active<'_, O> {
         slot(&mut self.tables.store, virt).own = self.machine.ram.free_place(place / PAGE);
     }
 
-    /// Carries out a call to the firmware. Its arguments are 32 bits wide.
+    /// Carries out a call to the firmware.
     #[cold]
     fn call_firmware(&mut self) -> Result<(), Stopped> {
-        let [function, argument] = [0, 1].map(|index: u8| self.register(index) as u32);
+        // The number has 32 bits, and so have the arguments unless it says otherwise.
+        const WIDE: u32 = 1 << 30;
+        let function = self.register(0) as u32;
+        let size = if function & WIDE == 0 { 4 } else { 8 };
+        let arguments = [1, 2, 3].map(|index| low(self.register(index), size));
         let result = match function {
             PSCI_VERSION => 1 << 16 | 1,
-            PSCI_FEATURES => match argument {
-                PSCI_VERSION | PSCI_FEATURES | SYSTEM_OFF | SYSTEM_RESET => 0,
-                _ => FAILURE,
-            },
+            PSCI_FEATURES if FUNCTIONS.contains(&(arguments[0] as u32)) => SUCCESS,
+            CPU_ON | CPU_ON_64 => {
+                let [hart, entry, argument] = arguments;
+                match self.machine.start_core(hart, entry, argument) {
+                    Ok(hart) => {
+                        self.observer.start_hart(hart, entry);
+                        SUCCESS
+                    }
+                    Err(NotStarted::Absent) => INVALID_PARAMETERS,
+                    Err(NotStarted::On) => ALREADY_ON,
+                    Err(NotStarted::Address) => INVALID_ADDRESS,
+                }
+            }
+            CPU_OFF => {
+                self.machine.stop_core();
+                return Ok(());
+            }
+            AFFINITY_INFO | AFFINITY_INFO_64 => self.affinity_info(arguments[0], arguments[1]),
+            MIGRATE_INFO_TYPE => NOTHING_TO_MIGRATE,
             SYSTEM_OFF | SYSTEM_RESET => return Err(Box::new(Break::Halt(0))),
             _ => FAILURE,
         };
         self.set_register(0, result);
         Ok(())
+    }
+
+    /// Whether the cores with an affinity are on, of which the fields below `level` do
+    /// not count.
+    fn affinity_info(&self, affinity: u64, level: u64) -> u64 {
+        let harts = self.machine.order.harts();
+        match level {
+            0 if affinity < harts.into() => match self.machine.state(affinity as u8).on {
+                true => SUCCESS,
+                false => OFF,
+            },
+            // All cores have 0 in the other fields, and the one that asks is on. The
+            // field for level 3 is apart from the others.
+            1..=3 if affinity >> [8, 16, 32][level as usize - 1] == 0 => SUCCESS,
+            _ => INVALID_PARAMETERS,
+        }
     }
 
     /// Carries out a call to a debugger. What cannot be read is not printed.
@@ -916,7 +999,7 @@ impl<O: Observer<Machine>> Active<'_, O> {
     /// Writes an aligned number.
     #[inline(always)]
     fn put(&mut self, place: usize, size: u8, value: u64) {
-        let Machine { ram, caches, .. } = &mut *self.machine;
+        let ram = &mut self.machine.ram;
         let guarded = match size {
             1 => ram.set(place, [value as u8]),
             2 => ram.set(place, (value as u16).to_le_bytes()),
@@ -924,7 +1007,47 @@ impl<O: Observer<Machine>> Active<'_, O> {
             _ => ram.set(place, value.to_le_bytes()),
         };
         if guarded {
-            self.tables.changed(place, size.into(), ram, caches);
+            self.changed(place, size.into());
+        }
+    }
+
+    /// To be called before a store that exchanges aligned numbers for others. If they are
+    /// there already, somebody has the lock that this would take.
+    fn notice_lock(&mut self, place: usize, size: u8, pair: bool, values: [u64; 2]) {
+        if self.machine.parked.is_empty() {
+            return;
+        }
+        let mut bytes = [0; 16];
+        for (bytes, value) in bytes.chunks_mut(size.into()).zip(values) {
+            bytes.copy_from_slice(&value.to_le_bytes()[..size.into()]);
+        }
+        let new = &bytes[..usize::from(size) << u8::from(pair)];
+        let mut old = [0; 16];
+        let old = &mut old[..new.len()];
+        self.machine.ram.read(place, old);
+        if old == new {
+            self.machine.wait_for_others();
+        }
+    }
+
+    /// To be called when bytes in guarded pages have changed.
+    #[inline]
+    fn changed(&mut self, place: usize, len: usize) {
+        if !self.machine.parked.is_empty() {
+            self.end_parked_marks(place, len);
+        }
+        let Machine { ram, caches, .. } = &mut *self.machine;
+        self.tables.changed(place, len, ram, caches);
+    }
+
+    #[inline(never)]
+    fn end_parked_marks(&mut self, place: usize, len: usize) {
+        self.machine.end_parked_marks(place, len);
+        for page in place / PAGE..=(place + len - 1) / PAGE {
+            let mut marks = self.machine.parked_marks();
+            if !marks.any(|mark| mark / PAGE == page) {
+                self.tables.unmark(page);
+            }
         }
     }
 
@@ -1145,7 +1268,9 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
         let all = size << u8::from(pair);
         let found = self.locate_in_ram(addr, all, Use::Load)?;
         let values = self.get_numbers(addr, found, size, pair);
-        self.machine.core.mark = Some(Mark {
+        let core = &mut self.machine.core;
+        core.clear_mark();
+        core.mark = Some(Mark {
             virt: addr,
             place: found.1,
             size: all,
@@ -1169,26 +1294,34 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
         }
         let core = &mut self.machine.core;
         let Some(mark) = core.mark.filter(|m| (m.virt, m.size) == (addr, all)) else {
-            core.mark = None;
+            let was_taken = core.has_lost_mark;
+            core.clear_mark();
+            if was_taken {
+                self.machine.give_time_to_retry();
+            }
             return Ok(1);
         };
         // If this fails and nothing handles it, the mark has to be as before.
         let found = self.locate_in_ram(addr, all, Use::Store)?;
-        self.machine.core.mark = None;
+        self.machine.core.clear_mark();
         // The address may stand for another place by now.
         if found.1 != mark.place {
             return Ok(1);
         }
+        self.notice_lock(mark.place, size, pair, values);
         self.put_numbers(addr, found, size, pair, values);
         Ok(0)
     }
     fn clear_exclusive(&mut self) {
-        self.machine.core.mark = None;
+        self.machine.core.clear_mark();
     }
     fn atomic(&mut self, f: Update, addr: u64, size: u8, value: u64) -> Result<u64, Stopped> {
         let found = self.locate_atomic(addr, size)?;
         let [old, _] = self.get_numbers(addr, found, size, false);
         let new = f.on(size, old, value);
+        if matches!(f, Update::Swap) {
+            self.notice_lock(found.1, size, false, [new, 0]);
+        }
         self.put_numbers(addr, found, size, false, [new, 0]);
         Ok(old)
     }
@@ -1213,7 +1346,7 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
         if let Err(refusal) = sysreg::check(core, number, false) {
             return Err(self.refuse(refusal));
         }
-        Ok(self.machine.read_control(number).unwrap_or(0))
+        Ok(self.machine.read_control(core, number).unwrap_or(0))
     }
     fn set_control(&mut self, number: u16, value: u64) -> Result<(), Stopped> {
         let core = &self.machine.core;
@@ -1286,13 +1419,16 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
             };
         match number {
             WFE if machine.core.event => machine.core.event = false,
-            WFE => may_wait(SCTLR_NTWE)?,
+            WFE => {
+                may_wait(SCTLR_NTWE)?;
+                machine.wait_for_event();
+            }
             WFI if machine.signal().is_none() => {
                 may_wait(SCTLR_NTWI)?;
-                machine.core.asleep = true;
-                machine.reconsider_interrupts();
+                machine.sleep();
             }
-            SEV | SEVL => machine.core.event = true,
+            SEV => machine.send_event(),
+            SEVL => machine.core.event = true,
             _ => {}
         }
         Ok(())

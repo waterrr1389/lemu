@@ -3,7 +3,8 @@
 //! GIC from its architecture specification (IHI 0048).
 
 use lemu::{
-    Computer, Execution, Inspect, Observer, STEPS_PER_TICK, SavedInput, Step, Stop, Trap, Wait,
+    Computer, Execution, Idle, Inspect, Observer, STEPS_PER_TICK, SavedInput, Step, Stop, Trap,
+    Wait,
     aarch64::{Config, Exception, Input, Machine, RAM_BASE},
 };
 
@@ -372,7 +373,7 @@ fn an_interrupt_from_outside_stays_until_it_is_acknowledged() {
     // A saved run can have it for any hart, but it is the controller that decides.
     let saved = SavedInput::from(interrupt);
     assert_eq!(saved, SavedInput::Interrupt { hart: 0, number: 8 });
-    assert_eq!(Input::try_from(saved), Ok(interrupt));
+    assert_eq!(Input::from(saved), interrupt);
 }
 
 /// AArch64.TakePhysicalIRQException and AArch64.TakePhysicalFIQException.
@@ -572,7 +573,7 @@ fn sleep_ends_at_the_next_timer_interrupt() {
         ] {
             machine.step().unwrap();
             assert_eq!((machine.pc(), machine.time()), (CODE + 4, time));
-            assert!(!machine.is_asleep(0));
+            assert_eq!(machine.idle_of(0), None);
             machine.step().unwrap();
             assert_eq!(machine.pc(), next);
             // The clock goes on from there.
@@ -587,7 +588,7 @@ fn a_sleeping_machine_waits_for_an_interrupt() {
     let mut asleep = machine(&[WFI, NOP]);
     let start = asleep.position();
     assert_eq!(asleep.run(10), ASLEEP);
-    assert!(asleep.is_asleep(0));
+    assert_eq!(asleep.idle_of(0), Some(Idle::Interrupt));
     // The instruction has completed, and nothing goes on.
     let before = asleep.clone();
     assert_eq!((asleep.pc(), asleep.position()), (CODE + 4, start + 1));
@@ -611,7 +612,7 @@ fn a_sleeping_machine_waits_for_an_interrupt() {
     ] {
         let mut machine = before.clone();
         wake(&mut machine);
-        assert!(!machine.is_asleep(0));
+        assert_eq!(machine.idle_of(0), None);
         assert_eq!(machine.time(), time);
         machine.step().unwrap();
         assert_eq!(machine.pc(), next);

@@ -31,9 +31,11 @@ pub const ESR: u16 = number(3, 0, 5, 2, 0);
 pub const FAR: u16 = number(3, 0, 6, 0, 0);
 pub const VBAR: u16 = number(3, 0, 12, 0, 0);
 const MIDR: u16 = number(3, 0, 0, 0, 0);
+/// Which core this is.
+const MPIDR: u16 = number(3, 0, 0, 0, 5);
 const DCZID: u16 = number(3, 3, 0, 0, 7);
 pub const ISR: u16 = number(3, 0, 12, 1, 0);
-const CNTKCTL: u16 = number(3, 0, 14, 1, 0);
+pub const CNTKCTL: u16 = number(3, 0, 14, 1, 0);
 pub const CNTPCT: u16 = number(3, 3, 14, 0, 1);
 pub const CNTVCT: u16 = number(3, 3, 14, 0, 2);
 pub const CNTP_TVAL: u16 = number(3, 3, 14, 2, 0);
@@ -221,7 +223,7 @@ const ROWS: &[Register] = {
         row((3, 0, 12, 1, 0),  "isr_el1", RO, Nothing, 0, 0),
         row((3, 0, 13, 0, 1),  "contextidr_el1", Both, Nothing, 0, LOW),
         row((3, 0, 13, 0, 4),  "tpidr_el1", Both, Nothing, 0, ALL),
-        // The event stream has nothing to do, since `WFE` never waits.
+        // The event stream ends the wait of a `WFE`.
         row((3, 0, 14, 1, 0),  "cntkctl_el1", Both, Nothing, 0, 0x3ff),
         // There are no caches, so there is nothing to select.
         row((3, 1, 0, 0, 0),   "ccsidr_el1", RO, Nothing, 0, 0),
@@ -322,10 +324,11 @@ pub fn check(core: &Core, number: u16, writes: bool) -> Result<(), Refusal> {
     }
 }
 
-/// What the bits of `DCZID_EL0` are that depend on who asks: DZP says that
-/// `DC ZVA` is prohibited.
+/// The bits of a register that depend on who asks. Aff0 in `MPIDR_EL1` is the number
+/// of the core, and DZP in `DCZID_EL0` says that `DC ZVA` is prohibited.
 pub fn present(core: &Core, number: u16) -> u64 {
     match number {
+        MPIDR => core.id.into(),
         DCZID if allowed::<SCTLR>(core, SCTLR_DZE).is_err() => 1 << 4,
         _ => 0,
     }

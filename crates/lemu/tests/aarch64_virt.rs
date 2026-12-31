@@ -3,7 +3,7 @@
 
 use lemu::{
     AccessKind, Computer, Derivation, Execution, Inspect, Location, Program, STEPS_PER_TICK, Saved,
-    Source, Step, Stop, Symbols, Trace, Wait,
+    Source, Step, Stop, Symbols, Trace, Turns, Wait,
     aarch64::{Board, Config, Device, Input, Machine, RAM_BASE},
 };
 use std::{
@@ -13,17 +13,18 @@ use std::{
 };
 
 const PROGRAMS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/aarch64-programs");
-/// What each program prints, given in `NAME.txt`, and its exit code. All of it is
-/// what QEMU does.
-const EXPECTED: [(&str, u64); 8] = [
-    ("serial", 0),
-    ("calls", 31),
-    ("exceptions", 7),
-    ("psci", 0),
-    ("semihosting", 42),
-    ("spaces", 0),
-    ("reset", 0),
-    ("interrupts", 0),
+/// How many cores each program needs, and its exit code. What it prints is given in
+/// `NAME.txt`. All of it is what QEMU does.
+const EXPECTED: [(&str, u8, u64); 9] = [
+    ("serial", 1, 0),
+    ("calls", 1, 31),
+    ("exceptions", 1, 7),
+    ("psci", 1, 0),
+    ("semihosting", 1, 42),
+    ("spaces", 1, 0),
+    ("reset", 1, 0),
+    ("interrupts", 1, 0),
+    ("cores", 3, 0),
 ];
 
 fn file(name: &str) -> PathBuf {
@@ -45,8 +46,12 @@ fn virt(name: &str) -> Machine {
 
 #[test]
 fn programs_print_and_end_as_they_should() {
-    for (name, code) in EXPECTED {
-        let mut machine = virt(name);
+    for (name, harts, code) in EXPECTED {
+        let config = Config {
+            harts,
+            ..Config::virt()
+        };
+        let mut machine = Machine::with_program(config, &program(name)).unwrap();
         assert_eq!(machine.run(1_000_000), Stop::Halted(code), "{name}");
         let output = String::from_utf8(machine.take_output()).unwrap();
         assert_eq!(output, printed(name), "{name}");
@@ -60,16 +65,40 @@ fn programs_print_and_end_as_they_should() {
     assert_eq!(machine.take_output(), b"HELLO, YOU");
 }
 
+#[test]
+fn cores_do_the_same_whatever_their_turns_are() {
+    let program = program("cores");
+    for (mean, seed) in [
+        (1, None),
+        (2, Some(1)),
+        (7, None),
+        (20, Some(2)),
+        (5000, None),
+    ] {
+        let config = Config {
+            harts: 3,
+            turns: Turns { mean, seed },
+            ..Config::virt()
+        };
+        let mut machine = Machine::with_program(config, &program).unwrap();
+        let stop = machine.run(3_000_000);
+        assert_eq!(stop, Stop::Halted(0), "turns of {mean}");
+        let output = String::from_utf8(machine.take_output()).unwrap();
+        assert_eq!(output, printed("cores"), "turns of {mean}");
+    }
+}
+
 /// The console of the debugger is not the serial line in QEMU, but both go to the
 /// same place here.
 #[test]
 #[ignore = "needs QEMU"]
 fn qemu_prints_and_ends_the_same() {
-    let run = |name: &str, input: &str| {
+    let run = |name: &str, harts: u8, input: &str| {
         let log = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.log"));
         let output = std::fs::File::create(&log).unwrap();
         let mut qemu = Command::new("qemu-system-aarch64")
             .args(["-M", "virt", "-cpu", "cortex-a57", "-semihosting"])
+            .args(["-smp", &harts.to_string()])
             .args(["-display", "none", "-serial", "stdio", "-monitor", "none"])
             .args(["-nic", "none", "-no-reboot", "-kernel"])
             .arg(file(&format!("{name}.elf")))
@@ -94,11 +123,12 @@ fn qemu_prints_and_ends_the_same() {
         };
         (std::fs::read_to_string(log).unwrap(), status.code())
     };
-    for (name, code) in EXPECTED {
-        assert_eq!(run(name, ""), (printed(name), Some(code as i32)), "{name}");
+    for (name, harts, code) in EXPECTED {
+        let expected = (printed(name), Some(code as i32));
+        assert_eq!(run(name, harts, ""), expected, "{name}");
     }
     let echo = ("HELLO, YOU".into(), Some(10));
-    assert_eq!(run("echo", "hello, you."), echo);
+    assert_eq!(run("echo", 1, "hello, you."), echo);
 }
 
 // An address of a device that the outside models, and one of it that is next to
@@ -399,10 +429,10 @@ fn a_board_refuses_what_it_does_not_have() {
     };
     refused(
         Source {
-            harts: 2,
+            harts: 9,
             ..program()
         },
-        "only one hart",
+        "1 to 8 harts",
     );
     let memory = Some(u64::MAX);
     refused(
@@ -483,7 +513,11 @@ fn a_saved_run_has_the_interrupts_from_outside() {
 #[test]
 #[ignore = "needs dtc"]
 fn a_compiler_of_devicetrees_has_nothing_to_say() {
-    let machine = Machine::new(Config::virt()).unwrap();
+    let config = Config {
+        harts: 8,
+        ..Config::virt()
+    };
+    let machine = Machine::new(config).unwrap();
     let mut header = [0; 8];
     assert!(machine.read(machine.register(0), &mut header));
     let len = u32::from_be_bytes(header[4..].try_into().unwrap());

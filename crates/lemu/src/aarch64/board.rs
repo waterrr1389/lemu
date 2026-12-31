@@ -1,7 +1,7 @@
 //! Machines that are ready to use, by name.
 
 use super::{Config, Device, Gic, RAM_BASE, gic};
-use crate::Disk;
+use crate::{Disk, Turns};
 
 const GIC: u64 = 0x800_0000;
 const UART: u64 = 0x900_0000;
@@ -42,7 +42,7 @@ impl Board {
 }
 
 impl Config {
-    /// 128 MiB of RAM, a GICv2, a serial line, eight places for
+    /// One core, 128 MiB of RAM, a GICv2, a serial line, eight places for
     /// [disks](Self::insert_disk), a devicetree that describes them, PSCI and
     /// semihosting. The addresses and interrupts are those of the `virt` machine of
     /// QEMU.
@@ -56,6 +56,8 @@ impl Config {
         ];
         devices.extend(places.map(|(addr, _)| (addr, PLACE, Device::Disk(Disk::default()))));
         Self {
+            harts: 1,
+            turns: Turns::default(),
             ram: vec![(RAM_BASE, 128 << 20)],
             devices,
             device_tree: true,

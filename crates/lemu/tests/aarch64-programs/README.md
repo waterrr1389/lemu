@@ -9,6 +9,9 @@ qemu-system-aarch64 -M virt -cpu cortex-a57 -semihosting -no-reboot -display non
     -serial stdio -monitor none -kernel NAME.elf >NAME.txt 2>&1 </dev/null
 ```
 
+`cores` needs `-smp 3` there. What `race` prints depends on the order in which its two
+cores go on, so there is no `race.txt`.
+
 | Program | What it does |
 | --- | --- |
 | `serial` | sets up the PL011, reads its registers and prints |
@@ -19,6 +22,8 @@ qemu-system-aarch64 -M virt -cpu cortex-a57 -semihosting -no-reboot -display non
 | `reset` | asks it to start again |
 | `spaces` | runs a process twice at the same addresses, each time with page tables and memory of its own |
 | `interrupts` | is interrupted by both timers and by two shared peripheral interrupts, one of them during another interrupt, and sleeps in between |
+| `cores` | starts two more cores and turns one off. All three count together with exclusive instructions and a lock, wait for each other by events, and interrupt each other |
+| `race` | adds to one variable on two cores without a lock, and says so if some of it is lost |
 | `semihosting` | prints through the debugger, and ends with a code |
 
 `tests/aarch64_virt.rs` runs them here, and with `--ignored` in QEMU.

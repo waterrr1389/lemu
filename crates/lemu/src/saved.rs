@@ -969,7 +969,7 @@ mod tests {
 
         let error = read.open::<Machine>(1000).err().unwrap();
         assert!(error.contains("of aarch64, not of riscv"), "{error}");
-        // This one has no way to take turns that could change.
+        // This one has only one hart.
         let turns = SavedInput::Turns(Turns::default());
         let mut other = read;
         other.events.push((80, Event::Input(turns)));

@@ -358,6 +358,16 @@ impl Hart for Tracker<'_> {
         for access in self.accesses.iter().filter(|a| a.kind == AccessKind::Load) {
             used.push(self.read(place(access)));
         }
+        // CPU_ON gives its third argument to the core that it starts, as the first one.
+        if let Some((hart, _)) = self.step.started {
+            let argument = self.register(3);
+            self.write(Location::Register { hart, index: 0 }, argument);
+            for index in 1..=SP {
+                let place = Location::Register { hart, index };
+                self.write(place, Derivation::Constant.into());
+            }
+            used.push(self.register(2));
+        }
         if !self.step.registers.is_empty() {
             self.set_register(0, Derivation::Computed(sources(&used)).into());
         }

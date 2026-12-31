@@ -1,7 +1,7 @@
 //! `lemu run`: a program with the terminal as its console.
 
 use crate::{
-    debug::{self, timeline},
+    debug::{self, describe::is_off, timeline},
     exit,
     load::{self, Hint, Loaded, Target},
     number::{self, grouped},
@@ -295,6 +295,9 @@ fn describe<C: Target>(stop: Option<Stop<C::Trap>>, machine: &C) -> (u8, String)
             (status, format!("the program ended with exit code {code}"))
         }
         Some(Stop::Limit) => (exit::LIMIT, "the step limit was reached".into()),
+        Some(Stop::Waiting(Wait::Interrupt)) if is_off(machine) => {
+            (exit::FAULT, "the program has turned all harts off".into())
+        }
         Some(Stop::Waiting(Wait::Interrupt)) => (
             exit::FAULT,
             "the program sleeps and nothing will wake it".into(),
@@ -394,7 +397,7 @@ impl Console {
             if stop == Stop::Limit && run.position() < self.limit {
                 stop = Stop::Met;
             }
-            let ended = !matches!(stop, Stop::Met | Stop::Waiting(_));
+            let ended = !matches!(stop, Stop::Met | Stop::Waiting(_)) || is_off(run.machine());
             self.print(run)?;
             if self.display.is_some()
                 && (ended

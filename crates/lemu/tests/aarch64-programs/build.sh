@@ -5,7 +5,7 @@
 set -eu
 cd "$(dirname "$0")"
 
-for name in serial echo calls exceptions psci semihosting reset spaces interrupts; do
+for name in serial echo calls exceptions psci semihosting reset spaces interrupts cores race; do
 	script=link.ld
 	[ ! -f "$name.ld" ] || script=$name.ld
 	clang --target=aarch64-none-elf -mgeneral-regs-only -march=armv8-a \

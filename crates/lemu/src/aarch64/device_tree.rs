@@ -10,8 +10,8 @@ const GIC: u32 = 2;
 
 /// An interrupt that is there as long as its line is high.
 const HIGH: u32 = 4;
-/// Set in the flags of a PPI for each processor that has it.
-const FIRST_PROCESSOR: u32 = 1 << 8;
+/// Where the flags of a PPI have a bit for each processor that has it.
+const PROCESSORS: u32 = 8;
 
 /// The devicetree of a machine.
 pub(super) fn device_tree(config: &Config) -> Vec<u8> {
@@ -51,15 +51,17 @@ pub(super) fn device_tree(config: &Config) -> Vec<u8> {
         tree.node("cpus", |tree| {
             tree.numbers("#address-cells", &[1]);
             tree.numbers("#size-cells", &[0]);
-            tree.node("cpu@0", |tree| {
-                tree.texts("device_type", &["cpu"]);
-                tree.texts("compatible", &["arm,armv8"]);
-                // The affinity in MPIDR_EL1.
-                tree.numbers("reg", &[0]);
-                if config.psci {
-                    tree.texts("enable-method", &["psci"]);
-                }
-            });
+            for hart in 0..config.harts {
+                tree.node(&format!("cpu@{hart}"), |tree| {
+                    tree.texts("device_type", &["cpu"]);
+                    tree.texts("compatible", &["arm,armv8"]);
+                    // The affinity in MPIDR_EL1.
+                    tree.numbers("reg", &[hart.into()]);
+                    if config.psci {
+                        tree.texts("enable-method", &["psci"]);
+                    }
+                });
+            }
         });
         if config.psci {
             tree.node("psci", |tree| {
@@ -73,7 +75,8 @@ pub(super) fn device_tree(config: &Config) -> Vec<u8> {
                 // For the secure, physical and virtual timer and that of EL2, in this
                 // order. The machine has the second and the third.
                 let ppis = [13, 14, 11, 10];
-                let ppis = ppis.map(|ppi| [1, ppi, FIRST_PROCESSOR | HIGH]);
+                let all = (1 << config.harts) - 1;
+                let ppis = ppis.map(|ppi| [1, ppi, all << PROCESSORS | HIGH]);
                 tree.numbers("interrupts", &ppis.concat());
                 tree.property("always-on", &[]);
             });
@@ -173,9 +176,19 @@ mod tests {
         ] {
             assert_eq!(found.get(path), Some(&value), "{path}");
         }
+        assert!(!found.contains_key("/cpus/cpu@1/reg"));
         let places = found.keys().filter(|path| path.starts_with("/virtio_mmio"));
         let places = places.filter(|path| path.ends_with("/reg"));
         assert_eq!(places.count(), 8);
+
+        config.harts = 3;
+        let found = properties(&device_tree(&config));
+        for (hart, there) in [(0, true), (1, true), (2, true), (3, false)] {
+            let reg = found.get(&format!("/cpus/cpu@{hart}/reg"));
+            assert_eq!(reg, there.then(|| numbers(&[hart])).as_ref());
+        }
+        assert_eq!(found["/cpus/cpu@2/enable-method"], b"psci\0");
+        assert_eq!(found["/timer/interrupts"][8..12], numbers(&[0x704]));
 
         config.devices.clear();
         config.psci = false;

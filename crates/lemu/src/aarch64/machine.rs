@@ -15,8 +15,9 @@ use super::{
     },
 };
 use crate::{
-    Boot, Computer, Explanation, Flow, Inspect, InstructionSet, Isa, Observer, Page, Program,
-    STEPS_PER_TICK, SavedInput, Snapshot, Source, Step, Stop, Trap, aside::Aside, memory::Ram,
+    Boot, Computer, Explanation, Flow, Idle, Inspect, InstructionSet, Isa, Observer, Page, Program,
+    STEPS_PER_TICK, SavedInput, Snapshot, Source, Step, Stop, Trap, Turns, aside::Aside,
+    memory::Ram, turns::Order,
 };
 use std::{collections::VecDeque, fmt, ops::Range};
 
@@ -40,6 +41,13 @@ pub(super) const SP: u8 = 31;
 /// What a machine is made of.
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// How many cores share the memory and the devices, from 1 to 8. The first one
+    /// begins with the program. The others are off until it starts them by
+    /// [PSCI](Self::psci), or until somebody [sets](Computer::set_pc_of) where they
+    /// go on.
+    pub harts: u8,
+    /// How they take turns.
+    pub turns: Turns,
     /// Address and size of each RAM. Execution begins at the start of the first
     /// one, or where the program says.
     pub ram: Vec<(u64, u64)>,
@@ -50,8 +58,9 @@ pub struct Config {
     /// or else near its end, at a multiple of 2 MiB.
     pub device_tree: bool,
     /// Whether `HVC` at EL1 calls the firmware, by the Power State Coordination
-    /// Interface: `PSCI_VERSION`, `PSCI_FEATURES`, `SYSTEM_OFF` and
-    /// `SYSTEM_RESET`. The last one ends the program as `SYSTEM_OFF` does.
+    /// Interface: `PSCI_VERSION`, `PSCI_FEATURES`, `CPU_ON`, `CPU_OFF`,
+    /// `AFFINITY_INFO`, `MIGRATE_INFO_TYPE`, `SYSTEM_OFF` and `SYSTEM_RESET`. The last
+    /// one ends the program as `SYSTEM_OFF` does.
     pub psci: bool,
     /// Whether `HLT #0xF000` at EL1 calls a debugger, by the semihosting of the
     /// Arm ABI: `SYS_WRITEC` and `SYS_WRITE0` print, `SYS_EXIT` and
@@ -63,6 +72,8 @@ impl Default for Config {
     /// 128 MiB of RAM and nothing else.
     fn default() -> Self {
         Self {
+            harts: 1,
+            turns: Turns::default(),
             ram: vec![(RAM_BASE, 128 << 20)],
             devices: vec![],
             device_tree: false,
@@ -97,13 +108,22 @@ pub enum Input {
         /// Its number among them, from 0 to 63. Its INTID is greater by 32.
         spi: u8,
     },
-    /// Gives the turn to a hart. The machine has only one and does not take it.
+    /// Gives the turn to a core. After it, the turns go on with the core that comes
+    /// next. For one that is off or sleeps this has no effect, and one that waits
+    /// for an event waits no longer. A machine with one core does not take it, nor
+    /// the following one.
     Turn {
-        /// Which hart.
+        /// Which core.
         hart: u8,
-        /// How many steps it makes.
+        /// How many steps it makes, unless it sleeps, waits or goes off before, as
+        /// [`Turns`] tells. If another core has ended the mark of its exclusive store,
+        /// it gets time for another attempt. With `u64::MAX` it has the turn until it
+        /// sleeps or goes off.
         steps: u64,
     },
+    /// Lets the cores take turns in another way from now on, beginning with a
+    /// new turn of the present one.
+    Turns(Turns),
 }
 
 /// A [`Trap`] of this machine, described in words. Its cause is the value of
@@ -192,9 +212,12 @@ impl Mark {
     }
 }
 
-/// What a processor has besides the memory.
+/// What one core has for itself, besides the memory and the devices that all of them
+/// share.
 #[derive(Clone, PartialEq)]
 pub(super) struct Core {
+    /// Its number.
+    pub id: u8,
     pub pc: u64,
     /// `x0` to `x30`, and the stack pointer in use.
     pub regs: [u64; 32],
@@ -216,17 +239,25 @@ pub(super) struct Core {
     /// What the last exclusive load has marked. An exception ends it, so that no
     /// other context can use it by accident.
     pub mark: Option<Mark>,
+    /// Somebody else has ended the mark by a store, and no exclusive store has
+    /// found that out yet.
+    pub has_lost_mark: bool,
     /// The event register, which `WFE` looks at.
     pub event: bool,
-    /// `WFI` has completed, and only something from outside can wake the
-    /// processor.
+    /// It has been started, and has not turned itself off.
+    pub on: bool,
+    /// `WFI` has completed, and no interrupt was there yet.
     pub asleep: bool,
+    /// `WFE` has completed, and the core gives way to others until an event, or until
+    /// this time.
+    pub waits_until: Option<u64>,
 }
 
 impl Core {
-    /// A processor after a reset, about to execute the instruction at `pc`.
-    fn new(pc: u64) -> Self {
+    /// A core after a reset, about to execute the instruction at `pc` once it is on.
+    pub fn new(id: u8, pc: u64) -> Self {
         let mut core = Self {
+            id,
             pc,
             regs: [0; 32],
             other_sp: 0,
@@ -237,8 +268,11 @@ impl Core {
             il: false,
             controls: [0; COUNT],
             mark: None,
+            has_lost_mark: false,
             event: false,
+            on: false,
             asleep: false,
+            waits_until: None,
         };
         for (value, row) in core.controls.iter_mut().zip(TABLE) {
             let elsewhere = [SPSEL, CURRENT_EL, DAIF].contains(&row.number);
@@ -325,11 +359,16 @@ impl Core {
     }
 }
 
-/// One computer: its processor, its memory, and its position in time. Any
+/// One computer: its cores, memory, devices, and its position in time. Any
 /// number of them can exist, and copies share nothing observable.
 #[derive(Clone, PartialEq)]
 pub struct Machine {
+    /// The core that makes the next step.
     pub(super) core: Core,
+    /// The others by number, with nothing in the place of that one. Empty if
+    /// there is only one core.
+    pub(super) parked: Vec<Option<Box<Core>>>,
+    pub(super) order: Order,
     pub(super) ram: Ram,
     pub(super) steps: u64,
     /// The clock less what follows from the step count: sleeping moves it on.
@@ -395,6 +434,7 @@ impl Machine {
             return Err(format!("two ranges overlap at {:#x}", pair[1].0));
         }
         check_interrupts(&config)?;
+        let order = Order::new(config.harts, config.turns)?;
         let tree = match config.device_tree {
             true => Some(place_tree(&config, taken)?),
             false => None,
@@ -410,13 +450,23 @@ impl Machine {
         let program = ram.iter().rposition(|r| r.0 <= first).expect("a RAM");
         ram.swap(0, program);
         let devices = config.devices.into_iter();
+        let others = if config.harts > 1 { config.harts } else { 0 };
+        let mut core = Core::new(0, first);
+        core.on = true;
         let mut machine = Self {
-            core: Core::new(first),
+            core,
+            parked: (0..others)
+                .map(|id| (id > 0).then(|| Box::new(Core::new(id, 0))))
+                .collect(),
+            order,
             ram: Ram::new(ram),
             steps: 0,
             clock: 0,
             devices: devices
-                .map(|(base, size, device)| (base..base + size, device))
+                .map(|(base, size, mut device)| {
+                    device.connect(config.harts);
+                    (base..base + size, device)
+                })
                 .collect(),
             answers: VecDeque::new(),
             output: vec![],
@@ -447,7 +497,8 @@ impl Machine {
         Some((device, addr - range.start))
     }
 
-    /// The exception level: 0 for programs, 1 for the operating system.
+    /// The exception level of the core that makes the next step: 0 for programs, 1
+    /// for the operating system.
     pub fn exception_level(&self) -> u8 {
         self.core.el
     }
@@ -550,7 +601,7 @@ impl Machine {
         core.daif = MASKS;
         core.il = false;
         core.select(1, 1);
-        core.mark = None;
+        core.clear_mark();
         core.pc = handler;
         self.caches.forget_mode();
         true
@@ -569,7 +620,7 @@ impl Machine {
         core.il = !legal || state & SPSR_IL != 0;
         core.nzcv = state & FLAGS;
         core.daif = state & MASKS;
-        core.mark = None;
+        core.clear_mark();
         core.event = true;
         core.pc = core.control::<ELR>();
         self.caches.forget_mode();
@@ -596,22 +647,23 @@ impl Machine {
             })
     }
 
-    /// What a device may want to know about the processor.
+    /// What a device may want to know about the core that accesses it.
     pub(super) fn accessor(&self) -> Accessor {
         Accessor {
-            core: 0,
+            core: self.core.id.into(),
             timers: self.core.lines(self.time()),
         }
     }
 
-    /// The interrupt that the controller signals to the processor, whether or
-    /// not that takes it now.
+    /// The interrupt that the controller signals to the core that makes the next
+    /// step, whether or not that takes it now.
     pub(super) fn signal(&self) -> Option<Signal> {
-        self.signal_at(self.time())
+        self.signal_at(&self.core, self.time())
     }
 
-    fn signal_at(&self, time: u64) -> Option<Signal> {
-        self.gic()?.signal(0, self.core.lines(time))
+    /// The same for any core and time.
+    pub(super) fn signal_at(&self, core: &Core, time: u64) -> Option<Signal> {
+        self.gic()?.signal(core.id.into(), core.lines(time))
     }
 
     /// To be called when a device has changed: those that ask for an interrupt
@@ -631,25 +683,9 @@ impl Machine {
         self.reconsider_interrupts();
     }
 
-    /// To be called when anything that decides about interrupts has changed.
+    /// To be called when anything that decides about interrupts or turns has changed.
     pub(super) fn reconsider_interrupts(&mut self) {
         *self.quiet_until = 0;
-        if self.core.asleep {
-            self.sleep();
-        }
-    }
-
-    /// Leaves the processor asleep until an interrupt is signalled, whether it is
-    /// masked or not. If that of a timer comes by itself, the clock moves on at
-    /// once to its time.
-    fn sleep(&mut self) {
-        let now = self.time();
-        let mut times = std::iter::once(now).chain(self.core.alarms(now));
-        let end = times.find(|&time| self.signal_at(time).is_some());
-        if let Some(end) = end {
-            self.clock = self.clock.wrapping_add(end - now);
-        }
-        self.core.asleep = end.is_none();
     }
 
     /// The interrupt to take now. If there is none, notes when to look again.
@@ -658,7 +694,7 @@ impl Machine {
         let masks = self.core.daif & (MASK_I | MASK_F);
         let mut alarm = None;
         if masks != MASK_I | MASK_F {
-            let due = self.signal_at(now).filter(|signal| {
+            let due = self.signal_at(&self.core, now).filter(|signal| {
                 let mask = if signal.fast { MASK_F } else { MASK_I };
                 masks & mask == 0
             });
@@ -717,7 +753,8 @@ fn place_tree(config: &Config, taken: &[(u64, u64)]) -> Result<(u64, Vec<u8>), S
 /// In a syndrome: the instruction has 32 bits.
 pub(super) const ONE_WORD: u64 = 1 << 25;
 
-/// Short forms of what [`Computer`] has for each hart.
+/// Short forms of what [`Computer`] has for each core. They mean the core that makes
+/// the next step; [`OnHart`](crate::OnHart) has them for any.
 impl Machine {
     /// Address of the instruction that executes next.
     pub fn pc(&self) -> u64 {
@@ -726,35 +763,31 @@ impl Machine {
 
     /// Lets execution go on at `pc`.
     pub fn set_pc(&mut self, pc: u64) {
-        self.set_pc_of(0, pc);
+        self.set_pc_of(self.core.id, pc);
     }
 
     /// The value of a register: `x0` to `x30`, and with number 31 the stack
     /// pointer in use. Panics if there is no such register.
     pub fn register(&self, index: u8) -> u64 {
-        self.register_of(0, index)
+        self.register_of(self.core.id, index)
     }
 
     /// Changes a register. Panics if there is no such register.
     pub fn set_register(&mut self, index: u8, value: u64) {
-        self.set_register_of(0, index, value);
+        self.set_register_of(self.core.id, index, value);
     }
 
     /// A system register. `None` if there is none with this number, which is
     /// op0, op1, CRn, CRm and op2 in 16 bits.
     pub fn control(&self, index: u16) -> Option<u64> {
-        self.control_of(0, index)
+        self.control_of(self.core.id, index)
     }
 
     /// Changes a system register, which may keep only some of the bits. False if
     /// there is none with this number.
     pub fn set_control(&mut self, index: u16, value: u64) -> bool {
-        self.set_control_of(0, index, value)
+        self.set_control_of(self.core.id, index, value)
     }
-}
-
-fn only(hart: u8) {
-    assert_eq!(hart, 0, "there is no hart {hart}");
 }
 
 impl Computer for Machine {
@@ -774,33 +807,41 @@ impl Computer for Machine {
     fn position(&self) -> u64 {
         self.steps
     }
+    fn harts(&self) -> u8 {
+        self.order.harts()
+    }
+    fn hart(&self) -> u8 {
+        self.core.id
+    }
     // Whoever stops at places asks this before every step.
     #[inline]
     fn pc_of(&self, hart: u8) -> u64 {
-        only(hart);
-        self.core.pc
+        self.state(hart).pc
     }
+    /// A core that is off is on afterwards.
     fn set_pc_of(&mut self, hart: u8, pc: u64) {
-        only(hart);
-        self.core.pc = pc;
-        self.core.asleep = false;
-        self.halted = None;
+        self.change(hart, |machine| {
+            let core = &mut machine.core;
+            core.pc = pc;
+            core.on = true;
+            core.asleep = false;
+            core.waits_until = None;
+            machine.halted = None;
+        });
     }
     fn register_of(&self, hart: u8, index: u8) -> u64 {
-        only(hart);
-        self.core.regs[usize::from(index)]
+        self.state(hart).regs[usize::from(index)]
     }
     fn set_register_of(&mut self, hart: u8, index: u8, value: u64) {
-        only(hart);
-        self.core.regs[usize::from(index)] = value;
+        self.change(hart, |machine| {
+            machine.core.regs[usize::from(index)] = value;
+        });
     }
     fn resumed_stack_pointer_of(&self, hart: u8) -> u64 {
-        only(hart);
-        self.core.resumed_stack_pointer()
+        self.state(hart).resumed_stack_pointer()
     }
     fn control_of(&self, hart: u8, index: u16) -> Option<u64> {
-        only(hart);
-        self.read_control(index)
+        self.read_control(self.state(hart), index)
     }
     fn whole(&self, control: u16) -> u16 {
         match control {
@@ -810,11 +851,12 @@ impl Computer for Machine {
         }
     }
     fn set_control_of(&mut self, hart: u8, index: u16, value: u64) -> bool {
-        only(hart);
-        self.caches.forget_mode();
-        let exists = self.write_control(index, value);
-        self.reconsider_interrupts();
-        exists
+        self.change(hart, |machine| {
+            machine.caches.forget_mode();
+            let exists = machine.write_control(index, value);
+            machine.reconsider_interrupts();
+            exists
+        })
     }
     fn controls(&self) -> Vec<(u16, String)> {
         // The others never change or show something else.
@@ -826,34 +868,34 @@ impl Computer for Machine {
         place.map(|place| self.ram.read(place, buf)).is_some()
     }
     fn translate_of(&self, hart: u8, addr: u64) -> Option<u64> {
-        only(hart);
-        let mode = self.core.mode(self.core.el);
+        let core = self.state(hart);
+        let mode = core.mode(core.el);
         // Code may be executable but not readable.
         let usages = [Use::Load, Use::Fetch].into_iter();
         let mut found = usages.filter_map(|usage| self.physical(addr, usage, &mode).ok());
         found.next()
     }
     fn page_of(&self, hart: u8, addr: u64) -> Option<Page> {
-        only(hart);
-        let leaf = self.walk(addr, &self.core.mode(self.core.el)).ok()?;
+        let core = self.state(hart);
+        let leaf = self.walk(addr, &core.mode(core.el)).ok()?;
         Some(Page {
             addr: leaf.phys,
             user: leaf.is_for_el0(),
         })
     }
     fn address_space_of(&self, hart: u8) -> Option<u64> {
-        only(hart);
         // The lower half of all addresses is what processes have of their own.
-        let on = self.core.control::<SCTLR>() & SCTLR_M != 0;
-        on.then(|| self.core.control::<TTBR0>())
+        let core = self.state(hart);
+        let on = core.control::<SCTLR>() & SCTLR_M != 0;
+        on.then(|| core.control::<TTBR0>())
     }
     fn write(&mut self, addr: u64, bytes: &[u8]) -> bool {
         let Some(place) = self.ram.offset(addr, bytes.len()) else {
             return false;
         };
-        // Whoever writes this is not the processor.
-        let mark = &mut self.core.mark;
-        mark.take_if(|mark| mark.is_near(place, bytes.len()));
+        // Whoever writes this is not one of the cores.
+        self.core.notice_store(place, bytes.len());
+        self.end_parked_marks(place, bytes.len());
         if self.ram.write(place, bytes) {
             *self.caches = Caches::default();
         }
@@ -883,16 +925,25 @@ impl Computer for Machine {
                 let gic = self.gic_mut().filter(|_| spi < SPIS);
                 gic.map(|gic| gic.raise(spi)).is_some()
             }
-            Input::Key { .. } | Input::Turn { .. } => false,
+            Input::Key { .. } => false,
+            Input::Turn { hart, steps } => self.turn_to(hart, steps),
+            Input::Turns(turns) => {
+                let possible = self.harts() > 1 && turns.mean > 0;
+                if possible {
+                    self.set_turns(turns);
+                }
+                possible
+            }
         };
         self.devices_changed();
+        self.settle();
         taken
     }
     fn is_answer(input: &Input) -> bool {
         matches!(input, Input::Answer(_) | Input::BusError)
     }
     fn wakes(input: &Input) -> bool {
-        !matches!(input, Input::Turn { .. })
+        !matches!(input, Input::Turn { .. } | Input::Turns(_))
     }
     fn flow(&self, raw: u32) -> Flow {
         super::explain::flow(raw)
@@ -952,7 +1003,9 @@ impl Computer for Machine {
             (Device::Disk(a), Device::Disk(b)) => a.unshared(b),
             _ => 0,
         });
-        let own = size_of::<Self>() + self.devices.len() * size_of::<(Range<u64>, Device)>();
+        let cores = self.parked.iter().flatten().count() * size_of::<Core>();
+        let own =
+            size_of::<Self>() + cores + self.devices.len() * size_of::<(Range<u64>, Device)>();
         own as u64 + self.ram.unshared(&other.ram) + disks.sum::<u64>()
     }
 }
@@ -969,24 +1022,22 @@ impl From<Input> for SavedInput {
                 number: spi,
             },
             Input::Turn { hart, steps } => Self::Turn { hart, steps },
+            Input::Turns(turns) => Self::Turns(turns),
         }
     }
 }
 
-impl TryFrom<SavedInput> for Input {
-    /// The machine has no such input.
-    type Error = ();
-
-    fn try_from(saved: SavedInput) -> Result<Self, ()> {
-        Ok(match saved {
+impl From<SavedInput> for Input {
+    fn from(saved: SavedInput) -> Self {
+        match saved {
             SavedInput::Answer(value) => Self::Answer(value),
             SavedInput::BusError => Self::BusError,
             SavedInput::Serial(byte) => Self::Serial(byte),
             SavedInput::Key { code, down } => Self::Key { code, down },
             SavedInput::Interrupt { number, .. } => Self::Interrupt { spi: number },
             SavedInput::Turn { hart, steps } => Self::Turn { hart, steps },
-            SavedInput::Turns(_) => return Err(()),
-        })
+            SavedInput::Turns(turns) => Self::Turns(turns),
+        }
     }
 }
 
@@ -997,10 +1048,11 @@ impl Boot for Machine {
         let name = &source.board;
         let board = Board::find(name)
             .ok_or_else(|| format!("there is no board for AArch64 called {name}"))?;
-        let mut config = board.config();
-        if source.harts != 1 {
-            return Err(format!("the board {name} has only one hart"));
-        }
+        let mut config = Config {
+            harts: source.harts,
+            turns: source.turns,
+            ..board.config()
+        };
         if let Some(disk) = &source.disk
             && !config.insert_disk(disk)
         {
@@ -1023,13 +1075,11 @@ impl Inspect for Machine {
     }
 
     fn level_of(&self, hart: u8) -> u8 {
-        only(hart);
-        self.core.el
+        self.state(hart).el
     }
 
-    fn is_asleep(&self, hart: u8) -> bool {
-        only(hart);
-        self.core.asleep
+    fn idle_of(&self, hart: u8) -> Option<Idle> {
+        Self::idle_of(self, hart)
     }
 
     // There are none.
@@ -1077,18 +1127,21 @@ impl Inspect for Machine {
     }
 
     fn sets_turns(input: &Input) -> bool {
-        matches!(input, Input::Turn { .. })
+        matches!(input, Input::Turn { .. } | Input::Turns(_))
     }
 
     fn refusal(&self, input: &Input) -> String {
-        match input {
+        let harts = self.harts();
+        let reason = match input {
             Input::Answer(_) | Input::BusError => "nothing in this machine asks for numbers",
             Input::Serial(_) => "this machine has no serial line",
             Input::Key { .. } => "this machine has no keyboard",
             Input::Interrupt { .. } if self.gic().is_none() => "this machine has no GIC",
             Input::Interrupt { .. } => "there are the shared peripheral interrupts 0 to 63",
-            Input::Turn { .. } => "this machine has only one hart",
-        }
-        .into()
+            Input::Turn { .. } | Input::Turns(_) if harts == 1 => "this machine has only one hart",
+            Input::Turn { hart, .. } => return format!("there is no hart {hart}"),
+            Input::Turns(_) => "a turn has at least one step",
+        };
+        reason.into()
     }
 }

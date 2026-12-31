@@ -9,7 +9,7 @@ use crate::{
     number::grouped,
 };
 use lemu::{
-    Access, AccessKind, DiskTransfer, Location, OnHart, Scope, Step, Stop, Symbols, Wait,
+    Access, AccessKind, DiskTransfer, Idle, Location, OnHart, Scope, Step, Stop, Symbols, Wait,
     history::{Comparison, Difference, Via},
 };
 
@@ -135,6 +135,9 @@ pub fn effects<C: Target>(step: &Step, machine: OnHart<C>, symbols: &Scope<C>) -
         } else {
             C::fault(trap).to_string()
         });
+    }
+    if let Some((hart, pc)) = step.started {
+        parts.push(format!("started hart {hart} at {}", place(pc, symbols)));
     }
     parts.join(", ")
 }
@@ -356,6 +359,10 @@ pub fn stop<C: Target>(stop: &Stop<C::Trap>, machine: OnHart<C>) -> String {
         Stop::Met => "stopped".into(),
         Stop::Limit => "the step limit was reached".into(),
         Stop::Halted(code) => format!("the program ended with exit code {code}"),
+        Stop::Waiting(Wait::Interrupt) if is_off(&*machine) => match machine.harts() {
+            1 => "the program has turned the hart off".into(),
+            _ => "the program has turned all harts off".into(),
+        },
         Stop::Waiting(Wait::Interrupt) => "the program sleeps until an interrupt".into(),
         Stop::Waiting(Wait::Answer { addr, size }) => {
             format!("the program reads a number of {size} bytes from {addr:#x} and waits for it")
@@ -377,11 +384,17 @@ fn bytes(count: u64) -> String {
 
 /// Why a hart makes no step while others do.
 pub fn why_idle<C: Target>(machine: &C, hart: u8) -> &'static str {
-    if machine.is_asleep(hart) {
-        "is asleep and waits for an interrupt"
-    } else {
-        "gets no turn"
+    match machine.idle_of(hart) {
+        Some(Idle::Interrupt) => "is asleep and waits for an interrupt",
+        Some(Idle::Event) => "waits for an event from another hart",
+        Some(Idle::Off) => "is off",
+        None => "gets no turn",
     }
+}
+
+/// Whether all harts are off, so that nothing from outside lets the machine go on.
+pub fn is_off<C: Target>(machine: &C) -> bool {
+    (0..machine.harts()).all(|hart| machine.idle_of(hart) == Some(Idle::Off))
 }
 
 /// How many bits its registers and addresses have.

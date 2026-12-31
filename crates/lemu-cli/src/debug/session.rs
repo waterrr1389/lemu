@@ -679,7 +679,8 @@ impl<C: Target> Subject<C> {
                  it go on alone."
             ),
             Reason::Held { hart } => {
-                format!("Hart {hart} sleeps, and the others are not to go on.")
+                let why = describe::why_idle(self.machine().computer(), *hart);
+                format!("Hart {hart} {why}, and the others are not to go on.")
             }
             Reason::Idle { hart, steps } => format!(
                 "Hart {hart} has not made a step in the last {}. It {}; the same command \
@@ -693,7 +694,9 @@ impl<C: Target> Subject<C> {
                 let first = letters.next().map(|c| c.to_ascii_uppercase());
                 let hint = match stop {
                     Stop::Waiting(lemu::Wait::Answer { .. }) => " (`answer N` sends one)",
-                    Stop::Waiting(lemu::Wait::Interrupt) => " (`interrupt N` sends one)",
+                    Stop::Waiting(lemu::Wait::Interrupt) if !describe::is_off(&*self.machine()) => {
+                        " (`interrupt N` sends one)"
+                    }
                     _ => "",
                 };
                 format!("{}{}.{hint}", first.unwrap_or_default(), letters.as_str())

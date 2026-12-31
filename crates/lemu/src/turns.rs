@@ -4,9 +4,11 @@
 /// Most harts that a machine can have.
 pub(crate) const HARTS: u8 = 8;
 
-/// How the harts of a machine take turns. A turn also ends when its hart
-/// sleeps, or on RISC-V when an `amoswap` finds the value that it stores: somebody
-/// has the lock. Then the next one that is awake goes on.
+/// How the harts of a machine take turns. A turn also ends when its hart sleeps,
+/// or finds the value in memory that it stores there by an exchange: somebody has
+/// the lock. The exchange is an `amoswap` on RISC-V, and on AArch64 a `SWP` or an
+/// exclusive store that succeeds. There the turn also ends when the hart waits for
+/// an event. Then the next one that is awake goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Turns {
     /// Steps of a turn, on average. At least 1.

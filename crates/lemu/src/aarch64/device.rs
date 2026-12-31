@@ -15,7 +15,7 @@ pub enum Device {
     External,
     /// A PL011 serial line.
     Uart(Pl011),
-    /// Brings the interrupts of other devices and of the timers to the processor.
+    /// Brings the interrupts of other devices and of the timers to the cores.
     /// A machine has one or none.
     Gic(Gic),
     /// A virtio block device, connected by virtio-mmio.
@@ -31,6 +31,13 @@ pub(super) struct Accessor {
 }
 
 impl Device {
+    /// To be called when it becomes part of a machine with so many cores.
+    pub(super) fn connect(&mut self, cores: u8) {
+        if let Self::Gic(gic) = self {
+            gic.connect(cores);
+        }
+    }
+
     /// Whether it asks for an interrupt that a [`Gic`] can bring.
     pub(super) fn interrupt(&self) -> bool {
         match self {

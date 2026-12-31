@@ -722,6 +722,7 @@ fn stopped<C: Target>(reason: &Reason<C::Trap>, limit: u64, machine: OnHart<C>) 
         Reason::Stopped(stop) => {
             let hint = match stop {
                 Stop::Waiting(Wait::Answer { .. }) => "; `change` with `answers` sends one",
+                Stop::Waiting(Wait::Interrupt) if describe::is_off(&*machine) => "",
                 Stop::Waiting(Wait::Interrupt) => "; `change` with `interrupt` sends one",
                 Stop::Fault(_) => "; `trace`, `stack` and `origin` show how it came to this",
                 _ => "",

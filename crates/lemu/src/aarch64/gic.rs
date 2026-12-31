@@ -113,6 +113,9 @@ pub struct Gic {
     /// The SPIs that are edge-triggered.
     edges: u128,
     priorities: [u8; SPIS as usize],
+    /// The processors that each SPI is for, with a bit for each. With one processor,
+    /// every SPI is for that one, and these stay 0.
+    targets: [u8; SPIS as usize],
     /// What there is for each processor.
     cores: Vec<Core>,
 }
@@ -220,8 +223,19 @@ impl Gic {
             asking: 0,
             edges: 0,
             priorities: [0; SPIS as usize],
+            targets: [0; SPIS as usize],
             cores: vec![Core::default()],
         }
+    }
+
+    /// To be called when it becomes part of a machine with so many processors.
+    pub(super) fn connect(&mut self, cores: u8) {
+        self.cores.resize(cores.into(), Core::default());
+    }
+
+    /// The processors that there are, with a bit for each.
+    fn present(&self) -> u8 {
+        u8::MAX >> (8 - self.cores.len())
     }
 
     /// Takes note of the devices that ask for an interrupt now, with a bit for
@@ -237,8 +251,8 @@ impl Gic {
         self.shared.latched |= bit(FIRST_SPI + u32::from(spi));
     }
 
-    /// The interrupts that are pending for a processor, active or not. `timers`
-    /// are the PPIs whose lines are high.
+    /// The interrupts that are pending, active or not, with the SGIs and PPIs of one
+    /// processor. `timers` are its PPIs whose lines are high.
     fn pending(&self, core: &Core, timers: u128) -> u128 {
         let sent = core.senders.iter().rev();
         let sent = sent.fold(0, |all, &senders| all << 1 | u128::from(senders != 0));
@@ -257,9 +271,17 @@ impl Gic {
         ((core.own.groups | self.shared.groups) >> id & 1) as usize
     }
 
+    /// Whether an interrupt goes to a processor.
+    fn is_for(&self, core: usize, id: u32) -> bool {
+        let spi = id.checked_sub(FIRST_SPI);
+        let targets = spi.map(|spi| self.targets[spi as usize]);
+        self.cores.len() == 1 || targets.is_none_or(|targets| targets >> core & 1 == 1)
+    }
+
     /// The most important interrupt that the distributor forwards to a processor,
     /// with its group and priority (`HighestPriorityPendingInterrupt`).
-    fn best(&self, core: &Core, timers: u128) -> Option<(u32, usize, u8)> {
+    fn best(&self, number: usize, timers: u128) -> Option<(u32, usize, u8)> {
+        let core = &self.cores[number];
         let enabled = core.own.enabled | self.shared.enabled;
         let active = core.own.active | self.shared.active;
         let mut waiting = self.pending(core, timers) & enabled & !active;
@@ -267,6 +289,9 @@ impl Gic {
         while waiting != 0 {
             let id = waiting.trailing_zeros();
             waiting &= waiting - 1;
+            if !self.is_for(number, id) {
+                continue;
+            }
             let priority = self.priority(core, id);
             if best.is_none_or(|(_, least)| priority < least) {
                 best = Some((id, priority));
@@ -279,8 +304,8 @@ impl Gic {
 
     /// What a processor is told now.
     pub(super) fn signal(&self, core: usize, timers: u128) -> Option<Signal> {
-        let core = &self.cores[core];
         let (id, group, priority) = self.best(core, timers)?;
+        let core = &self.cores[core];
         core.signals(group, priority).then_some(Signal {
             id: id as u8,
             fast: group == 0 && core.control & FIQ_EN != 0,
@@ -303,15 +328,15 @@ impl Gic {
 
     /// A read of GICC_HPPIR or its alias.
     fn highest(&self, core: usize, timers: u128, alias: bool) -> u32 {
-        let core = &self.cores[core];
         let best = self.best(core, timers);
+        let core = &self.cores[core];
         best.map_or(NONE, |(id, group, _)| Self::shown(core, id, group, alias).1)
     }
 
     /// A read of GICC_IAR or its alias, which begins to handle the interrupt.
     fn acknowledge(&mut self, core: usize, timers: u128, alias: bool) -> u32 {
         let state = &self.cores[core];
-        let best = self.best(state, timers);
+        let best = self.best(core, timers);
         let Some((id, group, priority)) = best.filter(|best| state.signals(best.1, best.2)) else {
             return NONE;
         };
@@ -424,6 +449,13 @@ impl Gic {
                 let all = state.priorities.iter().chain(&self.priorities);
                 all.copied().nth(id).unwrap_or(0)
             }),
+            // SGIs and PPIs are for the processor that asks (4.3.12).
+            ITARGETSR..ICFGR if self.cores.len() > 1 => bytes(
+                &|at| match (at - ITARGETSR as usize).checked_sub(FIRST_SPI as usize) {
+                    None => 1 << core,
+                    Some(spi) => self.targets.get(spi).copied().unwrap_or(0),
+                },
+            ),
             ICFGR..ICFGR_END => {
                 // Two bits for each interrupt, of which the upper one counts.
                 let first = 16 * (offset - ICFGR) as u32 / 4;
@@ -432,14 +464,14 @@ impl Gic {
             }
             CPENDSGIR..SPENDSGIR_END => bytes(&|at| state.senders[at % 16]),
             ID.. => ID_BYTES[(offset - ID) as usize / 4].into(),
-            // Without the Security Extensions, or with one processor
-            // (GICD_ITARGETSR), or because there is no such register. GICD_IIDR
-            // names nobody.
+            // With one processor (GICD_ITARGETSR), or because there is no such
+            // register. GICD_IIDR names nobody.
             _ => 0,
         }
     }
 
     fn store_byte(&mut self, core: usize, offset: u64, byte: u8) {
+        let present = self.present();
         let core = &mut self.cores[core];
         match offset {
             IPRIORITYR..ITARGETSR => {
@@ -449,9 +481,16 @@ impl Gic {
                     *priority = byte & PRIORITY;
                 }
             }
-            // There is one processor that can have sent any.
+            ITARGETSR..ICFGR if present != 1 => {
+                let spi = (offset - ITARGETSR).checked_sub(FIRST_SPI.into());
+                let targets = spi.and_then(|spi| self.targets.get_mut(spi as usize));
+                if let Some(targets) = targets {
+                    *targets = byte & present;
+                }
+            }
+            // Only processors that exist can have sent any.
             CPENDSGIR..SPENDSGIR => core.senders[offset as usize % 16] &= !byte,
-            SPENDSGIR..SPENDSGIR_END => core.senders[offset as usize % 16] |= byte & 1,
+            SPENDSGIR..SPENDSGIR_END => core.senders[offset as usize % 16] |= byte & present,
             _ => {}
         }
     }

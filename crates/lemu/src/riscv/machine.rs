@@ -17,7 +17,7 @@ use super::{
     pmp::Use,
 };
 use crate::{
-    Boot, Computer, Explanation, Flow, Inspect, Isa, Observer, OnHart, Page, Program,
+    Boot, Computer, Explanation, Flow, Idle, Inspect, Isa, Observer, OnHart, Page, Program,
     STEPS_PER_TICK, SavedInput, Screen, Snapshot, Source, Step, Stop, Trap, Turns, aside::Aside,
     memory::Ram, turns::Order,
 };
@@ -1014,8 +1014,8 @@ impl Inspect for Machine {
         self.privilege_of(hart)
     }
 
-    fn is_asleep(&self, hart: u8) -> bool {
-        Self::is_asleep(self, hart)
+    fn idle_of(&self, hart: u8) -> Option<Idle> {
+        self.is_asleep(hart).then_some(Idle::Interrupt)
     }
 
     fn float_text(bits: u64) -> String {

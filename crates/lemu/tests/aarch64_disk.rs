@@ -2,8 +2,8 @@
 //! past. That it is the disk of QEMU is compared in `devices`.
 
 use lemu::{
-    Computer, Execution, Inspect, Sought, Step, Stop,
-    aarch64::{Config, Device, Machine, RAM_BASE},
+    Computer, Execution, Inspect, Sought, Step, Stop, Turns,
+    aarch64::{Config, Device, Input, Machine, RAM_BASE},
 };
 
 const CODE: u64 = RAM_BASE + 0x1000;
@@ -27,11 +27,16 @@ const LOOP: u32 = 0x1400_0000; // b .
 /// A machine whose disk has eight sectors, each full of an instruction: that
 /// adds 2 in the third one, and 1 in the others.
 fn machine() -> Machine {
+    with_harts(1)
+}
+
+fn with_harts(harts: u8) -> Machine {
     let sector = |i: u32| if i == 2 { ADD_2 } else { ADD_1 };
     let image: Vec<u8> = (0..8 * 128)
         .flat_map(|word| sector(word / 128).to_le_bytes())
         .collect();
     let mut config = Config {
+        harts,
         ram: vec![(RAM_BASE, 0x1_0000)],
         device_tree: false,
         ..Config::virt()
@@ -149,6 +154,26 @@ fn a_disk_ends_the_mark_of_an_exclusive_load() {
         assert_eq!(machine.run(3), Stop::Limit);
         assert_eq!(machine.pc(), CODE + 12);
         assert_eq!(machine.register(3), failure, "{addr:#x}");
+
+        // The same if another core asks for the transfer.
+        let mut machine = with_harts(2);
+        ask(&mut machine, 1, 0, false);
+        let program = [LDXR, STXR, STORE, LOOP];
+        let program: Vec<u8> = program.iter().flat_map(|raw| raw.to_le_bytes()).collect();
+        assert!(machine.write(CODE, &program));
+        machine.set_pc_of(0, CODE);
+        machine.set_register_of(0, 2, addr);
+        machine.set_pc_of(1, CODE + 8);
+        machine.set_register_of(1, 1, DISK + 0x50);
+        let turns = Turns {
+            mean: 1,
+            seed: None,
+        };
+        assert!(machine.send(Input::Turns(turns)));
+        assert!(machine.send(Input::Turn { hart: 0, steps: 1 }));
+        assert_eq!(machine.run(3), Stop::Limit);
+        assert_eq!(machine.pc_of(0), CODE + 8);
+        assert_eq!(machine.register_of(0, 3), failure, "{addr:#x}");
     }
 }
 

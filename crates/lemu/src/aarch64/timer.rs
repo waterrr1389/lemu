@@ -1,4 +1,4 @@
-//! The Generic Timer: two timers of the processor, which compare the machine's
+//! The Generic Timer: two timers of each core, which compare the machine's
 //! clock with a number and raise an interrupt from then on.
 
 use super::{
@@ -86,9 +86,9 @@ impl Machine {
         (self.steps / STEPS_PER_TICK).wrapping_add(self.clock)
     }
 
-    /// The value of any system register. `None` if there is none with this
-    /// number.
-    pub(super) fn read_control(&self, number: u16) -> Option<u64> {
+    /// The value of any system register of a core. `None` if there is none with
+    /// this number.
+    pub(super) fn read_control(&self, core: &Core, number: u16) -> Option<u64> {
         let status = |[physical, virt]: [Timer; 2]| {
             let timer = if number == CNTP_CTL { physical } else { virt };
             if timer.is_met(self.time()) {
@@ -101,15 +101,15 @@ impl Machine {
         let left = |compare: u64| u64::from(compare.wrapping_sub(self.time()) as u32);
         Some(match number {
             CNTPCT | CNTVCT => self.time(),
-            CNTP_CTL | CNTV_CTL => self.core.read(number)? | status(self.core.timers()),
-            CNTP_TVAL => left(self.core.control::<CNTP_CVAL>()),
-            CNTV_TVAL => left(self.core.control::<CNTV_CVAL>()),
-            ISR => match self.signal() {
+            CNTP_CTL | CNTV_CTL => core.read(number)? | status(core.timers()),
+            CNTP_TVAL => left(core.control::<CNTP_CVAL>()),
+            CNTV_TVAL => left(core.control::<CNTV_CVAL>()),
+            ISR => match self.signal_at(core, self.time()) {
                 Some(signal) if signal.fast => MASK_F,
                 Some(_) => MASK_I,
                 None => 0,
             },
-            _ => self.core.read(number)?,
+            _ => core.read(number)?,
         })
     }
 

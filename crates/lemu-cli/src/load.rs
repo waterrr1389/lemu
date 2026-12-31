@@ -62,7 +62,7 @@ pub struct Options {
 #[group(skip)]
 pub struct Harts {
     /// How many harts the machine has, from 1 to 8. They take turns of random
-    /// lengths
+    /// lengths. For AArch64 the others are off until the program starts them
     #[arg(long, value_name = "COUNT", default_value_t = 1, hide_default_value = true,
         value_parser = clap::value_parser!(u8).range(1..=8))]
     harts: u8,

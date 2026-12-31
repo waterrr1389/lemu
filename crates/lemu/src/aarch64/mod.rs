@@ -1,10 +1,11 @@
 //! The AArch64 machine: the integer instructions of Armv8.0, FEAT_CRC32 and
-//! FEAT_LSE, at EL0 and EL1 with translated addresses, timers and interrupts,
-//! a serial line, disks, PSCI and semihosting.
+//! FEAT_LSE, at EL0 and EL1 with translated addresses, on up to eight cores, with
+//! timers and interrupts, a serial line, disks, PSCI and semihosting.
 
 mod assembly;
 mod board;
 mod cache;
+mod cores;
 mod device;
 mod device_tree;
 mod explain;

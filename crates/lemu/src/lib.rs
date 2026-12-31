@@ -83,8 +83,8 @@ mod turns;
 mod virtio;
 
 pub use computer::{
-    Computer, Derivation, Explanation, Flow, Inspect, Isa, Location, Page, Screen, Snapshot, Stop,
-    Wait,
+    Computer, Derivation, Explanation, Flow, Idle, Inspect, Isa, Location, Page, Screen, Snapshot,
+    Stop, Wait,
 };
 pub use device::STEPS_PER_TICK;
 pub use history::{

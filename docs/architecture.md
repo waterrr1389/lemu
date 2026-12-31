@@ -52,10 +52,11 @@ together. Inputs and edits happen at a position, before the step that follows it
 **Harts take turns, and the order is state.** `Computer::hart` tells which one
 makes the next step. How long its turn lasts and who comes next follow from the
 state of the machine, random lengths included, and an `Input` can give the turn to
-a hart. One that finds a lock taken, with `amoswap`, gives its turn away, since no
-other can release the lock before. That too follows from the state, so a run is
-repeated exactly, whatever the interleaving. This is settled at
-every position: `Machine::settle` runs after each change from outside, and doing it
+a hart. One that finds a lock taken gives its turn away, since no other can release
+the lock before: it finds the value that it stores there, with `amoswap`, `SWP` or
+an exclusive store. So does one that waits for an event. That too follows from the
+state, so a run is repeated exactly, whatever the interleaving. How it works is the
+same for each instruction set, in `turns.rs`. This is settled at every position: `Machine::settle` runs after each change from outside, and doing it
 twice changes nothing.
 
 **Everything from outside is an `Input`.** What a device has received is state
@@ -88,9 +89,10 @@ an instruction means by default.
   next timer interrupt instead of spending steps. Without one it completes, and
   the machine stops with `Waiting` until something arrives.
 - Memory is sequentially consistent: each step sees every earlier one of every
-  hart. RVWMO allows this, so programs that are right stay right, but one that
-  forgets a `fence` may show no mistake. The same holds for `fence.i` and
-  `sfence.vma`: new code and new page tables count for all harts at once.
+  hart. RVWMO and the memory model of AArch64 allow this, so programs that are right
+  stay right, but one that forgets a `fence` or `DMB` may show no mistake. The same
+  holds for `fence.i` and `sfence.vma`, `IC` and `TLBI`: new code and new page tables
+  count for all harts at once.
 - A hart that sleeps gets no turns. An interrupt from another hart or a timer wakes
   it when turns change, so up to one turn late. One that is gone by then does not
   wake it. The clock moves on only if all harts sleep.
@@ -109,8 +111,9 @@ For AArch64 also:
 - `LDXR` and its variants leave a mark, and `STXR` succeeds with the mark of the
   same virtual address, size and place in memory. Exceptions, `ERET`, `CLREX`,
   every `STXR` and a change of memory from outside end it; stores of the same
-  processor do not. An emulator that compares values instead, such as QEMU,
-  differs. `STXR` checks the alignment of the address first, then whether there is
+  processor do not. A store of another processor or of a disk ends it if it is in
+  the same 64 bytes, even if it stores what is there. An emulator that compares
+  values instead, such as QEMU, differs. `STXR` checks the alignment of the address first, then whether there is
   a mark for it, and only then translates it.
 - A physical address has 40 bits. Without translation, a longer one is an address
   size fault, and one without memory a synchronous external abort.
@@ -138,16 +141,23 @@ For AArch64 also:
 - Instructions are executed from Device memory as from any other. A kind of memory
   that `MAIR_EL1` reserves is Device memory if its upper four bits are 0, and
   Normal if not.
-- `WFE` never waits: a processor may go on at any time, and a program has to look
-  again anyway. It still uses the event register up, which `SEV`, `SEVL` and `ERET`
-  set, and at EL0 it is trapped where `SCTLR_EL1.nTWE` forbids waiting and the
-  register is empty. `YIELD` does nothing.
+- A processor that has lost its mark to another one keeps its turn for at least 65
+  steps from the `STXR` that failed. So its next attempt succeeds, and no processor
+  fails for ever, however short the turns are.
+- `WFE` uses the event register up, or if that is empty gives the turn away until
+  there is an event: `SEV` of any processor, the end of the mark by somebody else,
+  the event stream of `CNTKCTL_EL1`, or an interrupt that is not masked. `SEVL` and
+  `ERET` set only the register of their own processor. `WFE` may complete at any time,
+  so if no other processor can go on, one that waits for an event does: a program
+  that misses an event does not stop, and with one processor `WFE` never waits. At EL0
+  it is trapped where `SCTLR_EL1.nTWE` forbids waiting and the register is empty.
+  `YIELD` does nothing.
 - An interrupt is taken before the first instruction for which it is signalled and
   not masked, so a write that unmasks it or makes a timer due counts at once,
   without an `ISB`.
 - `CNTPCT_EL0` and `CNTVCT_EL0` are both the clock of the machine. `CNTFRQ_EL0`
-  begins with its frequency and can be written, which changes nothing else. The
-  event stream of `CNTKCTL_EL1` has no effect. A timer whose `CVAL` is the largest
+  begins with its frequency and can be written, which changes nothing else. Each
+  processor has timers of its own, and all have the same clock. A timer whose `CVAL` is the largest
   number is not set: a program that sleeps with no other timer waits for something
   from outside.
 - An interrupt whose handler cannot be fetched stops the machine with `Fault`, as an
@@ -169,7 +179,10 @@ What its GICv2 does where the specification leaves a choice:
   lower three bits are 0. The least binary point is 2, for group 1 it is 3.
 - SGIs are always enabled. The interrupts of the timers are level-sensitive, and
   this cannot be changed. An SPI can be either.
-- With one processor, `GICD_ITARGETSR` is 0 and ignores writes.
+- With one processor, `GICD_ITARGETSR` is 0 and ignores writes. With several, the
+  bits of those that do not exist do.
+- An SPI for several processors is signalled to each of them, and the first that
+  acknowledges it has it. While it is active, none is told of the next one.
 - If `GICD_CTLR` disables the group of the most important pending interrupt, nothing
   is signalled, even if one of the other group is pending as well. `GICC_HPPIR`
   tells of an interrupt whose group `GICC_CTLR` disables.
@@ -186,7 +199,14 @@ What the board `virt` for AArch64 does:
   on. The first ones are filled first. A disk has done everything it is asked for
   in the step that asks, as that of the RISC-V board.
 - Every `HVC` at EL1 calls the firmware by PSCI 1.1, whatever its immediate. A
-  function it does not have gives -1. `HLT #0xF000` at EL1 calls a debugger by
+  function it does not have gives -1.
+- At the start only the first processor is on. `CPU_ON` starts another one at EL1
+  with its registers as after a reset, except for `x0`, which has the last argument,
+  and at once: `AFFINITY_INFO` never says that one is about to start. If it is on, the
+  answer is -4, for a number that no processor has -2, and for a start without RAM or
+  not at a multiple of 4 it is -9. `CPU_OFF` turns the caller off. If all are off, the
+  machine stops, since nothing can start one again, and `lemu` says so.
+- `HLT #0xF000` at EL1 calls a debugger by
   semihosting; an operation that LeMU does not have gives -1, and one that gives
   nothing leaves `x0` alone. At EL0 both are UNDEFINED.
 - `SYSTEM_RESET` ends the program as `SYSTEM_OFF` does, with exit code 0. A restart

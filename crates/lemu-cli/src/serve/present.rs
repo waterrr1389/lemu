@@ -9,7 +9,7 @@ use crate::{
     load::Target,
 };
 use lemu::{
-    Access, AccessKind, Location, OnHart, Scope, WrittenBy,
+    Access, AccessKind, Idle, Location, OnHart, Scope, WrittenBy,
     history::{Comparison, Difference},
 };
 use serde_json::{Map, Value, json};
@@ -71,13 +71,18 @@ pub fn harts<C: Target>(subject: &Subject<C>) -> Value {
         let mut here = Map::new();
         of_hart(&mut here, machine);
         here.extend(place(machine.pc(), &machine.scope(subject.symbols())));
-        let asleep = computer.is_asleep(hart);
+        let idle = computer.idle_of(hart);
         here.insert(
             "steps_next".into(),
-            (hart == computer.hart() && !asleep).into(),
+            (hart == computer.hart() && idle.is_none()).into(),
         );
-        if asleep {
-            here.insert("asleep".into(), true.into());
+        let state = idle.map(|idle| match idle {
+            Idle::Interrupt => "asleep",
+            Idle::Event => "waits_for_event",
+            Idle::Off => "off",
+        });
+        if let Some(state) = state {
+            here.insert(state.into(), true.into());
         }
         Value::Object(here)
     });
@@ -198,6 +203,12 @@ pub fn step<C: Target>(subject: &Subject<C>, done: &Done<C>) -> Value {
         };
         result.insert("trap".into(), text.into());
         result.insert("continues_at".into(), hex(step.next));
+    }
+    if let Some((hart, pc)) = step.started {
+        let mut started = Map::new();
+        started.insert("hart".into(), hart.into());
+        started.extend(place(pc, &symbols));
+        result.insert("started".into(), started.into());
     }
     result.into()
 }
