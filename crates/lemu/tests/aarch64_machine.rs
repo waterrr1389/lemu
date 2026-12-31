@@ -639,6 +639,76 @@ fn reserved_bits_of_system_registers_cannot_change() {
     }
 }
 
+/// `mrs x2, REGISTER` for a register with op0 = 2, op1 = 0 and CRn = 0, by CRm and op2.
+fn read_debug(crm: u32, op2: u32) -> u32 {
+    0xd530_0002 | crm << 8 | op2 << 5
+}
+
+/// `msr REGISTER, x1` for the same.
+fn write_debug(crm: u32, op2: u32) -> u32 {
+    0xd510_0001 | crm << 8 | op2 << 5
+}
+
+#[test]
+fn breakpoints_and_watchpoints_keep_what_is_written_to_them() {
+    // `ID_AA64DFR0_EL1` counts two of each. DDI 0601 tells which bits there are
+    // in Armv8.0.
+    let mut machine = machine(El1h, &[0xd538_0502]); // mrs x2, id_aa64dfr0_el1
+    machine.step().unwrap();
+    assert_eq!(machine.register(2), 0x10_1006);
+    for n in 0..3 {
+        for (op2, name, ones) in [
+            (4, "dbgbvr", u64::MAX),
+            (5, "dbgbcr", 0x00ff_e1e7),
+            (6, "dbgwvr", !3),
+            (7, "dbgwcr", 0x1f1f_ffff),
+        ] {
+            let (write, read) = (write_debug(n, op2), read_debug(n, op2));
+            if n == 2 {
+                assert!(is_undefined(write) && is_undefined(read), "{name}{n}");
+                continue;
+            }
+            let mut machine = self::machine(El1h, &[read, write, read, write, read]);
+            machine.step().unwrap();
+            assert_eq!(machine.register(2), 0, "{name}{n} after a reset");
+            for (value, kept) in [(u64::MAX, ones), (0, 0)] {
+                machine.set_register(1, value);
+                machine.run(2);
+                assert_eq!(machine.register(2), kept, "{name}{n}");
+                assert_eq!(machine.get(&format!("{name}{n}_el1")), kept);
+            }
+            assert_eq!(machine.pc(), CODE + 20);
+        }
+    }
+    for op2 in 4..8 {
+        for raw in [read_debug(0, op2), write_debug(0, op2)] {
+            let mut machine = self::machine(El0, &[raw]);
+            assert_eq!(syndrome(&mut machine), 1 << 25, "{raw:#x} at EL0");
+        }
+    }
+}
+
+#[test]
+fn an_enabled_breakpoint_has_no_effect() {
+    // One for the address of an A64 instruction at EL1 and EL0, and `MDSCR_EL1`
+    // with MDE and KDE, which would enable it on a processor.
+    const ENABLED: u64 = 0xf << 5 | 0b11 << 1 | 1;
+    let program = [0xd510_0241, NOP]; // msr mdscr_el1, x1
+    let mut without = machine(El1h, &program);
+    without.set_register(1, 1 << 15 | 1 << 13);
+    without.step().unwrap();
+    let mut with = without.clone();
+    with.set("dbgbvr0_el1", CODE + 4);
+    with.set("dbgbcr0_el1", ENABLED);
+    for machine in [&mut without, &mut with] {
+        machine.step().unwrap();
+        assert_eq!(machine.pc(), CODE + 8);
+    }
+    with.set("dbgbvr0_el1", 0);
+    with.set("dbgbcr0_el1", 0);
+    assert!(with == without);
+}
+
 #[test]
 fn a_program_reads_what_fpcr_and_fpsr_have_kept() {
     let mut machine = machine(

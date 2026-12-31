@@ -471,6 +471,7 @@ const ONLY_IN_OBJDUMP: &[&str] = &[
 const SYSTEM_REGISTERS: &str = "
     midr_el1 mpidr_el1 revidr_el1 id_aa64pfr0_el1 id_aa64pfr1_el1 id_aa64isar0_el1
     id_aa64isar1_el1 id_aa64isar2_el1 id_aa64mmfr0_el1 id_aa64mmfr1_el1 id_aa64mmfr2_el1
+    dbgbvr0_el1 dbgbcr0_el1 dbgwvr0_el1 dbgwcr0_el1 dbgbvr1_el1 dbgbcr1_el1 dbgwvr1_el1 dbgwcr1_el1
     id_aa64dfr0_el1 mdscr_el1 oslar_el1 oslsr_el1 osdlr_el1 sctlr_el1 actlr_el1 amair_el1
     afsr0_el1 afsr1_el1 cpacr_el1 ttbr0_el1 ttbr1_el1 tcr_el1 mair_el1 vbar_el1 esr_el1
     far_el1 elr_el1 spsr_el1 par_el1 sp_el0 spsel currentel daif nzcv isr_el1

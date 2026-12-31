@@ -202,6 +202,9 @@ For AArch64 also:
   firmware nor debugger. System registers that the machine does not have are
   UNDEFINED, too, except the free places between the identification registers,
   which are 0. Reserved bits cannot be written.
+- There are two breakpoints and two watchpoints, the least number that a processor can
+  have. Their registers keep what is written, since a kernel clears them when it starts,
+  but they have no effect: `MDSCR_EL1` cannot enable them.
 - Exclusive and atomic instructions and `DC ZVA` work on RAM only. On a device they
   are an external abort, or for `STXR` without a mark a failure. An access that is
   not aligned is an external abort there, too, if the tables call a device Normal

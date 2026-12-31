@@ -185,9 +185,23 @@ const ROWS: &[Register] = {
     const RO: Use = Use::Read;
     const ALL: u64 = u64::MAX;
     const LOW: u64 = 0xffff_ffff;
+    // Type, linked breakpoint, SSC, HMC, BAS, PMC and E.
+    const BREAKPOINT: u64 = 0x00ff_e1e7;
+    // Mask, type, linked breakpoint, SSC, HMC, BAS, LSC, PAC and E.
+    const WATCHPOINT: u64 = 0x1f1f_ffff;
     &[
         row((0, 0, 0, 0, 0),   "il", Use::None, Nothing, 0, 1),
-        // Kernels touch these when they start. There is no self-hosted debug.
+        // Kernels touch these when they start. There is no self-hosted debug, so
+        // breakpoints and watchpoints only keep what is written. What a breakpoint
+        // compares depends on its type, so all bits of it are kept.
+        row((2, 0, 0, 0, 4),   "dbgbvr0_el1", Both, Nothing, 0, ALL),
+        row((2, 0, 0, 0, 5),   "dbgbcr0_el1", Both, Nothing, 0, BREAKPOINT),
+        row((2, 0, 0, 0, 6),   "dbgwvr0_el1", Both, Nothing, 0, ALL << 2),
+        row((2, 0, 0, 0, 7),   "dbgwcr0_el1", Both, Nothing, 0, WATCHPOINT),
+        row((2, 0, 0, 1, 4),   "dbgbvr1_el1", Both, Nothing, 0, ALL),
+        row((2, 0, 0, 1, 5),   "dbgbcr1_el1", Both, Nothing, 0, BREAKPOINT),
+        row((2, 0, 0, 1, 6),   "dbgwvr1_el1", Both, Nothing, 0, ALL << 2),
+        row((2, 0, 0, 1, 7),   "dbgwcr1_el1", Both, Nothing, 0, WATCHPOINT),
         row((2, 0, 0, 2, 2),   "mdscr_el1", Both, Nothing, 0, 0),
         row((2, 0, 1, 0, 4),   "oslar_el1", Write, Nothing, 0, 0),
         row((2, 0, 1, 1, 4),   "oslsr_el1", RO, Nothing, 0, 0),
@@ -201,7 +215,9 @@ const ROWS: &[Register] = {
         // is no speculation that could leak anything.
         row((3, 0, 0, 4, 0),   "id_aa64pfr0_el1", RO, Nothing, 1 << 60 | 1 << 56 | 0xff << 16 | 0x11, 0),
         row((3, 0, 0, 4, 1),   "id_aa64pfr1_el1", RO, Nothing, 0, 0),
-        row((3, 0, 0, 5, 0),   "id_aa64dfr0_el1", RO, Nothing, 6, 0),
+        // Two breakpoints and two watchpoints, the least number there can be, by the
+        // debug architecture of Armv8.0.
+        row((3, 0, 0, 5, 0),   "id_aa64dfr0_el1", RO, Nothing, 1 << 20 | 1 << 12 | 6, 0),
         // FEAT_LSE and FEAT_CRC32.
         row((3, 0, 0, 6, 0),   "id_aa64isar0_el1", RO, Nothing, 2 << 20 | 1 << 16, 0),
         row((3, 0, 0, 6, 1),   "id_aa64isar1_el1", RO, Nothing, 0, 0),
