@@ -4,7 +4,7 @@
 //! Where the two differ for a reason that is known, neither executes the
 //! instruction, and both go on behind it. [`Difference`] has the reasons.
 //!
-//! The module `steps` has what random programs show without another machine.
+//! The module `shared` compares three cores that share memory. The module `steps` has what random programs show without another machine.
 //!
 //! `LEMU_ROUNDS` sets how many programs run on each model, `LEMU_SEED` which.
 //! Older versions of QEMU differ where 11.1 does not; `../lockstep/build-qemu.sh`
@@ -18,11 +18,12 @@ mod program;
 mod qemu;
 #[path = "../lockstep/random.rs"]
 mod random;
+mod shared;
 mod space;
 mod steps;
 
 use lemu::{
-    Access, AccessKind, Computer, Observer, Stop, Trap,
+    Access, AccessKind, Computer, Observer, OnHart, Stop, Trap,
     aarch64::{
         Config, Machine, disassemble,
         inst::{Inst, Op, TABLE},
@@ -553,7 +554,7 @@ impl<'a> Round<'a> {
             .filter(|_| last.trap.is_none());
         self.note(&before, inst);
         let theirs = self.agree(last.trap.is_some(), inst, &mut different);
-        self.compare_registers(theirs, &mut different);
+        compare_registers(OnHart::next(&self.machine), theirs, &mut different);
         if let Some(trap) = last.trap {
             for name in ["esr_el1", "elr_el1", "spsr_el1", "far_el1"] {
                 self.compare_control(name, &mut different);
@@ -566,7 +567,7 @@ impl<'a> Round<'a> {
             self.compare_control("par_el1", &mut different);
         }
         for stored in last.stored {
-            self.compare_memory(stored, &mut different);
+            compare_memory(&self.machine, self.qemu, stored, &mut different);
         }
         self.outcome(different)?;
         // Handlers are random, too, and often end with the same exception again.
@@ -648,31 +649,6 @@ impl<'a> Round<'a> {
         theirs
     }
 
-    fn compare_registers(&self, theirs: Registers, different: &mut Vec<String>) {
-        for (i, theirs) in (0..).zip(theirs.general) {
-            let ours = self.machine.register(i);
-            if ours != theirs {
-                let name = self.machine.isa().registers[usize::from(i)];
-                different.push(format!("{name}: {ours:#x}, QEMU {theirs:#x}"));
-            }
-        }
-        if self.machine.pc() != theirs.pc {
-            let ours = self.machine.pc();
-            different.push(format!("pc: {ours:#x}, QEMU {:#x}", theirs.pc));
-        }
-        let part = |number| self.machine.control(number).expect("it exists");
-        let ours = part(program::NZCV)
-            | part(program::DAIF)
-            | part(program::CURRENT_EL)
-            | part(program::SPSEL)
-            | part(program::IL) << 20;
-        // The others belong to features that programs do not use.
-        let theirs = theirs.pstate & 0xf010_03df;
-        if ours != theirs {
-            different.push(format!("pstate: {ours:#x}, QEMU {theirs:#x}"));
-        }
-    }
-
     fn compare_control(&mut self, name: &str, different: &mut Vec<String>) {
         let controls = self.machine.controls();
         let (number, _) = controls.iter().find(|control| control.1 == name).unwrap();
@@ -685,18 +661,6 @@ impl<'a> Round<'a> {
         if ours != theirs {
             different.push(format!("{name}: {ours:#x}, QEMU {theirs:#x}"));
         }
-    }
-
-    /// The first bytes that differ.
-    fn compare_memory(&mut self, range: Range<u64>, different: &mut Vec<String>) {
-        let mut ours = vec![0; (range.end - range.start) as usize];
-        assert!(self.machine.read(range.start, &mut ours));
-        let theirs = self.qemu.read(range.start, ours.len());
-        let bytes = range.zip(ours.into_iter().zip(theirs));
-        let found = bytes.filter(|(_, (ours, theirs))| ours != theirs).take(8);
-        different.extend(
-            found.map(|(addr, (ours, theirs))| format!("[{addr:#x}]: {ours:#x}, QEMU {theirs:#x}")),
-        );
     }
 
     fn outcome(&self, different: Vec<String>) -> Result<(), String> {
@@ -733,10 +697,52 @@ impl<'a> Round<'a> {
                 self.compare_control(&name, &mut different);
             }
         }
-        self.compare_memory(BASE..BASE + SIZE as u64, &mut different);
+        let all = BASE..BASE + SIZE as u64;
+        compare_memory(&self.machine, self.qemu, all, &mut different);
         self.outcome(different)?;
         Ok(steps(&self.machine) == STEPS)
     }
+}
+
+fn compare_registers(ours: OnHart<Machine>, theirs: Registers, different: &mut Vec<String>) {
+    for (i, theirs) in (0..).zip(theirs.general) {
+        let value = ours.register(i);
+        if value != theirs {
+            let name = ours.isa().registers[usize::from(i)];
+            different.push(format!("{name}: {value:#x}, QEMU {theirs:#x}"));
+        }
+    }
+    if ours.pc() != theirs.pc {
+        different.push(format!("pc: {:#x}, QEMU {:#x}", ours.pc(), theirs.pc));
+    }
+    let part = |number| ours.control(number).expect("it exists");
+    let state = part(program::NZCV)
+        | part(program::DAIF)
+        | part(program::CURRENT_EL)
+        | part(program::SPSEL)
+        | part(program::IL) << 20;
+    // The others belong to features that programs do not use.
+    let theirs = theirs.pstate & 0xf010_03df;
+    if state != theirs {
+        different.push(format!("pstate: {state:#x}, QEMU {theirs:#x}"));
+    }
+}
+
+/// The first bytes that differ.
+fn compare_memory(
+    machine: &Machine,
+    qemu: &mut Qemu,
+    range: Range<u64>,
+    different: &mut Vec<String>,
+) {
+    let mut ours = vec![0; (range.end - range.start) as usize];
+    assert!(machine.read(range.start, &mut ours));
+    let theirs = qemu.read(range.start, ours.len());
+    let bytes = range.zip(ours.into_iter().zip(theirs));
+    let found = bytes.filter(|(_, (ours, theirs))| ours != theirs).take(8);
+    different.extend(
+        found.map(|(addr, (ours, theirs))| format!("[{addr:#x}]: {ours:#x}, QEMU {theirs:#x}")),
+    );
 }
 
 /// What came of several rounds.
@@ -762,7 +768,7 @@ fn compare(model: Model, seeds: Range<u64>) -> Summary {
         let work = |worker| {
             let seeds = seeds.clone().filter(move |seed| seed % WORKERS == worker);
             scope.spawn(move || {
-                let mut qemu = Qemu::start(model.name());
+                let mut qemu = Qemu::start(model.name(), 1);
                 let run = |seed| {
                     let mut round = Round::new(model, &mut qemu, seed);
                     let result = round.run();

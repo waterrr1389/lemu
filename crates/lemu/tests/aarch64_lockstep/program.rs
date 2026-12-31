@@ -49,7 +49,7 @@ pub const PAR: u16 = number(3, 0, 7, 4, 0);
 pub const TTBR0: u16 = number(3, 0, 2, 0, 0);
 pub const TTBR1: u16 = number(3, 0, 2, 0, 1);
 pub const TCR: u16 = number(3, 0, 2, 0, 2);
-const MAIR: u16 = number(3, 0, 10, 2, 0);
+pub const MAIR: u16 = number(3, 0, 10, 2, 0);
 /// What a translation depends on besides the tables.
 pub const TRANSLATION: [u16; 5] = [TTBR0, TTBR1, TCR, MAIR, SCTLR];
 const SP_EL0: u16 = number(3, 0, 4, 1, 0);
@@ -368,12 +368,13 @@ struct Writer<'a> {
     pool: u64,
 }
 
-fn ldr_literal(register: u32, from: u64, to: u64) -> u32 {
+/// Loads a register from an address, both relative to the start of the program.
+pub fn ldr_literal(register: u32, from: u64, to: u64) -> u32 {
     let distance = to.wrapping_sub(from) as u32 >> 2 & 0x7_ffff;
     0x5800_0000 | distance << 5 | register
 }
 
-fn msr(control: u16, register: u32) -> u32 {
+pub fn msr(control: u16, register: u32) -> u32 {
     0xd500_0000 | u32::from(control) << 5 | register
 }
 

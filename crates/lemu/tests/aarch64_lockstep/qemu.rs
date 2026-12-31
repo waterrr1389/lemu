@@ -1,4 +1,4 @@
-//! QEMU as one AArch64 processor that executes one instruction at a time.
+//! QEMU as AArch64 processors that execute one instruction at a time.
 
 use crate::gdb::{Gdb, connect, number, socket};
 use std::{
@@ -8,6 +8,7 @@ use std::{
     os::unix::net::UnixStream,
     path::PathBuf,
     process::Command,
+    time::{Duration, Instant},
 };
 
 /// The registers that every step is compared by.
@@ -21,6 +22,8 @@ pub struct Registers {
 }
 
 pub struct Qemu {
+    /// The processor whose registers are meant.
+    pub hart: u8,
     gdb: Gdb,
     /// The numbers of the system registers by their names in capitals.
     controls: HashMap<String, usize>,
@@ -49,17 +52,20 @@ impl Drop for Qemu {
 }
 
 impl Qemu {
-    /// A `virt` machine with a processor of this model, at EL1.
-    pub fn start(cpu: &str) -> Self {
+    /// A `virt` machine with processors of this model, at EL1. All but the first one
+    /// are off.
+    pub fn start(cpu: &str, harts: u8) -> Self {
         let socket = socket("monitor");
         let listen = format!("unix:{},server=on,wait=off", socket.display());
         let mut command = Command::new("qemu-system-aarch64");
         command
             .args(["-M", "virt,gic-version=2", "-cpu", cpu, "-m", "128M"])
+            .args(["-smp", &harts.to_string()])
             .args(["-nodefaults", "-qmp", &listen]);
         let mut gdb = Gdb::start(command, cpu, "aarch64");
         gdb.use_physical_addresses();
         let mut qemu = Self {
+            hart: 0,
             controls: controls(&mut gdb),
             gdb,
             monitor: BufReader::new(connect(&socket)),
@@ -95,8 +101,19 @@ impl Qemu {
         self.set_pc(pc);
     }
 
+    /// Waits until a processor is on that another one has started. That does not happen
+    /// in the step that asks for it.
+    pub fn wait_for_start(&mut self, hart: u8, pc: u64) {
+        self.hart = hart;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.registers().pc != pc {
+            assert!(Instant::now() < deadline, "QEMU does not start {hart}");
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    }
+
     pub fn registers(&mut self) -> Registers {
-        let text = self.gdb.registers(0);
+        let text = self.gdb.registers(self.hart);
         let register = |i: usize| number(&text[16 * i..16 * (i + 1)]);
         Registers {
             general: std::array::from_fn(register),
@@ -110,11 +127,12 @@ impl Qemu {
             .iter()
             .flat_map(|value| value.to_le_bytes())
             .collect();
-        self.gdb.set_registers(0, &bytes);
+        self.gdb.set_registers(self.hart, &bytes);
     }
 
     pub fn set_register(&mut self, index: usize, value: u64) {
-        self.gdb.set_register(0, index, &value.to_le_bytes());
+        self.gdb
+            .set_register(self.hart, index, &value.to_le_bytes());
     }
 
     pub fn set_pc(&mut self, pc: u64) {
@@ -124,7 +142,7 @@ impl Qemu {
     /// Changes the flags, or what else is not the exception level.
     pub fn set_pstate(&mut self, pstate: u64) {
         let pstate = pstate as u32;
-        self.gdb.set_register(0, 33, &pstate.to_le_bytes());
+        self.gdb.set_register(self.hart, 33, &pstate.to_le_bytes());
     }
 
     /// Forgets what it remembers of page tables. A program would have to ask for that by
@@ -140,7 +158,7 @@ impl Qemu {
     /// A system register. `None` if QEMU does not show it.
     pub fn control(&mut self, name: &str) -> Option<u64> {
         let index = *self.controls.get(&name.to_uppercase())?;
-        Some(number(&self.gdb.register(0, index)))
+        Some(number(&self.gdb.register(self.hart, index)))
     }
 }
 
