@@ -13,4 +13,10 @@ disallowed-methods = [
     { path = "lemu::riscv::Machine::address_space", reason = "name the hart, as `OnHart` does" },
     { path = "lemu::riscv::Machine::privilege", reason = "name the hart, as `OnHart` does" },
     { path = "lemu::riscv::Machine::set_privilege", reason = "name the hart" },
+    { path = "lemu::aarch64::Machine::pc", reason = "name the hart, as `OnHart` does" },
+    { path = "lemu::aarch64::Machine::set_pc", reason = "name the hart" },
+    { path = "lemu::aarch64::Machine::register", reason = "name the hart, as `OnHart` does" },
+    { path = "lemu::aarch64::Machine::set_register", reason = "name the hart" },
+    { path = "lemu::aarch64::Machine::control", reason = "name the hart, as `OnHart` does" },
+    { path = "lemu::aarch64::Machine::set_control", reason = "name the hart" },
 ]

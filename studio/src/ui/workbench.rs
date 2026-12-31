@@ -59,7 +59,7 @@ pub enum Pointing {
     HistoryTitle,
 }
 
-impl Studio {
+impl<C: Shown> Studio<C> {
     /// Notes that the pointer is on something, or has left it.
     pub(super) fn point_at(&mut self, what: Pointing, inside: bool, cx: &mut Context<Self>) {
         let was = self.pointing;
@@ -177,7 +177,7 @@ fn place(wanted: Point<Pixels>, size: Size<Pixels>, room: Bounds<Pixels>) -> Poi
     point(x.max(room.left() + AWAY), y.max(room.top() + AWAY))
 }
 
-impl Studio {
+impl<C: Shown> Studio<C> {
     pub(super) fn open_menu(
         &mut self,
         at: Point<Pixels>,
@@ -220,7 +220,7 @@ impl Studio {
         &self,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
+    ) -> Option<impl IntoElement + use<C>> {
         let menu = self.context.as_ref()?;
         // Wherever it was asked for, all of it stays in the window. One that
         // is higher than a low window scrolls.
@@ -600,7 +600,7 @@ impl Studio {
                 }))
                 .on_drag(DraggedTab(panel), move |tab, grab, window, cx| {
                     let panel = tab.0;
-                    let begin = |this: &mut Studio, cx: &mut Context<Studio>| {
+                    let begin = |this: &mut Studio<C>, cx: &mut Context<Studio<C>>| {
                         this.tab_drag = Some(panel);
                         cx.notify();
                     };
@@ -650,7 +650,7 @@ impl Studio {
 
     /// Follows a tab or the history that is being dragged to where it is let
     /// go. Outside the window, that gives it a window of its own.
-    pub(super) fn tab_watcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn tab_watcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<C> {
         let studio = cx.weak_entity();
         // Always there: a tab can be let go before the window is drawn again.
         let listen = move |_, (), window: &mut Window, _: &mut App| {
@@ -661,7 +661,7 @@ impl Studio {
                 // The margin with the shadow is outside, as it looks.
                 let area = frame::content_bounds(window);
                 let at = event.position;
-                let end = |this: &mut Studio, cx: &mut Context<Studio>| {
+                let end = |this: &mut Studio<C>, cx: &mut Context<Studio<C>>| {
                     let away = match (this.tab_drag.take(), this.history_drag) {
                         (Some(panel), _) => Away::Panel(panel),
                         (None, true) => Away::History,
@@ -705,7 +705,7 @@ impl Studio {
             return;
         }
         let Some(w) = &self.workspace else { return };
-        if large && has_keyboard(&w.frame.state) && !w.is_past() {
+        if large && w.frame.state.has_keyboard() && !w.is_past() {
             self.typing = Typing::Screen;
         } else if !large && self.typing == Typing::Screen {
             self.release_keys();
@@ -862,7 +862,7 @@ impl Studio {
 }
 
 /// Follows the pointer wherever it is, not only over what lets it through.
-pub(super) fn follow_drag(cx: &mut Context<Studio>) -> impl IntoElement + use<> {
+pub(super) fn follow_drag<C: Shown>(cx: &mut Context<Studio<C>>) -> impl IntoElement + use<C> {
     let studio = cx.weak_entity();
     let listen = move |_, (), window: &mut Window, _: &mut App| {
         window.on_mouse_event({
@@ -875,7 +875,7 @@ pub(super) fn follow_drag(cx: &mut Context<Studio>) -> impl IntoElement + use<> 
         });
         window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
             if phase == DispatchPhase::Capture {
-                let end = |this: &mut Studio, cx: &mut Context<Studio>| {
+                let end = |this: &mut Studio<C>, cx: &mut Context<Studio<C>>| {
                     this.drag = None;
                     this.keep_layout();
                     cx.notify();

@@ -43,7 +43,7 @@ fn score(text: &str, query: &str) -> Option<usize> {
     Some(first.unwrap_or(0))
 }
 
-impl Studio {
+impl<C: Shown> Studio<C> {
     pub(super) fn open_palette(&mut self, commands: bool, cx: &mut Context<Self>) {
         self.palette = Some(Palette {
             input: TextInput::default(),
@@ -260,7 +260,7 @@ impl Studio {
         &self,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
+    ) -> Option<impl IntoElement + use<C>> {
         let palette = self.palette.as_ref()?;
         let found = self.found(palette);
         // The choice stays in sight in a list longer than the room for it.

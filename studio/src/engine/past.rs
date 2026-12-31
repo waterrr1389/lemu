@@ -12,9 +12,9 @@ use super::{
     stops::Stops,
 };
 use lemu::{
-    Access, AccessKind, Computer, Location, Observer, OnHart, Snapshot, Step, Symbols, Trap,
+    Access, AccessKind, Computer, Inspect, Location, Observer, OnHart, Snapshot, Step, Symbols,
+    Trap,
     history::{Edit, Event, Hit, Progress, Recording, Trace, WrittenBy},
-    riscv::Machine,
 };
 use std::{
     ops::Range,
@@ -45,10 +45,10 @@ pub enum Question {
 }
 
 /// A past state, and what is known about it.
-pub struct Moment {
+pub struct Moment<C: Computer> {
     /// The hart that the question led to, if it was about more than a position.
     pub hart: Option<u8>,
-    pub state: Snapshot<Machine>,
+    pub state: Snapshot<C>,
     /// What had been printed by then.
     pub console: Console,
     /// The step that led here, unless this is the start or an edit made it.
@@ -57,7 +57,7 @@ pub struct Moment {
     pub next: Option<Step>,
 }
 
-impl Moment {
+impl<C: Computer> Moment<C> {
     /// Where to change what, so that a location gets another value here. Where
     /// the next instruction writes to it, this replaces what it writes.
     pub fn change(&self, location: Location, value: u64, edit: Edit) -> (u64, Change) {
@@ -68,7 +68,7 @@ impl Moment {
         let by = |step: &Option<Step>| {
             let step = step
                 .as_ref()
-                .filter(|step| writes(step, location, &self.state))?;
+                .filter(|step| writes(step, location, &*self.state))?;
             Some(reads(step))
         };
         match (by(&self.next), by(&self.last)) {
@@ -89,7 +89,7 @@ fn changes_memory(kind: AccessKind) -> bool {
 }
 
 /// Whether a step of `machine` wrote to a location, perhaps the value it had.
-pub fn writes(step: &Step, location: Location, machine: &Machine) -> bool {
+pub fn writes<C: Computer>(step: &Step, location: Location, machine: &C) -> bool {
     // Every write of a control register that is a part of another one is reported
     // as one of that, but not the other way around.
     match location.whole(machine) {
@@ -107,8 +107,8 @@ pub fn writes(step: &Step, location: Location, machine: &Machine) -> bool {
     }
 }
 
-pub enum Answer {
-    Moment(Box<Moment>),
+pub enum Answer<C: Computer> {
+    Moment(Box<Moment<C>>),
     /// Nothing of the kind is in the recording.
     Nothing,
 }
@@ -117,19 +117,19 @@ pub enum Answer {
 const SURVEYED: u64 = 1 << 19;
 
 /// What the steps around some position did.
-pub struct Survey {
+pub struct Survey<C: Computer> {
     /// The [life](super::session::Run::life) that the steps belong to.
     pub life: u64,
-    pub trace: Trace<Machine>,
+    pub trace: Trace<C>,
     pub turns: Turns,
     /// Events of the recording when this was made. One at the end may add to
     /// the last position.
     events: usize,
 }
 
-impl Survey {
+impl<C: Computer> Survey<C> {
     /// Whether this tells what happened before and after `position`.
-    pub fn covers(&self, life: u64, recording: &Recording<Machine>, position: u64) -> bool {
+    pub fn covers(&self, life: u64, recording: &Recording<C>, position: u64) -> bool {
         let (begin, end) = (self.trace.begin(), self.trace.end());
         let reaches_back = begin == recording.start() || position >= begin + SURVEYED / 8;
         let at_end = end == recording.end() && self.events == recording.events().len();
@@ -141,45 +141,60 @@ impl Survey {
 }
 
 /// A survey to be made.
-struct Order {
+struct Order<C: Computer> {
     life: u64,
-    recording: Recording<Machine>,
+    recording: Recording<C>,
     position: u64,
 }
 
-struct Request {
+struct Request<C: Computer> {
     ticket: u64,
     question: Question,
-    recording: Recording<Machine>,
+    recording: Recording<C>,
     progress: Arc<Progress>,
 }
 
-#[derive(Default)]
-struct Desk {
-    next: Option<Request>,
+struct Desk<C: Computer> {
+    next: Option<Request<C>>,
     /// What is being worked on.
     current: Option<(Arc<Progress>, bool)>,
-    answer: Option<(u64, Answer)>,
-    order: Option<Order>,
+    answer: Option<(u64, Answer<C>)>,
+    order: Option<Order<C>>,
     /// Present while a survey is being made.
     surveying: Option<Arc<Progress>>,
-    survey: Option<Arc<Survey>>,
+    survey: Option<Arc<Survey<C>>>,
     tickets: u64,
     closed: bool,
 }
 
-struct Shared {
+// Derived, it would ask for a machine that has a default.
+impl<C: Computer> Default for Desk<C> {
+    fn default() -> Self {
+        Self {
+            next: None,
+            current: None,
+            answer: None,
+            order: None,
+            surveying: None,
+            survey: None,
+            tickets: 0,
+            closed: false,
+        }
+    }
+}
+
+struct Shared<C: Inspect> {
     symbols: Mutex<Arc<Symbols>>,
-    desk: Mutex<Desk>,
+    desk: Mutex<Desk<C>>,
     arrived: Condvar,
     /// Called after every answer, from the thread that found it.
     changed: Box<dyn Fn() + Send + Sync>,
 }
 
 /// The thread that looks back. Dropping this ends it.
-pub struct Past(Arc<Shared>);
+pub struct Past<C: Inspect>(Arc<Shared<C>>);
 
-impl Past {
+impl<C: Inspect> Past<C> {
     pub fn start(
         symbols: Arc<Symbols>,
         changed: impl Fn() + Send + Sync + 'static,
@@ -199,7 +214,7 @@ impl Past {
 
     /// Asks a question instead of the one before. The number comes back with
     /// the answer; the progress tells how far a search has come.
-    pub fn ask(&self, recording: &Recording<Machine>, question: Question) -> (u64, Arc<Progress>) {
+    pub fn ask(&self, recording: &Recording<C>, question: Question) -> (u64, Arc<Progress>) {
         let progress = Arc::new(Progress::default());
         let mut desk = self.0.desk.lock().expect("no panics inside");
         desk.tickets += 1;
@@ -247,7 +262,7 @@ impl Past {
 
     /// Asks for a survey around a position, to be made when there is no
     /// question to answer.
-    pub fn order(&self, life: u64, recording: &Recording<Machine>, position: u64) {
+    pub fn order(&self, life: u64, recording: &Recording<C>, position: u64) {
         let mut desk = self.0.desk.lock().expect("no panics inside");
         desk.order = Some(Order {
             life,
@@ -258,19 +273,19 @@ impl Past {
     }
 
     /// The survey that was finished last.
-    pub fn survey(&self) -> Option<Arc<Survey>> {
+    pub fn survey(&self) -> Option<Arc<Survey<C>>> {
         let desk = self.0.desk.lock().expect("no panics inside");
         desk.survey.clone()
     }
 
     /// The answer that came last, if it has not been taken yet.
-    pub fn answer(&self) -> Option<(u64, Answer)> {
+    pub fn answer(&self) -> Option<(u64, Answer<C>)> {
         let mut desk = self.0.desk.lock().expect("no panics inside");
         desk.answer.take()
     }
 }
 
-impl Drop for Past {
+impl<C: Inspect> Drop for Past<C> {
     fn drop(&mut self) {
         self.cancel();
         let mut desk = self.0.desk.lock().expect("no panics inside");
@@ -283,7 +298,7 @@ impl Drop for Past {
     }
 }
 
-impl Shared {
+impl<C: Inspect> Shared<C> {
     fn symbols(&self) -> Arc<Symbols> {
         self.symbols.lock().expect("no panics inside").clone()
     }
@@ -320,7 +335,11 @@ impl Shared {
     }
 
     /// Makes a survey. A question that comes up meanwhile goes first.
-    fn explore<'a>(&'a self, mut desk: MutexGuard<'a, Desk>, order: Order) -> MutexGuard<'a, Desk> {
+    fn explore<'a>(
+        &'a self,
+        mut desk: MutexGuard<'a, Desk<C>>,
+        order: Order<C>,
+    ) -> MutexGuard<'a, Desk<C>> {
         let progress = Arc::new(Progress::default());
         desk.surveying = Some(progress.clone());
         drop(desk);
@@ -353,7 +372,7 @@ impl Shared {
 }
 
 /// The part to survey: mostly what came before, since that explains things.
-fn stretch(recording: &Recording<Machine>, position: u64) -> Range<u64> {
+fn stretch<C: Computer>(recording: &Recording<C>, position: u64) -> Range<u64> {
     let (start, end) = (recording.start(), recording.end());
     let to = end.min(position.saturating_add(SURVEYED / 4));
     let from = to.saturating_sub(SURVEYED).max(start);
@@ -370,7 +389,11 @@ enum About {
     This(u8),
 }
 
-fn answer(recording: &Recording<Machine>, question: &Question, symbols: &Arc<Symbols>) -> Answer {
+fn answer<C: Inspect>(
+    recording: &Recording<C>,
+    question: &Question,
+    symbols: &Arc<Symbols>,
+) -> Answer<C> {
     let mut about = About::Next;
     let position = match question {
         Question::At(position) => {
@@ -444,8 +467,8 @@ fn answer(recording: &Recording<Machine>, question: &Question, symbols: &Arc<Sym
 }
 
 /// Asks for the hit after the last one until one counts in its process.
-fn own_hit(
-    recording: &Recording<Machine>,
+fn own_hit<C: Computer>(
+    recording: &Recording<C>,
     stops: &Stops,
     symbols: &Symbols,
     next: impl Fn(Option<u64>) -> Option<Hit>,
@@ -463,7 +486,11 @@ fn own_hit(
     }
 }
 
-fn last_write(recording: &Recording<Machine>, location: Location, position: u64) -> Option<u64> {
+fn last_write<C: Computer>(
+    recording: &Recording<C>,
+    location: Location,
+    position: u64,
+) -> Option<u64> {
     match recording.last_write(location, position)? {
         WrittenBy::Step(step) => Some(step),
         // The edit is part of the state at its position. Before it there is
@@ -475,7 +502,7 @@ fn last_write(recording: &Recording<Machine>, location: Location, position: u64)
 
 /// Which hart a write that was found is about: the one that has the register, or
 /// that stored to memory. An edit is made by none.
-fn written(recording: &Recording<Machine>, location: Location, found: Option<u64>) -> About {
+fn written<C: Computer>(recording: &Recording<C>, location: Location, found: Option<u64>) -> About {
     match location {
         Location::Register { hart, .. } | Location::Control { hart, .. } => About::This(hart),
         Location::Memory { .. } => {
@@ -486,7 +513,7 @@ fn written(recording: &Recording<Machine>, location: Location, found: Option<u64
 }
 
 /// Whether somebody set a location at a position.
-pub fn is_edited(recording: &Recording<Machine>, location: Location, position: u64) -> bool {
+pub fn is_edited<C: Computer>(recording: &Recording<C>, location: Location, position: u64) -> bool {
     let events = recording.events();
     let from = events.partition_point(|e| e.0 < position);
     let here = events[from..].iter().take_while(|e| e.0 == position);
@@ -495,7 +522,11 @@ pub fn is_edited(recording: &Recording<Machine>, location: Location, position: u
 }
 
 /// Where a move from `position` ends, and on which hart.
-fn move_on(recording: &Recording<Machine>, position: u64, mut mover: Mover) -> Option<(u64, u8)> {
+fn move_on<C: Inspect>(
+    recording: &Recording<C>,
+    position: u64,
+    mut mover: Mover,
+) -> Option<(u64, u8)> {
     let there = recording.replay(position, recording.end(), &mut mover)?;
     let there = there.position();
     mover.reaches(there).then_some((there, mover.arrived_on()))
@@ -509,12 +540,12 @@ const TURNS: u64 = 1 << 13;
 
 /// Asks a trace of what happened before `position` for an earlier one, beginning
 /// with a `first` stretch where that is likely to be enough.
-fn back(
-    recording: &Recording<Machine>,
+fn back<C: Computer>(
+    recording: &Recording<C>,
     position: u64,
     symbols: &Arc<Symbols>,
     first: Option<u64>,
-    ask: impl Fn(&Trace<Machine>) -> Option<u64>,
+    ask: impl Fn(&Trace<C>) -> Option<u64>,
 ) -> Option<u64> {
     let start = recording.start();
     for stretch in first.into_iter().chain(STRETCHES) {
@@ -533,7 +564,11 @@ fn back(
 
 /// The first step after the one from `position` that writes to a location, or
 /// the edit that comes before it.
-fn next_write(recording: &Recording<Machine>, location: Location, position: u64) -> Option<u64> {
+fn next_write<C: Computer>(
+    recording: &Recording<C>,
+    location: Location,
+    position: u64,
+) -> Option<u64> {
     struct Next {
         location: Location,
         /// The hart that makes the step from `now`.
@@ -542,8 +577,8 @@ fn next_write(recording: &Recording<Machine>, location: Location, position: u64)
         first: u64,
         writes: bool,
     }
-    impl Observer<Machine> for Next {
-        fn stop(&mut self, machine: &Machine) -> bool {
+    impl<C: Computer> Observer<C> for Next {
+        fn stop(&mut self, machine: &C) -> bool {
             let done = self.writes && machine.position() > self.now;
             self.hart = machine.hart();
             if !done {
@@ -603,15 +638,15 @@ fn next_write(recording: &Recording<Machine>, location: Location, position: u64)
 
 /// Listens to the steps before and after a position, and takes the state
 /// between them.
-struct Around {
+struct Around<C> {
     position: u64,
     now: u64,
-    state: Option<Machine>,
+    state: Option<C>,
     last: Step,
     next: Step,
 }
 
-impl Around {
+impl<C> Around<C> {
     fn step(&mut self) -> &mut Step {
         if self.now < self.position {
             &mut self.last
@@ -621,8 +656,8 @@ impl Around {
     }
 }
 
-impl Observer<Machine> for Around {
-    fn stop(&mut self, machine: &Machine) -> bool {
+impl<C: Computer> Observer<C> for Around<C> {
+    fn stop(&mut self, machine: &C) -> bool {
         if machine.position() > self.now {
             let step = self.step();
             // Another hart may go on.
@@ -632,7 +667,7 @@ impl Observer<Machine> for Around {
         // The last state has no step from it here.
         if self.now <= self.position {
             let hart = machine.hart();
-            Observer::<Machine>::hart(self, hart, machine.pc_of(hart));
+            Observer::<C>::hart(self, hart, machine.pc_of(hart));
         }
         if self.now == self.position {
             self.state = Some(machine.clone());
@@ -640,27 +675,27 @@ impl Observer<Machine> for Around {
         false
     }
     fn hart(&mut self, hart: u8, pc: u64) {
-        Observer::<Machine>::hart(self.step(), hart, pc);
+        Observer::<C>::hart(self.step(), hart, pc);
     }
     fn fetch(&mut self, pc: u64, raw: u32, len: u8) {
-        Observer::<Machine>::fetch(self.step(), pc, raw, len);
+        Observer::<C>::fetch(self.step(), pc, raw, len);
     }
     fn register(&mut self, index: u8, value: u64) {
-        Observer::<Machine>::register(self.step(), index, value);
+        Observer::<C>::register(self.step(), index, value);
     }
     fn access(&mut self, access: Access) {
-        Observer::<Machine>::access(self.step(), access);
+        Observer::<C>::access(self.step(), access);
     }
     fn control(&mut self, index: u16, value: u64) {
-        Observer::<Machine>::control(self.step(), index, value);
+        Observer::<C>::control(self.step(), index, value);
     }
     fn trap(&mut self, trap: Trap, to: u64) {
-        Observer::<Machine>::trap(self.step(), trap, to);
+        Observer::<C>::trap(self.step(), trap, to);
     }
 }
 
 /// Everything about one position.
-fn moment(recording: &Recording<Machine>, position: u64) -> Option<Moment> {
+fn moment<C: Computer>(recording: &Recording<C>, position: u64) -> Option<Moment<C>> {
     let (start, end) = (recording.start(), recording.end());
     let from = position.saturating_sub(1).max(start);
     let mut around = Around {
@@ -685,7 +720,7 @@ fn moment(recording: &Recording<Machine>, position: u64) -> Option<Moment> {
     let dropped = recording.printed() - recording.output().len() as u64;
     Some(Moment {
         hart: None,
-        state: machine.snapshot(),
+        state: Snapshot::of(&mut machine),
         console: Console::resume(kept, dropped + kept.len() as u64),
         last: (position > start && !edited).then_some(around.last),
         next: (position < end).then_some(around.next),
@@ -697,6 +732,11 @@ fn moment(recording: &Recording<Machine>, position: u64) -> Option<Moment> {
 mod tests {
     use super::*;
     use lemu::history::Breakpoints;
+    use lemu::riscv::Machine;
+
+    type Past = super::Past<Machine>;
+    type Moment = super::Moment<Machine>;
+    type Answer = super::Answer<Machine>;
     use lemu::{Program, history::Execution, riscv::Input};
     use std::{
         sync::mpsc::{Receiver, channel},
@@ -846,7 +886,7 @@ mod tests {
             assert!(writes(
                 before.next.as_ref().unwrap(),
                 location,
-                &before.state
+                &*before.state
             ));
             // Made before the step, it would be lost.
             let change = before.change(location, 1, edit.clone());

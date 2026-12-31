@@ -3,9 +3,9 @@
 
 use super::{widgets::*, *};
 
-impl Studio {
+impl<C: Shown> Studio<C> {
     /// What is being asked for, and what Enter will do with it.
-    fn prompt_words(&self, field: &Field) -> (String, Vec<&'static str>) {
+    pub(super) fn prompt_words(&self, field: &Field) -> (String, Vec<&'static str>) {
         let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
             return (String::new(), vec![]);
         };
@@ -23,10 +23,7 @@ impl Studio {
                 }
                 (format!("Change {}", w.name(location)), help)
             }
-            Purpose::Interrupt => (
-                "Send an interrupt".into(),
-                vec!["Its cause: 3 software, 7 timer, 11 external."],
-            ),
+            Purpose::Interrupt => ("Send an interrupt".into(), vec![C::INTERRUPT]),
             Purpose::Step => {
                 let (from, to) = (w.run().recording.start(), w.end());
                 let range = format!("Go to a step from {} to {}", count(from), count(to));
@@ -39,7 +36,7 @@ impl Studio {
                 let title = match &self.pending {
                     Some(Pending::Open(files)) => format!("Open {}?", files.title().0),
                     Some(Pending::Source(source, Some(board))) => {
-                        format!("Start {} on {}?", source.name, board.name)
+                        format!("Start {} on {board}?", source.name)
                     }
                     Some(Pending::Source(source, None)) => format!("Open {}?", source.name),
                     Some(Pending::Quit) => "Quit LeMU Studio?".into(),
@@ -66,7 +63,7 @@ impl Studio {
     pub(super) fn prompt_overlay(
         &self,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
+    ) -> Option<impl IntoElement + use<C>> {
         let field = self.field.as_ref()?;
         let (title, help) = self.prompt_words(field);
         let below = match &field.problem {

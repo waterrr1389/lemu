@@ -4,9 +4,17 @@ use super::*;
 use core::prelude::v1::test;
 use gpui::TestAppContext;
 use layout::Group;
-use lemu::{history::Event, riscv::Input};
+use lemu::{
+    Computer,
+    history::Event,
+    riscv::{Board, Input, Machine},
+};
 use lemu_studio::engine::{examples::EXAMPLES, session::Cause};
 use std::time::{Duration, Instant};
+
+type Studio = super::Studio<Machine>;
+type Workspace = super::Workspace<Machine>;
+type Prepared = super::Prepared<Machine>;
 
 /// Counts in t1 forever.
 const COUNT: [u32; 2] = [0x0013_0313, 0xffdf_f06f];
@@ -1945,6 +1953,9 @@ fn the_status_bar_says_what_the_mouse_does_where_it_is(cx: &mut TestAppContext) 
     assert!(says(&mut rig, other).contains(&"make this run the present"));
     assert!(says(&mut rig, present).contains(&"go there"));
 }
+
+#[deny(clippy::disallowed_methods)]
+mod aarch64;
 
 #[deny(clippy::disallowed_methods)]
 mod harts;

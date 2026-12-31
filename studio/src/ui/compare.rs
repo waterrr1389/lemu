@@ -32,7 +32,7 @@ struct Compared {
     more: u64,
 }
 
-fn compared(a: &Recording<Machine>, b: &Recording<Machine>) -> Option<Compared> {
+fn compared<C: Shown>(a: &Recording<C>, b: &Recording<C>) -> Option<Compared> {
     let result = compare(a, b)?;
     let (x, y) = (a.at(a.end())?, b.at(b.end())?);
     let size = x.isa().word;
@@ -46,7 +46,7 @@ fn compared(a: &Recording<Machine>, b: &Recording<Machine>) -> Option<Compared> 
         registers.map(move |&(index, x, y)| (location(index), x, y))
     });
     let mut values: Vec<_> = registers.collect();
-    let word = |machine: &Machine, addr| {
+    let word = |machine: &C, addr| {
         let mut bytes = [0; 8];
         let there = machine.read(addr, &mut bytes[..usize::from(size)]);
         there.then_some(u64::from_le_bytes(bytes))
@@ -67,9 +67,9 @@ fn compared(a: &Recording<Machine>, b: &Recording<Machine>) -> Option<Compared> 
     })
 }
 
-impl Workspace {
+impl<C: Shown> Workspace<C> {
     /// The run to compare the present one with.
-    fn compared_with(&self) -> Option<&Run> {
+    fn compared_with(&self) -> Option<&Run<C>> {
         let present = self.run();
         let runs = || self.frame.runs.iter().filter(|r| r.id != present.id);
         let wanted = |id| runs().find(|r| r.id == id);
@@ -79,7 +79,7 @@ impl Workspace {
     }
 
     /// Compares again if one of the two runs is not what it was.
-    pub fn order_comparison(&mut self, cx: &mut Context<Studio>) {
+    pub fn order_comparison(&mut self, cx: &mut Context<Studio<C>>) {
         let sides = self.compared_with().map(|other| {
             [self.run(), other].map(|run| {
                 let recording = &run.recording;
@@ -102,7 +102,7 @@ impl Workspace {
             let result = cx.background_spawn(async move { compared(&a, &b) });
             cx.spawn(async move |studio, cx| {
                 let result = result.await;
-                let update = |studio: &mut Studio, cx: &mut Context<Studio>| {
+                let update = |studio: &mut Studio<C>, cx: &mut Context<Studio<C>>| {
                     if let Some(w) = &mut studio.workspace
                         && w.comparing.key == key
                     {
@@ -122,10 +122,10 @@ impl Drop for Comparing {
     }
 }
 
-impl Studio {
-    pub(super) fn comparison(&self, w: &View, cx: &mut Context<Self>) -> Option<Div> {
+impl<C: Shown> Studio<C> {
+    pub(super) fn comparison(&self, w: &View<C>, cx: &mut Context<Self>) -> Option<Div> {
         let (present, other) = (w.run(), w.compared_with()?);
-        let name = |run: &Run| {
+        let name = |run: &Run<C>| {
             row()
                 .gap(px(6.))
                 .child(
@@ -226,7 +226,7 @@ impl Studio {
         let rest = all.len().saturating_sub(LISTED) as u64 + done.more;
         let values = all.iter().take(LISTED).enumerate().map(|(i, value)| {
             let (location, a, b) = *value;
-            let shown = |value, run: &Run| {
+            let shown = |value, run: &Run<C>| {
                 let end = run.recording.end();
                 mono(w.shown_at(run.life, end, location, value), TEXT)
                     .text_color(run_color(run.id))

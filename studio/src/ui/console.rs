@@ -1,7 +1,6 @@
 //! What the machine printed, and what is typed to it.
 
 use super::{widgets::*, *};
-use lemu::riscv::Device;
 use lemu_studio::engine::{
     console::{Console, lines},
     session::Command,
@@ -49,13 +48,13 @@ impl ConsoleView {
     }
 
     /// Takes over new text, and stays at the end if the end was shown.
-    pub fn follow(&mut self, console: &Console, state: &Machine) {
+    pub fn follow<C: Shown>(&mut self, console: &Console, state: &C) {
         let columns = match self.columns.get() {
             // Not painted yet. The lines are broken again once it is.
             0 => 80,
             columns => columns,
         };
-        let typed = unread(state);
+        let typed = state.unread(UNREAD);
         let known = (self.printed, self.broken, &self.typed);
         if known == (console.printed(), columns, &typed) {
             return;
@@ -82,15 +81,6 @@ impl ConsoleView {
                 .scroll_to_item(self.rows() - 1, ScrollStrategy::Bottom);
         }
     }
-}
-
-/// Characters that wait in the machine until the program reads them.
-fn unread(state: &Machine) -> Vec<u8> {
-    let uarts = state.devices().filter_map(|(_, device)| match device {
-        Device::Uart(uart) => Some(&uart.received),
-        _ => None,
-    });
-    uarts.flatten().copied().take(UNREAD).collect()
 }
 
 /// Shows typed characters, those that move or act included, in lines of which
@@ -131,7 +121,7 @@ impl ConsoleView {
     }
 }
 
-impl Studio {
+impl<C: Shown> Studio<C> {
     /// Where the keyboard goes, or how to give it to the console, the most
     /// important first.
     pub(super) fn console_hint(&self, cx: &mut Context<Self>) -> Vec<Div> {
@@ -243,7 +233,7 @@ impl Studio {
                 }),
             )
             .on_click(cx.listener(|this, _, _, cx| {
-                let takes = |w: &Workspace| w.takes_text();
+                let takes = |w: &Workspace<C>| w.takes_text();
                 let past = this.workspace.as_ref().is_some_and(Workspace::is_past);
                 let takes = this.workspace.as_ref().is_some_and(takes);
                 if takes && past || this.can(Action::TypeToConsole) {
@@ -297,7 +287,7 @@ impl Studio {
             match parse_value(w.answer.text(), 8 * u32::from(w.isa.word)) {
                 Ok(value) => {
                     w.answer = TextInput::default();
-                    w.send(Command::Send(lemu::riscv::Input::Answer(value)));
+                    w.send(Command::Send(C::answer(value)));
                 }
                 Err(problem) => w.console.problem = Some(problem),
             }
@@ -315,7 +305,7 @@ impl Studio {
             terminal_bytes(&keystroke.key, keystroke.key_char.as_deref(), control)
         };
         for byte in bytes {
-            w.send(Command::Send(lemu::riscv::Input::Serial(byte)));
+            w.send(Command::Send(C::serial(byte)));
         }
     }
 }

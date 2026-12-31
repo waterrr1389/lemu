@@ -1,9 +1,14 @@
 use super::*;
+use lemu::riscv::{Input, Machine};
 use lemu::{
     Program,
     history::{Accesses, Breakpoints, Watch},
     riscv::{Board, Config, RAM_BASE},
 };
+
+type Session = super::Session<Machine>;
+type Frame = super::Frame<Machine>;
+type Command = super::Command<Machine>;
 
 const PORT: u32 = 0x1000_02b7; // lui t0, 0x10000
 const LOOP: u32 = 0x0000_006f; // j .

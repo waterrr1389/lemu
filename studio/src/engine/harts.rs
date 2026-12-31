@@ -1,6 +1,6 @@
 //! Moving one hart while the others take their turns.
 
-use lemu::{Computer, Observer, Symbols, Trap, history::Stepper, riscv::Machine};
+use lemu::{Inspect, Observer, Symbols, Trap, history::Stepper};
 use std::sync::Arc;
 
 /// Steps after which a hart that makes none is given up. That is a second of the
@@ -89,8 +89,8 @@ impl Mover {
     }
 }
 
-impl Observer<Machine> for Mover {
-    fn stop(&mut self, machine: &Machine) -> bool {
+impl<C: Inspect> Observer<C> for Mover {
+    fn stop(&mut self, machine: &C) -> bool {
         let (position, next) = (machine.position(), machine.hart());
         let last = self.now.replace((position, next));
         let made = last.filter(|last| last.0 < position).map(|last| last.1);
@@ -106,7 +106,7 @@ impl Observer<Machine> for Mover {
             return true;
         }
         // One that sleeps may be passed over when something arrives.
-        if next == self.hart && !machine.is_asleep(next) {
+        if next == self.hart && machine.idle_of(next).is_none() {
             self.stepper = match self.how {
                 Move::Step => None,
                 Move::Over => Some(Stepper::over(machine, &self.symbols)),
@@ -121,21 +121,21 @@ impl Observer<Machine> for Mover {
 
     fn hart(&mut self, hart: u8, pc: u64) {
         if let Some(stepper) = &mut self.stepper {
-            Observer::<Machine>::hart(stepper, hart, pc);
+            Observer::<C>::hart(stepper, hart, pc);
         }
     }
 
     #[inline]
     fn fetch(&mut self, pc: u64, raw: u32, len: u8) {
         if let Some(stepper) = &mut self.stepper {
-            Observer::<Machine>::fetch(stepper, pc, raw, len);
+            Observer::<C>::fetch(stepper, pc, raw, len);
         }
     }
 
     #[inline]
     fn trap(&mut self, trap: Trap, to: u64) {
         if let Some(stepper) = &mut self.stepper {
-            Observer::<Machine>::trap(stepper, trap, to);
+            Observer::<C>::trap(stepper, trap, to);
         }
     }
 }

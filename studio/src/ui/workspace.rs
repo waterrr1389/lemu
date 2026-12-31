@@ -2,14 +2,12 @@
 
 use super::{screen::ScreenView, text_input::TextInput, viewport::Viewport, *};
 use lemu::{
-    Computer, Isa, OnHart, Saved, Snapshot, Symbols,
-    history::Event,
-    riscv::{Board, Config, Input},
+    Computer, InstructionSet, Isa, OnHart, Saved, Snapshot, Symbols, aarch64, history::Event, riscv,
 };
 use lemu_studio::engine::{
     harts::Move,
     listing::Listing,
-    machine::{has_console, takes_disk},
+    machine::Kind,
     past::{Answer, Moment, Past, Question, Survey, is_edited, writes},
     session::{Cause, Change, Command, Frame, Run, RunId, Session, Status},
     stops::Stops,
@@ -41,18 +39,84 @@ pub struct Source {
 }
 
 /// Everything that takes time to prepare, done before it is shown.
-pub struct Prepared {
+pub struct Prepared<C: Kind> {
     pub source: Source,
-    pub board: &'static Board,
+    pub board: &'static C::Board,
     pub program: Program,
-    pub execution: Execution<Machine>,
+    pub execution: Execution<C>,
     /// Where a reset leads, if that is not `execution` itself.
-    pub origin: Option<Execution<Machine>>,
+    pub origin: Option<Execution<C>>,
     /// The position to look at, and the hart that goes on there, if it is in the past.
     pub shown: Option<(u64, u8)>,
     /// What happened in a saved run, and what will still arrive.
-    pub saved: Vec<(u64, Event<Input>)>,
+    pub saved: Vec<(u64, Event<C::Input>)>,
     pub listing: Listing,
+}
+
+/// What was prepared, for the kind of machine that the program is written for.
+pub enum Loaded {
+    Riscv(Box<Prepared<riscv::Machine>>),
+    Aarch64(Box<Prepared<aarch64::Machine>>),
+}
+
+impl Loaded {
+    /// Prepares a program or a saved run. This is where the kind of machine is
+    /// chosen: by the instruction set of the program. A `board` is one of that
+    /// instruction set, by its name.
+    pub fn new(
+        source: Source,
+        board: Option<&'static str>,
+        repeating: &Repeating,
+    ) -> Result<Self, String> {
+        let named = |e: String| format!("{}: {e}", source.name);
+        let program = match Saved::is_saved(&source.bytes) {
+            true => {
+                let saved = Saved::from_bytes(&source.bytes).map_err(named)?;
+                Program::load(&saved.source.name, &saved.source.file)
+            }
+            false => Program::load(&source.name, &source.bytes),
+        };
+        Ok(match program.map_err(named)?.instruction_set() {
+            InstructionSet::Riscv(_) => Self::Riscv(Self::of(source, board, repeating)?.into()),
+            InstructionSet::Aarch64 => Self::Aarch64(Self::of(source, board, repeating)?.into()),
+        })
+    }
+
+    fn of<C: Kind>(
+        source: Source,
+        board: Option<&'static str>,
+        repeating: &Repeating,
+    ) -> Result<Prepared<C>, String> {
+        let found = board.map(|name| {
+            let board = C::board(name);
+            board.ok_or_else(|| format!("{}: there is no machine called {name}", source.name))
+        });
+        Prepared::new(source, found.transpose()?, repeating)
+    }
+}
+
+/// A kind of machine that a window shows.
+pub trait Shown: Kind {
+    /// What was prepared, if it is for this kind of machine.
+    fn own(loaded: Loaded) -> Result<Prepared<Self>, Loaded>;
+}
+
+impl Shown for riscv::Machine {
+    fn own(loaded: Loaded) -> Result<Prepared<Self>, Loaded> {
+        match loaded {
+            Loaded::Riscv(prepared) => Ok(*prepared),
+            other => Err(other),
+        }
+    }
+}
+
+impl Shown for aarch64::Machine {
+    fn own(loaded: Loaded) -> Result<Prepared<Self>, Loaded> {
+        match loaded {
+            Loaded::Aarch64(prepared) => Ok(*prepared),
+            other => Err(other),
+        }
+    }
 }
 
 /// How far a saved run is executed again. Whoever waits for that can give it up.
@@ -226,13 +290,13 @@ impl Files {
     }
 }
 
-impl Prepared {
+impl<C: Kind> Prepared<C> {
     /// Makes a machine for a program, or repeats a saved run. With a `board`, the
     /// program of a saved run begins anew on a machine with that one, and with the
     /// harts of the source. On the same board it keeps its arguments.
     pub fn new(
         source: Source,
-        board: Option<&'static Board>,
+        board: Option<&'static C::Board>,
         repeating: &Repeating,
     ) -> Result<Self, String> {
         if !Saved::is_saved(&source.bytes) {
@@ -244,17 +308,16 @@ impl Prepared {
             None => Self::saved(source, saved, repeating),
             Some(board) => {
                 let from = &saved.source;
-                // How much memory was chosen for a machine is about that one.
-                let memory = from.memory.filter(|_| from.board == board.name);
+                let same = from.board == C::board_name(board);
                 let from = lemu::Source {
-                    board: board.name.into(),
-                    memory,
+                    board: C::board_name(board).into(),
+                    // How much memory was chosen for a machine is about that one.
+                    memory: from.memory.filter(|_| same),
                     harts: source.harts,
                     ..saved.source.clone()
                 };
-                let same = saved.source.board == board.name;
-                let (program, config) = from.config().map_err(named)?;
-                let mut new = Self::new_machine(source, board, program, config)?;
+                let (program, machine) = from.machine().map_err(named)?;
+                let mut new = Self::new_machine(source, board, program, machine)?;
                 // Registers may be those of a hart that is not there any more.
                 let arguments = first_edits(&saved.events)
                     .filter(|edit| same && matches!(edit, Edit::Memory { .. }));
@@ -272,7 +335,7 @@ impl Prepared {
         const PART: u64 = 20_000_000;
         let named = |e: String| format!("{}: {e}", source.name);
         repeating.end.store(saved.end, Relaxed);
-        let mut opening = saved.opening(u64::MAX).map_err(named)?;
+        let mut opening = saved.opening::<C>(u64::MAX).map_err(named)?;
         while !opening.run(PART).map_err(named)? {
             repeating.done.store(saved.end - opening.left(), Relaxed);
             if repeating.given_up.load(Relaxed) {
@@ -284,7 +347,7 @@ impl Prepared {
         for edit in first_edits(&saved.events) {
             origin.edit(edit.clone()).map_err(named)?;
         }
-        let board = Board::find(&saved.source.board).expect("it made a machine");
+        let board = C::board(&saved.source.board).expect("it made a machine");
         for file in &source.names {
             file.add_to(Arc::make_mut(&mut program.symbols))?;
         }
@@ -310,42 +373,44 @@ impl Prepared {
         })
     }
 
-    fn program(source: Source, board: Option<&'static Board>) -> Result<Self, String> {
-        let name = &source.name;
-        let program = Program::load(name, &source.bytes).map_err(|e| format!("{name}: {e}"))?;
-        let with_disk = || Board::ALL.iter().find(|board| takes_disk(board));
-        let board = board
-            .or_else(|| source.disk.as_ref().and_then(|_| with_disk()))
-            .unwrap_or_else(|| program.board());
-        let mut config = program.adapt(board.config());
-        config.harts = source.harts;
-        if let Some(disk) = &source.disk
-            && !config.insert_disk(disk)
-        {
+    fn program(source: Source, board: Option<&'static C::Board>) -> Result<Self, String> {
+        let named = |e: String| format!("{}: {e}", source.name);
+        let program = Program::load(&source.name, &source.bytes).map_err(named)?;
+        let board = board.unwrap_or_else(|| C::board_for(&program, source.disk.is_some()));
+        if source.disk.is_some() && !C::takes_disk(board) {
             return Err(format!(
                 "The machine {} has no place for a disk",
-                board.name
+                C::board_name(board)
             ));
         }
-        Self::new_machine(source, board, program, config)
+        let from = lemu::Source {
+            name: source.name.clone(),
+            file: source.bytes.to_vec(),
+            board: C::board_name(board).into(),
+            rv64: false,
+            memory: None,
+            disk: source.disk.as_ref().map(|disk| disk.to_vec()),
+            harts: source.harts,
+            turns: Default::default(),
+        };
+        let machine = C::boot(&program, &from).map_err(named)?;
+        Self::new_machine(source, board, program, machine)
     }
 
     fn new_machine(
         source: Source,
-        board: &'static Board,
+        board: &'static C::Board,
         mut program: Program,
-        config: Config,
+        machine: C,
     ) -> Result<Self, String> {
         for file in &source.names {
             file.add_to(Arc::make_mut(&mut program.symbols))?;
         }
-        let machine = program.machine_with(config);
-        let machine = machine.map_err(|e| format!("{}: {e}", source.name))?;
         let listing = Listing::new(OnHart::next(&machine), &program.symbols);
         let mut execution = Execution::new(machine);
         for &answer in &source.answers {
             // On a machine that asks for no numbers there are none to give.
-            if !execution.provide(Input::Answer(answer)) {
+            if !execution.provide(C::answer(answer)) {
                 break;
             }
         }
@@ -362,31 +427,31 @@ impl Prepared {
     }
 }
 
-pub struct Workspace {
+pub struct Workspace<C: Shown> {
     pub source: Source,
-    pub board: &'static Board,
+    pub board: &'static C::Board,
     /// Every name that is known, also from other files than the program.
     pub symbols: Arc<Symbols>,
     pub names: Rc<Names>,
-    pub session: Session,
-    pub frame: Arc<Frame>,
+    pub session: Session<C>,
+    pub frame: Arc<Frame<C>>,
     /// The state when the machine last stood still, and the one before that:
     /// what differs between them is what the last move did.
-    settled: (u64, Arc<Snapshot<Machine>>),
-    before: Option<Arc<Snapshot<Machine>>>,
+    settled: (u64, Arc<Snapshot<C>>),
+    before: Option<Arc<Snapshot<C>>>,
     pub isa: &'static Isa,
     /// As in [`Prepared`].
-    saved: Vec<(u64, Event<Input>)>,
+    saved: Vec<(u64, Event<C::Input>)>,
     /// The hart whose registers, code, names and calls are shown.
     hart: u8,
 
-    past: Past,
+    past: Past<C>,
     /// The past state being looked at. Without one, the present is shown.
-    moment: Option<Moment>,
+    moment: Option<Moment<C>>,
     /// The question that has not been answered yet.
-    asked: Option<Asked>,
+    asked: Option<Asked<C>>,
     /// What the steps around some place did, not always the one looked at.
-    survey: Option<Arc<Survey>>,
+    survey: Option<Arc<Survey<C>>>,
     /// Life, position and number of events that a survey was ordered for last.
     ordered: Option<(u64, u64, usize)>,
     pub comparing: compare::Comparing,
@@ -425,26 +490,26 @@ pub struct Workspace {
     _wakeup: Task<()>,
 }
 
-struct Asked {
+struct Asked<C: Kind> {
     ticket: u64,
     /// The position that will be shown, if that is known already.
     position: Option<u64>,
     progress: Arc<Progress>,
     since: Instant,
     /// What to do if there is nothing of the kind.
-    otherwise: Otherwise,
+    otherwise: Otherwise<C>,
 }
 
 /// What to do when a search in the past finds nothing.
 #[derive(Clone)]
-pub enum Otherwise {
+pub enum Otherwise<C: Kind> {
     Say(String),
     /// Goes on in the present.
-    Go(Command),
+    Go(Command<C>),
 }
 
-impl Workspace {
-    pub fn new(prepared: Prepared, cx: &mut Context<Studio>) -> Result<Self, String> {
+impl<C: Shown> Workspace<C> {
+    pub fn new(prepared: Prepared<C>, cx: &mut Context<Studio<C>>) -> Result<Self, String> {
         let Prepared {
             source,
             board,
@@ -531,7 +596,7 @@ impl Workspace {
     }
 
     /// This, with the names that count in the state shown.
-    pub fn view(&self) -> View<'_> {
+    pub fn view(&self) -> View<'_, C> {
         View::new(self)
     }
 
@@ -551,13 +616,13 @@ impl Workspace {
         self.order_survey();
     }
 
-    pub fn send(&self, command: Command) {
+    pub fn send(&self, command: Command<C>) {
         self.session.send(command);
     }
 
     /// Sends a command after which another machine may be the present. Keys that
     /// are held go up in the one that has them, and a search in its past ends.
-    pub fn leave_run(&mut self, command: Command) {
+    pub fn leave_run(&mut self, command: Command<C>) {
         self.stop_searching();
         self.release_keys();
         self.send(command);
@@ -570,7 +635,7 @@ impl Workspace {
     }
 
     /// The state being looked at, past or present.
-    pub fn state(&self) -> &Machine {
+    pub fn state(&self) -> &C {
         match &self.moment {
             Some(moment) => &moment.state,
             None => &self.frame.state,
@@ -578,8 +643,31 @@ impl Workspace {
     }
 
     /// The state, as the hart sees it that is looked at.
-    pub fn on_hart(&self) -> OnHart<'_, Machine> {
+    pub fn on_hart(&self) -> OnHart<'_, C> {
         OnHart::new(self.state(), self.hart)
+    }
+
+    /// The instruction set and the board, as the machine is called.
+    pub fn machine_name(&self) -> String {
+        format!("{} {}", self.isa.name, C::board_name(self.board))
+    }
+
+    /// The level of privilege that the hart looked at is in, as a line of its
+    /// own says it.
+    pub fn level_words(&self) -> String {
+        let level = C::level_name(self.state().level_of(self.hart));
+        if self.has_harts() {
+            return format!("Hart {}, {level}", self.hart);
+        }
+        let mut letters = level.chars();
+        let first = letters.next().map(|first| first.to_ascii_uppercase());
+        first.into_iter().chain(letters).collect()
+    }
+
+    /// Whether a location keeps its value whatever is written to it.
+    pub fn is_fixed(&self, location: Location) -> bool {
+        matches!(location, Location::Register { index, .. }
+            if self.state().zero_register() == Some(index))
     }
 
     /// The hart that is looked at. It need not make the next step.
@@ -677,7 +765,7 @@ impl Workspace {
         }
     }
 
-    pub fn moment(&self) -> Option<&Moment> {
+    pub fn moment(&self) -> Option<&Moment<C>> {
         self.moment.as_ref()
     }
 
@@ -691,7 +779,7 @@ impl Workspace {
     }
 
     /// The run that is the present.
-    pub fn run(&self) -> &Run {
+    pub fn run(&self) -> &Run<C> {
         let run = self.frame.runs.iter().find(|r| r.id == self.frame.run);
         run.expect("the present is one of the runs")
     }
@@ -785,7 +873,7 @@ impl Workspace {
         self.ask(Question::At(position), Otherwise::Say(LOST.into()));
     }
 
-    pub fn ask(&mut self, question: Question, otherwise: Otherwise) {
+    pub fn ask(&mut self, question: Question, otherwise: Otherwise<C>) {
         let recording = &self.run().recording;
         let (ticket, progress) = self.past.ask(recording, question.clone());
         self.asked = Some(Asked {
@@ -823,7 +911,7 @@ impl Workspace {
     /// Goes to the run in the next row of the history, or the one before.
     pub fn switch_run(&mut self, forward: bool) {
         let runs = timeline::tree(&self.frame.runs);
-        let present = |(run, _): &(&Run, usize)| run.id == self.frame.run;
+        let present = |(run, _): &(&Run<C>, usize)| run.id == self.frame.run;
         let at = runs.iter().position(present).unwrap_or(0);
         let step = if forward { 1 } else { runs.len() - 1 };
         let id = runs[(at + step) % runs.len()].0.id;
@@ -900,7 +988,7 @@ impl Workspace {
 
     /// What is known about the steps around the state shown. Nothing while the
     /// machine runs or the survey is still to come.
-    pub fn survey(&self) -> Option<&Survey> {
+    pub fn survey(&self) -> Option<&Survey<C>> {
         let survey = self.survey.as_deref()?;
         let run = self.run();
         let position = self.state().position();
@@ -909,7 +997,7 @@ impl Workspace {
     }
 
     /// The last survey of the present run, wherever it was made.
-    pub fn any_survey(&self) -> Option<&Arc<Survey>> {
+    pub fn any_survey(&self) -> Option<&Arc<Survey<C>>> {
         let life = self.run().life;
         self.survey.as_ref().filter(|survey| survey.life == life)
     }
@@ -990,8 +1078,8 @@ impl Workspace {
         }
     }
 
-    fn show_moment(&mut self, moment: Moment) {
-        self.console.follow(&moment.console, &moment.state);
+    fn show_moment(&mut self, moment: Moment<C>) {
+        self.console.follow(&moment.console, &*moment.state);
         self.moment = Some(moment);
         self.follow_pc();
     }
@@ -1044,7 +1132,8 @@ impl Workspace {
             self.view = Viewport::all(self.longest());
         }
         if !self.is_past() {
-            self.console.follow(&self.frame.console, &self.frame.state);
+            self.console
+                .follow(&self.frame.console, &**self.frame.state);
             if behind && self.is_readable() {
                 self.follow_pc();
             }
@@ -1059,11 +1148,11 @@ impl Workspace {
             return moment
                 .last
                 .as_ref()
-                .is_some_and(|step| writes(step, location, &moment.state));
+                .is_some_and(|step| writes(step, location, &*moment.state));
         }
         match &self.before {
             Some(before) if !self.is_running() => {
-                value_in(before, location) != self.value(location)
+                value_in::<C>(before, location) != self.value(location)
             }
             _ => false,
         }
@@ -1151,7 +1240,7 @@ impl Workspace {
     /// again by running it: a branch, a change, or what somebody typed.
     pub fn has_work(&self) -> bool {
         let runs = &self.frame.runs;
-        let made = |run: &Run| {
+        let made = |run: &Run<C>| {
             // What is in the file of a saved run comes back with it.
             let events = run.recording.events();
             // Not always in the same order: an answer is kept until it is asked for, and
@@ -1167,7 +1256,9 @@ impl Workspace {
             // What comes with an example is typed again by itself.
             let mut given = self.source.answers.iter();
             events.iter().any(|(_, event)| match event {
-                Event::Input(Input::Answer(value)) => given.next() != Some(value),
+                Event::Input(input) if C::is_answer(input) => {
+                    given.next().map(|&value| C::answer(value)).as_ref() != Some(input)
+                }
                 Event::Input(_) | Event::Edit(_) => true,
             })
         };
@@ -1276,11 +1367,11 @@ impl Workspace {
 
     /// Whether anything typed on the console would arrive.
     pub fn takes_text(&self) -> bool {
-        has_console(&self.frame.state) || self.waits_for_number()
+        self.frame.state.has_serial() || self.waits_for_number()
     }
 
     pub fn press(&self, code: u8, down: bool) {
-        self.send(Command::Send(Input::Key { code, down }));
+        self.send(Command::Send(C::key(code, down)));
     }
 
     /// Gives a location another value: in the present by changing the machine,
@@ -1369,7 +1460,7 @@ fn first_edits<I>(events: &[(u64, Event<I>)]) -> impl Iterator<Item = &Edit> {
 
 /// Whether an event is the one of a saved run. An answer that is kept until somebody
 /// asks for it has no position yet.
-fn comes(saved: &(u64, Event<Input>), event: &(u64, Event<Input>)) -> bool {
+fn comes<I: PartialEq>(saved: &(u64, Event<I>), event: &(u64, Event<I>)) -> bool {
     saved.1 == event.1 && (saved.0 == event.0 || saved.0 == u64::MAX)
 }
 
@@ -1380,7 +1471,7 @@ fn tints(symbols: &Symbols) -> HashMap<u64, Tint> {
     entries.zip((0..).map(function_tint)).collect()
 }
 
-fn value_in(state: &Machine, location: Location) -> Option<u64> {
+fn value_in<C: Computer>(state: &C, location: Location) -> Option<u64> {
     match location {
         Location::Register { hart, index } => Some(state.register_of(hart, index)),
         Location::Control {

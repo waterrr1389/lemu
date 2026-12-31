@@ -2,7 +2,6 @@
 
 use super::{widgets::*, *};
 use layout::Group;
-use lemu::riscv::Device;
 use lemu_studio::engine::session::Cause;
 
 pub const HEIGHT: f32 = 36.;
@@ -42,7 +41,7 @@ fn speed_name(speed: Speed) -> SharedString {
     }
 }
 
-impl Studio {
+impl<C: Shown> Studio<C> {
     /// A button for an action, with its name and key as a hint.
     pub(super) fn tool(
         &self,
@@ -72,7 +71,7 @@ impl Studio {
     }
 
     /// What the machine is doing, in words.
-    pub(super) fn status_words(&self, w: &View) -> (Tone, String) {
+    pub(super) fn status_words(&self, w: &View<C>) -> (Tone, String) {
         // Whoever stops the machine stays next.
         let next = w.frame.state.hart();
         match &w.frame.status {
@@ -151,7 +150,7 @@ impl Studio {
                     1 => String::new(),
                     harts => format!(", {harts} harts"),
                 };
-                let machine = format!("{} {}{harts}", w.isa.name, w.board.name);
+                let machine = format!("{}{harts}", w.machine_name());
                 left.child(name(w.source.name.clone().into()))
                     .child(self.menu_button(Menu::Machine, machine, window, cx))
             }
@@ -221,7 +220,7 @@ impl Studio {
     /// What drives the machine: back in time to the left of the button that
     /// runs, forward to the right, each kind of step as far from it as the
     /// other.
-    fn transport(&self, w: &View, cx: &mut Context<Self>) -> Div {
+    fn transport(&self, w: &View<C>, cx: &mut Context<Self>) -> Div {
         let running = w.wants_to_run() && !w.is_past();
         row()
             .debug_selector(|| "transport".into())
@@ -244,7 +243,7 @@ impl Studio {
     }
 
     /// What the machine is doing and where it is, or that the past is shown.
-    fn activity(&self, w: &View, width: f32, cx: &mut Context<Self>) -> Div {
+    fn activity(&self, w: &View<C>, width: f32, cx: &mut Context<Self>) -> Div {
         let wide = width >= WIDE;
         let steps = count(w.state().position());
         if w.is_past() {
@@ -374,7 +373,7 @@ impl Studio {
     }
 
     /// The choices of a menu.
-    fn menu_list(&self, menu: Menu, w: &Workspace, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn menu_list(&self, menu: Menu, w: &Workspace<C>, cx: &mut Context<Self>) -> Stateful<Div> {
         let mut list = column()
             .id("menu")
             .debug_selector(|| "menu".into())
@@ -411,15 +410,17 @@ impl Studio {
             }
             Menu::Machine => {
                 list = list.w(px(420.));
-                for (i, board) in Board::ALL.iter().enumerate() {
-                    let on = w.board.name == board.name;
+                for (i, board) in C::boards().iter().enumerate() {
+                    let name = C::board_name(board);
+                    let on = C::board_name(w.board) == name;
                     list = list.child(
                         menu_row(("board", i), on)
                             .h_auto()
                             .py_1()
                             .items_start()
-                            .child(div().w(px(56.)).flex_shrink_0().child(board.name))
-                            .child(text(board.about, MUTED).flex_1().min_w_0())
+                            .debug_selector(move || format!("board-{name}"))
+                            .child(div().w(px(56.)).flex_shrink_0().child(name))
+                            .child(text(C::board_about(board), MUTED).flex_1().min_w_0())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(w) = &this.workspace {
                                     this.open_source(w.source.clone(), Some(board), cx);
@@ -455,16 +456,15 @@ impl Studio {
     }
 
     /// What the machine at hand is made of.
-    fn machine(&self, w: &View) -> Div {
+    fn machine(&self, w: &View<C>) -> Div {
         let readable = |size: u64| match size {
             s if s % (1 << 20) == 0 => format!("{} MiB", s >> 20),
             s => format!("{} KiB", s >> 10),
         };
-        let mut lines = column()
-            .px_2()
-            .py_1()
-            .gap(px(2.))
-            .child(text(format!("{}, {}", w.isa.name, w.board.name), MUTED));
+        let mut lines = column().px_2().py_1().gap(px(2.)).child(text(
+            format!("{}, {}", w.isa.name, C::board_name(w.board)),
+            MUTED,
+        ));
         for range in w.state().memory() {
             let size = readable(range.end - range.start);
             lines = lines.child(
@@ -474,14 +474,10 @@ impl Studio {
                     .child(text(size, FAINT)),
             );
         }
-        let disk = w.state().devices().find_map(|(_, device)| match device {
-            Device::Disk(disk) => Some(disk.size()),
-            _ => None,
-        });
-        let disk = disk.map(|size| match size {
-            Some(size) => format!("disk of {}", readable(size)),
-            None => "no disk in it".into(),
-        });
+        let disk = match w.state().disk().and_then(|disk| disk.size()) {
+            Some(size) => Some(format!("disk of {}", readable(size))),
+            None => (w.state().has_disk_place()).then(|| "no disk in it".into()),
+        };
         let names = w.source.names.iter().map(|file| {
             let label = format!("names from {}", file.name);
             text(label, FAINT).truncate()
@@ -497,7 +493,7 @@ impl Studio {
         &self,
         main: bool,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
+    ) -> Option<impl IntoElement + use<C>> {
         let (menu, w) = (self.menu?, self.workspace.as_ref()?);
         // All of it can be reached, however small that window is.
         let list = (!main).then(|| {
@@ -554,7 +550,7 @@ impl Studio {
 
     /// Keys worth knowing for what is at hand, the most useful first. What
     /// the pointer is on comes first: that is where the hand is.
-    pub(super) fn hints(&self, w: &View) -> Vec<(String, &'static str)> {
+    pub(super) fn hints(&self, w: &View<C>) -> Vec<(String, &'static str)> {
         use Action::*;
         if let Some(hints) = self.mouse_hints() {
             return hints;
@@ -617,7 +613,7 @@ impl Studio {
             (Some(message), ..) => text(message, CHANGED),
             (None, Some(refusal), _) => text(refusal.clone(), CHANGED),
             (None, None, Status::Fault { reason, missing }) if !past => {
-                let other = missing.and_then(|addr| board_with(addr, w.board));
+                let other = missing.and_then(|addr| C::board_with(addr, w.board));
                 row()
                     .gap_2()
                     // The words give way, never what can be done about them.
@@ -625,7 +621,7 @@ impl Studio {
                     .children(other.map(|board| {
                         link(
                             "other-machine",
-                            format!("{} has it. Start there", board.name),
+                            format!("{} has it. Start there", C::board_name(board)),
                         )
                         .debug_selector(|| "other-machine".into())
                         .px_1()
@@ -665,15 +661,7 @@ impl Studio {
         let all = (width >= WIDE || !says).then_some(all);
         let hints = self.hints(w).into_iter().take(keys).chain(all);
         let running = matches!(w.frame.status, Status::Running) && w.frame.rate > 0. && !past;
-        let mode = match w.on_hart().privilege() {
-            0 => "User mode",
-            1 => "Supervisor mode",
-            _ => "Machine mode",
-        };
-        let mode = match w.has_harts() {
-            true => format!("Hart {}, {}", w.hart(), mode.to_lowercase()),
-            false => mode.to_owned(),
-        };
+        let mode = w.level_words();
         bar.child(
             left.flex_1()
                 .min_w_0()

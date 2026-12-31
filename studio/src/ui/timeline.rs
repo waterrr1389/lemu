@@ -144,9 +144,9 @@ impl Rows {
 
 /// Runs in the order of their tree, each before its branches, with how many
 /// runs it is away from one that is no branch.
-pub(super) fn tree(runs: &[Run]) -> Vec<(&Run, usize)> {
+pub(super) fn tree<C: Shown>(runs: &[Run<C>]) -> Vec<(&Run<C>, usize)> {
     let children = |parent: Option<RunId>| {
-        let of = move |run: &&Run| run.parent.map(|(id, _)| id) == parent;
+        let of = move |run: &&Run<C>| run.parent.map(|(id, _)| id) == parent;
         runs.iter().filter(of).collect::<Vec<_>>()
     };
     let mut open: Vec<_> = children(None).into_iter().map(|run| (run, 0)).collect();
@@ -161,7 +161,7 @@ pub(super) fn tree(runs: &[Run]) -> Vec<(&Run, usize)> {
 }
 
 /// How a run came about: what was tried, and where.
-fn beginning(w: &View, run: &Run) -> String {
+fn beginning<C: Shown>(w: &View<C>, run: &Run<C>) -> String {
     match (&run.change, run.parent) {
         (Some(change), Some((_, at))) => format!("{} at {}", w.describe(change), count(at)),
         (_, Some((_, at))) => format!("from {}", count(at)),
@@ -170,7 +170,7 @@ fn beginning(w: &View, run: &Run) -> String {
 }
 
 /// How a run ended, if it has.
-fn ending(run: &Run) -> Option<(Tone, String)> {
+fn ending<C: Shown>(run: &Run<C>) -> Option<(Tone, String)> {
     match &run.status {
         Status::Halted(0) => Some((OK, "exit 0".into())),
         Status::Halted(code) => Some((ERROR, format!("exit {}", *code as i32))),
@@ -180,10 +180,10 @@ fn ending(run: &Run) -> Option<(Tone, String)> {
 }
 
 /// All the paint closure needs, detached from the view.
-struct Scene {
-    runs: Vec<Run>,
+struct Scene<C: Shown> {
+    runs: Vec<Run<C>>,
     /// The present run, which need not be in sight.
-    run: Run,
+    run: Run<C>,
     present: RunId,
     /// Present position, which the recording may lag behind.
     now: u64,
@@ -195,7 +195,7 @@ struct Scene {
     /// The hart whose calls are shown.
     hart: u8,
     /// Calls that are laid out.
-    survey: Option<Arc<Survey>>,
+    survey: Option<Arc<Survey<C>>>,
     rows: Rows,
     /// Steps that write the selected location.
     writes: Vec<u64>,
@@ -205,7 +205,7 @@ struct Scene {
     range: Option<(f64, f64)>,
 }
 
-impl Studio {
+impl<C: Shown> Studio<C> {
     pub(super) fn timeline_height(&self, time: Time) -> f32 {
         self.rows(time).height()
     }
@@ -225,7 +225,7 @@ impl Studio {
             return closed;
         };
         let order = tree(&w.frame.runs);
-        let present = |(run, _): &(&Run, usize)| run.id == w.frame.run;
+        let present = |(run, _): &(&Run<C>, usize)| run.id == w.frame.run;
         let at = order.iter().position(present).unwrap_or(0);
         let open = match time {
             Time::Main => self.layout.history_open && !self.layout.history_floats(),
@@ -602,7 +602,7 @@ impl Studio {
                         this.point_at(workbench::Pointing::HistoryTitle, *inside, cx);
                     }))
                     .on_drag(DraggedHistory, move |_, grab, window, cx| {
-                        let begin = |this: &mut Studio, cx: &mut Context<Studio>| {
+                        let begin = |this: &mut Studio<C>, cx: &mut Context<Studio<C>>| {
                             this.history_drag = true;
                             cx.notify();
                         };
@@ -623,8 +623,8 @@ impl Studio {
     /// present; folded away, it opens the history.
     fn run_name(
         &self,
-        w: &View,
-        run: &Run,
+        w: &View<C>,
+        run: &Run<C>,
         depth: usize,
         rows: Rows,
         cx: &mut Context<Self>,
@@ -723,7 +723,7 @@ impl Studio {
     }
 
     /// The name of a hart beside its band, with the function that it is in.
-    fn hart_name(&self, w: &View, hart: u8, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn hart_name(&self, w: &View<C>, hart: u8, cx: &mut Context<Self>) -> Stateful<Div> {
         let on = hart == w.hart();
         let place = code::place_of(w, hart).map(str::to_owned);
         row()
@@ -749,7 +749,7 @@ impl Studio {
     }
 
     /// Where time is, and what leads elsewhere in it.
-    fn time_tail(&self, w: &View, time: Time, cx: &mut Context<Self>) -> Div {
+    fn time_tail(&self, w: &View<C>, time: Time, cx: &mut Context<Self>) -> Div {
         // In the main window, a button folds or opens the history, or brings
         // the window of the history to the front.
         let open = self.layout.history_open && !self.layout.history_floats();
@@ -811,7 +811,7 @@ impl Studio {
 
     /// What the history says about the present run: how it came about, what
     /// can be done with it, and how it differs from another one.
-    fn history_pane(&self, w: &View, time: Time, cx: &mut Context<Self>) -> Div {
+    fn history_pane(&self, w: &View<C>, time: Time, cx: &mut Context<Self>) -> Div {
         let run = w.run();
         let how = beginning(w, run);
         let name = row()
@@ -895,7 +895,13 @@ impl Studio {
     }
 
     /// The call under the pointer, by name and length.
-    fn call_under(&self, w: &View, time: Time, at: Point<Pixels>, position: u64) -> Option<String> {
+    fn call_under(
+        &self,
+        w: &View<C>,
+        time: Time,
+        at: Point<Pixels>,
+        position: u64,
+    ) -> Option<String> {
         let trace = &w.any_survey()?.trace;
         let rows = self.rows(time);
         let origin = w.timeline_bounds[time as usize].get().origin;
@@ -913,11 +919,11 @@ impl Studio {
         Some(format!("{name}, {steps} steps"))
     }
 
-    fn plot_x(&self, w: &Workspace, time: Time, at: Point<Pixels>) -> f32 {
+    fn plot_x(&self, w: &Workspace<C>, time: Time, at: Point<Pixels>) -> f32 {
         f32::from(at.x - w.timeline_bounds[time as usize].get().origin.x)
     }
 
-    fn position_at(&self, w: &Workspace, time: Time, x: f32) -> Option<u64> {
+    fn position_at(&self, w: &Workspace<C>, time: Time, x: f32) -> Option<u64> {
         let width = plot_width(f32::from(w.timeline_bounds[time as usize].get().size.width));
         let at = w.view.at(x, width);
         (0. ..=width)
@@ -927,7 +933,7 @@ impl Studio {
     }
 
     /// The position to show for a pointer, drawn to marks close to it.
-    fn scrub(&self, w: &Workspace, time: Time, x: f32) -> u64 {
+    fn scrub(&self, w: &Workspace<C>, time: Time, x: f32) -> u64 {
         let width = plot_width(f32::from(w.timeline_bounds[time as usize].get().size.width));
         let at = w.view.at(x.clamp(0., width), width).max(0.).round() as u64;
         let run = w.run();
@@ -1106,7 +1112,7 @@ impl Studio {
 
 /// The first depth worth showing. Calls that fill nearly the whole view say
 /// little about it.
-fn outermost(trace: &Trace<Machine>, hart: u8, view: Viewport) -> usize {
+fn outermost<C: Shown>(trace: &Trace<C>, hart: u8, view: Viewport) -> usize {
     let clip = |at: f64| (at.max(0.) as u64).clamp(trace.begin(), trace.end());
     let (from, to) = (clip(view.start), clip(view.end()));
     let fills = |frame: &&Frame| {
@@ -1120,7 +1126,7 @@ fn outermost(trace: &Trace<Machine>, hart: u8, view: Viewport) -> usize {
 }
 
 /// What a hart did at a position, as far as that is known without a search.
-fn turn_at(w: &View, hart: u8, position: u64) -> String {
+fn turn_at<C: Shown>(w: &View<C>, hart: u8, position: u64) -> String {
     let survey = w.any_survey().filter(|survey| {
         let trace = &survey.trace;
         (trace.begin()..trace.end()).contains(&position)
@@ -1228,7 +1234,7 @@ impl Label {
     }
 }
 
-impl Scene {
+impl<C: Shown> Scene<C> {
     fn paint(self, area: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let width = plot_width(f32::from(area.size.width));
         let height = f32::from(area.size.height);
@@ -1289,7 +1295,7 @@ impl Scene {
         pen.text(&text, at + 6., y, 17., label(rgb(ACCENT), 11., w).medium());
     }
 
-    fn end(&self, run: &Run) -> u64 {
+    fn end(&self, run: &Run<C>) -> u64 {
         let recorded = run.recording.end();
         if run.id == self.present {
             recorded.max(self.now)
@@ -1315,7 +1321,7 @@ impl Scene {
         }
     }
 
-    fn paint_run(&self, run: &Run, y: f32, pen: &mut Pen, width: f32) {
+    fn paint_run(&self, run: &Run<C>, y: f32, pen: &mut Pen, width: f32) {
         let present = run.id == self.present;
         let top = y + (self.rows.row - BAR) / 2.;
         let from = self.view.x(run.recording.start() as f64, width).max(-2.);
@@ -1487,7 +1493,7 @@ impl Scene {
         }
     }
 
-    fn paint_calls(&self, survey: &Survey, top: f32, pen: &mut Pen, width: f32) {
+    fn paint_calls(&self, survey: &Survey<C>, top: f32, pen: &mut Pen, width: f32) {
         let trace = &survey.trace;
         let first = outermost(trace, self.hart, self.view);
         let lane = self.rows.lane;
@@ -1620,7 +1626,7 @@ pub(super) fn secondary(modifiers: Modifiers) -> bool {
 /// The position on the ruler under `x`, which stays in the plot. The
 /// beginning and the present attract it, as they are where a stretch of time
 /// is most often chosen from.
-fn ruler_position(w: &Workspace, x: f32, width: f32) -> f64 {
+fn ruler_position<C: Shown>(w: &Workspace<C>, x: f32, width: f32) -> f64 {
     let edges = [0, w.frame.state.position()];
     let x = w.view.anchor(x.clamp(0., width), width, &edges, SNAP * 2.);
     w.view.at(x, width).max(0.)

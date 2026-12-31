@@ -26,7 +26,7 @@ impl DetailsView {
     }
 }
 
-impl Studio {
+impl<C: Shown> Studio<C> {
     /// The selected value and where it came from.
     pub(super) fn value_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let panel = div()
@@ -46,7 +46,7 @@ impl Studio {
         panel.children(parts)
     }
 
-    fn value(&self, w: &View, cx: &mut Context<Self>) -> Div {
+    fn value(&self, w: &View<C>, cx: &mut Context<Self>) -> Div {
         let Some(location) = w.selection else {
             // Until then, what an example says about itself.
             return column()
@@ -112,7 +112,7 @@ impl Studio {
     }
 
     /// What becomes of the input that came later in the run before the branch.
-    pub(super) fn later_input(&self, run: &Run, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn later_input(&self, run: &Run<C>, cx: &mut Context<Self>) -> Option<Div> {
         let line = |label: String, choice: Option<(Action, &'static str)>| {
             row()
                 .flex_wrap()
@@ -253,7 +253,7 @@ fn remove(id: (&'static str, u64)) -> Stateful<Div> {
         .child(icon("close", FAINT).size(px(12.)))
 }
 
-fn value_lines(w: &View, value: u64, location: Location) -> Div {
+fn value_lines<C: Shown>(w: &View<C>, value: u64, location: Location) -> Div {
     let bits = w.bits(location);
     let signed = (value << (64 - bits)) as i64 >> (64 - bits);
     let name = w.scope.label(value).filter(|_| value >= SMALL);

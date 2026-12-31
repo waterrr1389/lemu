@@ -34,16 +34,16 @@ use actions::Action;
 use gpui::{prelude::*, *};
 use layout::{Layout, Panel, Split};
 use lemu::{
-    AccessKind, Computer, Location, OnHart, Program, Step, Symbols, Wait,
+    AccessKind, Location, OnHart, Program, Step, Symbols, Wait,
     history::{Accesses, Edit, Execution, Progress, Watch},
-    riscv::{Board, Machine},
+    riscv,
 };
 use lemu_studio::engine::examples::EXAMPLES;
 use lemu_studio::engine::{
     harts::Move,
     keys::{machine_key, terminal_bytes},
     listing::Listing,
-    machine::{Line, board_with, has_keyboard, line},
+    machine::{Line, line},
     pace::Speed,
     past::Question,
     session::{Change, Command, Status},
@@ -64,7 +64,7 @@ use theme::rgb;
 use theme::*;
 pub use widgets::learn_pointer;
 pub use workspace::Files;
-use workspace::{Otherwise, Prepared, Repeating, Source, Workspace};
+use workspace::{Loaded, Otherwise, Prepared, Repeating, Shown, Source, Workspace};
 
 /// Where the keyboard goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,12 +102,41 @@ fn read_recent(folder: &Path) -> Option<Vec<Files>> {
     Some(files.take(RECENT).collect())
 }
 
+/// What goes from one Studio to the one that takes its window.
+struct Kept {
+    layout: Layout,
+    recent: Vec<Files>,
+    settings: Option<PathBuf>,
+}
+
+/// What a new window shows: nothing, or the files as soon as they are read.
+/// With a `folder`, it takes up the layout of the last session and keeps
+/// later ones there. A window begins with one kind of machine and changes
+/// to the other when a program asks for it.
+pub fn first(
+    files: Files,
+    folder: Option<PathBuf>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<Studio<riscv::Machine>> {
+    let studio = cx.new(|cx| {
+        let mut studio = Studio::new(files, window, cx);
+        if let Some(folder) = folder {
+            studio.remember_in(folder);
+        }
+        studio
+    });
+    Studio::guard(&studio, window, cx);
+    studio
+}
+
 /// What forgets the runs of the program that is open.
 enum Pending {
     Close,
     Quit,
     Open(Files),
-    Source(Source, Option<&'static Board>),
+    /// With the name of a board for the instruction set of the program.
+    Source(Source, Option<&'static str>),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -122,8 +151,10 @@ struct Drag {
     size: f32,
 }
 
-pub struct Studio {
-    workspace: Option<Workspace>,
+pub struct Studio<C: Shown> {
+    workspace: Option<Workspace<C>>,
+    /// The main window, which this is the root of.
+    window: AnyWindowHandle,
     /// The file being opened.
     opening: Option<SharedString>,
     /// How far the saved run is that is being opened.
@@ -201,7 +232,7 @@ pub struct Studio {
 const LOST: &str = "That position has not been recorded.";
 const CALLED_LONG_AGO: &str = "That call began more than two million steps before.";
 
-impl Studio {
+impl<C: Shown> Studio<C> {
     pub fn new(files: Files, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -215,6 +246,7 @@ impl Studio {
         .detach();
         let mut studio = Self {
             workspace: None,
+            window: window.window_handle(),
             opening: None,
             repeating: Arc::default(),
             opened: 0,
@@ -424,9 +456,10 @@ impl Studio {
     fn open_source(
         &mut self,
         source: Source,
-        board: Option<&'static Board>,
+        board: Option<&'static C::Board>,
         cx: &mut Context<Self>,
     ) {
+        let board = board.map(|board| C::board_name(board));
         self.guarded(Pending::Source(source, board), cx);
     }
 
@@ -457,13 +490,12 @@ impl Studio {
             Pending::Open(files) => {
                 let (name, _) = files.title();
                 let kept = files.clone();
-                let load =
-                    move |repeating: &Repeating| Prepared::new(files.read()?, None, repeating);
+                let load = move |repeating: &Repeating| Loaded::new(files.read()?, None, repeating);
                 self.prepare(name, Some(kept), load, cx);
             }
             Pending::Source(source, board) => {
                 let name = source.name.clone();
-                let load = move |repeating: &Repeating| Prepared::new(source, board, repeating);
+                let load = move |repeating: &Repeating| Loaded::new(source, board, repeating);
                 self.prepare(name, None, load, cx);
             }
         }
@@ -524,7 +556,7 @@ impl Studio {
             names: vec![],
             harts: 1,
         };
-        self.open_source(source, Board::find(example.board), cx);
+        self.guarded(Pending::Source(source, Some(example.board)), cx);
     }
 
     /// Loads in the background and then replaces what is open. A program that
@@ -533,7 +565,7 @@ impl Studio {
         &mut self,
         name: String,
         files: Option<Files>,
-        load: impl FnOnce(&Repeating) -> Result<Prepared, String> + Send + 'static,
+        load: impl FnOnce(&Repeating) -> Result<Loaded, String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         self.opening = Some(format!("Opening {name}").into());
@@ -557,23 +589,10 @@ impl Studio {
                     return;
                 }
                 this.opening = None;
-                match result.and_then(|prepared| Workspace::new(prepared, cx)) {
-                    Ok(workspace) => {
-                        this.workspace = Some(workspace);
-                        this.choice = None;
-                        this.pending = None;
-                        // Only what could be opened is offered again.
-                        if let Some(files) = files {
-                            this.note_recent(files);
-                        }
-                        this.typing = Typing::Commands;
-                        this.field = None;
-                        this.palette = None;
-                        this.context = None;
-                        this.layout.restore();
-                    }
-                    Err(problem) if this.workspace.is_none() => this.failed = Some(problem.into()),
-                    Err(problem) => this.message = Some(problem.into()),
+                match result.map(C::own) {
+                    Ok(Ok(prepared)) => this.install(prepared, files, cx),
+                    Ok(Err(other)) => this.hand_over(other, files, cx),
+                    Err(problem) => this.regret(problem),
                 }
                 cx.notify();
             })
@@ -581,6 +600,89 @@ impl Studio {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Shows what was prepared in place of what is open.
+    fn install(&mut self, prepared: Prepared<C>, files: Option<Files>, cx: &mut Context<Self>) {
+        match Workspace::new(prepared, cx) {
+            Ok(workspace) => {
+                self.workspace = Some(workspace);
+                self.choice = None;
+                self.pending = None;
+                // Only what could be opened is offered again.
+                if let Some(files) = files {
+                    self.note_recent(files);
+                }
+                self.typing = Typing::Commands;
+                self.field = None;
+                self.palette = None;
+                self.context = None;
+                self.layout.restore();
+            }
+            Err(problem) => self.regret(problem),
+        }
+    }
+
+    /// Says why nothing was opened.
+    fn regret(&mut self, problem: String) {
+        match self.workspace {
+            None => self.failed = Some(problem.into()),
+            Some(_) => self.message = Some(problem.into()),
+        }
+    }
+
+    /// Leaves the window to a Studio for the other kind of machine, which shows
+    /// what was prepared. Panels in windows of their own come back first: they
+    /// show what this one has open.
+    fn hand_over(&mut self, loaded: Loaded, files: Option<Files>, cx: &mut Context<Self>) {
+        self.dock_all(cx);
+        // This one may be drawn once more, as it was; only one of the two
+        // writes the settings.
+        let kept = Kept {
+            layout: self.layout.clone(),
+            recent: self.recent.clone(),
+            settings: self.settings.take(),
+        };
+        let window = self.window;
+        // Not while this one is at work: it ends when the window lets go of it.
+        cx.defer(move |cx| {
+            let succeed = |_, window: &mut Window, cx: &mut App| match loaded {
+                Loaded::Riscv(prepared) => Studio::succeed(*prepared, kept, files, window, cx),
+                Loaded::Aarch64(prepared) => Studio::succeed(*prepared, kept, files, window, cx),
+            };
+            window.update(cx, succeed).ok();
+        });
+    }
+
+    /// Becomes what the window shows, with what the Studio before it kept.
+    fn succeed(
+        prepared: Prepared<C>,
+        kept: Kept,
+        files: Option<Files>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let studio = window.replace_root(cx, |window, cx| {
+            let mut studio = Self::new(Files::default(), window, cx);
+            studio.layout = kept.layout;
+            studio.recent = kept.recent;
+            studio.settings = kept.settings;
+            studio.install(prepared, files, cx);
+            studio
+        });
+        Self::guard(&studio, window, cx);
+    }
+
+    /// Has the main window ask this Studio before it closes. Panels in windows
+    /// of their own do not outlive it, and it stays while Studio asks whether
+    /// it may go.
+    fn guard(studio: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        let owner = studio.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            owner
+                .update(cx, |studio, cx| studio.leave(window, cx))
+                .is_err()
+        });
     }
 
     /// What is being opened, and how far a saved run is.
@@ -653,9 +755,7 @@ impl Studio {
             Reset => w.frame.generation > 0,
             Watch => matches!(w.selection, Some(Location::Memory { .. })),
             ClearStops => !w.frame.stops.is_empty(),
-            Change => w
-                .selection
-                .is_some_and(|s| !matches!(s, Location::Register { index: 0, .. })),
+            Change => w.selection.is_some_and(|s| !w.is_fixed(s)),
             SetPc => w.cursor.is_some() && !past,
             SendInterrupt => !past,
             // With nothing to clear, it leads back to now.
@@ -663,7 +763,7 @@ impl Studio {
                 w.selection.is_some() || w.cursor.is_some() || self.message.is_some() || past
             }
             TypeToConsole => w.takes_text() && !past,
-            TypeToScreen => w.screen.is_present() && has_keyboard(&w.frame.state) && !past,
+            TypeToScreen => w.screen.is_present() && w.frame.state.has_keyboard() && !past,
             LargeScreen | ToggleScreen => w.screen.is_present(),
             ToggleFloat => self.layout.has(Panel::Float),
             _ => true,
@@ -854,7 +954,7 @@ impl Studio {
             SendInterrupt => {
                 self.field = Some(Field {
                     purpose: Purpose::Interrupt,
-                    input: TextInput::selected("11".into()),
+                    input: TextInput::selected(C::USUAL_INTERRUPT.to_string()),
                     problem: None,
                 });
             }
@@ -964,7 +1064,7 @@ impl Studio {
             TypeToScreen | LargeScreen | ToggleScreen if !w.screen.is_present() => {
                 "This machine has no screen."
             }
-            TypeToScreen if !has_keyboard(&w.frame.state) => "This machine has no keyboard.",
+            TypeToScreen if !w.frame.state.has_keyboard() => "This machine has no keyboard.",
             // What is left is done to the machine, and that is in the present.
             SetPc | TypeToConsole | TypeToScreen | SendInterrupt => {
                 "That is not done to the past. Go back to now, or branch here."
@@ -1160,7 +1260,7 @@ impl Studio {
         // A program that asks for a number gets what looks like one.
         let numeric = matches!(key.as_bytes(), [b'0'..=b'9' | b'-']);
         if numeric && !keystroke.modifiers.modified() {
-            let asks = |w: &Workspace| w.waits_for_number() && !w.is_past();
+            let asks = |w: &Workspace<C>| w.waits_for_number() && !w.is_past();
             if self.workspace.as_ref().is_some_and(asks) {
                 self.act(Action::TypeToConsole, cx);
                 return self.console_key(event, cx);
@@ -1200,7 +1300,8 @@ impl Studio {
             ("control", now.control),
             ("alt", now.alt),
         ] {
-            let held = |w: &Workspace| machine_key(key).is_some_and(|code| w.held.contains(&code));
+            let held =
+                |w: &Workspace<C>| machine_key(key).is_some_and(|code| w.held.contains(&code));
             if self.workspace.as_ref().is_some_and(held) != down {
                 self.press_key(key, down);
             }
@@ -1287,9 +1388,8 @@ impl Studio {
                 w.change(location, value, start);
             }
             Purpose::Interrupt => {
-                let cause = u8::try_from(parse_value(text, 8)?).map_err(|e| e.to_string())?;
-                let hart = w.on_hart().hart();
-                w.send(Command::Send(lemu::riscv::Input::Interrupt { hart, cause }));
+                let number = u8::try_from(parse_value(text, 8)?).map_err(|e| e.to_string())?;
+                w.send(Command::Send(C::interrupt(w.hart(), number)));
             }
             Purpose::Step => {
                 let digits = text.chars().filter(|c| !matches!(c, ',' | '_' | ' '));
@@ -1318,7 +1418,7 @@ impl Studio {
     }
 }
 
-impl Studio {
+impl<C: Shown> Studio<C> {
     /// The ground of a window, with what all text in it has in common, and
     /// the keyboard.
     fn page(&self, focus: &FocusHandle, cx: &mut Context<Self>) -> Div {
@@ -1376,13 +1476,13 @@ impl Studio {
     }
 }
 
-impl Drop for Studio {
+impl<C: Shown> Drop for Studio<C> {
     fn drop(&mut self) {
         self.repeating.give_up();
     }
 }
 
-impl Render for Studio {
+impl<C: Shown> Render for Studio<C> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match &self.workspace {
             Some(w) => format!("{} - LeMU Studio", w.source.name),

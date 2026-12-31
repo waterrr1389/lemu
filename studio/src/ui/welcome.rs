@@ -28,7 +28,7 @@ fn in_sight(handle: ScrollHandle, wanted: Rc<Cell<bool>>) -> impl IntoElement {
         .size_full()
 }
 
-impl Studio {
+impl<C: Shown> Studio<C> {
     pub(super) fn welcome(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         // One line of what can be opened. The keyboard chooses among them in
         // the order they stand in.
@@ -120,7 +120,8 @@ impl Studio {
                             .child("Start a computer"),
                     )
                     .child(text(
-                        "Drop a RISC-V program on this window: an ELF file or a flat image. \
+                        "Drop a program for RISC-V or AArch64 on this window: an ELF file, \
+                         or a flat image for RISC-V. \
                          An operating system can bring its disk along. \
                          A run saved with `lemu run --save` opens as well.",
                         MUTED,

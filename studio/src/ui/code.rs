@@ -1,6 +1,7 @@
 //! The program, with the next instruction in it.
 
 use super::{widgets::*, *};
+use lemu::Idle;
 use lemu_studio::engine::listing::Row;
 
 pub const ROW: f32 = 20.;
@@ -34,7 +35,7 @@ pub fn reveal(scroll: &UniformListScrollHandle, row: usize) {
 }
 
 /// The line of code or the value that was selected last, as text.
-pub fn selected_text(w: &View) -> Option<String> {
+pub fn selected_text<C: Shown>(w: &View<C>) -> Option<String> {
     let line = || {
         let addr = w.cursor?;
         let line = w.line_at(addr)?;
@@ -51,7 +52,7 @@ pub fn selected_text(w: &View) -> Option<String> {
     }
 }
 
-impl Studio {
+impl<C: Shown> Studio<C> {
     pub(super) fn code_panel(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
             return column();
@@ -100,18 +101,21 @@ impl Studio {
     }
 
     /// A button for each hart, if there are several.
-    fn harts(&self, w: &View, cx: &mut Context<Self>) -> Option<Div> {
+    fn harts(&self, w: &View<C>, cx: &mut Context<Self>) -> Option<Div> {
         let state = w.state();
         let mut buttons = row().flex_shrink_0().gap(px(2.));
         for hart in 0..state.harts() {
             // At full speed the turns would only flicker.
             let stands = w.is_readable();
             let next = stands && state.hart() == hart;
-            let asleep = stands && state.is_asleep(hart);
-            let does = match (next, asleep) {
-                (_, true) => ", asleep",
-                (true, false) => ", makes the next step",
-                (false, false) => "",
+            let idle = state.idle_of(hart).filter(|_| stands);
+            let asleep = idle.is_some();
+            let does = match (next, idle) {
+                (_, Some(Idle::Interrupt)) => ", asleep",
+                (_, Some(Idle::Event)) => ", waits for an event",
+                (_, Some(Idle::Off)) => ", off",
+                (true, None) => ", makes the next step",
+                (false, None) => "",
             };
             let place = place_of(w, hart).map_or(String::new(), |name| format!(" in {name}"));
             let hint = tip(
@@ -141,7 +145,7 @@ impl Studio {
 
     fn code_row(
         &self,
-        w: &View,
+        w: &View<C>,
         row: Row,
         encoded: bool,
         (target, others): (Option<u64>, &[(u64, u8)]),
@@ -298,7 +302,7 @@ impl Studio {
     }
 
     /// What the next instruction did when it was executed, known in the past.
-    fn effect(&self, w: &View) -> Option<Div> {
+    fn effect(&self, w: &View<C>) -> Option<Div> {
         let step = w.moment()?.next.as_ref().filter(|_| w.is_next())?;
         let label = describe(w, step)?;
         Some(
@@ -312,7 +316,7 @@ impl Studio {
 }
 
 /// The function that a hart is in, while the machine is slow enough to tell.
-pub fn place_of<'a>(w: &'a View, hart: u8) -> Option<&'a str> {
+pub fn place_of<'a, C: Shown>(w: &'a View<C>, hart: u8) -> Option<&'a str> {
     let on = w.is_readable().then(|| OnHart::new(w.state(), hart))?;
     let function = on.scope(&w.symbols).function_at(on.pc())?;
     Some(&function.name)
@@ -320,18 +324,18 @@ pub fn place_of<'a>(w: &'a View, hart: u8) -> Option<&'a str> {
 
 /// Where the harts stand that are not looked at, as far as that is in the same code:
 /// processes have other code at the same addresses.
-fn others(w: &View) -> Vec<(u64, u8)> {
+fn others<C: Shown>(w: &View<C>) -> Vec<(u64, u8)> {
     if !w.is_readable() {
         return vec![];
     }
     let harts = (0..w.state().harts()).filter(|&hart| hart != w.hart());
     let harts = harts.map(|hart| OnHart::new(w.state(), hart));
-    let same = |on: &OnHart<Machine>| on.translate(on.pc()) == w.on_hart().translate(on.pc());
+    let same = |on: &OnHart<C>| on.translate(on.pc()) == w.on_hart().translate(on.pc());
     harts.filter(same).map(|on| (on.pc(), on.hart())).collect()
 }
 
 /// The most telling thing that a step did.
-pub fn describe(w: &View, step: &Step) -> Option<String> {
+pub fn describe<C: Shown>(w: &View<C>, step: &Step) -> Option<String> {
     if let Some(trap) = step.trap {
         let kind = if trap.interrupt {
             "interrupt"

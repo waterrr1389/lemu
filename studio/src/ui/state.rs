@@ -3,7 +3,7 @@
 use super::{widgets::*, *};
 use lemu::riscv::float;
 
-impl Studio {
+impl<C: Shown> Studio<C> {
     pub(super) fn registers_panel(&self, panel: Panel, cx: &mut Context<Self>) -> impl IntoElement {
         let content = div()
             .id(("state", panel as usize))
@@ -65,12 +65,12 @@ impl Studio {
 
     fn register(
         &self,
-        w: &View,
+        w: &View<C>,
         label: &str,
         location: Location,
         name: f32,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> impl IntoElement + use<C> {
         let is_pc = location == PC;
         let value = if is_pc {
             w.on_hart().pc()

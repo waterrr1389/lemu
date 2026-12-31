@@ -2,7 +2,7 @@
 
 use super::{widgets::*, *};
 use image::{Frame, RgbaImage};
-use lemu::{Inspect, Screen};
+use lemu::Screen;
 
 #[derive(Default)]
 pub struct ScreenView {
@@ -32,10 +32,10 @@ impl ScreenView {
 
     /// Takes over the picture of `machine`, unless `key` says that it is the one
     /// shown. True if there is one worth showing.
-    pub fn update(
+    pub fn update<C: Shown>(
         &mut self,
         key: (u64, u64),
-        machine: &Machine,
+        machine: &C,
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
@@ -86,7 +86,7 @@ fn enlarge(screen: &Screen, scale: u32) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
 }
 
-impl Studio {
+impl<C: Shown> Studio<C> {
     pub(super) fn screen_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let panel = column()
             .id("screen")
@@ -154,7 +154,7 @@ impl Studio {
             return vec![];
         };
         let size = w.screen.size.unwrap_or((1, 1));
-        let mut hint = if !has_keyboard(&w.frame.state) {
+        let mut hint = if !w.frame.state.has_keyboard() {
             vec![]
         } else if w.is_past() {
             self.past_choices(Typing::Screen, cx)

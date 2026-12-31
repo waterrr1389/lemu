@@ -31,8 +31,8 @@ impl Away {
     }
 }
 
-pub struct Floating {
-    studio: Entity<Studio>,
+pub struct Floating<C: Shown> {
+    studio: Entity<Studio<C>>,
     away: Away,
     focus: FocusHandle,
     /// What part of the window takes the pointer.
@@ -40,9 +40,9 @@ pub struct Floating {
     _watch: Subscription,
 }
 
-impl Floating {
+impl<C: Shown> Floating<C> {
     fn new(
-        studio: Entity<Studio>,
+        studio: Entity<Studio<C>>,
         away: Away,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -78,7 +78,7 @@ impl Floating {
     }
 }
 
-impl Render for Floating {
+impl<C: Shown> Render for Floating<C> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (away, focus) = (self.away, self.focus.clone());
         let content = self
@@ -88,7 +88,7 @@ impl Render for Floating {
     }
 }
 
-impl Studio {
+impl<C: Shown> Studio<C> {
     /// Whether something has a window of its own.
     pub(super) fn is_away(&self, away: Away) -> bool {
         match away {
@@ -148,7 +148,7 @@ impl Studio {
         });
         cx.spawn(async move |studio, cx| {
             let opened = opening.await;
-            let note = |studio: &mut Studio, cx: &mut Context<Studio>| {
+            let note = |studio: &mut Studio<C>, cx: &mut Context<Studio<C>>| {
                 match opened {
                     Ok(handle) if studio.is_away(away) => {
                         studio.floats.push((away, handle.into()));

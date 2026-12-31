@@ -117,9 +117,9 @@ impl Drop for Names {
     }
 }
 
-fn find_names(
+fn find_names<C: Shown>(
     symbols: &Symbols,
-    recordings: &HashMap<u64, Recording<Machine>>,
+    recordings: &HashMap<u64, Recording<C>>,
     places: BTreeSet<Place>,
 ) -> Vec<(Place, Option<String>)> {
     let mut by_state: BTreeMap<_, Vec<_>> = BTreeMap::new();
@@ -141,7 +141,7 @@ fn find_names(
     found
 }
 
-impl Studio {
+impl<C: Shown> Studio<C> {
     /// Finds out the names that the last picture lacked.
     pub(super) fn order_names(&mut self, cx: &mut Context<Self>) {
         let Some(w) = &self.workspace else { return };
@@ -175,7 +175,7 @@ impl Studio {
     }
 
     /// Orders names once everything else was painted and has asked for them.
-    pub(super) fn name_watcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn name_watcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<C> {
         let studio = cx.weak_entity();
         let names = self.workspace.as_ref().map(|w| w.names.clone());
         let paint = move |_, (), _: &mut Window, cx: &mut App| {
@@ -192,23 +192,23 @@ impl Studio {
 /// A workspace together with the names that count in the state shown. Making
 /// one is free, but it compares programs with memory once, so one should serve a
 /// whole panel.
-pub struct View<'a> {
-    w: &'a Workspace,
-    pub scope: Scope<'a, Machine>,
+pub struct View<'a, C: Shown> {
+    w: &'a Workspace<C>,
+    pub scope: Scope<'a, C>,
     /// How far a kernel is moved from where it is in memory to where it runs.
     moves: OnceCell<BTreeSet<u64>>,
 }
 
-impl Deref for View<'_> {
-    type Target = Workspace;
+impl<C: Shown> Deref for View<'_, C> {
+    type Target = Workspace<C>;
 
-    fn deref(&self) -> &Workspace {
+    fn deref(&self) -> &Workspace<C> {
         self.w
     }
 }
 
-impl<'a> View<'a> {
-    pub fn new(w: &'a Workspace) -> Self {
+impl<'a, C: Shown> View<'a, C> {
+    pub fn new(w: &'a Workspace<C>) -> Self {
         let scope = w.on_hart().scope(&w.symbols);
         let moves = OnceCell::new();
         Self { w, scope, moves }

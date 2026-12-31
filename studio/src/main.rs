@@ -1,8 +1,8 @@
 mod ui;
 
-use gpui::{prelude::*, *};
+use gpui::*;
 use std::process::ExitCode;
-use ui::{Files, Studio};
+use ui::Files;
 
 const USAGE: &str = "\
 Usage: lemu-studio [PROGRAM [DISK]] [--harts N] [--symbols FILE]... [--user-symbols FILE]...
@@ -52,24 +52,7 @@ fn main() -> ExitCode {
                     app_id: Some("lemu-studio".into()),
                     ..Default::default()
                 },
-                move |window, cx| {
-                    let studio = cx.new(|cx| {
-                        let mut studio = Studio::new(files, window, cx);
-                        if let Some(folder) = settings {
-                            studio.remember_in(folder);
-                        }
-                        studio
-                    });
-                    let owner = studio.downgrade();
-                    // Panels in windows of their own do not outlive this one.
-                    // It stays while Studio asks whether it may go.
-                    window.on_window_should_close(cx, move |window, cx| {
-                        owner
-                            .update(cx, |studio, cx| studio.leave(window, cx))
-                            .is_err()
-                    });
-                    studio
-                },
+                move |window, cx| ui::first(files, settings, window, cx),
             );
             cx.spawn(async move |_| {
                 if let Err(error) = opening.await {

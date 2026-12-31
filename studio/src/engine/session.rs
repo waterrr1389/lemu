@@ -7,15 +7,14 @@
 use super::{
     console::Console,
     harts::{Move, Mover, PATIENCE},
-    machine::{elapsed, has_disk, ticks},
+    machine::{Kind, elapsed, ticks},
     pace::{Pace, Speed},
     samples::Samples,
     stops::Stops,
 };
 use lemu::{
-    Access, Computer, Inspect, Observer, OnHart, Snapshot, Stop, Symbols, Trap, Wait,
+    Access, Computer, Observer, OnHart, SavedInput, Snapshot, Stop, Symbols, Trap, Wait,
     history::{Edit, Event, Execution, Lookout, Recording},
-    riscv::{Input, Machine},
 };
 use std::{
     collections::BTreeSet,
@@ -39,8 +38,8 @@ const LONGEST_SLICE: u64 = 20_000_000;
 /// Identifies a run as long as the session lasts.
 pub type RunId = usize;
 
-#[derive(Clone, Debug)]
-pub enum Command {
+#[derive(Clone)]
+pub enum Command<C: Kind> {
     Run,
     /// Runs until it is at one of these places again, or has another reason to
     /// stop.
@@ -53,7 +52,7 @@ pub enum Command {
     /// Starts the program again from its beginning.
     Reset,
     Speed(Speed),
-    Send(Input),
+    Send(C::Input),
     Edit(Edit),
     Stops(Stops),
     /// Takes other names for the same program.
@@ -122,7 +121,7 @@ pub enum Cause {
 
 /// A run as others see it.
 #[derive(Clone)]
-pub struct Run {
+pub struct Run<C: Kind> {
     pub id: RunId,
     /// Changes when the run starts anew, so that nothing learned about its past
     /// is taken for true any longer.
@@ -139,23 +138,23 @@ pub struct Run {
     /// was.
     pub dropped: Option<usize>,
     /// For the present run while it goes on, a little behind.
-    pub recording: Recording<Machine>,
+    pub recording: Recording<C>,
     /// As far behind as the recording.
     pub samples: Arc<Samples>,
 }
 
 /// The present, as the window shows it.
 #[derive(Clone)]
-pub struct Frame {
+pub struct Frame<C: Kind> {
     /// The run that is the present.
     pub run: RunId,
     /// Every run, parents before their branches.
-    pub runs: Arc<Vec<Run>>,
+    pub runs: Arc<Vec<Run<C>>>,
     pub status: Status,
     /// The hart that a movement ended with: the one that caused it to end, or
     /// that was moved. The number counts such movements.
     pub ended_with: (u64, u8),
-    pub state: Arc<Snapshot<Machine>>,
+    pub state: Arc<Snapshot<C>>,
     /// Counts what changed the machine: runs, inputs, edits and others that
     /// took its place. Frames with the same number show the same state.
     pub generation: u64,
@@ -168,13 +167,13 @@ pub struct Frame {
     pub refusal: Option<String>,
 }
 
-struct Shared {
-    frame: Mutex<Arc<Frame>>,
+struct Shared<C: Kind> {
+    frame: Mutex<Arc<Frame<C>>>,
     /// Called after every new frame, from the machine's thread.
     changed: Box<dyn Fn() + Send + Sync>,
 }
 
-impl Shared {
+impl<C: Kind> Shared<C> {
     /// Tells that the thread is gone. The last picture would otherwise claim
     /// forever that the machine runs.
     fn fail(&self) {
@@ -191,15 +190,29 @@ impl Shared {
 }
 
 /// The runs of a program and the thread they live on. Dropping this ends them.
-pub struct Session {
-    commands: Sender<Command>,
-    shared: Arc<Shared>,
+pub struct Session<C: Kind> {
+    commands: Sender<Command<C>>,
+    shared: Arc<Shared<C>>,
 }
 
-impl Session {
+/// The exit code of a program that has ended.
+fn ended<C: Computer>(machine: &C) -> Option<u64> {
+    // A machine that has ended says so before it does anything else.
+    match machine.clone().run_with(0, &mut ()) {
+        Stop::Halted(code) => Some(code),
+        _ => None,
+    }
+}
+
+/// An input as every kind of machine has it, to tell what it is.
+fn common<C: Kind>(input: &C::Input) -> SavedInput {
+    input.clone().into()
+}
+
+impl<C: Kind> Session<C> {
     /// Takes over a program that has not run, and leaves it stopped.
     pub fn start(
-        execution: Execution<Machine>,
+        execution: Execution<C>,
         symbols: Arc<Symbols>,
         changed: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
@@ -209,15 +222,15 @@ impl Session {
     /// Takes over an execution as it is and leaves it stopped. `origin` is what
     /// a reset leads to.
     pub fn resume(
-        execution: Execution<Machine>,
-        origin: Execution<Machine>,
+        execution: Execution<C>,
+        origin: Execution<C>,
         symbols: Arc<Symbols>,
         changed: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
         let machine = execution.machine();
         // A screen shows real time, and an operating system that has nothing to do
         // sleeps until its timer. Everything else is better done sooner.
-        let speed = if machine.screen().is_some() || has_disk(machine) {
+        let speed = if machine.screen().is_some() || machine.has_disk_place() {
             Speed::Real(1.)
         } else {
             Speed::Unlimited
@@ -226,7 +239,7 @@ impl Session {
         let mut state = machine.clone();
         let recording = execution.recording();
         let has_run = machine.position() > recording.start();
-        let status = match machine.halted() {
+        let status = match ended(machine) {
             Some(code) => Status::Halted(code),
             None if has_run => Status::Paused(Cause::Asked),
             None => Status::Paused(Cause::Start),
@@ -309,13 +322,13 @@ impl Session {
         Ok(Self { commands, shared })
     }
 
-    pub fn send(&self, command: Command) {
+    pub fn send(&self, command: Command<C>) {
         // Fails only if the thread is gone, and then there is nobody to tell.
         self.commands.send(command).ok();
     }
 
     /// The latest picture of the present.
-    pub fn frame(&self) -> Arc<Frame> {
+    pub fn frame(&self) -> Arc<Frame<C>> {
         self.shared.frame.lock().expect("no panics inside").clone()
     }
 }
@@ -333,18 +346,18 @@ enum Goal {
     Call,
 }
 
-struct Life {
-    run: Run,
+struct Life<C: Kind> {
+    run: Run<C>,
     samples: Samples,
     console: Console,
     /// Inputs that will not arrive, by position.
-    dropped: Vec<(u64, Input)>,
-    execution: Execution<Machine>,
+    dropped: Vec<(u64, C::Input)>,
+    execution: Execution<C>,
 }
 
-impl Life {
+impl<C: Kind> Life<C> {
     /// Takes the inputs still to come for which `drops` holds away.
-    fn drop_inputs(&mut self, mut drops: impl FnMut(&Input) -> bool) {
+    fn drop_inputs(&mut self, mut drops: impl FnMut(&C::Input) -> bool) {
         let all: Vec<_> = self.execution.scheduled().cloned().collect();
         let (dropped, kept): (Vec<_>, _) = all.into_iter().partition(|(_, input)| drops(input));
         if dropped.is_empty() {
@@ -361,22 +374,23 @@ impl Life {
     fn drop_typed(&mut self, provided: usize) {
         // The k-th read gets the k-th answer.
         let events = self.execution.recording().events().iter();
-        let given = events.filter(|(_, e)| matches!(e, Event::Input(Input::Answer(_))));
+        let is_answer = |input: &C::Input| matches!(common::<C>(input), SavedInput::Answer(_));
+        let given = events.filter(|(_, e)| matches!(e, Event::Input(input) if is_answer(input)));
         let mut provided = provided.saturating_sub(given.count());
         let mut pressed = BTreeSet::new();
-        self.drop_inputs(|input| match input {
-            Input::Serial(_) => true,
-            Input::Answer(_) => {
+        self.drop_inputs(|input| match common::<C>(input) {
+            SavedInput::Serial(_) => true,
+            SavedInput::Answer(_) => {
                 let typed = provided == 0;
                 provided = provided.saturating_sub(1);
                 typed
             }
-            Input::Key { code, down: true } => {
-                pressed.insert(*code);
+            SavedInput::Key { code, down: true } => {
+                pressed.insert(code);
                 true
             }
             // A key that is down already has to go up some time.
-            Input::Key { code, down: false } => pressed.contains(code),
+            SavedInput::Key { code, down: false } => pressed.contains(&code),
             _ => false,
         });
     }
@@ -386,7 +400,7 @@ impl Life {
         let all: Vec<_> = self.execution.scheduled().cloned().collect();
         let (keys, kept): (Vec<_>, _) = all
             .into_iter()
-            .partition(|(_, input)| matches!(input, Input::Key { .. }));
+            .partition(|(_, input)| matches!(common::<C>(input), SavedInput::Key { .. }));
         if keys.is_empty() {
             return;
         }
@@ -398,7 +412,7 @@ impl Life {
         }
     }
 
-    fn expect(&mut self, inputs: Vec<(u64, Input)>) {
+    fn expect(&mut self, inputs: Vec<(u64, C::Input)>) {
         for (position, input) in inputs {
             let taken = self.execution.schedule(position, input);
             debug_assert!(taken, "it was scheduled for this machine before");
@@ -419,18 +433,18 @@ impl Life {
     }
 }
 
-struct Worker {
+struct Worker<C: Kind> {
     /// The program before it ran.
-    origin: Execution<Machine>,
+    origin: Execution<C>,
     symbols: Arc<Symbols>,
-    lives: Vec<Life>,
+    lives: Vec<Life<C>>,
     /// Index of the present one.
     present: usize,
     /// Runs made so far, for their names and numbers.
     made: usize,
     born: u64,
-    inbox: Receiver<Command>,
-    shared: Arc<Shared>,
+    inbox: Receiver<Command<C>>,
+    shared: Arc<Shared<C>>,
     pace: Pace,
     stops: Stops,
     /// Where to run to.
@@ -456,8 +470,8 @@ struct Worker {
     rate: f64,
 }
 
-impl Worker {
-    fn life(&mut self) -> &mut Life {
+impl<C: Kind> Worker<C> {
+    fn life(&mut self) -> &mut Life<C> {
         &mut self.lives[self.present]
     }
 
@@ -465,7 +479,7 @@ impl Worker {
         &self.lives[self.present].run.status
     }
 
-    fn machine(&self) -> &Machine {
+    fn machine(&self) -> &C {
         self.lives[self.present].execution.machine()
     }
 
@@ -515,7 +529,7 @@ impl Worker {
         }
     }
 
-    fn obey(&mut self, command: Command) {
+    fn obey(&mut self, command: Command<C>) {
         match command {
             Command::Run => self.go(Goal::Forever),
             Command::RunTo(target) => {
@@ -569,9 +583,9 @@ impl Worker {
                 // typed another time.
                 let provided = self.provided();
                 let life = self.life();
-                match input {
-                    Input::Serial(_) | Input::Answer(_) => life.drop_typed(provided),
-                    Input::Key { .. } => {
+                match common::<C>(&input) {
+                    SavedInput::Serial(_) | SavedInput::Answer(_) => life.drop_typed(provided),
+                    SavedInput::Key { .. } => {
                         life.drop_typed(provided);
                         life.release_keys();
                     }
@@ -620,7 +634,7 @@ impl Worker {
     fn provided(&self) -> usize {
         let inputs = self.origin.scheduled();
         inputs
-            .filter(|(_, input)| matches!(input, Input::Answer(_)))
+            .filter(|(_, input)| matches!(common::<C>(input), SavedInput::Answer(_)))
             .count()
     }
 
@@ -699,7 +713,7 @@ impl Worker {
             None => Ok(()),
             Some(Change::Edit(edit)) => execution.edit(edit.clone()),
             Some(Change::Answer(value)) => execution
-                .replace_answer(Input::Answer(*value))
+                .replace_answer(C::answer(*value))
                 .then_some(())
                 .ok_or_else(|| "this machine asks for nothing".into()),
         };
@@ -746,7 +760,7 @@ impl Worker {
         let Some(index) = self.lives.iter().position(|l| l.run.id == run) else {
             return;
         };
-        let is_parent = |l: &Life| l.run.parent.is_some_and(|(parent, _)| parent == run);
+        let is_parent = |l: &Life<C>| l.run.parent.is_some_and(|(parent, _)| parent == run);
         if index == self.present {
             self.refuse("Switch to another run before you discard this one.");
         } else if self.lives.iter().any(is_parent) {
@@ -823,8 +837,7 @@ impl Worker {
             Stop::Halted(code) => Status::Halted(code),
             Stop::Fault(trap) => Status::Fault {
                 reason: trap.to_string(),
-                // The access faults of loads and stores.
-                missing: matches!(trap.0.cause, 5 | 7).then_some(trap.0.value),
+                missing: C::missing(&trap),
             },
             Stop::Waiting(wait) => Status::Waiting {
                 wait,
@@ -947,9 +960,9 @@ struct Guard<'a> {
     arrived: bool,
 }
 
-impl Observer<Machine> for Guard<'_> {
+impl<C: Kind> Observer<C> for Guard<'_> {
     #[inline]
-    fn stop(&mut self, machine: &Machine) -> bool {
+    fn stop(&mut self, machine: &C) -> bool {
         // Both have to hear about every step.
         self.arrived = self.mover.as_mut().is_some_and(|m| m.stop(machine));
         let now = (machine.position(), machine.hart());
@@ -971,28 +984,28 @@ impl Observer<Machine> for Guard<'_> {
     fn hart(&mut self, hart: u8, pc: u64) {
         self.now = self.now.map(|(position, _)| (position, hart));
         if let Some(mover) = &mut self.mover {
-            Observer::<Machine>::hart(*mover, hart, pc);
+            Observer::<C>::hart(*mover, hart, pc);
         }
     }
 
     #[inline]
     fn fetch(&mut self, pc: u64, raw: u32, len: u8) {
         if let Some(mover) = &mut self.mover {
-            Observer::<Machine>::fetch(*mover, pc, raw, len);
+            Observer::<C>::fetch(*mover, pc, raw, len);
         }
     }
 
     #[inline]
     fn trap(&mut self, trap: Trap, to: u64) {
         if let Some(mover) = &mut self.mover {
-            Observer::<Machine>::trap(*mover, trap, to);
+            Observer::<C>::trap(*mover, trap, to);
         }
     }
 
     #[inline]
     fn access(&mut self, access: Access) {
         if let Some(lookout) = &mut self.lookout {
-            Observer::<Machine>::access(*lookout, access);
+            Observer::<C>::access(*lookout, access);
         }
     }
 }

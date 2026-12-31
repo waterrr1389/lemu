@@ -54,6 +54,11 @@ may change the interface.
   another future, finds the cause of a failure, shows the calls, and names the
   programs on a disk of xv6. The line beside the program names the instruction
   set with the board.
+- Studio opens programs for AArch64 and saved runs of them, also with a disk,
+  `--harts`, `--symbols` and `--user-symbols`. The machine menu lists the boards
+  of the instruction set of the program, the status line tells the exception
+  level, and an interrupt is asked for by its number among the shared peripheral
+  interrupts.
 - `Computer::resumed_stack_pointer_of`, for machines whose traps change the
   stack pointer: calls are followed by the one that the return from a trap
   restores.

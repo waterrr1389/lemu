@@ -1,6 +1,6 @@
 //! Where a run was, taken now and then: enough to draw billions of steps.
 
-use lemu::{Computer, history::Recording, riscv::Machine};
+use lemu::{Computer, history::Recording};
 
 /// Samples kept at most.
 const MOST: usize = 4096;
@@ -18,7 +18,7 @@ pub struct Samples {
 
 impl Samples {
     /// Those that a recording has already, for a run that nobody sampled.
-    pub fn of(recording: &Recording<Machine>) -> Self {
+    pub fn of<C: Computer>(recording: &Recording<C>) -> Self {
         let mut samples = Self::default();
         for state in recording.snapshots() {
             let hart = state.hart();

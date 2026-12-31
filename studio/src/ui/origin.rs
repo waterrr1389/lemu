@@ -1,10 +1,7 @@
 //! Where a value came from, and the calls around the place looked at.
 
 use super::{widgets::*, *};
-use lemu::{
-    history::{Hop, Trace, Via},
-    riscv,
-};
+use lemu::history::{Hop, Trace, Via};
 
 /// Hops shown at first: the newest ones, and the one where the value was made.
 const HOPS: usize = 3;
@@ -12,9 +9,9 @@ const HOPS: usize = 3;
 /// Calls listed before the rest is only counted.
 const CALLS: usize = 12;
 
-impl Studio {
+impl<C: Shown> Studio<C> {
     /// The chain of copies behind the selected value, newest first.
-    pub(super) fn origin(&self, w: &View, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn origin(&self, w: &View<C>, cx: &mut Context<Self>) -> Option<Div> {
         let location = w.selection?;
         let survey = w.survey()?;
         let trace = &survey.trace;
@@ -56,8 +53,8 @@ impl Studio {
 
     fn hop(
         &self,
-        w: &View,
-        trace: &Trace<Machine>,
+        w: &View<C>,
+        trace: &Trace<C>,
         (i, last): (usize, bool),
         hop: &Hop,
         cx: &mut Context<Self>,
@@ -102,7 +99,7 @@ impl Studio {
         {
             if let Some((raw, _)) = done.inst {
                 let label = |to| w.names.label(life, step, None, to);
-                let asm = riscv::disassemble(raw, done.pc, w.state().xlen(), label);
+                let asm = w.state().disassemble(raw, done.pc, label);
                 let code = format!("{} {}", asm.mnemonic, asm.operands);
                 lines = lines.child(mono(code, MUTED).text_size(px(11.5)).truncate());
             }

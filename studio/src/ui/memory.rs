@@ -4,7 +4,7 @@ use super::{widgets::*, *};
 
 pub const ROW: f32 = 19.;
 
-impl Studio {
+impl<C: Shown> Studio<C> {
     pub(super) fn memory_panel(&self, cx: &mut Context<Self>) -> Div {
         let Some(w) = &self.workspace.as_ref().map(Workspace::view) else {
             return column();
@@ -56,7 +56,7 @@ impl Studio {
             .collect()
     }
 
-    fn memory_lines(&self, w: &View, cx: &mut Context<Self>) -> Vec<Div> {
+    fn memory_lines(&self, w: &View<C>, cx: &mut Context<Self>) -> Vec<Div> {
         // The first frame has no measured height yet; extra rows are clipped.
         let rows = match w.memory_rows() {
             1 => 24,
@@ -70,7 +70,7 @@ impl Studio {
             .collect()
     }
 
-    fn memory_line(&self, w: &View, addr: u64, first: bool, cx: &mut Context<Self>) -> Div {
+    fn memory_line(&self, w: &View<C>, addr: u64, first: bool, cx: &mut Context<Self>) -> Div {
         let mut data = [0; 16];
         w.state().read(addr, &mut data);
         let selected = match w.selection {

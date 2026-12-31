@@ -1,10 +1,191 @@
-//! Questions a window asks a RISC-V machine.
+//! Questions a window asks a machine, of whichever kind it is.
 
 use lemu::{
-    Asm, Computer, OnHart,
+    Asm, Boot, Computer, Inspect, OnHart, Program, aarch64,
     riscv::{self, Board, Device, Machine},
 };
 use std::time::Duration;
+
+/// What Studio knows about a kind of machine and no other frontend asks for.
+/// The kind is chosen once, when a program is opened; everything after that is
+/// written against this.
+pub trait Kind: Boot + Inspect {
+    /// A machine that a program can run on, as the library describes it.
+    type Board: Sync + 'static;
+
+    /// What tells the number of an interrupt to whoever is asked for one.
+    const INTERRUPT: &'static str;
+    /// The number that is offered.
+    const USUAL_INTERRUPT: u8;
+
+    /// Every board, the first one for programs that ask for no other.
+    fn boards() -> &'static [Self::Board];
+    fn board_name(board: &Self::Board) -> &'static str;
+    /// What the board has, in a few words.
+    fn board_about(board: &Self::Board) -> &'static str;
+    /// The board for a program that comes without the name of one. With a
+    /// disk, it is one that has a place for it.
+    fn board_for(program: &Program, with_disk: bool) -> &'static Self::Board;
+    /// Whether a machine on this board has a place for a disk.
+    fn takes_disk(board: &Self::Board) -> bool;
+    /// Another board that has memory or a device at `addr`, where this one
+    /// has nothing.
+    fn board_with(addr: u64, this: &Self::Board) -> Option<&'static Self::Board>;
+
+    /// The board with this name.
+    fn board(name: &str) -> Option<&'static Self::Board> {
+        let mut boards = Self::boards().iter();
+        boards.find(|board| Self::board_name(board) == name)
+    }
+
+    /// Where a load or store found nothing, if the machine could not go on
+    /// for that.
+    fn missing(trap: &Self::Trap) -> Option<u64>;
+    /// What a level of privilege is called in the middle of a sentence.
+    fn level_name(level: u8) -> &'static str;
+    fn has_keyboard(&self) -> bool;
+    /// Whether there is a place for a disk, as in machines for operating
+    /// systems.
+    fn has_disk_place(&self) -> bool;
+    /// Characters that wait in the machine until the program reads them, at
+    /// most `limit` of them.
+    fn unread(&self, limit: usize) -> Vec<u8>;
+}
+
+impl Kind for Machine {
+    type Board = Board;
+
+    const INTERRUPT: &'static str = "Its cause: 3 software, 7 timer, 11 external.";
+    const USUAL_INTERRUPT: u8 = 11;
+
+    fn boards() -> &'static [Board] {
+        Board::ALL
+    }
+
+    fn board_name(board: &Board) -> &'static str {
+        board.name
+    }
+
+    fn board_about(board: &Board) -> &'static str {
+        board.about
+    }
+
+    fn board_for(program: &Program, with_disk: bool) -> &'static Board {
+        let takes_disk = Board::ALL.iter().find(|board| Self::takes_disk(board));
+        takes_disk
+            .filter(|_| with_disk)
+            .unwrap_or_else(|| program.board())
+    }
+
+    fn takes_disk(board: &Board) -> bool {
+        let devices = board.config().devices;
+        devices
+            .iter()
+            .any(|(_, _, device)| matches!(device, Device::Disk(_)))
+    }
+
+    fn board_with(addr: u64, this: &Board) -> Option<&'static Board> {
+        board_with(addr, this)
+    }
+
+    // The access faults of loads and stores.
+    fn missing(trap: &riscv::Exception) -> Option<u64> {
+        matches!(trap.0.cause, 5 | 7).then_some(trap.0.value)
+    }
+
+    fn level_name(level: u8) -> &'static str {
+        match level {
+            0 => "user mode",
+            1 => "supervisor mode",
+            _ => "machine mode",
+        }
+    }
+
+    fn has_keyboard(&self) -> bool {
+        let mut devices = self.devices();
+        devices.any(|(_, device)| matches!(device, Device::Keyboard(_)))
+    }
+
+    fn has_disk_place(&self) -> bool {
+        let mut devices = self.devices();
+        devices.any(|(_, device)| matches!(device, Device::Disk(_)))
+    }
+
+    fn unread(&self, limit: usize) -> Vec<u8> {
+        let uarts = self.devices().filter_map(|(_, device)| match device {
+            Device::Uart(uart) => Some(&uart.received),
+            _ => None,
+        });
+        uarts.flatten().copied().take(limit).collect()
+    }
+}
+
+impl Kind for aarch64::Machine {
+    type Board = aarch64::Board;
+
+    const INTERRUPT: &'static str =
+        "A shared peripheral interrupt (SPI): 0 to 63, 1 is the serial line.";
+    const USUAL_INTERRUPT: u8 = 1;
+
+    fn boards() -> &'static [aarch64::Board] {
+        aarch64::Board::ALL
+    }
+
+    fn board_name(board: &aarch64::Board) -> &'static str {
+        board.name
+    }
+
+    fn board_about(board: &aarch64::Board) -> &'static str {
+        board.about
+    }
+
+    fn board_for(_: &Program, _: bool) -> &'static aarch64::Board {
+        &aarch64::Board::ALL[0]
+    }
+
+    fn takes_disk(board: &aarch64::Board) -> bool {
+        let devices = board.config().devices;
+        devices
+            .iter()
+            .any(|(_, _, device)| matches!(device, aarch64::Device::Disk(_)))
+    }
+
+    // There is one board.
+    fn board_with(_: u64, _: &aarch64::Board) -> Option<&'static aarch64::Board> {
+        None
+    }
+
+    // It is asked for to find another board, and there is none.
+    fn missing(_: &aarch64::Exception) -> Option<u64> {
+        None
+    }
+
+    fn level_name(level: u8) -> &'static str {
+        match level {
+            0 => "EL0",
+            1 => "EL1",
+            2 => "EL2",
+            _ => "EL3",
+        }
+    }
+
+    fn has_keyboard(&self) -> bool {
+        false
+    }
+
+    fn has_disk_place(&self) -> bool {
+        let mut devices = self.devices();
+        devices.any(|(_, device)| matches!(device, aarch64::Device::Disk(_)))
+    }
+
+    fn unread(&self, limit: usize) -> Vec<u8> {
+        let uarts = self.devices().filter_map(|(_, device)| match device {
+            aarch64::Device::Uart(uart) => Some(uart.unread()),
+            _ => None,
+        });
+        uarts.flatten().take(limit).collect()
+    }
+}
 
 /// An instruction in memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,7 +196,7 @@ pub struct Line {
 }
 
 /// Time inside the machine since it was made.
-pub fn elapsed(machine: &Machine) -> Duration {
+pub fn elapsed<C: Inspect>(machine: &C) -> Duration {
     Duration::from_nanos(machine.time().saturating_mul(100))
 }
 
@@ -24,34 +205,9 @@ pub fn ticks(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_nanos() / 100).unwrap_or(u64::MAX)
 }
 
-/// Whether typed characters go anywhere.
-pub fn has_console(machine: &Machine) -> bool {
-    let mut devices = machine.devices();
-    devices.any(|(_, device)| matches!(device, Device::Uart(_)))
-}
-
-pub fn has_keyboard(machine: &Machine) -> bool {
-    let mut devices = machine.devices();
-    devices.any(|(_, device)| matches!(device, Device::Keyboard(_)))
-}
-
-/// Whether there is a place for a disk, as in machines for operating systems.
-pub fn has_disk(machine: &Machine) -> bool {
-    let mut devices = machine.devices();
-    devices.any(|(_, device)| matches!(device, Device::Disk(_)))
-}
-
-/// Whether a machine of this kind has a place for a disk.
-pub fn takes_disk(board: &Board) -> bool {
-    let devices = board.config().devices;
-    devices
-        .iter()
-        .any(|(_, _, device)| matches!(device, Device::Disk(_)))
-}
-
 /// Another machine that has memory or a device at `addr`, where this one has
 /// nothing.
-pub fn board_with(addr: u64, this: &Board) -> Option<&'static Board> {
+fn board_with(addr: u64, this: &Board) -> Option<&'static Board> {
     let others = Board::ALL.iter().filter(|board| board.name != this.name);
     others.into_iter().find(|board| {
         let config = board.config();
@@ -63,7 +219,7 @@ pub fn board_with(addr: u64, this: &Board) -> Option<&'static Board> {
 
 /// Reads code as the present address space has it at `addr`. What is not in it
 /// is taken from memory at the same address.
-fn read_code(machine: OnHart<Machine>, addr: u64, buf: &mut [u8]) -> bool {
+fn read_code<C: Computer>(machine: OnHart<C>, addr: u64, buf: &mut [u8]) -> bool {
     // An instruction may lie on two pages.
     buf.chunks_mut(2).zip(0..).all(|(half, i)| {
         let addr = addr.wrapping_add(2 * i);
@@ -74,14 +230,14 @@ fn read_code(machine: OnHart<Machine>, addr: u64, buf: &mut [u8]) -> bool {
 }
 
 /// Length of the instruction at `addr`, if there is memory.
-pub fn instruction_len(machine: OnHart<Machine>, addr: u64) -> Option<u8> {
+pub fn instruction_len<C: Inspect>(machine: OnHart<C>, addr: u64) -> Option<u8> {
     let mut first = [0; 2];
-    read_code(machine, addr, &mut first).then(|| riscv::instruction_len(u16::from_le_bytes(first)))
+    read_code(machine, addr, &mut first).then(|| machine.instruction_len(u16::from_le_bytes(first)))
 }
 
 /// The instruction at `addr`. `label` names the places it leads to.
-pub fn line(
-    machine: OnHart<Machine>,
+pub fn line<C: Inspect>(
+    machine: OnHart<C>,
     addr: u64,
     label: impl Fn(u64) -> Option<String>,
 ) -> Option<Line> {
@@ -91,7 +247,7 @@ pub fn line(
         return None;
     }
     let raw = u32::from_le_bytes(bytes);
-    let asm = riscv::disassemble(raw, addr, machine.xlen(), label);
+    let asm = machine.disassemble(raw, addr, label);
     Some(Line { raw, len, asm })
 }
 
