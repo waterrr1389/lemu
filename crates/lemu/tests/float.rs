@@ -2,10 +2,14 @@
 //! TestFloat where it is installed.
 
 use lemu::{
-    float::{self, Flags, Format, Integer, Rounding, Rules},
+    float::{
+        self, Flags, Format, HalfPrecision, Integer, NanResult, NanToInteger, Rounding, Rules,
+        Subnormals, Tininess,
+    },
     riscv::FLOAT_RULES,
 };
 use std::{
+    cmp::Ordering,
     io::{BufRead, BufReader},
     process::{Command, Stdio},
 };
@@ -90,6 +94,95 @@ fn functions() -> Vec<(String, Function)> {
     all
 }
 
+/// What to compare: a function by its name in TestFloat, in some roundings, which go
+/// by their options, with a `testfloat_gen`.
+struct Case<'a> {
+    program: &'a str,
+    name: &'a str,
+    function: &'a Function,
+    roundings: &'a [(&'a str, Rounding)],
+    skip: Skip,
+}
+
+/// Whether a line, with these operands, is left out.
+type Skip = fn(&str, &[u64]) -> bool;
+
+/// Compares every line that the programs print. Gives for each case the number of
+/// lines, and how many of them were left out.
+fn compare(tininess: &str, cases: &[Case]) -> Vec<(u64, u64)> {
+    let level = std::env::var("TESTFLOAT_LEVEL").unwrap_or("1".into());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .flat_map(|(i, case)| case.roundings.iter().map(move |r| (i, case, r)))
+        .collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
+    std::thread::scope(|scope| {
+        let check = || {
+            let mut counts = vec![(0, 0); cases.len()];
+            loop {
+                let next = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((i, case, (option, rounding))) = work.get(next) else {
+                    return counts;
+                };
+                let name = case.name;
+                let mut child = Command::new(case.program)
+                    .args(["-level", &level, tininess, "-exact", option, name])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let (lines, skipped) = &mut counts[*i];
+                let before = *lines;
+                let mut output = BufReader::with_capacity(1 << 16, child.stdout.take().unwrap());
+                let mut line = vec![];
+                while output.read_until(b'\n', &mut line).unwrap() != 0 {
+                    let mut numbers = [0; 5];
+                    let count = parse(&line, &mut numbers);
+                    let text = || String::from_utf8_lossy(&line);
+                    let [operands @ .., result, flags] = &numbers[..count] else {
+                        panic!("{}", text());
+                    };
+                    *lines += 1;
+                    if (case.skip)(name, operands) {
+                        *skipped += 1;
+                    } else {
+                        let found = (case.function)(*rounding, operands);
+                        let expected = (*result, Flags(*flags as u8));
+                        assert_eq!(found, expected, "{name} {option}: {}", text());
+                    }
+                    line.clear();
+                }
+                let complete = child.wait().unwrap().success() && *lines > before;
+                assert!(complete, "{name} {option}");
+            }
+        };
+        let threads: Vec<_> = (0..threads).map(|_| scope.spawn(check)).collect();
+        let mut all = vec![(0, 0); cases.len()];
+        for thread in threads {
+            for (all, (lines, skipped)) in all.iter_mut().zip(thread.join().unwrap()) {
+                *all = (all.0 + lines, all.1 + skipped);
+            }
+        }
+        all
+    })
+}
+
+/// Reads the hexadecimal numbers of a line, and gives how many there are.
+fn parse(line: &[u8], numbers: &mut [u64; 5]) -> usize {
+    let mut count = 0;
+    for number in line.trim_ascii_end().split(|&byte| byte == b' ') {
+        assert!((1..=16).contains(&number.len()), "{line:?}");
+        numbers[count] = number.iter().fold(0, |value, byte| {
+            let digit = char::from(*byte).to_digit(16).expect("a digit");
+            value << 4 | u64::from(digit)
+        });
+        count += 1;
+    }
+    count
+}
+
 /// Set `TESTFLOAT_GEN` to the absolute path of the program that
 /// `float/build-testfloat.sh` builds, `testfloat_gen` with the rules of RISC-V,
 /// and `TESTFLOAT_LEVEL` to 2 for its long run.
@@ -97,49 +190,208 @@ fn functions() -> Vec<(String, Function)> {
 #[ignore = "needs Berkeley TestFloat"]
 fn results_and_flags_are_those_of_testfloat() {
     let program = std::env::var("TESTFLOAT_GEN").expect("TESTFLOAT_GEN names the program");
-    let level = std::env::var("TESTFLOAT_LEVEL").unwrap_or("1".into());
     let functions = functions();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let work: Vec<_> = functions
+    let cases: Vec<Case> = functions
         .iter()
-        .flat_map(|f| ROUNDINGS.map(|rounding| (f, rounding)))
+        .map(|(name, function)| Case {
+            program: &program,
+            name,
+            function,
+            roundings: &ROUNDINGS,
+            skip: |_, _| false,
+        })
         .collect();
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
-    let count: u64 = std::thread::scope(|scope| {
-        let check = || {
-            let mut count = 0;
-            loop {
-                let next = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(((name, function), (option, rounding))) = work.get(next) else {
-                    return count;
-                };
-                let mut child = Command::new(&program)
-                    .args(["-level", &level, "-tininessafter", "-exact", option, name])
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .unwrap();
-                let mut cases = 0;
-                for line in BufReader::new(child.stdout.take().unwrap()).lines() {
-                    let line = line.unwrap();
-                    let numbers = line.split(' ').map(|n| u64::from_str_radix(n, 16).unwrap());
-                    let numbers: Vec<_> = numbers.collect();
-                    let [operands @ .., result, flags] = &numbers[..] else {
-                        panic!("{line}");
-                    };
-                    let found = function(*rounding, operands);
-                    let expected = (*result, Flags(*flags as u8));
-                    assert_eq!(found, expected, "{name} {option}: {line}");
-                    cases += 1;
-                }
-                assert!(child.wait().unwrap().success() && cases > 0, "{name}");
-                count += cases;
-            }
-        };
-        let threads: Vec<_> = (0..threads).map(|_| scope.spawn(check)).collect();
-        threads.into_iter().map(|t| t.join().unwrap()).sum()
-    });
+    let counts = compare("-tininessafter", &cases);
+    let count: u64 = counts.iter().map(|c| c.0).sum();
     println!("{count} cases of {} functions", functions.len());
+}
+
+/// The rules of Arm that SoftFloat has as well: a NaN is propagated, or is the default
+/// one. The variable names the program with the same choice.
+const ARM: [(&str, NanResult); 2] = [
+    ("TESTFLOAT_GEN_ARM", NanResult::Propagated),
+    ("TESTFLOAT_GEN_ARM_DN", NanResult::Canonical),
+];
+
+fn arm(nan_result: NanResult) -> Rules {
+    Rules {
+        nan_result,
+        tininess: Tininess::BeforeRounding,
+        nan_to_integer: NanToInteger::Zero,
+        subnormals: Subnormals::Kept,
+        half: HalfPrecision::Ieee,
+    }
+}
+
+const TO_ODD: [(&str, Rounding); 5] = {
+    let mut roundings = ROUNDINGS;
+    roundings[4] = ("-rodd", Rounding::Odd);
+    roundings
+};
+
+/// The functions of TestFloat that instructions of Arm have, but for `mulAdd`, with
+/// the number of roundings that they have, in the order of [`ROUNDINGS`]. The last of
+/// five is to odd for the one function that has that, by [`TO_ODD`].
+fn functions_for_arm(rules: Rules) -> Vec<(String, usize, Function)> {
+    let mut all: Vec<(String, usize, Function)> = vec![];
+    for (name, x) in FORMATS {
+        let mut push = |f: String, roundings, function| all.push((f, roundings, function));
+        type Two = fn(Rules, Format, Rounding, u64, u64) -> (u64, Flags);
+        for (f, function) in [
+            ("add", float::add as Two),
+            ("sub", float::subtract),
+            ("mul", float::multiply),
+            ("div", float::divide),
+        ] {
+            push(
+                format!("{name}_{f}"),
+                4,
+                Box::new(move |r, v| function(rules, x, r, v[0], v[1])),
+            );
+        }
+        push(
+            format!("{name}_sqrt"),
+            4,
+            Box::new(move |r, v| float::square_root(rules, x, r, v[0])),
+        );
+        push(
+            format!("{name}_roundToInt"),
+            5,
+            Box::new(move |r, v| float::round_to_integral(rules, x, r, v[0])),
+        );
+        type Compare = fn(Rules, Format, u64, u64) -> (Option<Ordering>, Flags);
+        type Holds = fn(Ordering) -> bool;
+        let (quiet, signaling) = (float::compare_quiet as Compare, float::compare_signaling);
+        for (f, compare, holds) in [
+            ("eq", quiet, Ordering::is_eq as Holds),
+            ("lt_quiet", quiet, Ordering::is_lt),
+            ("le_quiet", quiet, Ordering::is_le),
+            ("eq_signaling", signaling, Ordering::is_eq),
+            ("lt", signaling, Ordering::is_lt),
+            ("le", signaling, Ordering::is_le),
+        ] {
+            let function = move |_: Rounding, v: &[u64]| {
+                let (order, flags) = compare(rules, x, v[0], v[1]);
+                (order.is_some_and(holds).into(), flags)
+            };
+            push(format!("{name}_{f}"), 1, Box::new(function));
+        }
+        for (integer, i) in INTEGERS {
+            push(
+                format!("{name}_to_{integer}"),
+                5,
+                Box::new(move |r, v| float::to_integer(rules, x, r, i, v[0])),
+            );
+            push(
+                format!("{integer}_to_{name}"),
+                4,
+                Box::new(move |r, v| float::from_integer(rules, x, r, i, v[0])),
+            );
+        }
+    }
+    let formats = [("f16", Format::Half), FORMATS[0], FORMATS[1]];
+    for (name, from) in formats {
+        for (other, to) in formats.into_iter().filter(|f| f.1 != from) {
+            // Only an instruction from a double to a single rounds to odd.
+            let odd = usize::from((from, to) == (Format::Double, Format::Single));
+            let function = move |r, v: &[u64]| float::convert(rules, from, to, r, v[0]);
+            all.push((format!("{name}_to_{other}"), 4 + odd, Box::new(function)));
+        }
+    }
+    all
+}
+
+/// Set `TESTFLOAT_GEN_ARM` and `TESTFLOAT_GEN_ARM_DN` to the absolute paths of the
+/// programs with the rules `ARM-VFPv2` and `ARM-VFPv2-defaultNaN`, which
+/// `float/build-testfloat.sh` builds as well. `TESTFLOAT_LEVEL` is as above.
+#[test]
+#[ignore = "needs Berkeley TestFloat"]
+fn results_and_flags_are_those_of_testfloat_for_arm() {
+    let sets = ARM.map(|(variable, nan_result)| {
+        let program = std::env::var(variable).expect(variable);
+        (program, functions_for_arm(arm(nan_result)))
+    });
+    let cases: Vec<Case> = sets
+        .iter()
+        .flat_map(|(program, functions)| {
+            functions.iter().map(move |(name, roundings, function)| {
+                let options = match &name[..] {
+                    "f64_to_f32" => &TO_ODD,
+                    _ => &ROUNDINGS,
+                };
+                Case {
+                    program,
+                    name,
+                    function,
+                    roundings: &options[..*roundings],
+                    skip: |_, _| false,
+                }
+            })
+        })
+        .collect();
+    let counts = compare("-tininessbefore", &cases);
+    let count: u64 = counts.iter().map(|c| c.0).sum();
+    println!("{count} cases of {} functions", sets[0].1.len());
+}
+
+/// Whether SoftFloat takes the NaN of a factor where Arm takes that of the addend:
+/// both are quiet, and no operand is a signaling one.
+fn takes_a_factor(name: &str, operands: &[u64]) -> bool {
+    let format = FORMATS.iter().find(|f| name.starts_with(f.0)).unwrap().1;
+    let quiet_bit = format.nan() & !(format.nan() << 1);
+    let is_signaling = |&bits: &u64| format.is_nan(bits) && bits & quiet_bit == 0;
+    let [a, b, c] = operands.try_into().unwrap();
+    format.is_nan(c) && (format.is_nan(a) || format.is_nan(b)) && !operands.iter().any(is_signaling)
+}
+
+/// With the variables of the test above. `TESTFLOAT_ROUNDING` is an option of
+/// TestFloat, such as `-rmin`, to run only that mode: at level 2, one takes hours.
+#[test]
+#[ignore = "needs Berkeley TestFloat"]
+fn fused_results_and_flags_are_those_of_testfloat_for_arm() {
+    let only = std::env::var("TESTFLOAT_ROUNDING").ok();
+    let roundings: Vec<_> = ROUNDINGS[..4]
+        .iter()
+        .copied()
+        .filter(|(option, _)| only.as_ref().is_none_or(|only| only == option))
+        .collect();
+    assert!(!roundings.is_empty(), "{only:?} is no mode of Arm");
+    let sets = ARM.map(|(variable, nan_result)| {
+        let program = std::env::var(variable).expect(variable);
+        let rules = arm(nan_result);
+        let functions = FORMATS.map(|(name, x)| {
+            let function = move |r, v: &[u64]| float::multiply_add(rules, x, r, v[0], v[1], v[2]);
+            (format!("{name}_mulAdd"), Box::new(function) as Function)
+        });
+        // With the default NaN there is nothing to choose.
+        let skip: Skip = match nan_result {
+            NanResult::Propagated => takes_a_factor,
+            NanResult::Canonical => |_, _| false,
+        };
+        (program, functions, skip)
+    });
+    let cases: Vec<Case> = sets
+        .iter()
+        .flat_map(|(program, functions, skip)| {
+            functions.iter().map(|(name, function)| Case {
+                program,
+                name,
+                function,
+                roundings: &roundings,
+                skip: *skip,
+            })
+        })
+        .collect();
+    let counts = compare("-tininessbefore", &cases);
+    let sum = |counts: &[(u64, u64)]| {
+        let counts = counts.iter();
+        counts.fold((0, 0), |all, some| (all.0 + some.0, all.1 + some.1))
+    };
+    let (propagated, default) = counts.split_at(FORMATS.len());
+    assert!(sum(propagated).1 > 0, "SoftFloat has the same rule now");
+    assert_eq!(sum(default).1, 0, "lines skipped");
+    let (count, skipped) = sum(&counts);
+    println!("{count} cases of 2 functions, {skipped} lines skipped");
 }
 
 /// A small generator, so that every failure can be repeated.
