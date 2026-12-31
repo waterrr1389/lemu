@@ -1046,6 +1046,32 @@ fn a_wrong_argument_of_a_system_call_is_followed_and_corrected() {
     );
 }
 
+/// A half of a vector register has bits and no number of floating point.
+#[test]
+fn the_halves_of_vector_registers_are_shown_and_changed() {
+    let path = PathBuf::from(format!("{AARCH64}/calls.elf"));
+    let commands = "set v0.lo = 10\nprint v0.lo\nset v31.hi = 0xfedcba9876543210\nfloats\n\
+                    print v31.hi\nregisters\nlast v0.lo\n";
+    let (text, output) = debug(&path, commands);
+    assert!(output.status.success());
+    assert_order(
+        &text,
+        &[
+            "> print v0.lo\n0xa = 10\n",
+            "> floats\nv0.lo  000000000000000a   v0.hi  0000000000000000\n",
+            "\nv31.lo 0000000000000000   v31.hi fedcba9876543210\n",
+            "> print v31.hi\n0xfedcba9876543210",
+            "> registers\nx0 ",
+            "> last v0.lo\n",
+        ],
+    );
+    let floats = text.split("> floats\n").nth(1).unwrap();
+    let floats = floats.split("> ").next().unwrap();
+    assert_eq!(floats.trim_end().lines().count(), 32, "{floats}");
+    let registers = text.split("> registers\n").nth(1).unwrap();
+    assert!(!registers.split("> ").next().unwrap().contains("v0"));
+}
+
 /// Two cores add 1 to a balance three times each, without a lock. It ends at 5, and
 /// `last` leads to the store of the one core that overwrote what the other had added.
 #[test]

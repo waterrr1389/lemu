@@ -352,7 +352,7 @@ pub const TOOLS: &[Tool] = &[
                 "hart": hart(),
                 "set": {
                     "type": "object",
-                    "description": "Values by location, both expressions: {\"a0\": 5, \"*counter\": \"a1 + 1\", \"pc\": \"main\"}. A floating point register also takes a number: {\"fa0\": 1.5}, or \"1.5f\" for single precision",
+                    "description": "Values by location, both expressions: {\"a0\": 5, \"*counter\": \"a1 + 1\", \"pc\": \"main\"}. A floating point register of RISC-V also takes a number: {\"fa0\": 1.5}, or \"1.5f\" for single precision",
                 },
                 "type": {"type": "string", "description": "Text for the serial line; end a command with \\n"},
                 "answers": {

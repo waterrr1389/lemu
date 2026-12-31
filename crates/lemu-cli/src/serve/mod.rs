@@ -64,7 +64,7 @@ steps. To test an idea, `change` something in the past; the machine as it was \
 stays under another name, and `compare` shows where the two part.
 
 A position is the number of steps executed. Places and values are expressions: \
-registers (a0, pc, mepc, or x0, sp, elr_el1), symbols, which stand for their address, numbers, \
+registers (a0, pc, mepc, or x0, sp, v0.lo, elr_el1), symbols, which stand for their address, numbers, \
 C operators, `*counter` for the word there, and u8[...] to u64[...], or p8[...] \
 to p64[...] for physical addresses if the program translates its own.
 

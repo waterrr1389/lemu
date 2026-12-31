@@ -89,9 +89,14 @@ pub fn other_accesses(step: &Step) -> impl Iterator<Item = &Access> {
     step.accesses.iter().filter(move |access| !of_disk(access))
 }
 
+/// Whether a register is there for numbers of floating point.
+pub fn is_number<C: Target>(register: u8, machine: OnHart<C>) -> bool {
+    C::FLOATS_ARE_NUMBERS && machine.isa().is_float(register)
+}
+
 /// What a register holds: its bits, and for floating point the number.
 pub fn held<C: Target>(register: u8, value: u64, machine: OnHart<C>) -> String {
-    if machine.isa().is_float(register) {
+    if is_number(register, machine) {
         format!("{value:#x} = {}", C::float_text(value))
     } else {
         format!("{value:#x}")

@@ -30,7 +30,8 @@ may change the interface.
   GDB. `lemu serve` keeps machines of both kinds at
   the same time, and `load` says of which kind one is in `isa`.
   GDB has the vector registers as `$v0` to `$v31`, with `$q0` and the like,
-  `$fpsr` and `$fpcr`.
+  `$fpsr` and `$fpcr`. In `debug` and `serve` they are halves, such as `v0.lo`,
+  which take bits: a number such as 1.5 is for the registers of RISC-V.
 - `Symbols::add` and `add_program` take files for AArch64. A file for another
   instruction set than the program is refused.
 - `Program::instruction_set` tells which instruction set a program is for, and

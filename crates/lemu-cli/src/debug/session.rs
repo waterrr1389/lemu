@@ -141,7 +141,9 @@ impl<C: Target> Subject<C> {
         match location {
             Some(Location::Register {
                 index: register, ..
-            }) if machine.isa().is_float(register) => describe::held(register, value, machine),
+            }) if describe::is_number(register, machine) => {
+                describe::held(register, value, machine)
+            }
             _ => {
                 let bits = if wide { 64 } else { describe::bits(&*machine) };
                 describe::value(value, bits, &self.scope())
@@ -381,7 +383,7 @@ impl<C: Target> Subject<C> {
     /// or its bits as an expression that is not a decimal number.
     pub fn assign(&self, place: &str, value: &str) -> Result<Edit, String> {
         if let Expr::Register(register) = self.parse(place)?
-            && self.machine().isa().is_float(register)
+            && describe::is_number(register, self.machine())
             && let Some(bits) = number::float(value)
         {
             return Ok(Edit::Register {

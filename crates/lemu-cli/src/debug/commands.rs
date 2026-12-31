@@ -350,13 +350,14 @@ out of date.";
 
 const LANGUAGE: &str = "\
 Expressions have the operators of C. Values are unsigned. Names are registers
-(a0, pc, mepc, or x0, sp, elr_el1), symbols, which stand for their address, and
-`step`, the position. `*counter` is the word at that address, and u8[...],
+(a0, pc, mepc, or x0, sp, v0.lo, elr_el1), symbols, which stand for their address,
+and `step`, the position. `*counter` is the word at that address, and u8[...],
 u16[...], u32[...], u64[...] are other sizes. If the program translates
 addresses, all of these are its own; p8[...] to p64[...] take physical ones.
 `$a0` is the register even if a symbol has that name. A floating point register
-stands for its bits; `set fa0 = 1.5` gives it a number, and 1.5f one of single
-precision.
+stands for its bits. For those of RISC-V `set fa0 = 1.5` gives it a number, and
+1.5f one of single precision; v0.lo and v0.hi are the halves of a vector register
+of AArch64 and take bits only.
 Numbers have as many bits as a register. Where registers have 32, those from
 u64[...], floating point registers and `step` have 64, and so has what is
 computed from them.
@@ -868,11 +869,17 @@ fn floats<C: Target>(debugger: &mut Debugger<C>, _: &str) -> Result<String, Stri
     if floats.is_empty() {
         return Err("this machine has no floating point".into());
     }
+    let width = floats.iter().map(|(name, _)| name.len()).max();
+    let width = width.unwrap_or(0).max(4);
     let mut text = String::new();
     for row in floats.chunks(2) {
         let row = row.iter().map(|(name, i)| {
             let bits = machine.register(*i);
-            format!("{name:<4} {bits:016x} {:<24}", C::float_text(bits))
+            let held = format!("{name:<width$} {bits:016x}");
+            match describe::is_number(*i, machine) {
+                true => format!("{held} {:<24}", C::float_text(bits)),
+                false => held + "  ",
+            }
         });
         let row = row.collect::<Vec<_>>().join(" ");
         let _ = writeln!(text, "{}", row.trim_end());

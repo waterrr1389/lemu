@@ -465,6 +465,10 @@ fn machines_of_both_instruction_sets_have_their_names_in_common() {
         (&loaded["machine"], &loaded["isa"], &loaded["board"]),
         (&json!("main"), &json!("AArch64"), &json!("virt"))
     );
+    client.call("change", json!({"set": {"v31.hi": 10}}));
+    let registers = client.call("registers", json!({}));
+    assert_eq!(registers["registers"]["v31.hi"], "0xa");
+    assert_eq!(registers["registers"]["v0.lo"], "0x0");
     // The process has counted wrong, which the argument of a system call shows.
     let stopped = client.call("run", json!({"stops": ["break add if x0 == 10"]}));
     assert_eq!(
