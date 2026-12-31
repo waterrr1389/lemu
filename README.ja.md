@@ -2,7 +2,7 @@
 
 [English](/README.md) · **日本語** · [简体中文](/README.zh-CN.md)
 
-**時間を巻き戻し、別の未来を選ぶ。** 逆方向の実行とタイムラインの分岐に対応した RISC-V エミュレータです。
+**時間を巻き戻し、別の未来を選ぶ。** 逆方向の実行とタイムラインの分岐に対応した、RISC-V と AArch64 のエミュレータです。
 
 LeMU は、コンピュータを通常の値として表現するライブラリです。マシンは任意の命令で停止でき、状態の確認、変更、複製、巻き戻し、ほかのマシンとの比較が可能です。コマンドライン、デスクトップアプリケーション、Web ページ、Python バインディングは、すべて同じライブラリの上に構築されています。
 
@@ -15,7 +15,9 @@ LeMU は、コンピュータを通常の値として表現するライブラリ
 - **複数の hart。** 最大 8 つの hart が交代で実行され、その順序もマシンの状態の一部です。hart 間の競合は、実行を再生するたびに同じ命令で再現されます。
 - **仕様への準拠。** 動作はアーキテクチャの仕様に従います。ほかのエミュレータの慣習は、独立したマシン構成として提供します。
 
-対応範囲は、RV32 と RV64、IMAFDC、Zicsr、Zifencei、マシンモード、スーパーバイザモード、ユーザモード、Sv32 と Sv39 のアドレス変換、物理メモリ保護、トラップと割り込み、最大 8 つの hart です。xv6、Linux、Alpine Linux が、1 つまたは複数の hart で動作します。
+RISC-V の対応範囲は、RV32 と RV64、IMAFDC、Zicsr、Zifencei、マシンモード、スーパーバイザモード、ユーザモード、Sv32 と Sv39 のアドレス変換、物理メモリ保護、トラップと割り込み、最大 8 つの hart です。xv6、Linux、Alpine Linux が、1 つまたは複数の hart で動作します。
+
+AArch64 の対応範囲は、Armv8.0 の整数命令と CRC32、LSE、EL0 と EL1、4 KiB ページのアドレス変換、例外、Generic Timer、GICv2 の割り込み、最大 8 つの hart です。xv6 の移植版が、1 つまたは複数の hart で動作します。
 
 > **開発状況。** すべてのコンポーネントが利用可能です。1.0 より前はインターフェースが変更される場合があります。ライブラリとコマンドラインは Linux と macOS で、その他のコンポーネントは Linux のみでテストしています。[制限事項](#制限事項)を参照してください。
 
@@ -55,6 +57,8 @@ lemu run kernel/kernel --disk fs.img --harts 4 --save run.lemu
 
 - `nemu` と `npc` は、[Abstract Machine](https://github.com/NJU-ProjectN/abstract-machine) 向けにビルドされたプログラムを実行します。
 - `virt` は、QEMU の同名のマシンと同じデバイスとメモリマップを備え、[xv6](https://github.com/mit-pdos/xv6-riscv) や Linux などのオペレーティングシステムを実行します。ディスクはマシンの一部です。イメージファイルは変更されず、分岐したマシンはそれぞれ独自のディスクを持ちます。
+
+AArch64 向けのプログラムは ELF ファイルです。マシンは `virt` で、QEMU の AArch64 向けの同名のマシンと同じデバイスとメモリマップを備えます。`lemu run`、`lemu debug`、`lemu serve`、`lemu gdb` は、RISC-V 向けのプログラムと同じようにこれを受け付け、`--disk`、`--harts`、`--save` も使用できます。
 
 [Linux](/crates/lemu/tests/linux/README.md) と [Alpine Linux](/crates/lemu/tests/alpine/README.md) をビルドするスクリプトが含まれています。`lemu nemu` は NEMU のオプションを受け付け、AM の Makefile で NEMU の代わりに使用できます。詳細は [workbench/README.md](/workbench/README.md) を参照してください。
 
@@ -106,6 +110,8 @@ lemu gdb kernel/kernel --disk fs.img
 riscv64-linux-gnu-gdb kernel/kernel -ex 'target remote :1234'      # in another terminal
 ```
 
+AArch64 向けのプログラムには、`aarch64-linux-gnu-gdb` など、そのアーキテクチャ向けの GDB を接続します。
+
 過去の状態を変更すると、別の未来が始まります。`monitor` は、`last` や `origin` などのコマンドを LeMU に渡します。GDB がどのように終了しても、`kill` の場合でも、マシンとその過去は次の GDB のために保持されます。`monitor quit` は LeMU を終了します。
 
 `--harts` を指定した場合や、複数の hart の実行を保存したファイルを開いた場合、各 hart は GDB のスレッドになります。逆方向に実行するとすべての hart が一緒に戻るため、パニックから、競合の相手となった hart までたどれます。
@@ -137,7 +143,7 @@ pip install ./bindings/python
 python bindings/python/examples/fuzz.py
 ```
 
-この例では、同じ位置から 400 台のマシンを分岐させ、それぞれに異なる入力を送り、障害の原因となった命令を報告します。詳細は [bindings/python/README.md](/bindings/python/README.md) を参照してください。
+この例では、同じ位置から 400 台のマシンを分岐させ、それぞれに異なる入力を送り、障害の原因となった命令を報告します。マシンは、プログラムに応じて RISC-V 用または AArch64 用になります。詳細は [bindings/python/README.md](/bindings/python/README.md) を参照してください。
 
 ## 差分テスト
 
@@ -186,17 +192,19 @@ cargo run --release --locked -- failed.lemu         # a run that `lemu run --sav
 cargo run --release --locked -- linux.elf disk.img --symbols vmlinux --user-symbols init
 ```
 
-最後のコマンドは、別のファイルが読み込むカーネルと、ユーザプログラムのシンボルを追加します。Linux では Vulkan ドライバが必要です。
+最後のコマンドは、別のファイルが読み込むカーネルと、ユーザプログラムのシンボルを追加します。AArch64 向けのプログラムと保存された実行も、同じように開けます。Linux では Vulkan ドライバが必要です。
 
 ## テスト
 
-`cargo test --workspace` には、両方のレジスタ幅の [riscv-tests](https://github.com/riscv-software-src/riscv-tests) が含まれます。時間のかかるテストは個別に実行します。
+`cargo test --workspace` には、両方のレジスタ幅の [riscv-tests](https://github.com/riscv-software-src/riscv-tests) と、QEMU での出力を期待値とする AArch64 向けのプログラムが含まれます。時間のかかるテストは個別に実行します。
 
 ```sh
 # random programs against QEMU after every step; needs qemu-system-riscv32 and 64
 cargo test --release --test lockstep -- --ignored
 # the devices of `virt` against QEMU's
 cargo test --release --test devices -- --ignored
+# random programs for AArch64 against QEMU after every step; needs qemu-system-aarch64
+cargo test --release --test aarch64_lockstep -- --ignored
 # a pointer broken a billion steps before the panic, found and repaired
 cargo test --release --test long_run -- --ignored --nocapture
 ```
@@ -206,7 +214,8 @@ cargo test --release --test long_run -- --ignored --nocapture
 - ベクトル拡張には対応していません。
 - ネットワークデバイスには対応していません。
 - Web ページで使える hart は 1 つだけです。
-- 対応するアーキテクチャは RISC-V のみです。AArch64 への対応を予定しています。
+- AArch64 では、浮動小数点と Advanced SIMD に対応していないため、Linux は動作しません。マシンは `virt` のみです。
+- `lemu nemu` と差分テストは RISC-V のみに対応しています。
 - Windows には対応していません。
 
 ## ドキュメント

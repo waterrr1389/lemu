@@ -2,7 +2,7 @@
 
 **English** · [日本語](/README.ja.md) · [简体中文](/README.zh-CN.md)
 
-A reversible RISC-V emulator with branching timelines.
+A reversible emulator of RISC-V and AArch64 with branching timelines.
 
 LeMU is a library that represents a computer as an ordinary value. A machine can
 be stopped at any instruction, inspected, modified, copied, rewound and compared
@@ -27,10 +27,15 @@ bindings are built on the same library.
 - **Conformance.** The specification defines the behaviour. Conventions of
   other emulators are available as separate machine configurations.
 
-Supported: RV32 and RV64; IMAFDC, Zicsr and Zifencei; machine, supervisor and
-user mode; Sv32 and Sv39 address translation; physical memory protection; traps
-and interrupts; up to eight harts. xv6, Linux and Alpine Linux run on it, with one
-hart or several.
+Supported for RISC-V: RV32 and RV64; IMAFDC, Zicsr and Zifencei; machine,
+supervisor and user mode; Sv32 and Sv39 address translation; physical memory
+protection; traps and interrupts; up to eight harts. xv6, Linux and Alpine Linux
+run on it, with one hart or several.
+
+Supported for AArch64: the integer instructions of Armv8.0 with CRC32 and LSE;
+EL0 and EL1; address translation with pages of 4 KiB; exceptions, the Generic
+Timer and the interrupts of a GICv2; up to eight harts. A port of xv6 runs on
+it, with one hart or several.
 
 > **Status.** All components are usable. Interfaces may change before 1.0. The
 > library and the command line are tested on Linux and macOS; the other
@@ -80,6 +85,11 @@ lists the available machines:
   name, and runs operating systems such as
   [xv6](https://github.com/mit-pdos/xv6-riscv) and Linux. The disk is part of
   the machine: the image file is never modified, and every fork has its own.
+
+A program for AArch64 is an ELF file. Its machine is `virt`, with the devices
+and the memory map of QEMU's machine of that name for AArch64. `lemu run`,
+`lemu debug`, `lemu serve` and `lemu gdb` take it as they take a program for
+RISC-V, with `--disk`, `--harts` and `--save` as well.
 
 Scripts to build [Linux](/crates/lemu/tests/linux/README.md) and
 [Alpine Linux](/crates/lemu/tests/alpine/README.md) are included. `lemu nemu`
@@ -141,6 +151,9 @@ lemu gdb kernel/kernel --disk fs.img
 riscv64-linux-gnu-gdb kernel/kernel -ex 'target remote :1234'      # in another terminal
 ```
 
+For a program for AArch64, connect a GDB for that architecture, such as
+`aarch64-linux-gnu-gdb`.
+
 A change in the past begins another future, and `monitor` passes commands such
 as `last` and `origin` to LeMU. However GDB leaves, even by `kill`, the machine
 is kept with its past for the next one; `monitor quit` ends it.
@@ -181,7 +194,8 @@ python bindings/python/examples/fuzz.py
 ```
 
 The example forks 400 machines from one position, sends each a different input,
-and reports the instruction that caused the failures. See
+and reports the instruction that caused the failures. A machine is for RISC-V
+or for AArch64, as its program is. See
 [bindings/python/README.md](/bindings/python/README.md).
 
 ## Differential testing
@@ -239,19 +253,23 @@ cargo run --release --locked -- linux.elf disk.img --symbols vmlinux --user-symb
 ```
 
 The last command adds the symbols of a kernel that another file loads, and of a
-user program. A Vulkan driver is required on Linux.
+user program. Programs and saved runs for AArch64 open in the same way. A
+Vulkan driver is required on Linux.
 
 ## Testing
 
 `cargo test --workspace` includes
 [riscv-tests](https://github.com/riscv-software-src/riscv-tests) for both
-register widths. Longer tests are run on request:
+register widths, and programs for AArch64 with the output that QEMU gave for
+them. Longer tests are run on request:
 
 ```sh
 # random programs against QEMU after every step; needs qemu-system-riscv32 and 64
 cargo test --release --test lockstep -- --ignored
 # the devices of `virt` against QEMU's
 cargo test --release --test devices -- --ignored
+# random programs for AArch64 against QEMU after every step; needs qemu-system-aarch64
+cargo test --release --test aarch64_lockstep -- --ignored
 # a pointer broken a billion steps before the panic, found and repaired
 cargo test --release --test long_run -- --ignored --nocapture
 ```
@@ -261,7 +279,9 @@ cargo test --release --test long_run -- --ignored --nocapture
 - No vector extension.
 - No network device.
 - The web page knows only one hart.
-- RISC-V only. AArch64 is planned.
+- For AArch64: no floating point and no Advanced SIMD, so Linux does not run
+  on it. `virt` is its only machine.
+- `lemu nemu` and differential testing are for RISC-V only.
 - Windows is not supported.
 
 ## Documentation

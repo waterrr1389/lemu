@@ -22,6 +22,27 @@ works for every instruction set; a machine knows nothing about history.
 as `OnHart`. What a machine shows to people or takes from them, and the library
 never asks for, such as its screen or a key, is in `Inspect`.
 
+A frontend serves machines of every kind, and chooses the kind once: where a
+program or a saved execution is opened, by `Program::instruction_set`. What
+follows is written for any machine, generic over `Computer` and `Inspect`. An
+enum of two machines could not be a `Computer`, whose observers are written for
+one kind, so the choice is kept outside: `Any` in the command line, an enum of
+two sessions in the module of the web page, one of two executions in the class
+of Python, which cannot have a type parameter, and in Studio a window whose root
+is replaced by one for the other kind. No frontend asks which kind it has in the
+middle of its work, and none decodes an instruction: the parts of one, its
+length and what its values came from are told by the machine.
+
+`Inspect` has what at least two frontends ask of any machine: an instruction in
+parts, the register that is always zero, the level of a hart and why it rests,
+the clock, the RAM, the disk, the inputs that every machine takes. What only one
+frontend knows about each kind stays in that frontend, behind a trait of its own
+that both machines implement: `Target` in the command line; `Kind` in Python,
+for the names of control registers and the input that changes the turns; `Kind`
+in the module of the page, for the traps that are calls of a system and for the
+place a value was copied from; `Kind` in Studio, for the boards in its menu, the
+names of the levels and the words of its prompt for an interrupt.
+
 ## Rules that everything relies on
 
 **A machine is deterministic.** Its state and the inputs sent to it decide

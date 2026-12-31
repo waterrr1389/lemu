@@ -2,7 +2,7 @@
 
 [English](/README.md) · [日本語](/README.ja.md) · **简体中文**
 
-支持反向执行与时间线分支的 RISC-V 模拟器。
+支持反向执行与时间线分支的 RISC-V 与 AArch64 模拟器。
 
 LeMU 是一个将计算机表示为普通值的库。机器可以在任意指令处停止，并可检查、修改、复制、回退，以及与其他机器比较。命令行工具、桌面应用、网页和 Python 绑定均基于同一个库构建。
 
@@ -15,7 +15,9 @@ LeMU 是一个将计算机表示为普通值的库。机器可以在任意指令
 - **多个 hart。** 最多八个 hart 轮流执行，执行顺序是机器状态的一部分。hart 之间的竞争在每次重放中都会在同一条指令处重现。
 - **遵循规范。** 行为以架构规范为准。其他模拟器的约定以独立的机器配置提供。
 
-支持范围：RV32 与 RV64；IMAFDC、Zicsr 与 Zifencei；机器模式、监管模式与用户模式；Sv32 与 Sv39 地址转换；物理内存保护；异常与中断；最多八个 hart。可运行 xv6、Linux 和 Alpine Linux，单个或多个 hart 均可。
+RISC-V 的支持范围：RV32 与 RV64；IMAFDC、Zicsr 与 Zifencei；机器模式、监管模式与用户模式；Sv32 与 Sv39 地址转换；物理内存保护；异常与中断；最多八个 hart。可运行 xv6、Linux 和 Alpine Linux，单个或多个 hart 均可。
+
+AArch64 的支持范围：Armv8.0 的整数指令以及 CRC32 与 LSE；EL0 与 EL1；4 KiB 页的地址转换；异常、Generic Timer 与 GICv2 的中断；最多八个 hart。可运行 xv6 的移植版，单个或多个 hart 均可。
 
 > **状态。** 各组件均已可用。1.0 之前接口可能变更。库和命令行工具已在 Linux 和 macOS 上经过测试，其他组件仅在 Linux 上经过测试。参见[限制](#限制)。
 
@@ -55,6 +57,8 @@ lemu run kernel/kernel --disk fs.img --harts 4 --save run.lemu
 
 - `nemu` 与 `npc` 用于运行为 [Abstract Machine](https://github.com/NJU-ProjectN/abstract-machine) 构建的程序。
 - `virt` 提供与 QEMU 同名机器一致的设备和内存布局，用于运行 [xv6](https://github.com/mit-pdos/xv6-riscv)、Linux 等操作系统。磁盘是机器的一部分：映像文件不会被修改，每个分支拥有各自的磁盘。
+
+AArch64 程序为 ELF 文件，其机器为 `virt`，提供与 QEMU 的 AArch64 同名机器一致的设备和内存布局。`lemu run`、`lemu debug`、`lemu serve` 和 `lemu gdb` 像接受 RISC-V 程序一样接受它，`--disk`、`--harts` 和 `--save` 同样可用。
 
 仓库提供 [Linux](/crates/lemu/tests/linux/README.md) 和 [Alpine Linux](/crates/lemu/tests/alpine/README.md) 的构建脚本。`lemu nemu` 接受 NEMU 的命令行选项，可在 AM 的 Makefile 中替代 NEMU，参见 [workbench/README.md](/workbench/README.md)。
 
@@ -106,6 +110,8 @@ lemu gdb kernel/kernel --disk fs.img
 riscv64-linux-gnu-gdb kernel/kernel -ex 'target remote :1234'      # in another terminal
 ```
 
+对于 AArch64 程序，请连接面向该架构的 GDB，例如 `aarch64-linux-gnu-gdb`。
+
 在过去修改状态会产生新的时间线分支，原有的分支会保留。`monitor` 将 `last`、`origin` 等命令交给 LeMU 执行。无论 GDB 以何种方式退出，即使是 `kill`，机器及其历史都会保留，供下一个 GDB 连接；`monitor quit` 会结束 LeMU。
 
 使用 `--harts`，或打开包含多个 hart 的运行记录时，每个 hart 对应 GDB 的一个线程。反向执行时所有 hart 一同后退，因此可以从 panic 一直追溯到参与竞争的另一个 hart。
@@ -137,7 +143,7 @@ pip install ./bindings/python
 python bindings/python/examples/fuzz.py
 ```
 
-该示例从同一位置创建 400 个分支，分别发送不同的输入，并报告导致故障的指令。参见 [bindings/python/README.md](/bindings/python/README.md)。
+该示例从同一位置创建 400 个分支，分别发送不同的输入，并报告导致故障的指令。机器是 RISC-V 的还是 AArch64 的，取决于其程序。参见 [bindings/python/README.md](/bindings/python/README.md)。
 
 ## 差分测试
 
@@ -186,17 +192,19 @@ cargo run --release --locked -- failed.lemu         # a run that `lemu run --sav
 cargo run --release --locked -- linux.elf disk.img --symbols vmlinux --user-symbols init
 ```
 
-最后一条命令添加由另一文件加载的内核以及用户程序的符号。在 Linux 上需要 Vulkan 驱动。
+最后一条命令添加由另一文件加载的内核以及用户程序的符号。AArch64 的程序和保存的运行记录以同样的方式打开。在 Linux 上需要 Vulkan 驱动。
 
 ## 测试
 
-`cargo test --workspace` 包含两种寄存器宽度的 [riscv-tests](https://github.com/riscv-software-src/riscv-tests)。耗时较长的测试需单独运行：
+`cargo test --workspace` 包含两种寄存器宽度的 [riscv-tests](https://github.com/riscv-software-src/riscv-tests)，以及以 QEMU 的输出为期望结果的 AArch64 程序。耗时较长的测试需单独运行：
 
 ```sh
 # random programs against QEMU after every step; needs qemu-system-riscv32 and 64
 cargo test --release --test lockstep -- --ignored
 # the devices of `virt` against QEMU's
 cargo test --release --test devices -- --ignored
+# random programs for AArch64 against QEMU after every step; needs qemu-system-aarch64
+cargo test --release --test aarch64_lockstep -- --ignored
 # a pointer broken a billion steps before the panic, found and repaired
 cargo test --release --test long_run -- --ignored --nocapture
 ```
@@ -206,7 +214,8 @@ cargo test --release --test long_run -- --ignored --nocapture
 - 不支持向量扩展。
 - 不支持网络设备。
 - 网页只支持一个 hart。
-- 仅支持 RISC-V。计划支持 AArch64。
+- AArch64 不支持浮点和 Advanced SIMD，因此无法运行 Linux；其机器只有 `virt`。
+- `lemu nemu` 和差分测试仅支持 RISC-V。
 - 不支持 Windows。
 
 ## 文档
