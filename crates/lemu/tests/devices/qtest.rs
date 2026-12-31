@@ -86,7 +86,8 @@ fn letter(size: u8) -> char {
     match size {
         1 => 'b',
         2 => 'w',
-        _ => 'l',
+        4 => 'l',
+        _ => 'q',
     }
 }
 

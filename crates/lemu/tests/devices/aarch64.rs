@@ -1,4 +1,4 @@
-//! The disk and the interrupt controller of the `virt` machine for AArch64.
+//! The disk and the interrupt controllers of the `virt` machine for AArch64.
 //!
 //! Where QEMU differs from the specification of the GICv2 (IHI 0048B), or the two
 //! have made another choice where that leaves one, the unit tests of the
@@ -25,6 +25,19 @@
 //!   points count.
 //! - The registers of the CPU interface for group 1 other than GICC_ABPR are not
 //!   in QEMU.
+//!
+//! The same for the GICv3 (IHI 0069G):
+//!
+//! - GICD_TYPER tells that there are 288 interrupts in QEMU (ITLinesNumber), and it
+//!   and GICR_TYPER that there are LPIs (LPIS and PLPIS). Here there are none, and for
+//!   that reason GICR_CTLR.EnableLPIs, which QEMU keeps, cannot be written
+//!   (12.11.2).
+//! - Priorities have 5 bits here and 8 in QEMU (4.8), so only multiples of 8 are
+//!   written.
+//! - PPIs are level-sensitive here, and can be made edge-triggered in QEMU
+//!   (12.11.8), so GICR_ICFGR1 is neither read nor written.
+//! - QEMU keeps the reserved bits of GICD_IROUTER<n> (12.9.20), so they are not
+//!   written.
 
 use crate::{Both, Bus, Random, compare_disks, image, qemu, setting};
 use lemu::{
@@ -80,13 +93,15 @@ const DIR: u64 = GICC + 0x1000;
 pub struct Here(pub Machine);
 
 impl Here {
-    const CODE: [u32; 6] = [
+    const CODE: [u32; 8] = [
         0x3940_0020, // ldrb w0, [x1]
         0x7940_0020, // ldrh w0, [x1]
         0xb940_0020, // ldr w0, [x1]
+        0xf940_0020, // ldr x0, [x1]
         0x3900_0020, // strb w0, [x1]
         0x7900_0020, // strh w0, [x1]
         0xb900_0020, // str w0, [x1]
+        0xf900_0020, // str x0, [x1]
     ];
 
     pub fn new(config: Config) -> Self {
@@ -117,7 +132,7 @@ impl Bus for Here {
         self.access(addr, size, 0, 0)
     }
     fn store(&mut self, addr: u64, size: u8, value: u64) {
-        self.access(addr, size, 3, value);
+        self.access(addr, size, 4, value);
     }
 }
 
@@ -321,5 +336,164 @@ fn the_cpu_interface_is_that_of_qemu() {
             both.load(random.pick(&[ISPENDR, ISACTIVER]) + word, 4);
         }
         assert!(taken > 5, "{taken}");
+    }
+}
+
+/// Uses them as programs on any core could, with the serial line as a device that asks
+/// for interrupts, but for what the head of this file names.
+#[test]
+#[ignore = "needs QEMU"]
+fn the_distributor_and_redistributors_of_a_gicv3_are_those_of_qemu() {
+    const CORES: u64 = 3;
+    /// The redistributor of the first core. Each has a frame for itself and one for the
+    /// SGIs and PPIs, where offsets are as in the distributor.
+    const GICR: u64 = 0x80a_0000;
+    const FRAME: u64 = 0x1_0000;
+    const WAKER: u64 = 0x14;
+    const IGRPMODR: u64 = GICD + 0xd00;
+    /// That of the interrupt 0.
+    const IROUTER: u64 = GICD + 0x6000;
+    /// What is kept there: Aff3, Interrupt_Routing_Mode, Aff2, Aff1 and Aff0.
+    const ROUTE: u64 = 0xff_80ff_ffff;
+    /// From the first register of the identification to the end of a frame.
+    const IDENTIFICATION: std::ops::Range<u64> = 0xffd0..FRAME;
+
+    let redistributor = |core: u64| GICR + core * 2 * FRAME;
+    // Where the frame is that has the interrupts of a word for a core.
+    let frame = |core: u64, word: u64| match word {
+        0 => redistributor(core) + FRAME - GICD,
+        _ => 0,
+    };
+    let seed = setting("LEMU_SEED", 1);
+    for round in 0..setting("LEMU_ROUNDS", 50) {
+        println!("seed {}", seed.wrapping_add(round));
+        let mut random = Random(seed.wrapping_add(round) << 20);
+        let args = [
+            "-M",
+            "virt,gic-version=3,its=off",
+            "-smp",
+            "3",
+            "-cpu",
+            "cortex-a57",
+            "-nodefaults",
+        ];
+        let here = Here::new(Config {
+            harts: CORES as u8,
+            ..Config::virt_gicv3()
+        });
+        let mut both = Both::of(here, qemu("qemu-system-aarch64", &args, &image()));
+
+        // GICD_CTLR, GICD_TYPER but for ITLinesNumber and LPIS, GICD_IIDR, GICD_TYPER2.
+        both.load(CTLR, 4);
+        both.load_bits(GICD + 4, 4, !(1 << 17 | 0x1f));
+        both.load(GICD + 8, 4);
+        both.load(GICD + 0xc, 4);
+        for at in IDENTIFICATION.step_by(4) {
+            both.load(GICD + at, 4);
+        }
+        for core in 0..CORES {
+            let base = redistributor(core);
+            // GICR_CTLR, GICR_IIDR, GICR_TYPER but for PLPIS, and GICR_WAKER.
+            both.load(base, 4);
+            both.load(base + 4, 4);
+            both.load_bits(base + 8, 8, !1);
+            both.load_bits(base + 8, 4, !1);
+            both.load(base + 0xc, 4);
+            both.load(base + WAKER, 4);
+            for at in IDENTIFICATION.step_by(4) {
+                both.load(base + at, 4);
+            }
+            // The SGIs are edge-triggered, which cannot change.
+            both.load(ICFGR + frame(core, 0), 4);
+            both.store(ICFGR + frame(core, 0), 4, 0);
+            both.load(ICFGR + frame(core, 0), 4);
+        }
+        for core in 0..CORES {
+            for word in 0..3 {
+                for register in SETS.into_iter().chain([IGRPMODR]) {
+                    both.load(register + frame(core, word) + 4 * word, 4);
+                    // In the distributor, those of SGIs and PPIs are reserved.
+                    both.load(register + 4 * word, 4);
+                }
+                for at in (32 * word..32 * word + 32).step_by(4) {
+                    both.load(IPRIORITYR + frame(core, word) + at, 4);
+                }
+            }
+        }
+        for id in 32..96 {
+            both.load(IROUTER + 8 * id, 8);
+        }
+        for at in (0..0x18).step_by(4) {
+            both.load(ICFGR + at, 4);
+        }
+
+        both.store(UART_CR, 4, 0x301);
+        for _ in 0..2000 {
+            let core = random.below(CORES);
+            // Word 0 is that of the redistributor, but sometimes the one that is
+            // reserved in the distributor.
+            let word = random.pick(&[0, 0, 1, 1, 2]);
+            let base = match random.below(8) {
+                0 => 0,
+                _ => frame(core, word),
+            } + 4 * word;
+            // Bits for a few of 32 interrupts, and often for that of the PL011.
+            let bits = random.next() & random.next() & random.next() | random.below(2) << 1;
+            let bits = bits & 0xffff_ffff;
+            let id = 32 + random.below(64);
+            let route = IROUTER + 8 * id;
+            match random.below(17) {
+                0 => both.store(CTLR, 4, random.next() & 0xffff_ffff),
+                1 => both.store(IGROUPR + base, 4, random.next() & 0xffff_ffff),
+                2 => both.store(ISENABLER + base, 4, bits),
+                3 => both.store(ICENABLER + base, 4, bits),
+                4 => both.store(ISPENDR + base, 4, bits),
+                5 => both.store(ICPENDR + base, 4, bits),
+                6 => both.store(ISACTIVER + base, 4, bits),
+                7 => both.store(ICACTIVER + base, 4, bits),
+                8 | 9 => {
+                    // By bytes or words. Halfwords do nothing.
+                    let size = random.pick(&[1, 1, 2, 4]);
+                    let at = random.below(32);
+                    let at = at - at % u64::from(size);
+                    let every = u64::MAX >> (64 - 8 * u32::from(size));
+                    let value = random.next() & 0xf8f8_f8f8 & every;
+                    let base = base - 4 * word + 32 * word;
+                    both.store(IPRIORITYR + base + at, size, value);
+                    both.load(IPRIORITYR + base + at, size);
+                    both.load(IPRIORITYR + base + at / 4 * 4, 4);
+                }
+                10 => {
+                    let edges = random.next() & 0xaaaa_aaaa;
+                    both.store(ICFGR + 8 + 4 * random.below(4), 4, edges);
+                }
+                11 => {
+                    both.store(route, 8, random.next() & ROUTE);
+                    both.load(route + 4, 4);
+                }
+                12 => {
+                    let half = 4 * random.below(2);
+                    let value = random.next() & ROUTE >> (8 * half) & 0xffff_ffff;
+                    both.store(route + half, 4, value);
+                    both.load(route, 8);
+                }
+                13 => both.store(redistributor(core) + WAKER, 4, random.next() & 0xffff_ffff),
+                14 => both.store(UART_DR, 4, 0),
+                15 => both.store(UART_ICR, 4, SENT),
+                _ => both.store(UART_IMSC, 4, random.pick(&[0, SENT])),
+            }
+            both.load(CTLR, 4);
+            both.load(random.pick(&SETS) + base, 4);
+            both.load(IGRPMODR + base, 4);
+            both.load(ISPENDR + 4, 4);
+            let word = random.below(3);
+            let place = frame(random.below(CORES), word);
+            both.load(random.pick(&SETS) + place + 4 * word, 4);
+            let at = 32 * word + 4 * random.below(8);
+            both.load(IPRIORITYR + place + at, 4);
+            both.load(ICFGR + 4 * random.below(6), 4);
+            both.load(IROUTER + 8 * (32 + random.below(64)), 8);
+            both.load(redistributor(random.below(CORES)) + WAKER, 4);
+        }
     }
 }

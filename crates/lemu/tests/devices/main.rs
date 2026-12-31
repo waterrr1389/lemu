@@ -25,7 +25,7 @@ const UART: u64 = 0x1000_0000;
 const DISK: u64 = 0x1000_1000;
 const SECTORS: u64 = 64;
 
-/// Something that loads and stores, up to 4 bytes at a time.
+/// Something that loads and stores, up to 8 bytes at a time.
 trait Bus {
     fn load(&mut self, addr: u64, size: u8) -> u64;
     fn store(&mut self, addr: u64, size: u8, value: u64);
@@ -159,6 +159,12 @@ impl<H: Bus> Both<H> {
         let last = &self.log[self.log.len().saturating_sub(40)..];
         assert_eq!(values.0, values.1, "{}", last.join("\n"));
         values.0
+    }
+
+    /// Compares only these bits of a register whose others are meant to differ.
+    fn load_bits(&mut self, addr: u64, size: u8, bits: u64) {
+        let values = (self.here.load(addr, size), self.qemu.load(addr, size));
+        assert_eq!(values.0 & bits, values.1 & bits, "{addr:#x}: {values:#x?}");
     }
 
     fn store(&mut self, addr: u64, size: u8, value: u64) {
