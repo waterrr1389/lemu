@@ -6,7 +6,7 @@
 use super::*;
 use lemu::{
     Idle, Inspect, OnHart, Turns,
-    aarch64::{Device, Gic, inst::Mode},
+    aarch64::{self, Device, Gic3, inst::Mode},
 };
 
 const CORES: u8 = 3;
@@ -35,6 +35,11 @@ const ISPENDR1: u32 = 0x204;
 
 const DISTRIBUTOR: u64 = 0x800_0000;
 const INTERFACE: u64 = 0x801_0000;
+/// Of a GICv3: those of all cores, the bytes of each, and where the frame for the SGIs
+/// and PPIs is in it.
+const REDISTRIBUTORS: u64 = 0x80a_0000;
+const REDISTRIBUTOR_SIZE: u64 = 0x2_0000;
+const PRIVATE: u64 = 0x1_0000;
 
 // Registers. The first 14 have values, and the next one gets the results of exclusive
 // stores.
@@ -42,9 +47,10 @@ const VALUES: u32 = 14;
 const STATUS: u32 = 14;
 const SCRATCH: u32 = 17;
 const POINTERS: [u32; 4] = [19, 20, 21, 22];
-/// Adds up which interrupts came, and from whom.
+/// Adds up which interrupts came, and with a GICv2 from whom.
 const SUM: u32 = 24;
 const TO_DISTRIBUTOR: u32 = 25;
+/// With a GICv3, that is the frame for the SGIs and PPIs of one of the cores.
 const TO_INTERFACE: u32 = 26;
 const TAKEN: u32 = 27;
 
@@ -55,6 +61,29 @@ const HVC: u32 = 0xd400_0002;
 const WFE: u32 = 0xd503_205f;
 const ERET: u32 = 0xd69f_03e0;
 
+// The CPU interface of a GICv3. For the first ones, there is one for each group.
+const IAR: [u16; 2] = [interface(8, 0), interface(12, 0)];
+const EOIR: [u16; 2] = [interface(8, 1), interface(12, 1)];
+const HPPIR: [u16; 2] = [interface(8, 2), interface(12, 2)];
+const BPR: [u16; 2] = [interface(8, 3), interface(12, 3)];
+const APR: [u16; 2] = [interface(8, 4), interface(9, 0)];
+const IGRPEN: [u16; 2] = [interface(12, 6), interface(12, 7)];
+const PMR: u16 = 3 << 14 | 4 << 7 | 6 << 3;
+const DIR: u16 = interface(11, 1);
+const RPR: u16 = interface(11, 3);
+const SGI1R: u16 = interface(11, 5);
+const ASGI1R: u16 = interface(11, 6);
+const SGI0R: u16 = interface(11, 7);
+const CTLR: u16 = interface(12, 4);
+const SRE: u16 = interface(12, 5);
+
+const fn interface(crm: u16, op2: u16) -> u16 {
+    3 << 14 | 12 << 7 | crm << 3 | op2
+}
+fn mrs(control: u16, register: u32) -> u32 {
+    program::msr(control, register) | 1 << 21
+}
+
 fn str_w(value: u32, base: u32, offset: u32) -> u32 {
     0xb900_0000 | (offset / 4) << 10 | base << 5 | value
 }
@@ -63,13 +92,18 @@ fn ldr_w(value: u32, base: u32, offset: u32) -> u32 {
 }
 
 struct Shared {
+    gic: Gic,
     image: Vec<u8>,
+    /// With a GICv3, the SGIs that are in group 1 at each core.
+    groups: [u32; CORES as usize],
 }
 
 /// The code of one core, and the numbers that it loads.
 struct Line {
     code: Vec<u32>,
     literals: Vec<u64>,
+    /// `EOImode` of a GICv3, which stays as it is while a core handles interrupts.
+    eoi_mode: u64,
 }
 
 impl Line {
@@ -170,8 +204,85 @@ fn is_plain(op: Op) -> bool {
     )
 }
 
-fn some_code(random: &mut Random, line: &mut Line) {
+/// Something that a program does with a GICv3 outside of the handlers.
+fn use_gicv3(random: &mut Random, line: &mut Line) {
+    let group = random.below(2) as usize;
+    let into = random.below(VALUES.into()) as u32;
+    match random.below(12) {
+        0..=2 => {
+            // An SGI for the cores in a list, for all others, or for none that exists.
+            let targets = match random.below(8) {
+                0 => random.pick(&[1 << 16, 1 << 32, 1 << 48]) | random.below(8),
+                1 | 2 => 1 << 40,
+                _ => random.below(8),
+            };
+            let value = random.below(16) << 24 | targets;
+            line.set_control(random.pick(&[SGI1R, SGI1R, ASGI1R, SGI0R]), value);
+        }
+        3 | 4 => {
+            let pending = 1 << (FIRST_SPI % 32 + random.below(4) as u32);
+            line.store(pending, TO_DISTRIBUTOR, ISPENDR1);
+        }
+        5 | 6 => {
+            // What is acknowledged here is ended here, so the last one that began is
+            // the first one that ends.
+            line.code.push(mrs(IAR[group], into));
+            if random.one_in(2) {
+                line.code
+                    .push(mrs(random.pick(&[RPR, APR[0], APR[1]]), SCRATCH));
+            }
+            line.code.push(program::msr(EOIR[group], into));
+            line.code.push(program::msr(DIR, into));
+        }
+        7 | 8 => {
+            let number = random.pick(&[
+                HPPIR[group],
+                HPPIR[group],
+                BPR[group],
+                APR[group],
+                IGRPEN[group],
+                PMR,
+                RPR,
+                CTLR,
+                SRE,
+            ]);
+            line.code.push(mrs(number, into));
+        }
+        9 => {
+            let (base, offset) = random.pick(&[
+                (TO_INTERFACE, 0x200),   // GICR_ISPENDR0
+                (TO_INTERFACE, 0x300),   // GICR_ISACTIVER0
+                (TO_DISTRIBUTOR, 0x204), // GICD_ISPENDR1
+                (TO_DISTRIBUTOR, 0x304), // GICD_ISACTIVER1
+            ]);
+            line.code.push(ldr_w(into, base, offset));
+        }
+        10 => {
+            // More often than not, everything is let through.
+            let (number, value) = match random.below(6) {
+                0 | 1 => (PMR, random.pick(&[0xff, 0xf0, 0xf0, 0x80, 0x40, 0])),
+                2 => (BPR[group], random.below(8)),
+                3 => (CTLR, line.eoi_mode | random.below(2)),
+                4 => (IGRPEN[group], random.pick(&[0, 1, 1])),
+                _ => (SRE, random.below(8)),
+            };
+            line.set_control(number, value);
+            // What is pending may be shown or not from now on.
+            line.code.push(mrs(HPPIR[group], into));
+        }
+        _ => match random.below(3) {
+            // Takes back some SGIs, or masks FIQs, or lets them through again.
+            0 => line.store(random.next() as u32 & 0xffff, TO_INTERFACE, 0x280),
+            _ => line
+                .code
+                .push(random.pick(&[0xd503_41df, 0xd503_41ff, 0xd503_41ff])),
+        },
+    }
+}
+
+fn some_code(random: &mut Random, line: &mut Line, gic: Gic) {
     match random.below(21) {
+        14..=17 | 19 if gic == Gic::V3 => use_gicv3(random, line),
         0..=4 => {
             // The store finds the same bytes in the same registers but for the status.
             let load = access(random, |op| matches!(op, Op::LoadExclusive { .. }));
@@ -237,8 +348,42 @@ fn some_code(random: &mut Random, line: &mut Line) {
     }
 }
 
+/// What the first core does with a GICv3 before it starts the others. The SGIs that
+/// are in group 1 at each core stay the same from then on.
+fn set_up_gicv3(random: &mut Random, line: &mut Line) -> [u32; CORES as usize] {
+    line.load(TO_DISTRIBUTOR, DISTRIBUTOR);
+    line.store(3, TO_DISTRIBUTOR, 0); // GICD_CTLR
+    // Four SPIs, which are enabled, and come once for each time that they are asked for.
+    line.store(random.next() as u32, TO_DISTRIBUTOR, 0x84); // GICD_IGROUPR1
+    line.store(0xf << (FIRST_SPI % 32), TO_DISTRIBUTOR, 0x104);
+    line.store(0xaa << (FIRST_SPI % 16 * 2), TO_DISTRIBUTOR, 0xc08);
+    let priorities = random.next() as u32 & 0x7070_7070;
+    line.store(priorities, TO_DISTRIBUTOR, 0x400 + FIRST_SPI);
+    for spi in FIRST_SPI..FIRST_SPI + 4 {
+        // Each is for one core, and seldom for one that does not exist.
+        let route = random.pick(&[0, 1, 2, 0, 1, 2, 0, 1, 2, 3, 1 << 8]);
+        line.store(route, TO_DISTRIBUTOR, 0x6000 + 8 * spi);
+    }
+    // Some are in group 1 at all of them, so that `ICC_SGI1R_EL1` can often be compared.
+    let groups = [0; CORES as usize].map(|_| random.next() as u32 & 0xffff | 0xf000);
+    for (core, groups) in (0..).zip(groups) {
+        let base = REDISTRIBUTORS + core * REDISTRIBUTOR_SIZE;
+        line.load(TO_INTERFACE, base);
+        line.store(0, TO_INTERFACE, 0x14); // GICR_WAKER
+        line.load(TO_INTERFACE, base + PRIVATE);
+        line.store(groups, TO_INTERFACE, 0x80); // GICR_IGROUPR0
+        line.store(0xffff, TO_INTERFACE, 0x100); // GICR_ISENABLER0
+        for register in 0..4 {
+            let priorities = random.next() as u32 & 0x7070_7070;
+            line.store(priorities, TO_INTERFACE, 0x400 + 4 * register);
+        }
+    }
+    groups
+}
+
 impl Shared {
-    fn new(random: &mut Random) -> Self {
+    fn new(random: &mut Random, gic: Gic) -> Self {
+        let mut groups = [0; CORES as usize];
         let mut image = vec![0; SIZE];
         let mut put = |at: u64, bytes: &[u8]| {
             image[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
@@ -255,13 +400,20 @@ impl Shared {
         // Each SPI is for one core. One with several targets is active or pending for all of
         // them, and only one takes it: IHI 0048B, 3.2.1 and 3.2.3. In QEMU each of them has
         // these states for itself, and takes it.
-        let targets = [0; 4].map(|_| 1 << random.below(CORES.into()));
+        let targets = match gic {
+            Gic::V2 => [0; 4].map(|_| 1 << random.below(CORES.into())),
+            Gic::V3 => [0; 4],
+        };
         let targets = u32::from_le_bytes(targets);
         for core in 0..u64::from(CORES) {
             let mut line = Line {
                 code: vec![],
                 literals: vec![],
+                eoi_mode: 0,
             };
+            if core == 0 && gic == Gic::V3 {
+                groups = set_up_gicv3(random, &mut line);
+            }
             if core == 0 {
                 // CPU_ON for the others, each with some argument.
                 for other in 1..u64::from(CORES) {
@@ -281,18 +433,41 @@ impl Shared {
                 line.set_control(program::SCTLR, 0x30d0_1985);
             }
             line.load(TO_DISTRIBUTOR, DISTRIBUTOR);
-            line.load(TO_INTERFACE, INTERFACE);
-            line.store(1, TO_DISTRIBUTOR, 0); // GICD_CTLR
-            for register in 0..4 {
-                let priorities = random.next() as u32 & 0x7070_7070;
-                line.store(priorities, TO_DISTRIBUTOR, 0x400 + 4 * register);
+            match gic {
+                Gic::V2 => {
+                    line.load(TO_INTERFACE, INTERFACE);
+                    line.store(1, TO_DISTRIBUTOR, 0); // GICD_CTLR
+                    for register in 0..4 {
+                        let priorities = random.next() as u32 & 0x7070_7070;
+                        line.store(priorities, TO_DISTRIBUTOR, 0x400 + 4 * register);
+                    }
+                    // The SPIs are enabled, and come once for each time that they are asked
+                    // for.
+                    line.store(0xf << (FIRST_SPI % 32), TO_DISTRIBUTOR, 0x104);
+                    line.store(0xaa << (FIRST_SPI % 16 * 2), TO_DISTRIBUTOR, 0xc08);
+                    line.store(targets, TO_DISTRIBUTOR, 0x800 + FIRST_SPI);
+                    line.store(0xf0, TO_INTERFACE, 4); // GICC_PMR
+                    line.store(1, TO_INTERFACE, 0); // GICC_CTLR
+                }
+                Gic::V3 => {
+                    let seen = REDISTRIBUTORS + random.below(CORES.into()) * REDISTRIBUTOR_SIZE;
+                    line.load(TO_INTERFACE, seen + PRIVATE);
+                    line.eoi_mode = random.below(2) << 1;
+                    for (number, value) in [
+                        (SRE, 7),
+                        (APR[0], 0),
+                        (APR[1], 0),
+                        (BPR[0], random.below(8)),
+                        (BPR[1], random.below(8)),
+                        (CTLR, line.eoi_mode | random.below(2)),
+                        (PMR, 0xf0),
+                        (IGRPEN[0], 1),
+                        (IGRPEN[1], 1),
+                    ] {
+                        line.set_control(number, value);
+                    }
+                }
             }
-            // The SPIs are enabled, and come once for each time that they are asked for.
-            line.store(0xf << (FIRST_SPI % 32), TO_DISTRIBUTOR, 0x104);
-            line.store(0xaa << (FIRST_SPI % 16 * 2), TO_DISTRIBUTOR, 0xc08);
-            line.store(targets, TO_DISTRIBUTOR, 0x800 + FIRST_SPI);
-            line.store(0xf0, TO_INTERFACE, 4); // GICC_PMR
-            line.store(1, TO_INTERFACE, 0); // GICC_CTLR
             for register in 0..VALUES {
                 line.load(register, random.value());
             }
@@ -300,11 +475,14 @@ impl Shared {
             for register in POINTERS {
                 line.load(register, BASE + DATA + 16 * random.below(DATA_SIZE / 16));
             }
-            line.code.push(0xd503_42ff); // msr daifclr, #2
+            line.code.push(match gic {
+                Gic::V2 => 0xd503_42ff, // msr daifclr, #2
+                Gic::V3 => 0xd503_43ff, // msr daifclr, #3
+            });
             let start = line.code.len();
             let end = start + 80;
             while line.code.len() < end {
-                some_code(random, &mut line);
+                some_code(random, &mut line, gic);
             }
             let back = (start as u32).wrapping_sub(line.code.len() as u32);
             line.code.push(0x1400_0000 | back & 0x3ff_ffff);
@@ -325,29 +503,68 @@ impl Shared {
                 ERET,
             ]),
         );
-        put(
-            VECTORS + 0x280,
-            &words(&[
-                ldr_w(TAKEN, TO_INTERFACE, 0xc),            // GICC_IAR
-                0x8b00_0000 | TAKEN << 16 | SUM << 5 | SUM, // add x24, x24, x27
-                str_w(TAKEN, TO_INTERFACE, 0x10),           // GICC_EOIR
-                ERET,
-            ]),
-        );
+        const ADD: u32 = 0x8b00_0000 | TAKEN << 16 | SUM << 5 | SUM; // add x24, x24, x27
+        match gic {
+            Gic::V2 => put(
+                VECTORS + 0x280,
+                &words(&[
+                    ldr_w(TAKEN, TO_INTERFACE, 0xc), // GICC_IAR
+                    ADD,
+                    str_w(TAKEN, TO_INTERFACE, 0x10), // GICC_EOIR
+                    ERET,
+                ]),
+            ),
+            // An FIQ is of group 0, and an IRQ of group 1. Without EOImode, the write to
+            // ICC_DIR_EL1 has no effect.
+            Gic::V3 => {
+                for (vector, group) in [(0x300, 0), (0x280, 1)] {
+                    put(
+                        VECTORS + vector,
+                        &words(&[
+                            mrs(IAR[group], TAKEN),
+                            ADD,
+                            program::msr(EOIR[group], TAKEN),
+                            program::msr(DIR, TAKEN),
+                            ERET,
+                        ]),
+                    );
+                }
+            }
+        }
         for at in (0..DATA_SIZE).step_by(8) {
             // Equal values are what QEMU cannot tell from no store at all.
             let value = random.pick(&[0, 1, u64::MAX, random.0]);
             put(DATA + at, &value.to_le_bytes());
         }
-        Self { image }
+        Self { gic, image, groups }
+    }
+
+    /// Why a write to a system register by a core does something else in QEMU.
+    fn difference(&self, hart: u8, number: u16, value: u64) -> Option<Difference> {
+        if number != SGI1R {
+            return None;
+        }
+        // To all others (IRM), or to a list of those with this affinity.
+        let is_target = |core: usize| match value >> 40 & 1 {
+            1 => core != usize::from(hart),
+            _ => value & 0xff_00ff_00ff_0000 == 0 && value >> core & 1 == 1,
+        };
+        let sgi = value >> 24 & 15;
+        let mut groups = self.groups.iter().enumerate();
+        let reaches = groups.any(|(core, group_1)| is_target(core) && group_1 >> sgi & 1 == 0);
+        reaches.then_some(Difference::SgiGroup)
     }
 
     fn machine(&self, turns: Turns) -> Machine {
+        let gic = match self.gic {
+            Gic::V2 => (0x2_0000, Device::Gic(aarch64::Gic::new(vec![]))),
+            Gic::V3 => (0x1a_0000, Device::Gic3(Gic3::new(vec![]))),
+        };
         let mut machine = Machine::new(Config {
             harts: CORES,
             turns,
             ram: vec![(BASE, 0x1_0000)],
-            devices: vec![(DISTRIBUTOR, 0x2_0000, Device::Gic(Gic::new(vec![])))],
+            devices: vec![(DISTRIBUTOR, gic.0, gic.1)],
             psci: true,
             ..Config::default()
         })
@@ -379,15 +596,51 @@ struct Seen {
     unnoticed: usize,
     unpredictable: usize,
     atomics: usize,
-    /// SGIs that a core took from itself and from others.
+    /// SGIs that a core took from itself and from others, which only a GICv2 tells.
     own: usize,
     sent: usize,
+    /// SGIs that a core took as an IRQ and as an FIQ from a GICv3.
+    irqs: usize,
+    fiqs: usize,
     /// SPIs that a core took.
     shared: usize,
+    /// Reads of `ICC_IAR<n>_EL1` that found nothing, and interrupts that a write to
+    /// `ICC_DIR_EL1` deactivated.
+    nothing: usize,
+    deactivated: usize,
     waits: usize,
+    steps: usize,
+    differences: BTreeMap<Difference, usize>,
+}
+
+impl Seen {
+    fn add(&mut self, other: &Self) {
+        for (sum, count) in [
+            (&mut self.stored, other.stored),
+            (&mut self.lost, other.lost),
+            (&mut self.unnoticed, other.unnoticed),
+            (&mut self.unpredictable, other.unpredictable),
+            (&mut self.atomics, other.atomics),
+            (&mut self.own, other.own),
+            (&mut self.sent, other.sent),
+            (&mut self.irqs, other.irqs),
+            (&mut self.fiqs, other.fiqs),
+            (&mut self.shared, other.shared),
+            (&mut self.nothing, other.nothing),
+            (&mut self.deactivated, other.deactivated),
+            (&mut self.waits, other.waits),
+            (&mut self.steps, other.steps),
+        ] {
+            *sum += count;
+        }
+        for (&difference, count) in &other.differences {
+            *self.differences.entry(difference).or_default() += count;
+        }
+    }
 }
 
 struct Round<'a> {
+    program: &'a Shared,
     machine: Machine,
     qemu: &'a mut Qemu,
     loaded: [Option<Loaded>; CORES as usize],
@@ -403,7 +656,39 @@ impl Round<'_> {
         self.qemu.set_pc(pc + 4);
     }
 
+    /// Counts what a core has read from the interrupt controller, or written to it.
+    fn count_interrupts(&mut self, hart: u8, raw: u32) {
+        let value = |register: u32| self.machine.register_of(hart, register as u8);
+        if self.program.gic == Gic::V2 {
+            if raw == ldr_w(TAKEN, TO_INTERFACE, 0xc) {
+                let id = value(TAKEN);
+                let count = match (id & 0x3ff, id >> 10 & 7) {
+                    (0..16, sender) if sender == u64::from(hart) => &mut self.seen.own,
+                    (0..16, _) => &mut self.seen.sent,
+                    _ => &mut self.seen.shared,
+                };
+                *count += 1;
+            }
+            return;
+        }
+        let (register, access) = (raw & 31, raw & !31);
+        if let Some(group) = IAR.iter().position(|&iar| access == mrs(iar, 0)) {
+            let count = match value(register) {
+                1023 => &mut self.seen.nothing,
+                _ if register != TAKEN => return,
+                0..16 if group == 0 => &mut self.seen.fiqs,
+                0..16 => &mut self.seen.irqs,
+                _ => &mut self.seen.shared,
+            };
+            *count += 1;
+        } else if access == program::msr(DIR, 0) && value(register) != 1023 {
+            let control = self.machine.control_of(hart, CTLR).unwrap();
+            self.seen.deactivated += usize::from(control >> 1 & 1 == 1);
+        }
+    }
+
     fn step(&mut self) -> Result<(), String> {
+        self.seen.steps += 1;
         let hart = self.machine.hart();
         let before = self.machine.clone();
         let pc = before.pc();
@@ -422,6 +707,17 @@ impl Round<'_> {
         }
         let inst = last.inst.and_then(Inst::decode);
         let inst = inst.filter(|_| last.trap.is_none());
+        let written = last.control.filter(|_| last.trap.is_none());
+        let program = self.program;
+        let difference =
+            written.and_then(|(number, value)| program.difference(hart, number, value));
+        if let Some(difference) = difference {
+            *self.seen.differences.entry(difference).or_default() += 1;
+            self.history.push("    not executed".into());
+            self.machine = before;
+            self.skip(hart, pc);
+            return Ok(());
+        }
         let mine = usize::from(hart);
         let mut different = vec![];
         match inst.map(|inst| (inst, inst.op)) {
@@ -498,17 +794,8 @@ impl Round<'_> {
             self.qemu.wait_for_start(other, self.machine.pc_of(other));
             self.qemu.set_pstate(START);
         }
-        if last
-            .inst
-            .is_some_and(|raw| raw == ldr_w(TAKEN, TO_INTERFACE, 0xc))
-        {
-            let id = self.machine.register_of(hart, TAKEN as u8);
-            let count = match (id & 0x3ff, id >> 10 & 7) {
-                (0..16, sender) if sender == u64::from(hart) => &mut self.seen.own,
-                (0..16, _) => &mut self.seen.sent,
-                _ => &mut self.seen.shared,
-            };
-            *count += 1;
+        if let Some(raw) = last.inst {
+            self.count_interrupts(hart, raw);
         }
         for core in 0..CORES {
             if self.machine.idle_of(core) == Some(Idle::Off) {
@@ -566,29 +853,31 @@ fn turns(seed: u64) -> Turns {
     }
 }
 
-fn start(seed: u64) -> (Shared, Machine) {
-    let program = Shared::new(&mut Random(seed));
+fn start(seed: u64, gic: Gic) -> (Shared, Machine) {
+    let program = Shared::new(&mut Random(seed), gic);
     let machine = program.machine(turns(seed));
     (program, machine)
 }
 
-#[test]
-#[ignore = "needs qemu-system-aarch64"]
-fn cores_that_share_memory() {
-    const WORKERS: u64 = 8;
+/// Compares the programs, and checks that enough has happened: from 100 rounds on, each
+/// of what `seldom` picks at least half as often as there are rounds.
+fn compare(gic: Gic, seldom: impl Fn(&Seen) -> Vec<usize>) -> (u64, Seen) {
+    // Each of them runs a QEMU.
+    const WORKERS: u64 = 4;
     let first = number("LEMU_SEED").unwrap_or(1);
     let rounds = number("LEMU_ROUNDS").unwrap_or(500);
     let work = |worker| {
         let seeds = (first..first + rounds).filter(move |seed| seed % WORKERS == worker);
         let run = |seed| {
-            let (program, machine) = start(seed);
+            let (program, machine) = start(seed, gic);
             // A reset of QEMU keeps a part of the state of its GIC, so that an interrupt at
             // the end of one program would hold back some in the next one.
-            let mut qemu = Qemu::start(Model::A76.name(), CORES);
+            let mut qemu = Qemu::start(Model::A76.name(), CORES, gic);
             qemu.restart(BASE + LINES);
             qemu.set_pstate(START);
             qemu.write(BASE, &program.image);
             let mut round = Round {
+                program: &program,
                 machine,
                 qemu: &mut qemu,
                 loaded: [None; CORES as usize],
@@ -613,43 +902,67 @@ fn cores_that_share_memory() {
     let mut failures = vec![];
     for (result, seen) in results {
         failures.extend(result.err());
-        all.stored += seen.stored;
-        all.lost += seen.lost;
-        all.unnoticed += seen.unnoticed;
-        all.unpredictable += seen.unpredictable;
-        all.atomics += seen.atomics;
-        all.own += seen.own;
-        all.sent += seen.sent;
-        all.shared += seen.shared;
-        all.waits += seen.waits;
+        all.add(&seen);
     }
     println!("{rounds} programs from seed {first}: {all:?}");
     let shown = failures.iter().take(4).cloned().collect::<Vec<_>>();
     let count = failures.len();
     assert!(failures.is_empty(), "{count} differ\n{}", shown.join("\n"));
-    let seldom = [
-        all.stored,
-        all.lost,
-        all.shared,
-        all.atomics,
-        all.own,
-        all.sent,
-        all.waits,
-    ];
     // With fewer rounds, chance decides.
     let least = if rounds >= 100 {
         rounds as usize / 2
     } else {
         0
     };
-    assert!(seldom.iter().all(|&count| count >= least), "{all:?}");
+    assert!(seldom(&all).iter().all(|&count| count >= least), "{all:?}");
+    (rounds, all)
+}
+
+#[test]
+#[ignore = "needs qemu-system-aarch64"]
+fn cores_that_share_memory() {
+    compare(Gic::V2, |all| {
+        vec![
+            all.stored,
+            all.lost,
+            all.shared,
+            all.atomics,
+            all.own,
+            all.sent,
+            all.waits,
+        ]
+    });
+}
+
+/// The same with the CPU interface in system registers, all of which the programs read
+/// and write.
+#[test]
+#[ignore = "needs qemu-system-aarch64"]
+fn cores_that_share_memory_with_a_gicv3() {
+    let (rounds, all) = compare(Gic::V3, |all| {
+        vec![
+            all.stored,
+            all.lost,
+            all.shared,
+            all.atomics,
+            all.irqs,
+            all.fiqs,
+            all.nothing,
+            all.deactivated,
+            all.waits,
+        ]
+    });
+    let differences = all.differences.get(&Difference::SgiGroup).unwrap_or(&0);
+    assert!(differences * 20 <= all.steps, "{all:?}");
+    assert!(rounds < 100 || *differences > 0, "{all:?}");
 }
 
 /// What one core has made the machine remember must not show in another.
 #[test]
 fn every_step_is_the_same_for_a_fresh_copy() {
-    for seed in 0..if cfg!(debug_assertions) { 30 } else { 500 } {
-        let (_, mut machine) = start(seed);
+    let seeds = 0..if cfg!(debug_assertions) { 30 } else { 500 };
+    for (seed, gic) in seeds.flat_map(|seed| [(seed, Gic::V2), (seed, Gic::V3)]) {
+        let (_, mut machine) = start(seed, gic);
         let mut whole = machine.clone();
         for _ in 0..800 {
             let mut copy = machine.clone();

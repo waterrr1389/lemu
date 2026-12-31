@@ -35,7 +35,7 @@ use program::{
     BASE, CODE, CODE_SIZE, Control, Model, Program, SIZE, TABLES, TRANSLATION, WORDS_OF_SETUP,
     control,
 };
-use qemu::{Qemu, Registers};
+use qemu::{Gic, Qemu, Registers};
 use random::Random;
 use space::{ABSENT, Space};
 use std::{collections::BTreeMap, ops::Range};
@@ -153,6 +153,10 @@ enum Difference {
     /// `TCR_EL1` has a size for which it is IMPLEMENTATION DEFINED what happens, or a
     /// granule that `ID_AA64MMFR0_EL1` does not have here.
     Sizes,
+    /// `ICC_SGI1R_EL1` names an SGI that is in Group 0 at one of its targets. With one
+    /// Security state it reaches that one: IHI 0069G, table 12-14, "Yes, provided
+    /// GICD_CTLR.DS == 1". In QEMU it does not.
+    SgiGroup,
     /// No handler could run at this address, or none that both have. Our machine
     /// stops at the next exception, QEMU goes on for ever.
     Vectors,
@@ -880,7 +884,7 @@ fn compare(model: Model, seeds: Range<u64>) -> Summary {
         let work = |worker| {
             let seeds = seeds.clone().filter(move |seed| seed % WORKERS == worker);
             scope.spawn(move || {
-                let mut qemu = Qemu::start(model.name(), 1);
+                let mut qemu = Qemu::start(model.name(), 1, Gic::V2);
                 let run = |seed| {
                     let mut round = Round::new(model, &mut qemu, seed);
                     let result = round.run();

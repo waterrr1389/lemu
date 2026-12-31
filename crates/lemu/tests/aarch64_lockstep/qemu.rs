@@ -24,6 +24,13 @@ pub struct Registers {
     pub pstate: u64,
 }
 
+/// The versions of the interrupt controller.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Gic {
+    V2,
+    V3,
+}
+
 pub struct Qemu {
     /// The processor whose registers are meant.
     pub hart: u8,
@@ -58,14 +65,18 @@ impl Drop for Qemu {
 }
 
 impl Qemu {
-    /// A `virt` machine with processors of this model, at EL1. All but the first one
-    /// are off.
-    pub fn start(cpu: &str, harts: u8) -> Self {
+    /// A `virt` machine with processors of this model, at EL1, and this version of the
+    /// GIC. All but the first one are off.
+    pub fn start(cpu: &str, harts: u8, gic: Gic) -> Self {
+        let machine = match gic {
+            Gic::V2 => "virt,gic-version=2",
+            Gic::V3 => "virt,gic-version=3,its=off",
+        };
         let socket = socket("monitor");
         let listen = format!("unix:{},server=on,wait=off", socket.display());
         let mut command = Command::new("qemu-system-aarch64");
         command
-            .args(["-M", "virt,gic-version=2", "-cpu", cpu, "-m", "128M"])
+            .args(["-M", machine, "-cpu", cpu, "-m", "128M"])
             .args(["-smp", &harts.to_string()])
             .args(["-nodefaults", "-qmp", &listen]);
         let mut gdb = Gdb::start(command, cpu, "aarch64");
