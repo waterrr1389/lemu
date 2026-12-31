@@ -22,13 +22,23 @@ pub struct Board {
 
 impl Board {
     /// Every board. The first one is for programs that ask for no other.
-    pub const ALL: &[Self] = &[Self {
-        name: "virt",
-        about: "like QEMU's virt, for operating systems: GICv2 interrupt controller at \
-                0x08000000, serial line at 0x09000000, disks from 0x0a000000 on, and calls to \
-                the firmware (PSCI) and to a debugger (semihosting), which can end the program",
-        config: Config::virt,
-    }];
+    pub const ALL: &[Self] = &[
+        Self {
+            name: "virt",
+            about: "like QEMU's virt, for operating systems: GICv2 interrupt controller at \
+                    0x08000000, serial line at 0x09000000, disks from 0x0a000000 on, and calls \
+                    to the firmware (PSCI) and to a debugger (semihosting), which can end the \
+                    program",
+            config: Config::virt,
+        },
+        Self {
+            name: "virt-gicv3",
+            about: "the same with a GICv3 interrupt controller at 0x08000000, its \
+                    redistributors at 0x080a0000, and the system registers ICC_*, as QEMU's \
+                    virt with gic-version=3",
+            config: Config::virt_gicv3,
+        },
+    ];
 
     /// The board with this name.
     pub fn find(name: &str) -> Option<&'static Self> {

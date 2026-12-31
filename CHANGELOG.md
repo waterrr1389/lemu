@@ -23,7 +23,8 @@ may change the interface.
   `virt` machine of QEMU.
 - `aarch64::Gic3` is a GICv3 interrupt controller, with distributor and
   redistributors in memory and its CPU interface in the system registers `ICC_*`.
-  `aarch64::Config::virt_gicv3` is the board `virt` with it.
+  `aarch64::Config::virt_gicv3` is the board `virt` with it, which is called
+  `virt-gicv3`.
 - `Program` loads ELF files for AArch64, and `Boot`, `Inspect` and saved
   executions work with their machine.
 - `Program::load` takes the `Image` of a Linux kernel for AArch64, which it knows by
@@ -37,7 +38,7 @@ may change the interface.
   `append`.
 - `lemu run`, `debug`, `serve` and `gdb` take programs for AArch64 and executions
   of them that were saved. `--machine` names a board of the instruction set of the
-  program; for AArch64 there is `virt`. `--harts`, `--turns` and `--seed` are for
+  program; for AArch64 there are `virt` and `virt-gicv3`. `--harts`, `--turns` and `--seed` are for
   both. A hart that is off or waits for an event is shown as such, also as a thread of
   GDB. `lemu serve` keeps machines of both kinds at
   the same time, and `load` says of which kind one is in `isa`.

@@ -491,6 +491,43 @@ fn a_program_for_aarch64_uses_the_terminal_and_can_be_saved() {
 }
 
 #[test]
+fn each_board_has_a_name_that_can_be_asked_for() {
+    let programs = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../lemu/tests/aarch64-programs"
+    );
+    let calls = PathBuf::from(format!("{programs}/calls.elf"));
+    let output = run(&calls, &["--machine", "virt-gicv3"], "");
+    let printed = std::fs::read_to_string(format!("{programs}/calls.txt")).unwrap();
+    assert_eq!(
+        (text(&output.stdout), output.status.code()),
+        (&*printed, Some(31))
+    );
+    let riscv = program("no-gic", &[], 0);
+    let output = run(&riscv, &["--machine", "virt-gicv3"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("virt-gicv3"), "{output:?}");
+
+    let help = Command::new(env!("CARGO_BIN_EXE_lemu"))
+        .args(["run", "--help"])
+        .output()
+        .unwrap();
+    let help = text(&help.stdout);
+    let riscv = lemu::riscv::Board::ALL.iter().map(|b| (b.name, b.about));
+    let aarch64 = lemu::aarch64::Board::ALL.iter().map(|b| (b.name, b.about));
+    let mut lines = help.lines();
+    for (name, about) in riscv.chain(aarch64) {
+        // A terminal of a common width does not have all of the text in one line.
+        let first = about.split(' ').next().unwrap();
+        let is_line = |line: &&str| {
+            let mut words = line.split_whitespace();
+            line.starts_with("  ") && words.next() == Some(name) && words.next() == Some(first)
+        };
+        assert!(lines.any(|line| is_line(&line)), "{name}: {help}");
+    }
+}
+
+#[test]
 fn a_ram_disk_and_a_command_line_are_for_new_machines_of_aarch64() {
     let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let write = |name: &str, contents: &[u8]| {

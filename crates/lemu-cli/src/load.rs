@@ -165,7 +165,10 @@ pub fn board(name: &str) -> Result<&'static str, String> {
 
 /// Every board with what it has, for the help text.
 pub fn boards() -> String {
-    let line = |name, about| format!("  {name:<8}{about}\n");
+    let names = Board::ALL.iter().map(|b| b.name);
+    let names = names.chain(aarch64::Board::ALL.iter().map(|b| b.name));
+    let width = names.map(str::len).max().unwrap_or(0) + 2;
+    let line = |name, about| format!("  {name:<width$}{about}\n");
     let riscv = Board::ALL.iter().map(|b| line(b.name, b.about));
     let aarch64 = aarch64::Board::ALL.iter().map(|b| line(b.name, b.about));
     format!(
@@ -213,8 +216,8 @@ impl Target for aarch64::Machine {
         "raise a shared peripheral interrupt: 0 to 63, 1 is the serial line";
     const FLOATS_ARE_NUMBERS: bool = false;
 
-    // There is one board, and what has to be turned on first is in the words for the
-    // exception.
+    // Boards differ only in the interrupt controller, about which no advice is given, and
+    // what has to be turned on first is in the words for the exception.
     fn hint(_: &aarch64::Exception, _: OnHart<Self>) -> Option<Hint> {
         None
     }

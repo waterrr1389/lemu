@@ -880,6 +880,68 @@ fn a_saved_run_has_the_vector_registers() {
 }
 
 #[test]
+fn programs_and_saved_runs_work_on_the_board_with_a_gicv3() {
+    let source = Source {
+        board: "virt-gicv3".into(),
+        ..source(std::fs::read(file("calls.elf")).unwrap())
+    };
+    let (_, machine) = source.machine::<Machine>().unwrap();
+    let mut run = Execution::new(machine);
+    run.run(100);
+    assert!(run.send(Input::Interrupt { spi: 8 }));
+    assert_eq!(run.run(1_000_000), Stop::Halted(31));
+    assert_eq!(run.take_output(), printed("calls").as_bytes());
+    let saved = Saved::new(source, &run, run.position()).to_bytes();
+    let saved = Saved::from_bytes(&saved).unwrap();
+    assert_eq!(saved.source.board, "virt-gicv3");
+    let (_, opened) = saved.open::<Machine>(u64::MAX).unwrap();
+    assert!(opened.machine() == run.machine());
+}
+
+#[test]
+fn a_gicv3_brings_an_interrupt_from_outside_once() {
+    const START: [u32; 12] = [
+        0x5280_0040, // mov w0, #2
+        0xb900_0020, // str w0, [x1] (GICD_CTLR)
+        0xb900_145f, // str wzr, [x2, #20] (GICR_WAKER)
+        0x5280_2000, // mov w0, #0x100
+        0xb900_8420, // str w0, [x1, #132] (GICD_IGROUPR1)
+        0xb901_0420, // str w0, [x1, #260] (GICD_ISENABLER1)
+        0x5280_1e00, // mov w0, #0xf0
+        0xd518_4600, // msr icc_pmr_el1, x0
+        0x5280_0020, // mov w0, #1
+        0xd518_cce0, // msr icc_igrpen1_el1, x0
+        0xd503_42ff, // msr daifclr, #2
+        0x1400_0000, // b .
+    ];
+    const HANDLER: [u32; 4] = [
+        0xd538_cc03, // mrs x3, icc_iar1_el1
+        0xd518_cc23, // msr icc_eoir1_el1, x3
+        0x9100_0484, // add x4, x4, #1
+        0xd69f_03e0, // eret
+    ];
+    let mut machine = Machine::new(Config {
+        device_tree: false,
+        ..Config::virt_gicv3()
+    })
+    .unwrap();
+    for (addr, code) in [(RAM_BASE, &START[..]), (VECTORS + 0x280, &HANDLER)] {
+        let code: Vec<u8> = code.iter().flat_map(|raw| raw.to_le_bytes()).collect();
+        assert!(machine.write(addr, &code));
+    }
+    set_vectors(&mut machine);
+    machine.set_register(1, 0x800_0000);
+    machine.set_register(2, 0x80a_0000);
+    // The first one comes before the program is ready for it.
+    for count in 1..4 {
+        assert!(machine.send(Input::Interrupt { spi: 8 }));
+        assert_eq!(machine.run(100), Stop::Limit);
+        assert_eq!((machine.register(3), machine.register(4)), (40, count));
+        assert_eq!(machine.pc(), RAM_BASE + 44);
+    }
+}
+
+#[test]
 #[ignore = "needs dtc"]
 fn a_compiler_of_devicetrees_has_nothing_to_say() {
     let plain = Config {
@@ -891,8 +953,20 @@ fn a_compiler_of_devicetrees_has_nothing_to_say() {
         arguments: Some("console=ttyAMA0 quiet".into()),
         ..plain.clone()
     };
+    let gicv3 = Config {
+        harts: 8,
+        ..Config::virt_gicv3()
+    };
     for (config, properties) in [
         (plain, &["arm,pl011"][..]),
+        (
+            gicv3,
+            &[
+                "compatible = \"arm,gic-v3\";",
+                "#redistributor-regions = <0x01>;",
+                "reg = <0x00 0x8000000 0x00 0x10000 0x00 0x80a0000 0x00 0x100000>;",
+            ],
+        ),
         (
             told,
             &[

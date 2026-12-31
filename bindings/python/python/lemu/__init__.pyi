@@ -39,8 +39,9 @@ class Machine:
     `program` is the path of an ELF file for RISC-V or AArch64, or of a flat
     image for RISC-V, or its contents. The kind of machine follows from it.
     Without a `board`, the one that a RISC-V program seems to be built for is
-    taken; for AArch64 there is `virt`. A board of the other instruction set is
-    refused. `disk` is what the disk of the board `virt` contains; the file
+    taken; for AArch64 it is `virt`, and `virt-gicv3` is the same with a GICv3.
+    A board of the other instruction set is refused. `disk` is what the disk of
+    the board contains, which `virt` and `virt-gicv3` have a place for; the file
     itself is never changed. `rv64` makes a flat image a 64-bit program.
 
     A machine has 1 to 8 `harts`, which share its memory and take turns, one step

@@ -45,7 +45,7 @@ def test_the_kind_of_machine_follows_from_the_program():
     assert machine.instruction_set == "aarch64"
     assert lemu.Machine(SYSTEM).instruction_set == "riscv"
     assert set(lemu.BOARDS) == {"aarch64", "riscv"}
-    assert set(lemu.BOARDS["aarch64"]) == {"virt"}
+    assert list(lemu.BOARDS["aarch64"]) == ["virt", "virt-gicv3"]
     assert set(lemu.BOARDS["riscv"]) >= {"basic", "nemu", "npc", "virt"}
     assert machine.board == "virt" and machine.board in lemu.BOARDS[machine.instruction_set]
     assert machine.bits == 64
@@ -54,6 +54,9 @@ def test_the_kind_of_machine_follows_from_the_program():
     assert list(machine.registers) == names
     assert machine.name == "calls.elf" and "calls.elf" in repr(machine)
     assert lemu.Machine(CALLS.read_bytes(), board="virt", name="calls.elf") == machine
+    gicv3 = lemu.Machine(CALLS, board="virt-gicv3")
+    assert gicv3.board == "virt-gicv3" and gicv3 != machine
+    assert "icc_pmr_el1" in gicv3.controls and "icc_pmr_el1" not in machine.controls
 
 
 def test_a_program_runs_to_its_end():

@@ -150,12 +150,12 @@ impl Kind for aarch64::Machine {
             .any(|(_, _, device)| matches!(device, aarch64::Device::Disk(_)))
     }
 
-    // There is one board.
+    // Boards differ only in the interrupt controller, and no advice is given about that.
     fn board_with(_: u64, _: &aarch64::Board) -> Option<&'static aarch64::Board> {
         None
     }
 
-    // It is asked for to find another board, and there is none.
+    // It is asked for to find another board, which is never advised.
     fn missing(_: &aarch64::Exception) -> Option<u64> {
         None
     }

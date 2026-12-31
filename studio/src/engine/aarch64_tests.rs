@@ -153,7 +153,7 @@ fn past(rig: &Rig) -> (Past<Machine>, Receiver<()>) {
 #[test]
 fn the_boards_are_those_of_the_instruction_set() {
     let names: Vec<_> = Machine::boards().iter().map(Machine::board_name).collect();
-    assert_eq!(names, ["virt"]);
+    assert_eq!(names, ["virt", "virt-gicv3"]);
     let virt = Machine::board("virt").unwrap();
     assert_eq!(virt.about, Board::find("virt").unwrap().about);
     assert!(Machine::takes_disk(virt));

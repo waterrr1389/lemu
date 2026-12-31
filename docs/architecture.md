@@ -261,7 +261,8 @@ What the GICv3 does where the specification leaves a choice:
 - An access of a size that a register does not have reads as 0 and is ignored, as is one
   to an offset without a register.
 
-What the board `virt` for AArch64 does:
+What the board `virt` for AArch64 does, and `virt-gicv3`, which is the same with a
+GICv3 at the address of the GICv2:
 
 - The interrupts of the timers are 30 for the physical and 27 for the virtual one.
   The PL011 has SPI 1.
