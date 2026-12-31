@@ -3360,6 +3360,45 @@ fn registers_and_memory_of_aarch64_can_be_changed() {
 
 #[test]
 #[ignore = "needs GDB"]
+fn vector_registers_of_aarch64_are_read_and_changed() {
+    let shown = [
+        "print/x $v3.d.u",
+        "print/x $q3.u",
+        "print/x $fpsr",
+        "print/x $fpcr",
+    ];
+    let mut commands = vec![
+        "print/x $v3.d.u",
+        "set variable $v3.d.u[0] = 0x1122334455667788",
+        "set variable $v3.d.u[1] = 0x99",
+        "set variable $fpsr = 0x0800009f",
+        "set variable $fpcr = 0x07c00000",
+    ];
+    commands.extend(shown);
+    commands.push("stepi");
+    commands.extend(shown);
+    // A part of another size, and what the machine has for it.
+    commands.extend([
+        "set variable $s3 = 1.5",
+        "print/x $v3.d.u",
+        "print $v3.s.f[0]",
+    ]);
+    let (text, _) = debug_aarch64(&commands);
+    let changed = [
+        " = {0x1122334455667788, 0x99}",
+        " = 0x991122334455667788",
+        " = 0x800009f",
+        " = 0x7c00000",
+    ];
+    let mut expected = vec!["$1 = {0x0, 0x0}"];
+    expected.extend(changed);
+    expected.extend(changed);
+    expected.push(" = 1.5");
+    assert_order(&text, &expected);
+}
+
+#[test]
+#[ignore = "needs GDB"]
 fn a_program_for_aarch64_goes_back() {
     let (text, _) = debug_aarch64(&with_past(&[
         "break print_number",

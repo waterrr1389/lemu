@@ -29,6 +29,8 @@ may change the interface.
   both. A hart that is off or waits for an event is shown as such, also as a thread of
   GDB. `lemu serve` keeps machines of both kinds at
   the same time, and `load` says of which kind one is in `isa`.
+  GDB has the vector registers as `$v0` to `$v31`, with `$q0` and the like,
+  `$fpsr` and `$fpcr`.
 - `Symbols::add` and `add_program` take files for AArch64. A file for another
   instruction set than the program is refused.
 - `Program::instruction_set` tells which instruction set a program is for, and
