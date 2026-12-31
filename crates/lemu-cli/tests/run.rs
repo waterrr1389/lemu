@@ -489,3 +489,46 @@ fn a_program_for_aarch64_uses_the_terminal_and_can_be_saved() {
     let output = run(&program("serial"), &["--rv64"], "");
     assert!(text(&output.stderr).contains("says its width itself"));
 }
+
+#[test]
+fn a_ram_disk_and_a_command_line_are_for_new_machines_of_aarch64() {
+    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let write = |name: &str, contents: &[u8]| {
+        let path = folder.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path
+    };
+    let refused = |program: &PathBuf, options: &[&str], reason: &str| {
+        let output = run(program, options, "");
+        assert_eq!(output.status.code(), Some(1), "{options:?}");
+        let error = text(&output.stderr);
+        assert!(error.contains(reason), "{options:?}: {error}");
+    };
+    let (disk, empty) = (write("initrd", b"abc"), write("empty", b""));
+    let initrd = ["--initrd", disk.to_str().unwrap()];
+    let append = ["--append", "quiet"];
+
+    let serial = PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../lemu/tests/aarch64-programs/serial.elf"
+    ));
+    let saved = folder.join("initrd.lemu");
+    let save = ["--save", saved.to_str().unwrap()];
+    let output = run(&serial, &[initrd, append, save].concat(), "");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(run(&saved, &[], "").stdout, output.stdout);
+    refused(&saved, &initrd, "has its machine and arguments already");
+    refused(&saved, &append, "has its machine and arguments already");
+    refused(&serial, &["--initrd", empty.to_str().unwrap()], "is empty");
+    refused(&serial, &["--initrd", "missing"], "missing: ");
+
+    let riscv = program("no-kernel.bin", &[], 0);
+    refused(&riscv, &initrd, "takes no RAM disk");
+    refused(&riscv, &append, "takes no command line");
+
+    // A kernel that is nothing but a header.
+    let mut image = [0; 64];
+    image[56..60].copy_from_slice(b"ARM\x64");
+    let kernel = write("header.bin", &image);
+    refused(&kernel, &["--rv64"], "a kernel for AArch64");
+}

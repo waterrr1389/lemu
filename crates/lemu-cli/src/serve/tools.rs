@@ -117,7 +117,8 @@ fn location() -> Value {
 pub const TOOLS: &[Tool] = &[
     Tool {
         name: "load",
-        about: "Make a machine from an ELF file for RISC-V or AArch64, a flat image, or a run saved by `save`. \
+        about: "Make a machine from an ELF file for RISC-V or AArch64, the `Image` of a Linux kernel for \
+                AArch64, a flat image, or a run saved by `save`. \
                 It stops before the first instruction, or where the run was saved.",
         parameters: || {
             json!({
@@ -133,8 +134,16 @@ pub const TOOLS: &[Tool] = &[
                     "type": "string",
                     "description": "File with the contents of the disk; it is never changed",
                 },
+                "initrd": {
+                    "type": "string",
+                    "description": "File with the RAM disk that a kernel for AArch64 finds in memory",
+                },
+                "append": {
+                    "type": "string",
+                    "description": "The command line of a kernel for AArch64, such as `console=ttyAMA0`",
+                },
                 "rv64": {"type": "boolean", "description": "Run a flat image as a 64-bit program"},
-                "args": {"type": "string", "description": "The arguments of an AM program"},
+                "args": {"type": "string", "description": "The arguments of an AM program; a kernel takes `append`"},
                 "harts": {
                     "type": "integer",
                     "description": "How many harts take turns on the memory, from 1 to 8; 1 if left out",
@@ -512,6 +521,8 @@ impl Server {
             machine: board,
             memory: arguments.text("memory")?.map(number::size).transpose()?,
             disk: arguments.text("disk")?.map(PathBuf::from),
+            initrd: arguments.text("initrd")?.map(PathBuf::from),
+            append: arguments.text("append")?.map(Into::into),
             symbols: vec![],
             user_symbols: vec![],
             rv64: arguments.flag("rv64")?,

@@ -27,8 +27,8 @@ use std::{
 #[derive(Args)]
 #[group(skip)]
 pub struct Options {
-    /// The program: an ELF file for RISC-V or AArch64, or a flat image for the
-    /// start of the RAM of a RISC-V machine
+    /// The program: an ELF file for RISC-V or AArch64, the `Image` of a Linux kernel
+    /// for AArch64, or a flat image for the start of the RAM of a RISC-V machine
     pub program: PathBuf,
     /// The devices and memory around the processor, instead of what the program
     /// seems to be built for
@@ -40,6 +40,13 @@ pub struct Options {
     /// The contents of the machine's disk; the file itself is never changed
     #[arg(long, value_name = "FILE")]
     pub disk: Option<PathBuf>,
+    /// The RAM disk that a kernel for AArch64 finds in memory, such as an initramfs
+    #[arg(long, value_name = "FILE")]
+    pub initrd: Option<PathBuf>,
+    /// The command line of a kernel for AArch64, such as `console=ttyAMA0`. An AM
+    /// program takes --args instead
+    #[arg(long, value_name = "TEXT")]
+    pub append: Option<String>,
     /// Names from another ELF file that hold everywhere, such as those of the
     /// kernel in the image. With an offset, its code runs that much further on
     /// than it was linked for
@@ -52,7 +59,8 @@ pub struct Options {
     /// Run a flat image as a 64-bit program; ELF files say it themselves
     #[arg(long)]
     pub rv64: bool,
-    /// The string that an AM program receives as its arguments
+    /// The string that an AM program receives as its arguments. A kernel takes
+    /// --append instead
     #[arg(long, value_name = "TEXT")]
     pub args: Option<String>,
 }
@@ -400,13 +408,18 @@ pub fn load(
 ) -> Result<Any, String> {
     let path = options.program.display();
     let file = std::fs::read(&options.program).map_err(|e| format!("{path}: {e}"))?;
-    let disk = options.disk.as_ref();
-    let disk = disk.map(|path| std::fs::read(path).map_err(|e| format!("{}: {e}", path.display())));
+    let contents = |path: &Option<PathBuf>| {
+        let path = path.as_ref();
+        let file =
+            path.map(|path| std::fs::read(path).map_err(|e| format!("{}: {e}", path.display())));
+        file.transpose()
+    };
     let name = options.program.file_name().unwrap_or_default();
     let mut loaded = read(
         &name.to_string_lossy(),
         file,
-        disk.transpose()?,
+        contents(&options.disk)?,
+        contents(&options.initrd)?,
         options,
         harts,
         interrupted,
@@ -423,6 +436,7 @@ fn read(
     name: &str,
     file: Vec<u8>,
     disk: Option<Vec<u8>>,
+    initrd: Option<Vec<u8>>,
     options: &Options,
     (harts, turns): (u8, Turns),
     interrupted: Option<&AtomicBool>,
@@ -432,7 +446,9 @@ fn read(
         if options.machine.is_some()
             || options.memory.is_some()
             || options.args.is_some()
+            || options.append.is_some()
             || disk.is_some()
+            || initrd.is_some()
             || harts > 1
         {
             return Err("a saved execution has its machine and arguments already".into());
@@ -447,6 +463,9 @@ fn read(
         return Err("--rv64 is for flat images; an ELF file says its width itself".into());
     }
     let program = Program::load(name, &file)?;
+    if options.rv64 && program.instruction_set() == InstructionSet::Aarch64 {
+        return Err("--rv64 is for flat images; this is a kernel for AArch64".into());
+    }
     let has_disk = disk.is_some();
     let source = |board: &str| Source {
         name: name.into(),
@@ -455,8 +474,8 @@ fn read(
         rv64: options.rv64,
         memory: options.memory,
         disk,
-        initrd: None,
-        arguments: None,
+        initrd,
+        arguments: options.append.clone(),
         harts,
         turns,
     };

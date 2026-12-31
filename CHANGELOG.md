@@ -29,6 +29,9 @@ may change the interface.
 - `initrd` and `arguments` of `Source` and `aarch64::Config` give a program for AArch64
   a RAM disk and a command line, which its devicetree tells of. A machine for RISC-V
   refuses them.
+- `lemu run`, `debug` and `gdb` take a kernel image, with `--initrd` for its RAM disk and
+  `--append` for its command line, and so does `load` of `lemu serve`, with `initrd` and
+  `append`.
 - `lemu run`, `debug`, `serve` and `gdb` take programs for AArch64 and executions
   of them that were saved. `--machine` names a board of the instruction set of the
   program; for AArch64 there is `virt`. `--harts`, `--turns` and `--seed` are for

@@ -27,6 +27,7 @@ use std::{
 #[command(after_help = format!("{}\nExamples:
   lemu run hello-riscv32-nemu.elf
   lemu run amtest-riscv32-nemu.bin --args k --screen
+  lemu run Image --initrd initrd.cpio --append console=ttyAMA0
   lemu run snake-riscv32-nemu.elf --limit 200M --screenshot snake.png", load::boards()))]
 pub struct Options {
     #[command(flatten)]
