@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories = ["command-line-utilities", "emulators", "development-tools::debugging"]
-description = "Run and debug RISC-V programs from the command line, forwards and backwards"
+description = "Run and debug RISC-V and AArch64 programs from the command line, forwards and backwards"
 # The tests run programs that the repository keeps in `web/programs` and `studio/demo`.
 exclude = ["/tests"]
 

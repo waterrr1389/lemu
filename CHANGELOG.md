@@ -6,6 +6,8 @@ may change the interface.
 
 ## Unreleased
 
+## 0.3.0 *Loop 1* - 2027-01-01
+
 ### Added
 
 A machine for AArch64, `lemu::aarch64`:

@@ -4,16 +4,16 @@ exclude = ["studio", "bindings/python"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/waterrr1389/lemu"
-keywords = ["riscv", "emulator", "debugger", "deterministic", "difftest"]
+keywords = ["riscv", "aarch64", "emulator", "debugger", "difftest"]
 
 # One place for the version that the published packages require of the library.
 [workspace.dependencies]
-lemu = { package = "lemu-emulator", version = "0.2.0", path = "crates/lemu" }
+lemu = { package = "lemu-emulator", version = "0.3.0", path = "crates/lemu" }
 
 # The compiler arranges the main loop of the interpreter better if it sees all of a
 # package at once: 4 to 7 % fewer host instructions in most programs. A rebuild takes
