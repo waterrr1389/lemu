@@ -26,6 +26,8 @@ jobs:
     timeout-minutes: 300
     strategy:
       fail-fast: false
+      # Leaves runners to other workflows, which would wait for hours otherwise.
+      max-parallel: 10
       matrix:
         rounding: [-rnear_even, -rminMag, -rmin, -rmax]
         shard: [
