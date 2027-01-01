@@ -17,7 +17,7 @@ LeMU 是一个将计算机表示为普通值的库。机器可以在任意指令
 
 RISC-V 的支持范围：RV32 与 RV64；IMAFDC、Zicsr 与 Zifencei；机器模式、监管模式与用户模式；Sv32 与 Sv39 地址转换；物理内存保护；异常与中断；最多八个 hart。可运行 xv6、Linux 和 Alpine Linux，单个或多个 hart 均可。
 
-AArch64 的支持范围：Armv8.0 的整数指令以及 CRC32 与 LSE；向量寄存器的加载与存储；EL0 与 EL1；4 KiB 页的地址转换；异常、Generic Timer 与 GICv2 或 GICv3 的中断；最多八个 hart。可运行 xv6 的移植版和[一个小型 Linux](/crates/lemu/tests/aarch64-linux/README.md)，单个或多个 hart 均可。
+AArch64 的支持范围：Armv8.0 的整数指令以及 CRC32 与 LSE；Armv8.0 的浮点与 Advanced SIMD；EL0 与 EL1；4 KiB 页的地址转换；异常、Generic Timer 与 GICv2 或 GICv3 的中断；最多八个 hart。可运行 xv6 的移植版、[一个小型 Linux](/crates/lemu/tests/aarch64-linux/README.md) 和 [Alpine Linux](/crates/lemu/tests/aarch64-alpine/README.md)，单个或多个 hart 均可。
 
 > **状态。** 各组件均已可用。1.0 之前接口可能变更。库和命令行工具已在 Linux 和 macOS 上经过测试，其他组件仅在 Linux 上经过测试。参见[限制](#限制)。
 
@@ -64,7 +64,7 @@ AArch64 程序为 ELF 文件或 Linux 内核的 `Image`。其机器为 `virt`，
 lemu run Image --initrd initrd.cpio --append console=ttyAMA0
 ```
 
-仓库提供 RISC-V 的 [Linux](/crates/lemu/tests/linux/README.md) 和 [Alpine Linux](/crates/lemu/tests/alpine/README.md)，以及 [AArch64 的 Linux](/crates/lemu/tests/aarch64-linux/README.md) 的构建脚本。`lemu nemu` 接受 NEMU 的命令行选项，可在 AM 的 Makefile 中替代 NEMU，参见 [workbench/README.md](/workbench/README.md)。
+仓库提供 RISC-V 的 [Linux](/crates/lemu/tests/linux/README.md) 和 [Alpine Linux](/crates/lemu/tests/alpine/README.md)，以及 AArch64 的 [Linux](/crates/lemu/tests/aarch64-linux/README.md) 和 [Alpine Linux](/crates/lemu/tests/aarch64-alpine/README.md) 的构建脚本。`lemu nemu` 接受 NEMU 的命令行选项，可在 AM 的 Makefile 中替代 NEMU，参见 [workbench/README.md](/workbench/README.md)。
 
 ## 调试
 
@@ -219,7 +219,7 @@ cargo test --release --test long_run -- --ignored --nocapture
 - 不支持 RISC-V 的向量扩展。
 - 不支持网络设备。
 - 网页只支持一个 hart。
-- 在 AArch64 的浮点和 Advanced SIMD 中，目前只支持加载与存储。其余部分已在计划中：标量浮点，以及向量的算术运算、重排和转换。在此之前，Linux 发行版的程序无法运行。
+- 在 Armv8.0 的可选特性和后续版本的特性中，AArch64 只支持 CRC32 与 LSE，因此没有加密指令、半精度算术运算和 SVE。
 - `lemu nemu` 和差分测试仅支持 RISC-V。
 - 不支持 Windows。
 

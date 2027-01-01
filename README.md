@@ -33,10 +33,11 @@ protection; traps and interrupts; up to eight harts. xv6, Linux and Alpine Linux
 run on it, with one hart or several.
 
 Supported for AArch64: the integer instructions of Armv8.0 with CRC32 and LSE;
-the loads and stores of vector registers; EL0 and EL1; address translation with
+floating point and Advanced SIMD of Armv8.0; EL0 and EL1; address translation with
 pages of 4 KiB; exceptions, the Generic Timer and the interrupts of a GICv2 or a
-GICv3; up to eight harts. A port of xv6 and
-[a small Linux](/crates/lemu/tests/aarch64-linux/README.md) run on it, with one
+GICv3; up to eight harts. A port of xv6,
+[a small Linux](/crates/lemu/tests/aarch64-linux/README.md) and
+[Alpine Linux](/crates/lemu/tests/aarch64-alpine/README.md) run on it, with one
 hart or several.
 
 > **Status.** All components are usable. Interfaces may change before 1.0. The
@@ -101,7 +102,8 @@ lemu run Image --initrd initrd.cpio --append console=ttyAMA0
 
 Scripts to build [Linux](/crates/lemu/tests/linux/README.md) and
 [Alpine Linux](/crates/lemu/tests/alpine/README.md) for RISC-V, and
-[Linux for AArch64](/crates/lemu/tests/aarch64-linux/README.md), are included. `lemu nemu`
+[Linux](/crates/lemu/tests/aarch64-linux/README.md) and
+[Alpine Linux](/crates/lemu/tests/aarch64-alpine/README.md) for AArch64, are included. `lemu nemu`
 accepts the options of NEMU and can replace it in the Makefiles of AM; see
 [workbench/README.md](/workbench/README.md).
 
@@ -291,9 +293,9 @@ cargo test --release --test long_run -- --ignored --nocapture
 - No vector extension for RISC-V.
 - No network device.
 - The web page knows only one hart.
-- For AArch64, only the loads and stores of floating point and Advanced SIMD. The
-  rest is planned: scalar floating point, and the arithmetic, permutations and
-  conversions of vectors. Until then the programs of Linux distributions do not run.
+- For AArch64, of what Armv8.0 leaves optional and of later versions, only CRC32 and
+  LSE. So there are no cryptographic instructions, no arithmetic in half precision
+  and no SVE.
 - `lemu nemu` and differential testing are for RISC-V only.
 - Windows is not supported.
 

@@ -17,7 +17,7 @@ LeMU は、コンピュータを通常の値として表現するライブラリ
 
 RISC-V の対応範囲は、RV32 と RV64、IMAFDC、Zicsr、Zifencei、マシンモード、スーパーバイザモード、ユーザモード、Sv32 と Sv39 のアドレス変換、物理メモリ保護、トラップと割り込み、最大 8 つの hart です。xv6、Linux、Alpine Linux が、1 つまたは複数の hart で動作します。
 
-AArch64 の対応範囲は、Armv8.0 の整数命令と CRC32、LSE、ベクトルレジスタのロードとストア、EL0 と EL1、4 KiB ページのアドレス変換、例外、Generic Timer、GICv2 または GICv3 の割り込み、最大 8 つの hart です。xv6 の移植版と[小さな Linux](/crates/lemu/tests/aarch64-linux/README.md)が、1 つまたは複数の hart で動作します。
+AArch64 の対応範囲は、Armv8.0 の整数命令と CRC32、LSE、Armv8.0 の浮動小数点と Advanced SIMD、EL0 と EL1、4 KiB ページのアドレス変換、例外、Generic Timer、GICv2 または GICv3 の割り込み、最大 8 つの hart です。xv6 の移植版、[小さな Linux](/crates/lemu/tests/aarch64-linux/README.md)、[Alpine Linux](/crates/lemu/tests/aarch64-alpine/README.md) が、1 つまたは複数の hart で動作します。
 
 > **開発状況。** すべてのコンポーネントが利用可能です。1.0 より前はインターフェースが変更される場合があります。ライブラリとコマンドラインは Linux と macOS で、その他のコンポーネントは Linux のみでテストしています。[制限事項](#制限事項)を参照してください。
 
@@ -64,7 +64,7 @@ AArch64 向けのプログラムは、ELF ファイルまたは Linux カーネ�
 lemu run Image --initrd initrd.cpio --append console=ttyAMA0
 ```
 
-RISC-V 向けの [Linux](/crates/lemu/tests/linux/README.md) と [Alpine Linux](/crates/lemu/tests/alpine/README.md)、および [AArch64 向けの Linux](/crates/lemu/tests/aarch64-linux/README.md) をビルドするスクリプトが含まれています。`lemu nemu` は NEMU のオプションを受け付け、AM の Makefile で NEMU の代わりに使用できます。詳細は [workbench/README.md](/workbench/README.md) を参照してください。
+RISC-V 向けの [Linux](/crates/lemu/tests/linux/README.md) と [Alpine Linux](/crates/lemu/tests/alpine/README.md)、および AArch64 向けの [Linux](/crates/lemu/tests/aarch64-linux/README.md) と [Alpine Linux](/crates/lemu/tests/aarch64-alpine/README.md) をビルドするスクリプトが含まれています。`lemu nemu` は NEMU のオプションを受け付け、AM の Makefile で NEMU の代わりに使用できます。詳細は [workbench/README.md](/workbench/README.md) を参照してください。
 
 ## デバッグ
 
@@ -219,7 +219,7 @@ cargo test --release --test long_run -- --ignored --nocapture
 - RISC-V のベクトル拡張には対応していません。
 - ネットワークデバイスには対応していません。
 - Web ページで使える hart は 1 つだけです。
-- AArch64 では、浮動小数点と Advanced SIMD のうち、ロードとストアのみに対応しています。スカラー浮動小数点命令と、ベクトルの算術演算、並べ替え、変換は今後対応する予定です。それまでは、Linux ディストリビューションのプログラムは動作しません。
+- AArch64 では、Armv8.0 で任意とされている機能とそれ以降のバージョンの機能のうち、CRC32 と LSE のみに対応しています。そのため、暗号命令、半精度の算術演算、SVE はありません。
 - `lemu nemu` と差分テストは RISC-V のみに対応しています。
 - Windows には対応していません。
 
