@@ -4,7 +4,7 @@
 use super::{
     inst::{Alu, Exception, Inst, Jump, Op, Update, Width},
     machine::{FIRST_VECTOR, REGISTERS, SP},
-    semantics::{Hart, Made, Way, execute_any},
+    semantics::{Elements, Hart, Made, Way, execute_any},
     sysreg::{
         CURRENT_EL, ELR, ICC_HPPIR0, ICC_HPPIR1, ICC_IAR0, ICC_IAR1, ICC_RPR, NZCV, PAR, SP_EL0,
         SP_EL1, SPSEL, SPSR,
@@ -325,6 +325,29 @@ impl Hart for Tracker<'_> {
     ) -> Result<(), Stopped> {
         for value in &values {
             self.store_number(size, value);
+        }
+        Ok(())
+    }
+    fn load_elements(
+        &mut self,
+        _: Value,
+        size: u8,
+        count: usize,
+    ) -> Result<Elements<Value>, Stopped> {
+        Ok(std::array::from_fn(|i| match i < count {
+            true => self.load_number(size),
+            false => self.constant(0),
+        }))
+    }
+    fn store_elements(
+        &mut self,
+        _: Value,
+        size: u8,
+        count: usize,
+        elements: Elements<Value>,
+    ) -> Result<(), Stopped> {
+        for element in &elements[..count] {
+            self.store_number(size, element);
         }
         Ok(())
     }

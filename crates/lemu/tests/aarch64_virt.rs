@@ -249,6 +249,17 @@ fn a_load_waits_for_an_answer_from_outside() {
     vector.step().unwrap();
     assert_eq!((vector.register(32), vector.register(33)), (7, 8));
 
+    // A structure is as many numbers as it has elements.
+    let mut lanes = machine(&[0x0d60_9020]); // ld2 {v0.s-v1.s}[1], [x1]
+    allow_vectors(&mut lanes);
+    assert_stops(&mut lanes, waits(OUTSIDE, 4));
+    assert!(lanes.send(Input::Answer(7)));
+    assert_stops(&mut lanes, waits(OUTSIDE + 4, 4));
+    assert!(lanes.send(Input::Answer(8)));
+    lanes.step().unwrap();
+    let halves = [32, 33, 34, 35].map(|index| lanes.register(index));
+    assert_eq!(halves, [7 << 32, 0, 8 << 32, 0]);
+
     // Half of it can be in RAM.
     let mut half = machine(&[LDP]);
     half.set_register(1, EDGE);

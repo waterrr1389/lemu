@@ -3,8 +3,8 @@
 
 use super::{
     inst::{
-        Alu, Barrier, Format, Inst, Jump, Mode, Modifier, Op, Other, Rest, Second, Shift, Update,
-        Width,
+        Alu, Barrier, Format, Inst, Jump, Lanes, Mode, Modifier, Op, Other, Rest, Second, Shift,
+        Update, Width,
     },
     sysreg,
 };
@@ -395,6 +395,22 @@ impl Inst {
         }
     }
 
+    /// The registers of a structure with their lanes: two or more as a range.
+    fn structure(&self, lanes: Lanes) -> String {
+        let size = self.element_size();
+        let letter = ["b", "h", "s", "d"][size.trailing_zeros() as usize];
+        let (count, lane) = match lanes {
+            Lanes::One { .. } => (String::new(), format!("[{}]", self.lane())),
+            _ => ((self.register_size() / size).to_string(), String::new()),
+        };
+        let name = |register| format!("v{register}.{count}{letter}");
+        let first = name(self.rd);
+        match self.structure_registers().skip(1).last() {
+            Some(last) => format!("{{{first}-{}}}{lane}", name(last)),
+            None => format!("{{{first}}}{lane}"),
+        }
+    }
+
     /// The instruction as the table names it. `label` is the address that it
     /// refers to, if it does.
     fn plain(&self, label: &str) -> String {
@@ -460,6 +476,15 @@ impl Inst {
                 let width = holds(self.op.size());
                 let [next_m, next_d] = [self.rm, self.rd].map(|r| register(r + 1, width));
                 format!("{rm}, {next_m}, {rd}, {next_d}, [{rn}]")
+            }
+            Format::Structure => {
+                let structure = self.op.structure().expect("the row has this format");
+                let registers = self.structure(structure.lanes);
+                match (structure.moves_base, self.rm) {
+                    (false, _) => format!("{registers}, [{rn}]"),
+                    (true, 31) => format!("{registers}, [{rn}], #{imm}"),
+                    (true, _) => format!("{registers}, [{rn}], {rm}"),
+                }
             }
         };
         format!("{} {operands}", encoding.name)
@@ -664,6 +689,9 @@ mod tests {
             (0xf8e1_0040, "ldaddal x1, x0, [x2]"),
             (0xb821_001f, "stadd w1, [x0]"),
             (0x4820_7c42, "casp x0, x1, x2, x3, [x2]"),
+            (0x4cdf_005d, "ld4 {v29.16b-v0.16b}, [x2], #64"),
+            (0x4d40_0401, "ld1 {v1.b}[9], [x0]"),
+            (0x4de1_cc02, "ld2r {v2.2d-v3.2d}, [x0], x1"),
             (0x1000_0060, "adr x0, 0x8000000c"),
             (0xb000_0001, "adrp x1, 0x80001000"),
             (0x5800_0042, "ldr x2, 0x80000008"),

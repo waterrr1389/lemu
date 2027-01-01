@@ -196,6 +196,35 @@ pub enum Update {
     Swap,
 }
 
+/// Which lanes of its registers a load or store of structures is about, and how these
+/// follow each other in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lanes {
+    /// All of them, one register after the other.
+    InOrder,
+    /// All of them. First comes the lowest lane of each register, then the next one.
+    InTurns,
+    /// One lane of each register, whose number is in [`Inst::amount`]. The others stay.
+    One {
+        /// Its size: 1, 2, 4 or 8.
+        size: u8,
+    },
+    /// Every lane of a register gets the same element, of which each register has one.
+    Every,
+}
+
+/// A structure in memory: elements of the same size for some vector registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Structure {
+    /// How many registers, from 1 to 4. V0 follows V31.
+    pub registers: u8,
+    /// Where its elements are in them.
+    pub lanes: Lanes,
+    /// Whether `rn` gets `rm` added after the access, or the immediate if `rm` is 31:
+    /// post-indexed.
+    pub moves_base: bool,
+}
+
 /// What an instruction does. Sizes are in bytes.
 ///
 /// Number 31 names the zero register, except where [`Op::rd_is_sp`] and
@@ -421,6 +450,13 @@ pub enum Op {
         /// Where in memory.
         mode: Mode,
     },
+    /// The vector registers from `rd` on get a structure from memory at `rn`. If it has
+    /// other lanes than [`Lanes::One`], and only 8 bytes of each register are used, the
+    /// bytes above get zeros.
+    LoadStructure(Structure),
+    /// Memory at `rn` gets a structure from the vector registers from `rd` on, never of
+    /// [`Lanes::Every`].
+    StoreStructure(Structure),
     /// Says that memory will be needed, which has no effect here. `rd` is the
     /// kind of access.
     Prefetch,
@@ -502,7 +538,7 @@ impl Op {
     }
 
     /// Bytes that it moves between memory and one register, by which offsets
-    /// are scaled.
+    /// are scaled. Structures have elements instead, see [`Inst::element_size`].
     pub(super) const fn size(self) -> u8 {
         match self {
             Self::Load { size, .. }
@@ -520,6 +556,14 @@ impl Op {
             | Self::CompareSwap { size, .. }
             | Self::Atomic { size, .. } => size,
             _ => 8,
+        }
+    }
+
+    /// The structure that it loads or stores, if it does.
+    pub const fn structure(self) -> Option<Structure> {
+        match self {
+            Self::LoadStructure(structure) | Self::StoreStructure(structure) => Some(structure),
+            _ => None,
         }
     }
 
@@ -551,6 +595,8 @@ impl Op {
             | Self::StoreVector { .. }
             | Self::LoadVectorPair { .. }
             | Self::StoreVectorPair { .. }
+            | Self::LoadStructure(_)
+            | Self::StoreStructure(_)
             | Self::Prefetch
             | Self::LoadAcquire { .. }
             | Self::StoreRelease { .. }
@@ -648,6 +694,9 @@ pub enum Format {
     StatusPair,
     /// `rm, rm + 1, rd, rd + 1, [rn]`
     SwapPair,
+    /// `{registers}, [rn]`, and behind it what is added to `rn`. The registers are
+    /// written with their lanes, or with the number of one.
+    Structure,
 }
 
 /// One row of the table.
@@ -675,16 +724,21 @@ pub struct Inst {
     pub rd: u8,
     /// Number of `Rn`, the first operand or the base of an address.
     pub rn: u8,
-    /// Number of `Rm`, the second operand, or `Rs`, the operand of an atomic
-    /// function or the status of an exclusive store.
+    /// Number of `Rm`, the second operand or what is added to the base behind a
+    /// structure, or `Rs`, the operand of an atomic function or the status of an
+    /// exclusive store.
     pub rm: u8,
     /// Number of `Ra`, the third operand, or `Rt2`, the second register that is
     /// loaded or stored.
     pub ra: u8,
     /// The immediate in its final form: scaled, shifted, expanded, and
-    /// sign-extended to 64 bits. An operand of 32 bits has zeros above.
+    /// sign-extended to 64 bits. An operand of 32 bits has zeros above. Of a structure
+    /// it is the size.
     pub imm: u64,
-    /// A second, small number: an amount to shift by, or see [`Op`].
+    /// A second, small number: an amount to shift by, or see [`Op`]. Of a structure it
+    /// has the number of a lane in bits 3 to 0, the binary logarithm of the size of an
+    /// element in bits 5 and 4, and in bit 6 whether 16 bytes of each register are used,
+    /// or 8.
     pub amount: u8,
     /// A condition as the Arm manual numbers them, from 0 to 15.
     pub cond: u8,
@@ -766,6 +820,33 @@ const fn store_vectors(size: u8, mode: Mode) -> Op {
     Op::StoreVectorPair { size, mode }
 }
 
+const fn load_structure(registers: u8, lanes: Lanes) -> Op {
+    Op::LoadStructure(Structure {
+        registers,
+        lanes,
+        moves_base: false,
+    })
+}
+
+const fn store_structure(registers: u8, lanes: Lanes) -> Op {
+    Op::StoreStructure(Structure {
+        registers,
+        lanes,
+        moves_base: false,
+    })
+}
+
+/// A load or store of a structure that changes its base.
+const fn moving(mut op: Op) -> Op {
+    match &mut op {
+        Op::LoadStructure(structure) | Op::StoreStructure(structure) => {
+            structure.moves_base = true;
+        }
+        _ => panic!("no structure"),
+    }
+    op
+}
+
 /// A load or store of [`Mode::Offset`] with the rights of EL0.
 const fn unprivileged(mut op: Op) -> Op {
     match &mut op {
@@ -821,6 +902,15 @@ const PAIR: u32 = 0xffc0_0000;
 /// Without `Rs` and `Rt2`: where there is none, these bits should be 1.
 const EXCLUSIVE: u32 = 0xffe0_8000;
 const LSE: u32 = 0xffe0_fc00;
+/// A structure of all lanes, or of one element for all of them, and one of a lane of
+/// each size. In the words that these leave out, `S` and `size` select no lane.
+const LANES: u32 = 0xbfff_f000;
+const LANE_B: u32 = 0xbfff_e000;
+const LANE_H: u32 = 0xbfff_e400;
+const LANE_S: u32 = 0xbfff_ec00;
+const LANE_D: u32 = 0xbfff_fc00;
+/// What is left of each of these where there is `Rm`. Elsewhere its bits have to be 0.
+const WITH_RM: u32 = !(31 << 16);
 const ALL: u32 = u32::MAX;
 
 /// Every instruction, in groups as the Arm manual has them.
@@ -829,7 +919,7 @@ pub static TABLE: &[Encoding] = ROWS;
 /// The same as a constant, from which code can be made for each row.
 #[rustfmt::skip]
 pub(super) const ROWS: &[Encoding] = {
-    use {Alu::*, Format::*, Mode::*, Other::*, Rest::*, Second::*, Shift::*, Width::*};
+    use {Alu::*, Format::*, Lanes::*, Mode::*, Other::*, Rest::*, Second::*, Shift::*, Width::*};
     const PLAIN: Order = order(false, false);
     const A: Order = order(true, false);
     const L: Order = order(false, true);
@@ -1391,6 +1481,108 @@ pub(super) const ROWS: &[Encoding] = {
         row("ldp",       PAIR, 0x6dc0_0000, Pair, load_vectors(8, Before)),
         row("stp",       PAIR, 0xad80_0000, Pair, store_vectors(16, Before)),
         row("ldp",       PAIR, 0xadc0_0000, Pair, load_vectors(16, Before)),
+
+        // Loads and stores of structures.
+        row("st4",       LANES, 0x0c00_0000, Structure, store_structure(4, InTurns)),
+        row("st1",       LANES, 0x0c00_2000, Structure, store_structure(4, InOrder)),
+        row("st3",       LANES, 0x0c00_4000, Structure, store_structure(3, InTurns)),
+        row("st1",       LANES, 0x0c00_6000, Structure, store_structure(3, InOrder)),
+        row("st1",       LANES, 0x0c00_7000, Structure, store_structure(1, InOrder)),
+        row("st2",       LANES, 0x0c00_8000, Structure, store_structure(2, InTurns)),
+        row("st1",       LANES, 0x0c00_a000, Structure, store_structure(2, InOrder)),
+        row("ld4",       LANES, 0x0c40_0000, Structure, load_structure(4, InTurns)),
+        row("ld1",       LANES, 0x0c40_2000, Structure, load_structure(4, InOrder)),
+        row("ld3",       LANES, 0x0c40_4000, Structure, load_structure(3, InTurns)),
+        row("ld1",       LANES, 0x0c40_6000, Structure, load_structure(3, InOrder)),
+        row("ld1",       LANES, 0x0c40_7000, Structure, load_structure(1, InOrder)),
+        row("ld2",       LANES, 0x0c40_8000, Structure, load_structure(2, InTurns)),
+        row("ld1",       LANES, 0x0c40_a000, Structure, load_structure(2, InOrder)),
+        row("st1",       LANE_B, 0x0d00_0000, Structure, store_structure(1, One { size: 1 })),
+        row("st3",       LANE_B, 0x0d00_2000, Structure, store_structure(3, One { size: 1 })),
+        row("st1",       LANE_H, 0x0d00_4000, Structure, store_structure(1, One { size: 2 })),
+        row("st3",       LANE_H, 0x0d00_6000, Structure, store_structure(3, One { size: 2 })),
+        row("st1",       LANE_S, 0x0d00_8000, Structure, store_structure(1, One { size: 4 })),
+        row("st1",       LANE_D, 0x0d00_8400, Structure, store_structure(1, One { size: 8 })),
+        row("st3",       LANE_S, 0x0d00_a000, Structure, store_structure(3, One { size: 4 })),
+        row("st3",       LANE_D, 0x0d00_a400, Structure, store_structure(3, One { size: 8 })),
+        row("st2",       LANE_B, 0x0d20_0000, Structure, store_structure(2, One { size: 1 })),
+        row("st4",       LANE_B, 0x0d20_2000, Structure, store_structure(4, One { size: 1 })),
+        row("st2",       LANE_H, 0x0d20_4000, Structure, store_structure(2, One { size: 2 })),
+        row("st4",       LANE_H, 0x0d20_6000, Structure, store_structure(4, One { size: 2 })),
+        row("st2",       LANE_S, 0x0d20_8000, Structure, store_structure(2, One { size: 4 })),
+        row("st2",       LANE_D, 0x0d20_8400, Structure, store_structure(2, One { size: 8 })),
+        row("st4",       LANE_S, 0x0d20_a000, Structure, store_structure(4, One { size: 4 })),
+        row("st4",       LANE_D, 0x0d20_a400, Structure, store_structure(4, One { size: 8 })),
+        row("ld1",       LANE_B, 0x0d40_0000, Structure, load_structure(1, One { size: 1 })),
+        row("ld3",       LANE_B, 0x0d40_2000, Structure, load_structure(3, One { size: 1 })),
+        row("ld1",       LANE_H, 0x0d40_4000, Structure, load_structure(1, One { size: 2 })),
+        row("ld3",       LANE_H, 0x0d40_6000, Structure, load_structure(3, One { size: 2 })),
+        row("ld1",       LANE_S, 0x0d40_8000, Structure, load_structure(1, One { size: 4 })),
+        row("ld1",       LANE_D, 0x0d40_8400, Structure, load_structure(1, One { size: 8 })),
+        row("ld3",       LANE_S, 0x0d40_a000, Structure, load_structure(3, One { size: 4 })),
+        row("ld3",       LANE_D, 0x0d40_a400, Structure, load_structure(3, One { size: 8 })),
+        row("ld1r",      LANES, 0x0d40_c000, Structure, load_structure(1, Every)),
+        row("ld3r",      LANES, 0x0d40_e000, Structure, load_structure(3, Every)),
+        row("ld2",       LANE_B, 0x0d60_0000, Structure, load_structure(2, One { size: 1 })),
+        row("ld4",       LANE_B, 0x0d60_2000, Structure, load_structure(4, One { size: 1 })),
+        row("ld2",       LANE_H, 0x0d60_4000, Structure, load_structure(2, One { size: 2 })),
+        row("ld4",       LANE_H, 0x0d60_6000, Structure, load_structure(4, One { size: 2 })),
+        row("ld2",       LANE_S, 0x0d60_8000, Structure, load_structure(2, One { size: 4 })),
+        row("ld2",       LANE_D, 0x0d60_8400, Structure, load_structure(2, One { size: 8 })),
+        row("ld4",       LANE_S, 0x0d60_a000, Structure, load_structure(4, One { size: 4 })),
+        row("ld4",       LANE_D, 0x0d60_a400, Structure, load_structure(4, One { size: 8 })),
+        row("ld2r",      LANES, 0x0d60_c000, Structure, load_structure(2, Every)),
+        row("ld4r",      LANES, 0x0d60_e000, Structure, load_structure(4, Every)),
+        row("st4",       LANES & WITH_RM, 0x0c80_0000, Structure, moving(store_structure(4, InTurns))),
+        row("st1",       LANES & WITH_RM, 0x0c80_2000, Structure, moving(store_structure(4, InOrder))),
+        row("st3",       LANES & WITH_RM, 0x0c80_4000, Structure, moving(store_structure(3, InTurns))),
+        row("st1",       LANES & WITH_RM, 0x0c80_6000, Structure, moving(store_structure(3, InOrder))),
+        row("st1",       LANES & WITH_RM, 0x0c80_7000, Structure, moving(store_structure(1, InOrder))),
+        row("st2",       LANES & WITH_RM, 0x0c80_8000, Structure, moving(store_structure(2, InTurns))),
+        row("st1",       LANES & WITH_RM, 0x0c80_a000, Structure, moving(store_structure(2, InOrder))),
+        row("ld4",       LANES & WITH_RM, 0x0cc0_0000, Structure, moving(load_structure(4, InTurns))),
+        row("ld1",       LANES & WITH_RM, 0x0cc0_2000, Structure, moving(load_structure(4, InOrder))),
+        row("ld3",       LANES & WITH_RM, 0x0cc0_4000, Structure, moving(load_structure(3, InTurns))),
+        row("ld1",       LANES & WITH_RM, 0x0cc0_6000, Structure, moving(load_structure(3, InOrder))),
+        row("ld1",       LANES & WITH_RM, 0x0cc0_7000, Structure, moving(load_structure(1, InOrder))),
+        row("ld2",       LANES & WITH_RM, 0x0cc0_8000, Structure, moving(load_structure(2, InTurns))),
+        row("ld1",       LANES & WITH_RM, 0x0cc0_a000, Structure, moving(load_structure(2, InOrder))),
+        row("st1",       LANE_B & WITH_RM, 0x0d80_0000, Structure, moving(store_structure(1, One { size: 1 }))),
+        row("st3",       LANE_B & WITH_RM, 0x0d80_2000, Structure, moving(store_structure(3, One { size: 1 }))),
+        row("st1",       LANE_H & WITH_RM, 0x0d80_4000, Structure, moving(store_structure(1, One { size: 2 }))),
+        row("st3",       LANE_H & WITH_RM, 0x0d80_6000, Structure, moving(store_structure(3, One { size: 2 }))),
+        row("st1",       LANE_S & WITH_RM, 0x0d80_8000, Structure, moving(store_structure(1, One { size: 4 }))),
+        row("st1",       LANE_D & WITH_RM, 0x0d80_8400, Structure, moving(store_structure(1, One { size: 8 }))),
+        row("st3",       LANE_S & WITH_RM, 0x0d80_a000, Structure, moving(store_structure(3, One { size: 4 }))),
+        row("st3",       LANE_D & WITH_RM, 0x0d80_a400, Structure, moving(store_structure(3, One { size: 8 }))),
+        row("st2",       LANE_B & WITH_RM, 0x0da0_0000, Structure, moving(store_structure(2, One { size: 1 }))),
+        row("st4",       LANE_B & WITH_RM, 0x0da0_2000, Structure, moving(store_structure(4, One { size: 1 }))),
+        row("st2",       LANE_H & WITH_RM, 0x0da0_4000, Structure, moving(store_structure(2, One { size: 2 }))),
+        row("st4",       LANE_H & WITH_RM, 0x0da0_6000, Structure, moving(store_structure(4, One { size: 2 }))),
+        row("st2",       LANE_S & WITH_RM, 0x0da0_8000, Structure, moving(store_structure(2, One { size: 4 }))),
+        row("st2",       LANE_D & WITH_RM, 0x0da0_8400, Structure, moving(store_structure(2, One { size: 8 }))),
+        row("st4",       LANE_S & WITH_RM, 0x0da0_a000, Structure, moving(store_structure(4, One { size: 4 }))),
+        row("st4",       LANE_D & WITH_RM, 0x0da0_a400, Structure, moving(store_structure(4, One { size: 8 }))),
+        row("ld1",       LANE_B & WITH_RM, 0x0dc0_0000, Structure, moving(load_structure(1, One { size: 1 }))),
+        row("ld3",       LANE_B & WITH_RM, 0x0dc0_2000, Structure, moving(load_structure(3, One { size: 1 }))),
+        row("ld1",       LANE_H & WITH_RM, 0x0dc0_4000, Structure, moving(load_structure(1, One { size: 2 }))),
+        row("ld3",       LANE_H & WITH_RM, 0x0dc0_6000, Structure, moving(load_structure(3, One { size: 2 }))),
+        row("ld1",       LANE_S & WITH_RM, 0x0dc0_8000, Structure, moving(load_structure(1, One { size: 4 }))),
+        row("ld1",       LANE_D & WITH_RM, 0x0dc0_8400, Structure, moving(load_structure(1, One { size: 8 }))),
+        row("ld3",       LANE_S & WITH_RM, 0x0dc0_a000, Structure, moving(load_structure(3, One { size: 4 }))),
+        row("ld3",       LANE_D & WITH_RM, 0x0dc0_a400, Structure, moving(load_structure(3, One { size: 8 }))),
+        row("ld1r",      LANES & WITH_RM, 0x0dc0_c000, Structure, moving(load_structure(1, Every))),
+        row("ld3r",      LANES & WITH_RM, 0x0dc0_e000, Structure, moving(load_structure(3, Every))),
+        row("ld2",       LANE_B & WITH_RM, 0x0de0_0000, Structure, moving(load_structure(2, One { size: 1 }))),
+        row("ld4",       LANE_B & WITH_RM, 0x0de0_2000, Structure, moving(load_structure(4, One { size: 1 }))),
+        row("ld2",       LANE_H & WITH_RM, 0x0de0_4000, Structure, moving(load_structure(2, One { size: 2 }))),
+        row("ld4",       LANE_H & WITH_RM, 0x0de0_6000, Structure, moving(load_structure(4, One { size: 2 }))),
+        row("ld2",       LANE_S & WITH_RM, 0x0de0_8000, Structure, moving(load_structure(2, One { size: 4 }))),
+        row("ld2",       LANE_D & WITH_RM, 0x0de0_8400, Structure, moving(load_structure(2, One { size: 8 }))),
+        row("ld4",       LANE_S & WITH_RM, 0x0de0_a000, Structure, moving(load_structure(4, One { size: 4 }))),
+        row("ld4",       LANE_D & WITH_RM, 0x0de0_a400, Structure, moving(load_structure(4, One { size: 8 }))),
+        row("ld2r",      LANES & WITH_RM, 0x0de0_c000, Structure, moving(load_structure(2, Every))),
+        row("ld4r",      LANES & WITH_RM, 0x0de0_e000, Structure, moving(load_structure(4, Every))),
     ]
 };
 
@@ -1449,7 +1641,7 @@ impl Inst {
     /// optional features are FEAT_CRC32 and FEAT_LSE.
     ///
     /// Of the instructions of floating point and vectors there are only those that load
-    /// and store one register or two; the others count as unallocated.
+    /// and store; the others count as unallocated.
     ///
     /// Words whose behaviour is CONSTRAINED UNPREDICTABLE do decode, such as a
     /// load of the same register twice, and so do system registers, operations
@@ -1709,7 +1901,69 @@ impl Inst {
                 }
                 Self { rd, rn, rm, ..none }
             }
+            Format::Structure => {
+                let Structure {
+                    registers,
+                    lanes,
+                    moves_base,
+                } = op.structure().expect("the row has this format");
+                let (is_whole, size) = (field(raw, 30, 30) as u8, field(raw, 11, 10) as u8);
+                let size = match lanes {
+                    Lanes::One { size } => size.trailing_zeros() as u8,
+                    // A register of one lane has none that could take turns.
+                    Lanes::InTurns if size == 3 && is_whole == 0 => return None,
+                    _ => size,
+                };
+                let lane = match lanes {
+                    // Q, S and size are the place of its first byte, as far as the lane
+                    // has no bits of its own there.
+                    Lanes::One { .. } => (is_whole << 3 | field(raw, 12, 10) as u8) >> size,
+                    _ => 0,
+                };
+                let bytes = match lanes {
+                    Lanes::InOrder | Lanes::InTurns => 8 << is_whole,
+                    Lanes::One { .. } | Lanes::Every => 1 << size,
+                };
+                Self {
+                    rd,
+                    rn,
+                    rm: if moves_base { rm } else { 0 },
+                    imm: u64::from(registers * bytes),
+                    amount: is_whole << 6 | size << 4 | lane,
+                    ..none
+                }
+            }
         })
+    }
+
+    /// The vector registers of the structure that it loads or stores, in their order.
+    /// None if it is another instruction.
+    pub fn structure_registers(&self) -> impl Iterator<Item = u8> + use<> {
+        let (first, structure) = (self.rd, self.op.structure());
+        let count = structure.map_or(0, |structure| structure.registers);
+        (0..count).map(move |i| (first + i) % 32)
+    }
+
+    /// The size of a structure in memory, in bytes, or 0 without one.
+    pub fn structure_size(&self) -> u8 {
+        self.op.structure().map_or(0, |_| self.imm as u8)
+    }
+
+    /// The size of one element of a structure, in bytes, or 0 without one. Each element
+    /// is an access of its own.
+    pub fn element_size(&self) -> u8 {
+        let structure = self.op.structure();
+        structure.map_or(0, |_| 1 << (self.amount >> 4 & 3))
+    }
+
+    /// The number of the lane that a structure of [`Lanes::One`] is about.
+    pub(super) fn lane(&self) -> u8 {
+        self.amount & 15
+    }
+
+    /// The bytes of each register that a structure of other lanes uses: 8 or 16.
+    pub(super) fn register_size(&self) -> u8 {
+        8 << (self.amount >> 6)
     }
 
     /// The row of the [`TABLE`] that it was decoded from.

@@ -356,6 +356,47 @@ fn a_register_of_16_bytes_is_aligned_as_a_whole() {
 }
 
 #[test]
+fn a_structure_is_aligned_by_its_elements() {
+    // `Mem_read` in Arm's Sail model gets the address and the size of one element.
+    let kinds = [DATA | GOOD, DATA | DEVICE | GOOD];
+    for (kind, sctlr, faults) in [(0, 0, false), (1, 0, true), (0, A, true)] {
+        for (raw, element) in [
+            (0x4c40_7802_u32, 4), // ld1 {v2.4s}, [x0]
+            (0x4c00_7802, 4),     // st1 {v2.4s}, [x0]
+            (0x4c40_8402, 2),     // ld2 {v2.8h-v3.8h}, [x0]
+            (0x4c00_0c02, 8),     // st4 {v2.2d-v5.2d}, [x0]
+            (0x0d40_9002, 4),     // ld1 {v2.s}[1], [x0]
+            (0x4d00_9002, 4),     // st1 {v2.s}[3], [x0]
+            (0x4d40_6802, 2),     // ld3 {v2.h-v4.h}[5], [x0]
+            (0x4d40_c802, 4),     // ld1r {v2.4s}, [x0]
+            (0x4d60_ec02, 8),     // ld4r {v2.2d-v5.2d}, [x0]
+        ] {
+            let mut first = machine(&[raw, raw]);
+            map(&mut first, TABLES, PLACE, kinds[kind]);
+            let before = get(&first, "sctlr_el1");
+            set(&mut first, "sctlr_el1", before | sctlr);
+            set(&mut first, "cpacr_el1", FPEN);
+            let misaligned = PLACE + element / 2;
+            let writes = u64::from(raw >> 22 & 1 == 0) << 6;
+            let fault = faults.then_some((0x9600_0021 | writes, misaligned));
+            // Without an aligned access to the page before, and right after one.
+            for earlier in [None, Some(PLACE)] {
+                for (addr, expected) in [(misaligned, fault), (PLACE + element, None)] {
+                    let mut machine = first.clone();
+                    if let Some(addr) = earlier {
+                        machine.set_register(0, addr);
+                        assert_eq!(step(&mut machine), None, "{raw:#x}");
+                    }
+                    machine.set_register(0, addr);
+                    let what = format!("{raw:#x} at {addr:#x} in kind {kind}");
+                    assert_eq!(step(&mut machine), expected, "{what}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn an_access_of_vector_registers_that_faults_changes_nothing() {
     let last = PLACE + PAGE;
     // The instruction, `x0`, and whether it stores. All of them would change `x0`.
@@ -373,6 +414,21 @@ fn an_access_of_vector_registers_that_faults_changes_nothing() {
         (0x3cc1_0402, last - 8, false),  // ldr q2, [x0], #16
         (0x3c81_0c02, last - 24, true),  // str q2, [x0, #16]!
         (0x3c81_0402, last - 8, true),   // str q2, [x0], #16
+        // An element of a structure is the first one in the next page, or lies in both.
+        (0x4cdf_0802, last - 32, false), // ld4 {v2.4s-v5.4s}, [x0], #64
+        (0x4cdf_0802, last - 30, false),
+        (0x4cdf_7402, last - 6, false), // ld1 {v2.8h}, [x0], #16
+        (0x4cdf_7402, last - 7, false),
+        (0x4dff_c802, last - 4, false), // ld2r {v2.4s-v3.4s}, [x0], #8
+        (0x4dff_c802, last - 6, false),
+        (0x0ddf_b002, last - 8, false), // ld3 {v2.s-v4.s}[1], [x0], #12
+        (0x0ddf_b002, last - 9, false),
+        (0x4c9f_0802, last - 32, true), // st4 {v2.4s-v5.4s}, [x0], #64
+        (0x4c9f_0802, last - 30, true),
+        (0x4c9f_ac02, last - 24, true), // st1 {v2.2d-v3.2d}, [x0], #32
+        (0x4c9f_ac02, last - 20, true),
+        (0x4dbf_8002, last - 4, true), // st2 {v2.s-v3.s}[2], [x0], #8
+        (0x4dbf_8002, last - 5, true),
     ] {
         let mut machine = machine(&[raw]);
         set(&mut machine, "cpacr_el1", FPEN);

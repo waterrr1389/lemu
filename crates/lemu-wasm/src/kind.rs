@@ -145,7 +145,9 @@ impl Kind for aarch64::Machine {
             | Op::StoreVector { mode, .. }
             | Op::LoadVectorPair { mode, .. }
             | Op::StoreVectorPair { mode, .. } => mode != Mode::Literal,
-            Op::LoadAcquire { .. }
+            Op::LoadStructure(_)
+            | Op::StoreStructure(_)
+            | Op::LoadAcquire { .. }
             | Op::StoreRelease { .. }
             | Op::LoadExclusive { .. }
             | Op::StoreExclusive { .. }

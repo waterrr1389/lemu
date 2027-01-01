@@ -230,12 +230,13 @@ fn the_last_failure_is_found_with_the_register_that_held_its_address() {
     assert_eq!(later.collect::<Vec<_>>(), [0x5600_ffff]);
 }
 
-#[test]
-fn a_load_of_a_vector_register_that_failed_names_its_base() {
+/// Asks for the cause of the failure of a program whose first instruction is a load from
+/// `x3`, which has no address.
+fn failure_of_a_load(raw: u32) -> String {
     let mut session = Session::open("calls.elf", CALLS, "", None).unwrap();
     let start = session.machine().pc();
     let (vectors, handler) = (0x4000_0000, 0x4000_0200);
-    session.set_word(start, 0x3dc0_0060).unwrap(); // ldr q0, [x3]
+    session.set_word(start, raw).unwrap();
     session.set_word(handler, 0x1400_0000).unwrap(); // b handler
     session
         .edit(Edit::Register {
@@ -256,6 +257,17 @@ fn a_load_of_a_vector_register_that_failed_names_its_base() {
     session.advance(2, FOREVER);
     assert_eq!(session.machine().pc(), handler);
     session.ask_failure();
-    let failure = answer(&mut session);
+    answer(&mut session)
+}
+
+#[test]
+fn a_load_of_a_vector_register_that_failed_names_its_base() {
+    let failure = failure_of_a_load(0x3dc0_0060); // ldr q0, [x3]
+    assert_eq!(failure, r#"{"position":0,"source":{"register":3}}"#);
+}
+
+#[test]
+fn a_load_of_a_structure_that_failed_names_its_base() {
+    let failure = failure_of_a_load(0x4c40_7c60); // ld1 {v0.2d}, [x3]
     assert_eq!(failure, r#"{"position":0,"source":{"register":3}}"#);
 }

@@ -116,6 +116,12 @@ impl Space {
         self.tagged(random, addr)
     }
 
+    /// One near the end of the data. The page behind it is not mapped, where pages are.
+    pub fn last_data(&self, random: &mut Random) -> u64 {
+        let addr = self.window(random) + DATA + DATA_SIZE - 1 - random.below(63);
+        self.tagged(random, addr)
+    }
+
     pub fn tagged(&self, random: &mut Random, addr: u64) -> u64 {
         match random.one_in(8) {
             true => addr << 8 >> 8 | random.next() << 56,

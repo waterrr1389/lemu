@@ -7,8 +7,8 @@
 
 use super::{
     inst::{
-        Alu, Exception, Inst, Jump, Mode, Modifier, Op, Other, ROWS, Rest, Second, Shift, Update,
-        Width,
+        Alu, Exception, Inst, Jump, Lanes, Mode, Modifier, Op, Other, ROWS, Rest, Second, Shift,
+        Structure, Update, Width,
     },
     sysreg::{DAIF, SPSEL},
 };
@@ -36,6 +36,10 @@ pub enum Way {
     /// It is allowed what EL0 is allowed.
     Unprivileged,
 }
+
+/// The elements of a structure as they follow each other in memory, and zeros behind them.
+/// There are at most 64: the bytes of four registers.
+pub type Elements<V> = [V; 64];
 
 /// What instructions act on.
 pub trait Hart {
@@ -110,6 +114,25 @@ pub trait Hart {
         size: u8,
         unit: u8,
         values: [Self::Value; N],
+    ) -> Result<(), Self::Stop>;
+    /// Loads `count` elements of a structure, all of them or none. Each is an access of
+    /// `size` bytes, and aligned by that.
+    ///
+    /// The number is no constant, unlike that of [`load_several`](Self::load_several): with
+    /// a copy for each of them the compiler inlines less of the integer instructions.
+    fn load_elements(
+        &mut self,
+        addr: Self::Value,
+        size: u8,
+        count: usize,
+    ) -> Result<Elements<Self::Value>, Self::Stop>;
+    /// The same for a store.
+    fn store_elements(
+        &mut self,
+        addr: Self::Value,
+        size: u8,
+        count: usize,
+        elements: Elements<Self::Value>,
     ) -> Result<(), Self::Stop>;
     /// Loads one number, or two that are aligned together, and marks the place.
     /// Without a second one its value is zero.
@@ -605,6 +628,18 @@ fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: Op) -> Result<Option<H::Value
             }
             set_base(hart, rn, base);
         }
+        Op::LoadStructure(structure) => {
+            hart.need_vectors()?;
+            let (addr, base) = structure_address(hart, inst, structure)?;
+            load_structure(hart, inst, structure, addr)?;
+            set_base(hart, rn, base);
+        }
+        Op::StoreStructure(structure) => {
+            hart.need_vectors()?;
+            let (addr, base) = structure_address(hart, inst, structure)?;
+            store_structure(hart, inst, structure, addr)?;
+            set_base(hart, rn, base);
+        }
         Op::LoadAcquire { size } => {
             let addr = base(hart, rn)?;
             let value = hart.load(addr, size, Way::Ordered)?;
@@ -722,6 +757,141 @@ fn address<H: Hart>(hart: &mut H, inst: &Inst, mode: Mode) -> Result<Address<H::
         Mode::After => (base, Some(sum)),
         _ => (sum, None),
     })
+}
+
+/// The address of a structure. A register is added to the base behind it, or the size.
+fn structure_address<H: Hart>(
+    hart: &mut H,
+    inst: &Inst,
+    structure: Structure,
+) -> Result<Address<H::Value>, H::Stop> {
+    let base = base(hart, inst.rn)?;
+    if !structure.moves_base {
+        return Ok((base, None));
+    }
+    let offset = match inst.rm {
+        31 => hart.constant(inst.imm),
+        rm => hart.register(rm),
+    };
+    let sum = hart.alu(Alu::Add, Width::X, base.clone(), offset);
+    Ok((base, Some(sum)))
+}
+
+/// Half of a vector register, made of the elements in its lanes, the lowest one first.
+fn joined<H: Hart>(hart: &mut H, size: u8, element: impl Fn(u8) -> H::Value) -> H::Value {
+    fn join<H: Hart, const N: usize>(hart: &mut H, element: impl Fn(u8) -> H::Value) -> H::Value {
+        let elements = std::array::from_fn(|i| element(i as u8));
+        hart.compute(Made::Computed, elements, |elements: [u64; N]| {
+            let lanes = elements.into_iter().rev();
+            lanes.fold(0, |above, element| above << (64 / N) | element)
+        })
+    }
+    match size {
+        1 => join::<H, 8>(hart, element),
+        2 => join::<H, 4>(hart, element),
+        4 => join::<H, 2>(hart, element),
+        _ => hart.compute(Made::Copied, [element(0)], |[element]| element),
+    }
+}
+
+/// Loads a structure into its registers, or changes none of them.
+fn load_structure<H: Hart>(
+    hart: &mut H,
+    inst: &Inst,
+    structure: Structure,
+    addr: H::Value,
+) -> Result<(), H::Stop> {
+    let size = inst.element_size();
+    let count = usize::from(inst.structure_size() / size);
+    let elements = hart.load_elements(addr, size, count)?;
+    let ones = u64::MAX >> (64 - 8 * size);
+    for (i, register) in (0..).zip(inst.structure_registers()) {
+        let first = elements[usize::from(i)].clone();
+        let halves = match structure.lanes {
+            Lanes::InOrder | Lanes::InTurns => [0, 1].map(|half| {
+                if 8 * half >= inst.register_size() {
+                    return hart.constant(0);
+                }
+                let first = half * (8 / size);
+                let element = |lane| elements[element_of(inst, structure, i, first + lane)].clone();
+                joined(hart, size, element)
+            }),
+            Lanes::One { .. } => [0, 1].map(|half| {
+                let (changed, shift) = place_of(inst.lane(), size);
+                let index = 2 * register + half;
+                if half != changed {
+                    return hart.vector(index);
+                }
+                // Nothing is left of the old one.
+                if size == 8 {
+                    return hart.compute(Made::Copied, [first.clone()], |[element]| element);
+                }
+                let operands = [first.clone(), hart.vector(index)];
+                hart.compute(Made::Computed, operands, |[element, old]| {
+                    old & !(ones << shift) | element << shift
+                })
+            }),
+            Lanes::Every => {
+                let made = match size {
+                    8 => Made::Copied,
+                    _ => Made::Computed,
+                };
+                let value = hart.compute(made, [first], |[element]| element * (u64::MAX / ones));
+                let high = match inst.register_size() {
+                    16 => value.clone(),
+                    _ => hart.constant(0),
+                };
+                [value, high]
+            }
+        };
+        set_vectors(hart, register, halves);
+    }
+    Ok(())
+}
+
+/// Stores a structure from its registers, or nothing of it.
+fn store_structure<H: Hart>(
+    hart: &mut H,
+    inst: &Inst,
+    structure: Structure,
+    addr: H::Value,
+) -> Result<(), H::Stop> {
+    let mut elements = std::array::from_fn(|_| hart.constant(0));
+    let size = inst.element_size();
+    let count = usize::from(inst.structure_size() / size);
+    for (i, register) in (0..).zip(inst.structure_registers()) {
+        let lanes = match structure.lanes {
+            Lanes::One { .. } => inst.lane()..inst.lane() + 1,
+            _ => 0..inst.register_size() / size,
+        };
+        for lane in lanes {
+            let (half, shift) = place_of(lane, size);
+            let value = hart.vector(2 * register + half);
+            // A store only takes the low bytes.
+            let made = match shift {
+                0 => Made::Copied,
+                _ => Made::Computed,
+            };
+            elements[element_of(inst, structure, i, lane)] =
+                hart.compute(made, [value], |[v]| v >> shift);
+        }
+    }
+    hart.store_elements(addr, size, count, elements)
+}
+
+/// Which element in memory belongs to a lane of register number `i` of a structure.
+fn element_of(inst: &Inst, structure: Structure, i: u8, lane: u8) -> usize {
+    usize::from(match structure.lanes {
+        Lanes::InOrder => i * (inst.register_size() / inst.element_size()) + lane,
+        Lanes::InTurns => lane * structure.registers + i,
+        Lanes::One { .. } | Lanes::Every => i,
+    })
+}
+
+/// The half of a vector register that has a lane, and the place of its lowest bit there.
+fn place_of(lane: u8, size: u8) -> (u8, u32) {
+    let byte = lane * size;
+    (byte / 8, 8 * u32::from(byte % 8))
 }
 
 #[inline(always)]

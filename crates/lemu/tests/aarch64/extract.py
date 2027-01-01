@@ -31,6 +31,10 @@ CLASSES = {
     "ldstpair_pre",
     "ldstnapair_offs",
     "loadlit",
+    "asisdlse",
+    "asisdlsep",
+    "asisdlso",
+    "asisdlsop",
 }
 
 EVERYTHING = (0, 0)

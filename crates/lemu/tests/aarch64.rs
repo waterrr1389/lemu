@@ -55,7 +55,8 @@ static ENCODINGS: LazyLock<Vec<Encoding>> = LazyLock::new(|| {
 
 /// Why an encoding of Arm's has no row in our table.
 enum Without {
-    /// The row of this other encoding covers it, and does the same.
+    /// The row of this other encoding covers it. It does the same, except that loads and
+    /// stores of structures differ in what is added to the base.
     Inside(&'static str),
     /// It is UNDEFINED at least outside Debug state, which LeMU does not have.
     Undefined,
@@ -88,6 +89,189 @@ const WITHOUT_ROW: &[(&str, Without)] = &[
     ),
     ("STR_BL_ldst_regoff", Without::Inside("STR_B_ldst_regoff")),
     ("LDR_BL_ldst_regoff", Without::Inside("LDR_B_ldst_regoff")),
+    // Behind a structure they add its size to the base, where the others add a register.
+    ("ST4_asisdlsep_I4_i", Without::Inside("ST4_asisdlsep_R4_r")),
+    (
+        "ST1_asisdlsep_I4_i4",
+        Without::Inside("ST1_asisdlsep_R4_r4"),
+    ),
+    ("ST3_asisdlsep_I3_i", Without::Inside("ST3_asisdlsep_R3_r")),
+    (
+        "ST1_asisdlsep_I3_i3",
+        Without::Inside("ST1_asisdlsep_R3_r3"),
+    ),
+    (
+        "ST1_asisdlsep_I1_i1",
+        Without::Inside("ST1_asisdlsep_R1_r1"),
+    ),
+    ("ST2_asisdlsep_I2_i", Without::Inside("ST2_asisdlsep_R2_r")),
+    (
+        "ST1_asisdlsep_I2_i2",
+        Without::Inside("ST1_asisdlsep_R2_r2"),
+    ),
+    ("LD4_asisdlsep_I4_i", Without::Inside("LD4_asisdlsep_R4_r")),
+    (
+        "LD1_asisdlsep_I4_i4",
+        Without::Inside("LD1_asisdlsep_R4_r4"),
+    ),
+    ("LD3_asisdlsep_I3_i", Without::Inside("LD3_asisdlsep_R3_r")),
+    (
+        "LD1_asisdlsep_I3_i3",
+        Without::Inside("LD1_asisdlsep_R3_r3"),
+    ),
+    (
+        "LD1_asisdlsep_I1_i1",
+        Without::Inside("LD1_asisdlsep_R1_r1"),
+    ),
+    ("LD2_asisdlsep_I2_i", Without::Inside("LD2_asisdlsep_R2_r")),
+    (
+        "LD1_asisdlsep_I2_i2",
+        Without::Inside("LD1_asisdlsep_R2_r2"),
+    ),
+    (
+        "ST1_asisdlsop_B1_i1b",
+        Without::Inside("ST1_asisdlsop_BX1_r1b"),
+    ),
+    (
+        "ST3_asisdlsop_B3_i3b",
+        Without::Inside("ST3_asisdlsop_BX3_r3b"),
+    ),
+    (
+        "ST1_asisdlsop_H1_i1h",
+        Without::Inside("ST1_asisdlsop_HX1_r1h"),
+    ),
+    (
+        "ST3_asisdlsop_H3_i3h",
+        Without::Inside("ST3_asisdlsop_HX3_r3h"),
+    ),
+    (
+        "ST1_asisdlsop_S1_i1s",
+        Without::Inside("ST1_asisdlsop_SX1_r1s"),
+    ),
+    (
+        "ST1_asisdlsop_D1_i1d",
+        Without::Inside("ST1_asisdlsop_DX1_r1d"),
+    ),
+    (
+        "ST3_asisdlsop_S3_i3s",
+        Without::Inside("ST3_asisdlsop_SX3_r3s"),
+    ),
+    (
+        "ST3_asisdlsop_D3_i3d",
+        Without::Inside("ST3_asisdlsop_DX3_r3d"),
+    ),
+    (
+        "ST2_asisdlsop_B2_i2b",
+        Without::Inside("ST2_asisdlsop_BX2_r2b"),
+    ),
+    (
+        "ST4_asisdlsop_B4_i4b",
+        Without::Inside("ST4_asisdlsop_BX4_r4b"),
+    ),
+    (
+        "ST2_asisdlsop_H2_i2h",
+        Without::Inside("ST2_asisdlsop_HX2_r2h"),
+    ),
+    (
+        "ST4_asisdlsop_H4_i4h",
+        Without::Inside("ST4_asisdlsop_HX4_r4h"),
+    ),
+    (
+        "ST2_asisdlsop_S2_i2s",
+        Without::Inside("ST2_asisdlsop_SX2_r2s"),
+    ),
+    (
+        "ST2_asisdlsop_D2_i2d",
+        Without::Inside("ST2_asisdlsop_DX2_r2d"),
+    ),
+    (
+        "ST4_asisdlsop_S4_i4s",
+        Without::Inside("ST4_asisdlsop_SX4_r4s"),
+    ),
+    (
+        "ST4_asisdlsop_D4_i4d",
+        Without::Inside("ST4_asisdlsop_DX4_r4d"),
+    ),
+    (
+        "LD1_asisdlsop_B1_i1b",
+        Without::Inside("LD1_asisdlsop_BX1_r1b"),
+    ),
+    (
+        "LD3_asisdlsop_B3_i3b",
+        Without::Inside("LD3_asisdlsop_BX3_r3b"),
+    ),
+    (
+        "LD1_asisdlsop_H1_i1h",
+        Without::Inside("LD1_asisdlsop_HX1_r1h"),
+    ),
+    (
+        "LD3_asisdlsop_H3_i3h",
+        Without::Inside("LD3_asisdlsop_HX3_r3h"),
+    ),
+    (
+        "LD1_asisdlsop_S1_i1s",
+        Without::Inside("LD1_asisdlsop_SX1_r1s"),
+    ),
+    (
+        "LD1_asisdlsop_D1_i1d",
+        Without::Inside("LD1_asisdlsop_DX1_r1d"),
+    ),
+    (
+        "LD3_asisdlsop_S3_i3s",
+        Without::Inside("LD3_asisdlsop_SX3_r3s"),
+    ),
+    (
+        "LD3_asisdlsop_D3_i3d",
+        Without::Inside("LD3_asisdlsop_DX3_r3d"),
+    ),
+    (
+        "LD1R_asisdlsop_R1_i",
+        Without::Inside("LD1R_asisdlsop_RX1_r"),
+    ),
+    (
+        "LD3R_asisdlsop_R3_i",
+        Without::Inside("LD3R_asisdlsop_RX3_r"),
+    ),
+    (
+        "LD2_asisdlsop_B2_i2b",
+        Without::Inside("LD2_asisdlsop_BX2_r2b"),
+    ),
+    (
+        "LD4_asisdlsop_B4_i4b",
+        Without::Inside("LD4_asisdlsop_BX4_r4b"),
+    ),
+    (
+        "LD2_asisdlsop_H2_i2h",
+        Without::Inside("LD2_asisdlsop_HX2_r2h"),
+    ),
+    (
+        "LD4_asisdlsop_H4_i4h",
+        Without::Inside("LD4_asisdlsop_HX4_r4h"),
+    ),
+    (
+        "LD2_asisdlsop_S2_i2s",
+        Without::Inside("LD2_asisdlsop_SX2_r2s"),
+    ),
+    (
+        "LD2_asisdlsop_D2_i2d",
+        Without::Inside("LD2_asisdlsop_DX2_r2d"),
+    ),
+    (
+        "LD4_asisdlsop_S4_i4s",
+        Without::Inside("LD4_asisdlsop_SX4_r4s"),
+    ),
+    (
+        "LD4_asisdlsop_D4_i4d",
+        Without::Inside("LD4_asisdlsop_DX4_r4d"),
+    ),
+    (
+        "LD2R_asisdlsop_R2_i",
+        Without::Inside("LD2R_asisdlsop_RX2_r"),
+    ),
+    (
+        "LD4R_asisdlsop_R4_i",
+        Without::Inside("LD4R_asisdlsop_RX4_r"),
+    ),
     ("DCPS1_DC_exception", Without::Undefined),
     ("DCPS2_DC_exception", Without::Undefined),
     ("DCPS3_DC_exception", Without::Undefined),
@@ -97,7 +281,7 @@ const WITHOUT_ROW: &[(&str, Without)] = &[
 
 #[test]
 fn the_table_has_the_encodings_of_arm() {
-    assert_eq!(ENCODINGS.len(), 556);
+    assert_eq!(ENCODINGS.len(), 706);
     let encoding = |name: &str| ENCODINGS.iter().find(|e| e.name == name).unwrap();
     for (name, why) in WITHOUT_ROW {
         let (mask, bits) = (encoding(name).mask, encoding(name).bits);
@@ -131,7 +315,7 @@ fn the_table_has_the_encodings_of_arm() {
         missing.is_empty() && extra.is_empty(),
         "missing: {missing:#?}\nextra: {extra:#?}"
     );
-    assert_eq!(TABLE.len(), 538, "a row is there twice");
+    assert_eq!(TABLE.len(), 638, "a row is there twice");
 }
 
 /// Every bitmask immediate by its fields `N:immr:imms`, made from what it means:
@@ -222,6 +406,20 @@ const REFUSALS: &[Refusal] = &[
         reason: "CASP with an odd register",
         names: &["_comswappr"],
         refuses: |raw| field(raw, 0, 0) == 1 || field(raw, 16, 16) == 1,
+    },
+    // `decode_ld2_advsimd_mult_aarch64_instrs_memory_vector_multiple_no_wb` and its kin
+    // in Arm's Sail model.
+    Refusal {
+        reason: "structure of several registers with one lane of 64 bits in each",
+        names: &[
+            "LD2_asisdlse",
+            "LD3_asisdlse",
+            "LD4_asisdlse",
+            "ST2_asisdlse",
+            "ST3_asisdlse",
+            "ST4_asisdlse",
+        ],
+        refuses: |raw| field(raw, 30, 30) == 0 && field(raw, 11, 10) == 3,
     },
 ];
 

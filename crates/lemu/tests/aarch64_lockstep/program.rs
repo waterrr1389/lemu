@@ -6,7 +6,7 @@ use crate::{
 };
 use lemu::aarch64::{
     Machine,
-    inst::{Exception, Inst, Mode, Op, TABLE},
+    inst::{Exception, Inst, Mode, Op, Structure, TABLE},
 };
 
 /// Where a program is loaded, out of the way of what QEMU puts into RAM.
@@ -153,7 +153,7 @@ const CONTROLS: &[Control] = &[
         comparable: 3 << 20,
         valid: |_, value| value & !(3 << 20) == 0,
         // A program whose vector instructions are all exceptions does little else.
-        value: Some(|_, random| random.pick(&[0, 1, 2, 3, 3, 3]) << 20),
+        value: Some(|_, random| random.pick(&[0, 1, 2, 3, 3, 3, 3, 3]) << 20),
     },
     Control {
         number: FPCR,
@@ -506,6 +506,7 @@ impl Writer<'_> {
         if random.one_in(24) {
             return raw;
         }
+        let structure_size = Inst::decode(raw).map_or(0, |inst| inst.structure_size());
         let mut put = |at: u32, width: u32, value: u32| {
             let field = ((1 << width) - 1) << at & !row.mask;
             raw = raw & !field | value << at & field;
@@ -549,6 +550,8 @@ impl Writer<'_> {
                 | Op::StoreVector { .. }
                 | Op::LoadVectorPair { .. }
                 | Op::StoreVectorPair { .. }
+                | Op::LoadStructure(_)
+                | Op::StoreStructure(_)
         );
         let destination = row.mask & 31 == 0 && !reads_only && !is_for_vectors;
         if destination {
@@ -595,6 +598,19 @@ impl Writer<'_> {
             | Op::LoadVectorPair { size, mode }
             | Op::StoreVectorPair { size, mode } => {
                 memory(mode, size, false, true);
+            }
+            Op::LoadStructure(Structure { moves_base, .. })
+            | Op::StoreStructure(Structure { moves_base, .. }) => {
+                put(5, 5, pointer);
+                if moves_base {
+                    // Number 31 adds the size. The stack pointer stays a multiple of 16.
+                    let may_add_size = pointer != 31 || structure_size.is_multiple_of(16);
+                    let offset = match may_add_size && random.one_in(2) {
+                        true => 31,
+                        false => random.pick(&OFFSETS),
+                    };
+                    put(16, 5, offset);
+                }
             }
             Op::LoadAcquire { .. } | Op::StoreRelease { .. } => {
                 put(5, 5, pointer);
@@ -668,7 +684,7 @@ impl Writer<'_> {
         let (random, space) = (&mut *self.random, &mut self.space);
         let pointer = random.pick(&POINTERS);
         let register = |random: &mut Random| random.below(16) as u32;
-        match random.below(if space.is_translated() { 14 } else { 7 }) {
+        match random.below(if space.is_translated() { 16 } else { 9 }) {
             // Change what the processor does.
             0 | 1 => {
                 let writable = CONTROLS.iter().filter(|control| control.value.is_some());
@@ -737,8 +753,40 @@ impl Writer<'_> {
                 ]);
                 code
             }
+            // Accesses with an address of their own each: a base that a structure has moved is
+            // often not aligned for what follows. Atomic instructions always need that, and
+            // only one model has them. Behind the end of the data is no page, so a structure
+            // there faults in its first element or in a later one.
+            kind @ (6 | 7) => {
+                let is_atomic = kind == 7 && self.model == Model::A76;
+                let mut code = vec![];
+                for at in [at, at + 8, at + 16] {
+                    let pointer = self.random.pick(&POINTERS[..4]);
+                    let is_last = !is_atomic && self.space.is_translated() && self.random.one_in(2);
+                    let addr = match is_last {
+                        true => self.space.last_data(self.random),
+                        false => self.space.some_data(self.random),
+                    };
+                    let from = self.literal(addr);
+                    let access = loop {
+                        let raw = self.instruction();
+                        let fits = match Inst::decode(raw).map(|inst| inst.op) {
+                            Some(Op::Atomic { .. } | Op::CompareSwap { .. }) => is_atomic,
+                            Some(Op::LoadStructure(structure) | Op::StoreStructure(structure)) => {
+                                !is_atomic && (is_last || structure.moves_base)
+                            }
+                            _ => false,
+                        };
+                        if fits {
+                            break raw & !(31 << 5) | pointer << 5;
+                        }
+                    };
+                    code.extend([ldr_literal(pointer, at, from), access]);
+                }
+                code
+            }
             // Change an entry of a page table.
-            7..=9 => {
+            9..=11 => {
                 let Some((addr, value)) = space.change(random) else {
                     return vec![self.instruction()];
                 };
@@ -751,7 +799,7 @@ impl Writer<'_> {
                 code
             }
             // Go on elsewhere, or with other data.
-            10 | 11 => {
+            12 | 13 => {
                 let register = random.pick(&[19, 20, 21, 22, 25, 26, 30, 31]);
                 let addr = match register {
                     31 => space.some_data(random),
@@ -766,7 +814,7 @@ impl Writer<'_> {
                 }
             }
             // Ask what an address stands for.
-            12 => {
+            14 => {
                 let operation = AT + random.below(4) as u16;
                 let asked = random.pick(&POINTERS[..4]);
                 vec![msr(operation, asked), msr(PAR, register(random)) | 1 << 21]

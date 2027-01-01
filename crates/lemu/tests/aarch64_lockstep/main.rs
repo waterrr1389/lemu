@@ -28,7 +28,7 @@ use lemu::{
     Access, AccessKind, Computer, Observer, OnHart, Stop, Trap,
     aarch64::{
         Config, Machine, disassemble,
-        inst::{Inst, Mode, Op, TABLE},
+        inst::{Inst, Lanes, Mode, Op, Structure, TABLE},
     },
 };
 use program::{
@@ -109,15 +109,27 @@ enum Difference {
     /// then, and here nothing has been stored. Those are several accesses, too.
     ///
     /// Of a pair of vector registers QEMU has stored the first one whatever the fault of
-    /// the second one is. So does the manual, which stores one after the other:
-    /// `execute_aarch64_instrs_memory_pair_simdfp_post_idx` in Arm's Sail model. Such
-    /// memory may change before the exception, and need not.
+    /// the second one is, and of a structure the elements before the one that faults. So
+    /// does the manual, which stores one after the other. In Arm's Sail model these are
+    /// `execute_aarch64_instrs_memory_pair_simdfp_post_idx`, and for structures
+    /// `execute_aarch64_instrs_memory_vector_multiple_no_wb` and
+    /// `execute_aarch64_instrs_memory_vector_single_no_wb`. Such memory may change before
+    /// the exception, and need not.
     HalfStored,
     /// The second register of a load of two vector registers faults. QEMU has changed
     /// the first one by then. The manual changes both after both loads: the same
     /// function in the Sail model. Everything but the first register is compared, and
     /// QEMU gets that from here.
+    ///
+    /// Of a structure an element behind the first one faults. QEMU has changed registers by
+    /// then, and so has the manual, which writes each element before it loads the next:
+    /// the two functions for structures. Here none has changed. Everything but the
+    /// registers of the structure is compared, and QEMU gets these from here.
     HalfLoaded,
+    /// An element of a structure with all lanes is in Device memory and not aligned. QEMU
+    /// loads and stores it, though not one of a single lane. The manual has an alignment
+    /// fault for each access of this kind: `AArch64.S1HasAlignmentFault`.
+    LanesInDevice,
     /// An access that is not aligned begins in Normal memory and goes on in a page of
     /// Device memory. That is CONSTRAINED UNPREDICTABLE: DDI 0487, "Crossing a page
     /// boundary with different memory types or Shareability attributes". It is not
@@ -204,19 +216,29 @@ fn overlap(one: &Range<u64>, other: &Range<u64>) -> bool {
     one.start < other.end && other.start < one.end
 }
 
-/// Whether an access has bytes in another page than the first one.
-fn has_two_pages(op: Op, addr: u64) -> bool {
-    let count = match op {
-        Op::LoadPair { .. } | Op::StorePair { .. } => 2,
-        // QEMU accesses two vector registers one after the other.
-        _ => 1,
+/// Whether the access of QEMU at an address has bytes in another page than the first one.
+fn has_two_pages(inst: &Inst, addr: u64) -> bool {
+    let bytes = match inst.op {
+        Op::LoadPair { .. } | Op::StorePair { .. } => 2 * width(inst),
+        // QEMU takes lanes that follow each other 8 bytes at a time, from the base on.
+        Op::LoadStructure(Structure {
+            lanes: Lanes::InOrder,
+            ..
+        })
+        | Op::StoreStructure(Structure {
+            lanes: Lanes::InOrder,
+            ..
+        }) => 8,
+        // QEMU accesses two vector registers one after the other, and so all elements of
+        // other structures.
+        _ => width(inst),
     };
-    addr % 4096 + count * width(op) > 4096
+    addr % 4096 + bytes > 4096
 }
 
 /// Bytes of which an access has to have an aligned address.
-fn width(op: Op) -> u64 {
-    match op {
+fn width(inst: &Inst) -> u64 {
+    match inst.op {
         Op::Load { size, .. }
         | Op::Store { size, .. }
         | Op::LoadPair { size, .. }
@@ -225,6 +247,7 @@ fn width(op: Op) -> u64 {
         | Op::StoreVector { size, .. }
         | Op::LoadVectorPair { size, .. }
         | Op::StoreVectorPair { size, .. } => size.into(),
+        Op::LoadStructure(_) | Op::StoreStructure(_) => inst.element_size().into(),
         _ => 1,
     }
 }
@@ -236,20 +259,23 @@ fn named_vectors(inst: &Inst) -> impl Iterator<Item = u8> {
         Op::LoadVectorPair { .. } | Op::StoreVectorPair { .. } => 2,
         _ => 0,
     };
-    [inst.rd, inst.ra].into_iter().take(count)
+    let registers = [inst.rd, inst.ra].into_iter().take(count);
+    registers.chain(inst.structure_registers())
 }
 
-/// Whether the access of the second one of two vector registers caused an abort.
-fn is_in_second(before: &Machine, inst: &Inst, trap: Trap) -> bool {
-    let (Op::LoadVectorPair { size, mode } | Op::StoreVectorPair { size, mode }) = inst.op else {
-        return false;
-    };
+/// Whether an abort is that of the second one of two vector registers, or of an element
+/// of a structure behind the first one.
+fn is_behind_first(before: &Machine, inst: &Inst, trap: Trap) -> bool {
     let base = before.register(inst.rn);
-    let addr = match mode {
-        Mode::After => base,
-        _ => base.wrapping_add(inst.imm),
+    let addr = match inst.op {
+        Op::LoadVectorPair { mode, .. } | Op::StoreVectorPair { mode, .. } => match mode {
+            Mode::After => base,
+            _ => base.wrapping_add(inst.imm),
+        },
+        Op::LoadStructure(_) | Op::StoreStructure(_) => base,
+        _ => return false,
     };
-    matches!(class(trap), 0x24 | 0x25) && trap.value.wrapping_sub(addr) >= size.into()
+    matches!(class(trap), 0x24 | 0x25) && trap.value.wrapping_sub(addr) >= width(inst)
 }
 
 /// Bytes that an exclusive access transfers together.
@@ -310,6 +336,12 @@ struct Counts {
     uses: BTreeMap<(u8, u64, bool), usize>,
     /// Aborts because an address of 16 bytes is only a multiple of 8.
     half_aligned: usize,
+    /// How often each row that moves the base of a structure completed, by the size of
+    /// the structure and by a register.
+    moved: Vec<[usize; 2]>,
+    /// Loads of structures that faulted behind the first element, and where all but their
+    /// registers was compared.
+    half_loaded: usize,
     /// Instructions that were not compared, and the reasons for those that were
     /// supposed to be.
     skipped: usize,
@@ -323,6 +355,8 @@ impl Counts {
             aborts: BTreeMap::new(),
             uses: BTreeMap::new(),
             half_aligned: 0,
+            moved: vec![[0; 2]; TABLE.len()],
+            half_loaded: 0,
             skipped: 0,
             differences: BTreeMap::new(),
         }
@@ -339,6 +373,11 @@ impl Counts {
             *self.uses.entry(case).or_default() += count;
         }
         self.half_aligned += other.half_aligned;
+        let moved = self.moved.as_flattened_mut().iter_mut();
+        for (sum, count) in moved.zip(other.moved.as_flattened()) {
+            *sum += count;
+        }
+        self.half_loaded += other.half_loaded;
         self.skipped += other.skipped;
         for (&difference, count) in &other.differences {
             *self.differences.entry(difference).or_default() += count;
@@ -392,6 +431,11 @@ impl<'a> Round<'a> {
             let (class, status, addr) = (class(trap), trap.cause & 0x3f, trap.value);
             let zeroes = |inst: Inst| inst.op == Op::System && inst.imm as u16 == program::DC_ZVA;
             let data = matches!(class, 0x24 | 0x25);
+            let has_all_lanes = |inst: Inst| {
+                let structure = inst.op.structure();
+                let lanes = structure.map(|structure| structure.lanes);
+                matches!(lanes, Some(Lanes::InOrder | Lanes::InTurns))
+            };
             // One that does not belong to the last load.
             let is_other_store = |inst: Inst| {
                 let Op::StoreExclusive { size, pair, .. } = inst.op else {
@@ -413,35 +457,41 @@ impl<'a> Round<'a> {
                 0x24 | 0x25
                     if status == 0
                         && !is_translating
-                        && inst.is_some_and(|i| addr % width(i.op) != 0) =>
+                        && inst.is_some_and(|i| addr % width(&i) != 0) =>
                 {
                     Some(Difference::FaultOrder)
-                }
-                0x24 | 0x25
-                    if trap.cause >> 6 & 1 == 1
-                        && inst.is_some_and(|inst| is_in_second(before, &inst, trap)) =>
-                {
-                    Some(Difference::HalfStored)
                 }
                 // The address of the fault is that of the second page.
                 0x24 | 0x25
                     if status == 0x21
                         && addr % 4096 == 0
-                        && inst.is_some_and(|inst| width(inst.op) > 1) =>
+                        && inst.is_some_and(|inst| width(&inst) > 1) =>
                 {
                     Some(Difference::TwoKinds)
+                }
+                0x24 | 0x25
+                    if status == 0x21
+                        && is_translating
+                        && before.control(program::SCTLR).unwrap() >> 1 & 1 == 0
+                        && inst.is_some_and(has_all_lanes) =>
+                {
+                    Some(Difference::LanesInDevice)
+                }
+                0x24 | 0x25
+                    if trap.cause >> 6 & 1 == 1
+                        && inst.is_some_and(|inst| is_behind_first(before, &inst, trap)) =>
+                {
+                    Some(Difference::HalfStored)
                 }
                 0x24 | 0x25
                     if status == 0x10
                         && trap.cause >> 6 & 1 == 1
                         && addr % 4096 == 0
-                        && inst.is_some_and(|inst| width(inst.op) > 1) =>
+                        && inst.is_some_and(|inst| width(&inst) > 1) =>
                 {
                     Some(Difference::HalfStored)
                 }
-                0x24 | 0x25
-                    if status == 0x10 && inst.is_some_and(|i| has_two_pages(i.op, addr)) =>
-                {
+                0x24 | 0x25 if status == 0x10 && inst.is_some_and(|i| has_two_pages(&i, addr)) => {
                     Some(Difference::TwoFaults)
                 }
                 0x20 | 0x21 | 0x24 | 0x25 => {
@@ -601,14 +651,23 @@ impl<'a> Round<'a> {
         let decoded = last.inst.and_then(Inst::decode);
         if let Some(inst) = decoded {
             self.count_vectors(&before, &inst, last.trap);
+            let changed = match inst.op {
+                Op::LoadVectorPair { .. } => 1,
+                Op::LoadStructure(_) => 4,
+                _ => 0,
+            };
             if let Some(trap) = last.trap
-                && matches!(inst.op, Op::LoadVectorPair { .. })
-                && is_in_second(&before, &inst, trap)
+                && changed > 0
+                && is_behind_first(&before, &inst, trap)
             {
-                let halves = [0, 1].map(|half| self.machine.register(32 + 2 * inst.rd + half));
-                self.qemu.set_vector(inst.rd, halves);
+                for index in named_vectors(&inst).take(changed) {
+                    let halves = [0, 1].map(|half| self.machine.register(32 + 2 * index + half));
+                    self.qemu.set_vector(index, halves);
+                }
                 let count = self.counts.differences.entry(Difference::HalfLoaded);
                 *count.or_default() += 1;
+                let is_structure = inst.op.structure().is_some();
+                self.counts.half_loaded += usize::from(is_structure);
             }
             for index in named_vectors(&inst) {
                 self.compare_vector(index, &mut different);
@@ -681,7 +740,7 @@ impl<'a> Round<'a> {
         }
         let is_half_aligned = trap.is_some_and(|trap| {
             let aborts = matches!(class(trap), 0x24 | 0x25) && trap.cause & 0x3f == 0x21;
-            aborts && width(inst.op) == 16 && trap.value % 16 == 8
+            aborts && width(inst) == 16 && trap.value % 16 == 8
         });
         self.counts.half_aligned += usize::from(is_half_aligned);
     }
@@ -692,7 +751,11 @@ impl<'a> Round<'a> {
         let row = TABLE
             .iter()
             .position(|row| std::ptr::eq(row, inst.encoding()));
-        self.counts.completed[row.expect("it is a row of the table")] += 1;
+        let row = row.expect("it is a row of the table");
+        self.counts.completed[row] += 1;
+        if inst.op.structure().is_some_and(|s| s.moves_base) {
+            self.counts.moved[row][usize::from(inst.rm != 31)] += 1;
+        }
         match inst.op {
             Op::LoadExclusive { size, pair, .. } => {
                 let addr = before.register(inst.rn);
@@ -965,6 +1028,16 @@ fn random_programs() {
         "aborts of 16 bytes at a multiple of 8: {}",
         counts.half_aligned
     );
+    let moving = TABLE.iter().zip(&counts.moved);
+    let moving = moving.filter(|(row, _)| row.op.structure().is_some_and(|s| s.moves_base));
+    println!("structures that moved their base by their size and by a register:");
+    for (row, count) in moving.clone() {
+        println!("  {} {:#010x}: {count:?}", row.name, row.bits);
+    }
+    println!(
+        "loads of structures that faulted behind their first element: {}",
+        counts.half_loaded
+    );
     let shown = failures.iter().take(6).cloned().collect::<Vec<_>>();
     assert!(
         failures.is_empty(),
@@ -972,9 +1045,9 @@ fn random_programs() {
         failures.len(),
         shown.join("\n")
     );
-    let rare = TABLE.iter().zip(counts.completed).filter(|(row, count)| {
+    let rare = TABLE.iter().zip(&counts.completed).filter(|(row, count)| {
         // With fewer rounds, chance decides.
-        rounds >= 1000 && *count < 20 && !may_be_rare(row.op)
+        rounds >= 1000 && **count < 20 && !may_be_rare(row.op)
     });
     let rare: Vec<_> = rare
         .map(|(row, count)| format!("{} {:#010x}: {count}", row.name, row.bits))
@@ -1007,6 +1080,18 @@ fn random_programs() {
         rare.push(format!(
             "16 bytes at a multiple of 8: {}",
             counts.half_aligned
+        ));
+    }
+    for (row, count) in moving {
+        if rounds >= 1000 && count.iter().any(|&count| count < 20) {
+            let (name, bits) = (row.name, row.bits);
+            rare.push(format!("the base of {name} {bits:#010x} moved: {count:?}"));
+        }
+    }
+    if rounds >= 1000 && counts.half_loaded < 20 {
+        rare.push(format!(
+            "a structure loaded in part: {}",
+            counts.half_loaded
         ));
     }
     assert!(rare.is_empty(), "seldom happened:\n{}", rare.join("\n"));

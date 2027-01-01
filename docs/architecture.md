@@ -139,6 +139,12 @@ For AArch64 also:
   16, for each register of a pair as well. A load or store of two vector registers that
   faults changes nothing, neither registers nor memory, whichever of the two caused it.
   The architecture lets a store have written the first one.
+- A structure, which `LD1` to `LD4` and their kin load or store, is reported as its
+  elements, in the order of their addresses, and each is aligned by its own size: where
+  alignment is required, the address is a multiple of that, not of the size of a register.
+  One that faults changes nothing, neither registers nor memory, whichever element caused
+  it. The architecture does not require that: it lets the elements before have been loaded
+  or stored.
 - FPCR keeps AHP, DN, FZ and RMode, and FPSR keeps QC, IDC, IXC, UFC, OFC, DZC and IOC.
   The other bits read as zero: those of optional features and of AArch32, vectors of
   another length, and the enables for traps, since no exception for floating point is
@@ -210,7 +216,8 @@ For AArch64 also:
   not aligned is an external abort there, too, if the tables call a device Normal
   memory.
 - A pair that is loaded from devices outside takes both of its answers in one step.
-  It waits, unchanged, until both are there or one of them is an error.
+  It waits, unchanged, until both are there or one of them is an error. A structure does
+  the same with one answer for each element.
 
 What its GICv2 does where the specification leaves a choice:
 

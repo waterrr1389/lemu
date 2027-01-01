@@ -7,7 +7,7 @@ use super::{
     inst::{Alu, Exception as Call, Inst, Update, Width},
     machine::{Core, Exception, FIRST_VECTOR, Machine, Mark, ONE_WORD, SP, Syndrome},
     paging::{ALIGNMENT, EXTERNAL, EXTERNAL_ON_WALK, Leaf, Use, failed_par},
-    semantics::{Hart, Made, Way, execute, execute_any, extend},
+    semantics::{Elements, Hart, Made, Way, execute, execute_any, extend},
     sysreg::{
         self, CURRENT_EL, DAIF, ELR, ESR, FAR, IL, INTERFACE_STATE, NZCV, Operation, PAR, Refusal,
         SCTLR, SCTLR_A, SCTLR_C, SCTLR_NTWE, SCTLR_NTWI, SCTLR_SA, SCTLR_SA0, SPSEL, SPSR,
@@ -717,8 +717,9 @@ impl<O: Observer<Machine>> Active<'_, O> {
         }
     }
 
-    /// Loads one or more numbers. Whatever can go wrong with a later one is found out
-    /// before the first one is loaded, because a device may notice that.
+    /// Loads `count` numbers, and gives zeros behind them. Whatever can go wrong with a
+    /// later one is found out before the first one is loaded, because a device may notice
+    /// that.
     #[inline(never)]
     fn load_slowly<const N: usize>(
         &mut self,
@@ -726,10 +727,11 @@ impl<O: Observer<Machine>> Active<'_, O> {
         size: u8,
         unit: u8,
         way: Way,
+        count: usize,
     ) -> Result<[u64; N], Stopped> {
-        let numbers = self.locate_all::<N>(virt, size, unit, way, Use::Load)?;
+        let numbers = self.locate_all::<N>(virt, size, unit, way, Use::Load, count)?;
         let mut answers = 0;
-        for number in &numbers {
+        for number in numbers.iter().flatten() {
             if self.is_external(number) {
                 let Spot { virt, phys, .. } = number.first;
                 match self.machine.answers.get(answers) {
@@ -740,7 +742,7 @@ impl<O: Observer<Machine>> Active<'_, O> {
             }
         }
         let mut values = [0; N];
-        for (value, number) in values.iter_mut().zip(&numbers) {
+        for (value, number) in values.iter_mut().zip(numbers.iter().flatten()) {
             *value = self.read(number)?;
         }
         Ok(values)
@@ -755,14 +757,18 @@ impl<O: Observer<Machine>> Active<'_, O> {
         unit: u8,
         way: Way,
         values: [u64; N],
+        count: usize,
     ) -> Result<(), Stopped> {
-        let numbers = self.locate_all::<N>(virt, size, unit, way, Use::Store)?;
+        let numbers = self.locate_all::<N>(virt, size, unit, way, Use::Store, count)?;
         if self.machine.answers.front() == Some(&None)
-            && let Some(number) = numbers.iter().find(|number| self.is_external(number))
+            && let Some(number) = numbers
+                .iter()
+                .flatten()
+                .find(|number| self.is_external(number))
         {
             return Err(self.bus_error(number.first.virt, true, 0));
         }
-        for (number, value) in numbers.iter().zip(values) {
+        for (number, value) in numbers.iter().flatten().zip(values) {
             self.write(number, value)?;
         }
         Ok(())
@@ -775,29 +781,36 @@ impl<O: Observer<Machine>> Active<'_, O> {
         unit: u8,
         way: Way,
         usage: Use,
-    ) -> Result<[Number; N], Stopped> {
-        // The next register begins at the next multiple.
+        count: usize,
+    ) -> Result<[Option<Number>; N], Stopped> {
+        // The next register or element begins at the next multiple.
         let aligned = is_aligned(virt, unit);
         let mut numbers = [None; N];
-        for (i, number) in (0..).zip(&mut numbers) {
+        for (i, number) in (0..).zip(&mut numbers[..count]) {
             let virt = virt.wrapping_add(i * u64::from(size));
             *number = Some(self.locate(virt, size, aligned, way, usage)?);
         }
-        Ok(numbers.map(|number| number.expect("each was located")))
+        Ok(numbers)
     }
 
-    /// Loads numbers from a page whose translation is remembered, if the address is a
-    /// multiple of `unit`.
+    /// Loads `count` numbers from a page whose translation is remembered, if the address
+    /// is a multiple of `unit`.
     #[inline(always)]
-    fn load_known<const N: usize>(&mut self, virt: u64, size: u8, unit: u8) -> Option<[u64; N]> {
+    fn load_known<const N: usize>(
+        &mut self,
+        virt: u64,
+        size: u8,
+        unit: u8,
+        count: usize,
+    ) -> Option<[u64; N]> {
         let at = virt as usize % PAGE;
-        if !is_within(at, size, unit, N) {
+        if !is_within(at, size, unit, count) {
             return None;
         }
         let tag = self.machine.caches.tag;
         let &Translation { phys, own, .. } = find(&self.tables.load, tag, virt)?;
         let mut values = [0; N];
-        for (i, value) in values.iter_mut().enumerate() {
+        for (i, value) in values.iter_mut().enumerate().take(count) {
             let at = at + i * usize::from(size);
             let ram = &self.machine.ram;
             let read = match size {
@@ -826,9 +839,10 @@ impl<O: Observer<Machine>> Active<'_, O> {
         size: u8,
         unit: u8,
         values: [u64; N],
+        count: usize,
     ) -> bool {
         let at = virt as usize % PAGE;
-        if !is_within(at, size, unit, N) {
+        if !is_within(at, size, unit, count) {
             return false;
         }
         let tag = self.machine.caches.tag;
@@ -838,7 +852,7 @@ impl<O: Observer<Machine>> Active<'_, O> {
         else {
             return false;
         };
-        for (i, value) in values.into_iter().enumerate() {
+        for (i, value) in values.into_iter().enumerate().take(count) {
             let at = at + i * usize::from(size);
             let ram = &mut self.machine.ram;
             let done = match size {
@@ -1316,18 +1330,19 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
     #[inline(always)]
     fn load(&mut self, addr: u64, size: u8, way: Way) -> Result<u64, Stopped> {
         if way != Way::Unprivileged
-            && let Some([value]) = self.load_known(addr, size, size)
+            && let Some([value]) = self.load_known(addr, size, size, 1)
         {
             return Ok(value);
         }
-        self.load_slowly(addr, size, size, way).map(|[value]| value)
+        self.load_slowly(addr, size, size, way, 1)
+            .map(|[value]| value)
     }
     #[inline(always)]
     fn store(&mut self, addr: u64, size: u8, way: Way, value: u64) -> Result<(), Stopped> {
-        if way != Way::Unprivileged && self.store_known(addr, size, size, [value]) {
+        if way != Way::Unprivileged && self.store_known(addr, size, size, [value], 1) {
             return Ok(());
         }
-        self.store_slowly(addr, size, size, way, [value])
+        self.store_slowly(addr, size, size, way, [value], 1)
     }
     #[inline(always)]
     fn load_several<const N: usize>(
@@ -1336,9 +1351,9 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
         size: u8,
         unit: u8,
     ) -> Result<[u64; N], Stopped> {
-        match self.load_known(addr, size, unit) {
+        match self.load_known(addr, size, unit, N) {
             Some(values) => Ok(values),
-            None => self.load_slowly(addr, size, unit, Way::Plain),
+            None => self.load_slowly(addr, size, unit, Way::Plain, N),
         }
     }
     #[inline(always)]
@@ -1349,10 +1364,33 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
         unit: u8,
         values: [u64; N],
     ) -> Result<(), Stopped> {
-        if self.store_known(addr, size, unit, values) {
+        if self.store_known(addr, size, unit, values, N) {
             return Ok(());
         }
-        self.store_slowly(addr, size, unit, Way::Plain, values)
+        self.store_slowly(addr, size, unit, Way::Plain, values, N)
+    }
+    fn load_elements(
+        &mut self,
+        addr: u64,
+        size: u8,
+        count: usize,
+    ) -> Result<Elements<u64>, Stopped> {
+        match self.load_known(addr, size, size, count) {
+            Some(elements) => Ok(elements),
+            None => self.load_slowly(addr, size, size, Way::Plain, count),
+        }
+    }
+    fn store_elements(
+        &mut self,
+        addr: u64,
+        size: u8,
+        count: usize,
+        elements: Elements<u64>,
+    ) -> Result<(), Stopped> {
+        if self.store_known(addr, size, size, elements, count) {
+            return Ok(());
+        }
+        self.store_slowly(addr, size, size, Way::Plain, elements, count)
     }
 
     fn load_exclusive(&mut self, addr: u64, size: u8, pair: bool) -> Result<[u64; 2], Stopped> {

@@ -3,7 +3,7 @@
 //! Arm Architecture Reference Manual (DDI 0487) and its pseudocode.
 
 use lemu::{
-    Computer, Execution, Location, Stop, Trace, Trap, WrittenBy,
+    Computer, Derivation, Execution, Location, Step, Stop, Trace, Trap, WrittenBy,
     aarch64::{Config, Exception, Machine, RAM_BASE},
 };
 use std::sync::Arc;
@@ -282,6 +282,9 @@ fn an_undefined_instruction_comes_before_the_trap_and_the_stack_pointer_after_it
         (0x3ce2_0820, 0, 0x0200_0000),     // ldr q0, [x1, x2] with a reserved extension
         (0x3dc0_03e0, 0, NO_VECTORS),      // ldr q0, [sp]
         (0x3dc0_03e0, FPEN, 0x9a00_0000),
+        (0x0c40_8c20, 0, 0x0200_0000), // ld2 {v0.1d-v1.1d}, [x1], which is reserved
+        (0x4c40_07e1, 0, NO_VECTORS),  // ld4 {v1.8h-v4.8h}, [sp]
+        (0x4c40_07e1, FPEN, 0x9a00_0000),
     ] {
         let mut machine = machine(El1h, &[raw]);
         machine.set("cpacr_el1", fpen);
@@ -361,6 +364,277 @@ fn a_store_of_a_vector_register_writes_no_more_than_its_size() {
         let mut stored = [0; 40];
         assert!(machine.read(DATA, &mut stored));
         assert_eq!(stored[..], expected, "{raw:#x}");
+    }
+}
+
+/// Loads of structures, whose registers begin with `0xaaaa...` in the low half and
+/// `0xbbbb...` in the high one, from memory with the bytes 0x40, 0x41 and so on. How many
+/// bytes each loads, and what its registers have then. The values follow from
+/// `execute_aarch64_instrs_memory_vector_multiple_no_wb` and
+/// `execute_aarch64_instrs_memory_vector_single_no_wb` in Arm's Sail model.
+type Loaded = (u32, usize, &'static [[u64; 2]]);
+#[rustfmt::skip]
+const STRUCTURES: &[Loaded] = &[
+    // ld1 {v1.16b}, [x0]
+    (0x4c40_7001, 16, &[
+        [0x4746_4544_4342_4140, 0x4f4e_4d4c_4b4a_4948],
+    ]),
+    // ld1 {v1.1d}, [x0]
+    (0x0c40_7c01, 8, &[
+        [0x4746_4544_4342_4140, 0],
+    ]),
+    // ld1 {v31.4h-v2.4h}, [x0]
+    (0x0c40_241f, 32, &[
+        [0x4746_4544_4342_4140, 0],
+        [0x4f4e_4d4c_4b4a_4948, 0],
+        [0x5756_5554_5352_5150, 0],
+        [0x5f5e_5d5c_5b5a_5958, 0],
+    ]),
+    // ld1 {v1.2d-v4.2d}, [x0]
+    (0x4c40_2c01, 64, &[
+        [0x4746_4544_4342_4140, 0x4f4e_4d4c_4b4a_4948],
+        [0x5756_5554_5352_5150, 0x5f5e_5d5c_5b5a_5958],
+        [0x6766_6564_6362_6160, 0x6f6e_6d6c_6b6a_6968],
+        [0x7776_7574_7372_7170, 0x7f7e_7d7c_7b7a_7978],
+    ]),
+    // ld2 {v1.8b-v2.8b}, [x0]
+    (0x0c40_8001, 16, &[
+        [0x4e4c_4a48_4644_4240, 0],
+        [0x4f4d_4b49_4745_4341, 0],
+    ]),
+    // ld2 {v1.4s-v2.4s}, [x0]
+    (0x4c40_8801, 32, &[
+        [0x4b4a_4948_4342_4140, 0x5b5a_5958_5352_5150],
+        [0x4f4e_4d4c_4746_4544, 0x5f5e_5d5c_5756_5554],
+    ]),
+    // ld3 {v1.2s-v3.2s}, [x0]
+    (0x0c40_4801, 24, &[
+        [0x4f4e_4d4c_4342_4140, 0],
+        [0x5352_5150_4746_4544, 0],
+        [0x5756_5554_4b4a_4948, 0],
+    ]),
+    // ld3 {v1.8h-v3.8h}, [x0]
+    (0x4c40_4401, 48, &[
+        [0x5352_4d4c_4746_4140, 0x6b6a_6564_5f5e_5958],
+        [0x5554_4f4e_4948_4342, 0x6d6c_6766_6160_5b5a],
+        [0x5756_5150_4b4a_4544, 0x6f6e_6968_6362_5d5c],
+    ]),
+    // ld4 {v31.16b-v2.16b}, [x0]
+    (0x4c40_001f, 64, &[
+        [0x5c58_5450_4c48_4440, 0x7c78_7470_6c68_6460],
+        [0x5d59_5551_4d49_4541, 0x7d79_7571_6d69_6561],
+        [0x5e5a_5652_4e4a_4642, 0x7e7a_7672_6e6a_6662],
+        [0x5f5b_5753_4f4b_4743, 0x7f7b_7773_6f6b_6763],
+    ]),
+    // ld4 {v1.2d-v4.2d}, [x0]
+    (0x4c40_0c01, 64, &[
+        [0x4746_4544_4342_4140, 0x6766_6564_6362_6160],
+        [0x4f4e_4d4c_4b4a_4948, 0x6f6e_6d6c_6b6a_6968],
+        [0x5756_5554_5352_5150, 0x7776_7574_7372_7170],
+        [0x5f5e_5d5c_5b5a_5958, 0x7f7e_7d7c_7b7a_7978],
+    ]),
+    // ld1 {v1.b}[3], [x0]
+    (0x0d40_0c01, 1, &[
+        [0xaaaa_aaaa_40aa_aaaa, 0xbbbb_bbbb_bbbb_bbbb],
+    ]),
+    // ld1 {v1.b}[9], [x0]
+    (0x4d40_0401, 1, &[
+        [0xaaaa_aaaa_aaaa_aaaa, 0xbbbb_bbbb_bbbb_40bb],
+    ]),
+    // ld2 {v1.h-v2.h}[1], [x0]
+    (0x0d60_4801, 4, &[
+        [0xaaaa_aaaa_4140_aaaa, 0xbbbb_bbbb_bbbb_bbbb],
+        [0xaaaa_aaaa_4342_aaaa, 0xbbbb_bbbb_bbbb_bbbb],
+    ]),
+    // ld3 {v1.h-v3.h}[5], [x0]
+    (0x4d40_6801, 6, &[
+        [0xaaaa_aaaa_aaaa_aaaa, 0xbbbb_bbbb_4140_bbbb],
+        [0xaaaa_aaaa_aaaa_aaaa, 0xbbbb_bbbb_4342_bbbb],
+        [0xaaaa_aaaa_aaaa_aaaa, 0xbbbb_bbbb_4544_bbbb],
+    ]),
+    // ld4 {v1.s-v4.s}[1], [x0]
+    (0x0d60_b001, 16, &[
+        [0x4342_4140_aaaa_aaaa, 0xbbbb_bbbb_bbbb_bbbb],
+        [0x4746_4544_aaaa_aaaa, 0xbbbb_bbbb_bbbb_bbbb],
+        [0x4b4a_4948_aaaa_aaaa, 0xbbbb_bbbb_bbbb_bbbb],
+        [0x4f4e_4d4c_aaaa_aaaa, 0xbbbb_bbbb_bbbb_bbbb],
+    ]),
+    // ld4 {v1.s-v4.s}[2], [x0]
+    (0x4d60_a001, 16, &[
+        [0xaaaa_aaaa_aaaa_aaaa, 0xbbbb_bbbb_4342_4140],
+        [0xaaaa_aaaa_aaaa_aaaa, 0xbbbb_bbbb_4746_4544],
+        [0xaaaa_aaaa_aaaa_aaaa, 0xbbbb_bbbb_4b4a_4948],
+        [0xaaaa_aaaa_aaaa_aaaa, 0xbbbb_bbbb_4f4e_4d4c],
+    ]),
+    // ld1 {v1.d}[0], [x0]
+    (0x0d40_8401, 8, &[
+        [0x4746_4544_4342_4140, 0xbbbb_bbbb_bbbb_bbbb],
+    ]),
+    // ld1 {v1.d}[1], [x0]
+    (0x4d40_8401, 8, &[
+        [0xaaaa_aaaa_aaaa_aaaa, 0x4746_4544_4342_4140],
+    ]),
+    // ld4 {v31.b-v2.b}[15], [x0]
+    (0x4d60_3c1f, 4, &[
+        [0xaaaa_aaaa_aaaa_aaaa, 0x40bb_bbbb_bbbb_bbbb],
+        [0xaaaa_aaaa_aaaa_aaaa, 0x41bb_bbbb_bbbb_bbbb],
+        [0xaaaa_aaaa_aaaa_aaaa, 0x42bb_bbbb_bbbb_bbbb],
+        [0xaaaa_aaaa_aaaa_aaaa, 0x43bb_bbbb_bbbb_bbbb],
+    ]),
+    // ld1r {v1.8b}, [x0]
+    (0x0d40_c001, 1, &[
+        [0x4040_4040_4040_4040, 0],
+    ]),
+    // ld2r {v31.8h-v0.8h}, [x0]
+    (0x4d60_c41f, 4, &[
+        [0x4140_4140_4140_4140, 0x4140_4140_4140_4140],
+        [0x4342_4342_4342_4342, 0x4342_4342_4342_4342],
+    ]),
+    // ld3r {v1.2s-v3.2s}, [x0]
+    (0x0d40_e801, 12, &[
+        [0x4342_4140_4342_4140, 0],
+        [0x4746_4544_4746_4544, 0],
+        [0x4b4a_4948_4b4a_4948, 0],
+    ]),
+    // ld4r {v1.2d-v4.2d}, [x0]
+    (0x4d60_ec01, 32, &[
+        [0x4746_4544_4342_4140, 0x4746_4544_4342_4140],
+        [0x4f4e_4d4c_4b4a_4948, 0x4f4e_4d4c_4b4a_4948],
+        [0x5756_5554_5352_5150, 0x5756_5554_5352_5150],
+        [0x5f5e_5d5c_5b5a_5958, 0x5f5e_5d5c_5b5a_5958],
+    ]),
+];
+
+/// The bytes that [`STRUCTURES`] are about.
+fn structure_bytes() -> [u8; 64] {
+    std::array::from_fn(|i| 0x40 + i as u8)
+}
+
+/// The halves of register `i` of a structure that begins with the one in the word.
+fn halves_of(raw: u32, i: u8) -> [u8; 2] {
+    halves((raw as u8 % 32 + i) % 32)
+}
+
+#[test]
+fn each_element_of_a_structure_is_loaded_into_its_lane() {
+    for &(raw, _, registers) in STRUCTURES {
+        let mut machine = machine(El1h, &[raw]);
+        machine.set("cpacr_el1", FPEN);
+        assert!(machine.write(DATA, &structure_bytes()));
+        for register in 0..32 {
+            let [low, high] = halves(register);
+            machine.set_register(low, 0xaaaa_aaaa_aaaa_aaaa);
+            machine.set_register(high, 0xbbbb_bbbb_bbbb_bbbb);
+        }
+        let mut expected: Vec<_> = (0..96).map(|index| machine.register(index)).collect();
+        for (i, values) in (0..).zip(registers) {
+            for (half, &value) in halves_of(raw, i).into_iter().zip(values) {
+                expected[usize::from(half)] = value;
+            }
+        }
+        machine.step().unwrap();
+        assert_eq!(machine.pc(), CODE + 4, "{raw:#x}");
+        let found: Vec<_> = (0..96).map(|index| machine.register(index)).collect();
+        assert_eq!(found, expected, "{raw:#x}");
+    }
+}
+
+#[test]
+fn a_store_of_a_structure_writes_its_elements_and_nothing_else() {
+    for &(raw, size, registers) in STRUCTURES {
+        // Bit 22 tells loads from stores. One element for all lanes is only loaded.
+        let replicates = raw >> 24 & 1 == 1 && raw >> 14 & 3 == 3;
+        if replicates {
+            continue;
+        }
+        let raw = raw & !(1 << 22);
+        let mut machine = machine(El1h, &[raw]);
+        machine.set("cpacr_el1", FPEN);
+        assert!(machine.write(DATA - 16, &[0xee; 96]));
+        for index in 32..96 {
+            machine.set_register(index, 0xdddd_dddd_dddd_dddd);
+        }
+        for (i, values) in (0..).zip(registers) {
+            let [low, high] = halves_of(raw, i);
+            machine.set_register(low, values[0]);
+            // What 8 bytes of a register leave out is not stored.
+            let is_used = raw >> 30 & 1 == 1 || values[1] != 0;
+            let rest = if is_used { values[1] } else { u64::MAX };
+            machine.set_register(high, rest);
+        }
+        let registers = |machine: &Machine| (0..96).map(|i| machine.register(i)).collect();
+        let before: Vec<_> = registers(&machine);
+        machine.step().unwrap();
+        assert_eq!(machine.pc(), CODE + 4, "{raw:#x}");
+        assert_eq!(registers(&machine), before, "{raw:#x}");
+        let mut expected = [0xee; 96];
+        expected[16..16 + size].copy_from_slice(&structure_bytes()[..size]);
+        let mut found = [0; 96];
+        assert!(machine.read(DATA - 16, &mut found));
+        assert_eq!(found, expected, "{raw:#x}");
+    }
+}
+
+#[test]
+fn a_structure_moves_its_base_by_its_size_or_by_a_register() {
+    const X2: u64 = 48_u64.wrapping_neg();
+    for (raw, base, expected) in [
+        (0x0d9f_0402_u32, 0, DATA + 1), // st1 {v2.b}[1], [x0], #1
+        (0x4ddf_6802, 0, DATA + 6),     // ld3 {v2.h-v4.h}[5], [x0], #6
+        (0x0dff_e802, 0, DATA + 16),    // ld4r {v2.2s-v5.2s}, [x0], #16
+        (0x0cdf_4402, 0, DATA + 24),    // ld3 {v2.4h-v4.4h}, [x0], #24
+        (0x4cdf_081f, 0, DATA + 64),    // ld4 {v31.4s-v2.4s}, [x0], #64
+        (0x0cc2_7002, 0, DATA - 48),    // ld1 {v2.8b}, [x0], x2
+        // ld1 {v2.16b}, [x0], x0
+        (0x4cc0_7002, 0, DATA.wrapping_mul(2)),
+        (0x4c9f_8fe2, 31, DATA + 0x220), // st2 {v2.2d-v3.2d}, [sp], #32
+        (0x4cc2_73e2, 31, DATA + 0x1d0), // ld1 {v2.16b}, [sp], x2
+        (0x4d40_6801, 0, DATA),          // ld3 {v1.h-v3.h}[5], [x0]
+    ] {
+        let mut machine = machine(El1h, &[raw]);
+        machine.set("cpacr_el1", FPEN);
+        machine.set_register(2, X2);
+        let before = machine.clone();
+        machine.step().unwrap();
+        assert_eq!(machine.pc(), CODE + 4, "{raw:#x}");
+        for register in 0..32 {
+            let old = before.register(register);
+            let expected = if register == base { expected } else { old };
+            assert_eq!(machine.register(register), expected, "{register}: {raw:#x}");
+        }
+    }
+}
+
+#[test]
+fn a_structure_whose_last_element_faults_changes_nothing() {
+    // In Arm's Sail model the earlier elements are loaded or stored by then. That all of
+    // them or none are is a choice, which `docs/architecture.md` has.
+    const END: u64 = RAM_BASE + RAM_SIZE;
+    for (raw, before_end, stores) in [
+        (0x4cdf_081f_u32, 60, false), // ld4 {v31.4s-v2.4s}, [x0], #64
+        (0x4cdf_2002, 63, false),     // ld1 {v2.16b-v5.16b}, [x0], #64
+        (0x4ddf_6802, 4, false),      // ld3 {v2.h-v4.h}[5], [x0], #6
+        (0x4de1_cc02, 8, false),      // ld2r {v2.2d-v3.2d}, [x0], x1
+        (0x4c9f_0802, 60, true),      // st4 {v2.4s-v5.4s}, [x0], #64
+        (0x0c9f_6002, 23, true),      // st1 {v2.8b-v4.8b}, [x0], #24
+        (0x4da1_8402, 8, true),       // st2 {v2.d-v3.d}[1], [x0], x1
+    ] {
+        let mut machine = machine(El1h, &[raw]);
+        machine.set("cpacr_el1", FPEN);
+        machine.set_register(0, END - before_end);
+        assert!(machine.write(END - 64, &structure_bytes()));
+        for register in 32..96 {
+            machine.set_register(register, 0x0101_0101_0101_0101 * u64::from(register));
+        }
+        let before = machine.clone();
+        let expected = if stores { 0x9600_0050 } else { 0x9600_0010 };
+        assert_eq!(syndrome(&mut machine), expected, "{raw:#x}");
+        assert_eq!(machine.get("far_el1"), END, "{raw:#x}");
+        for register in 0..96 {
+            let values = (machine.register(register), before.register(register));
+            assert_eq!(values.0, values.1, "register {register} after {raw:#x}");
+        }
+        assert_eq!(machine.differing(&before), [], "{raw:#x}");
     }
 }
 
@@ -816,6 +1090,61 @@ fn the_past_of_a_vector_register_is_known_for_each_half() {
     assert_eq!(run.recording().last_write(register, 2), load);
     assert_eq!(run.recording().at(0).unwrap().register(high), 5);
     assert_eq!(run.recording().at(1).unwrap().register(high), 7);
+}
+
+#[test]
+fn the_past_of_an_element_leads_to_its_own_bytes() {
+    let program = [
+        0x4c40_8c01, // ld2 {v1.2d-v2.2d}, [x0]
+        0x4d00_8421, // st1 {v1.d}[1], [x1]
+    ];
+    let mut start = machine(El1h, &program);
+    start.set("cpacr_el1", FPEN);
+    assert!(start.write(DATA + 16, &7_u64.to_le_bytes()));
+    let mut run = Execution::new(start);
+    assert_eq!(run.run(2), Stop::Limit);
+    let memory = |addr| Location::Memory { addr, size: 8 };
+    let register = |index| Location::Register { hart: 0, index };
+
+    let trace = Trace::new(run.recording(), 0..2, Arc::default()).unwrap();
+    let path = trace.origin(memory(DATA + 0x80), trace.end());
+    let path: Vec<_> = path
+        .iter()
+        .map(|hop| (hop.location, hop.step, hop.value))
+        .collect();
+    assert_eq!(
+        path,
+        [
+            (memory(DATA + 0x80), Some(1), 7),
+            (register(halves(1)[1]), Some(0), 7),
+            (memory(DATA + 16), None, 7),
+        ]
+    );
+    let second = register(halves(2)[0]);
+    let load = Some(WrittenBy::Step(0));
+    assert_eq!(trace.last_write(second, trace.end()), load);
+    assert_eq!(run.recording().last_write(second, 2), load);
+}
+
+#[test]
+fn a_loaded_lane_leaves_the_others_as_they_were() {
+    let mut machine = machine(El1h, &[0x4d40_0401]); // ld1 {v1.b}[9], [x0]
+    machine.set("cpacr_el1", FPEN);
+    let before = machine.clone();
+    let step = Step::take(&mut machine).unwrap();
+    let explanation = before.explain(&step, &|_| None);
+    let [low, high] = halves(1).map(|index| Location::Register { hart: 0, index });
+    let byte = Location::Memory {
+        addr: DATA,
+        size: 1,
+    };
+    assert_eq!(
+        explanation.results,
+        [
+            (low, Derivation::Copy(low)),
+            (high, Derivation::Computed(vec![byte, high])),
+        ]
+    );
 }
 
 #[test]

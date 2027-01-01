@@ -530,8 +530,8 @@ impl Round {
                     | Op::CompareSwap { .. }
             )
         };
-        // No access has more bytes: those of two vector registers.
-        let bytes = addr..addr + 32;
+        // No instruction accesses more bytes: a structure of four vector registers.
+        let bytes = addr..addr + 64;
         let is_there = |other: &Range<u64>| bytes.start < other.end && other.start < bytes.end;
         match class {
             0x24 if status == 0x21 && inst.is_some_and(is_ordered) => Some(Rule::Alignment),
@@ -894,7 +894,7 @@ mod native {
                 let ours = made.fault;
                 different.push(format!("signal: {ours:x?}, processor {signal:x?}"));
             }
-            // A load of two registers may have changed one of them before its fault.
+            // A load of several registers may have changed some of them before its fault.
             let is_open = |register: usize| {
                 let pair = made
                     .inst
@@ -914,10 +914,13 @@ mod native {
                 }
             }
             let is_open = |half: usize| {
-                let pair = made.inst.filter(|inst| {
-                    made.fault.is_some() && matches!(inst.op, Op::LoadVectorPair { .. })
-                });
-                pair.is_some_and(|inst| [inst.rd, inst.ra].contains(&(half as u8 / 2)))
+                let register = half as u8 / 2;
+                let inst = made.inst.filter(|_| made.fault.is_some());
+                inst.is_some_and(|inst| match inst.op {
+                    Op::LoadVectorPair { .. } => [inst.rd, inst.ra].contains(&register),
+                    Op::LoadStructure(_) => inst.structure_registers().any(|r| r == register),
+                    _ => false,
+                })
             };
             let ours = vectors(&self.round.machine);
             for (i, (ours, mut theirs)) in ours.into_iter().zip(self.stepper.vectors()).enumerate()

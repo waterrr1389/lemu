@@ -13,7 +13,8 @@ may change the interface.
   system registers, and with addresses that are translated by tables of 4 KiB
   pages, and with the Generic Timer and interrupts. It has the vector registers V0 to
   V31, each as two halves of 64 bits, `v0.lo` and `v0.hi`, FPCR and FPSR, and the
-  loads and stores of one vector register or two, and traps their use as `CPACR_EL1`
+  loads and stores of one vector register or two and of structures in up to four (`LD1`
+  to `LD4`, `ST1` to `ST4`, `LD1R` to `LD4R`), and traps their use as `CPACR_EL1`
   says; the other instructions of floating point and vectors are UNDEFINED. It has up to eight cores, which
   take turns as harts of RISC-V do. `Computer` and everything written against it,
   such as history, work with it.
