@@ -30,8 +30,8 @@ one kind, so the choice is kept outside: `Any` in the command line, an enum of
 two sessions in the module of the web page, one of two executions in the class
 of Python, which cannot have a type parameter, and in Studio a window whose root
 is replaced by one for the other kind. No frontend asks which kind it has in the
-middle of its work, and none decodes an instruction: the parts of one, its
-length and what its values came from are told by the machine.
+middle of its work, and none has a decoder of its own: the parts of an instruction,
+its length and what its values came from are told by the machine.
 
 `Inspect` has what at least two frontends ask of any machine: an instruction in
 parts, the register that is always zero, whether the registers for floating point

@@ -19,7 +19,8 @@ qemu-system-aarch64 -M virt -cpu cortex-a57 -m 128M -no-reboot -display none \
     -append 'console=ttyAMA0 name="two words"' >image.txt 2>&1 </dev/null
 ```
 
-`cores` needs `-smp 3` there. What `race` prints depends on the order in which its two
+`cores` needs `-smp 3` there. `echo` waits for what is typed, so there is no `echo.txt`.
+What `race` prints depends on the order in which its two
 cores go on, so there is no `race.txt`.
 
 | Program | What it does |

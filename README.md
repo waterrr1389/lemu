@@ -280,7 +280,7 @@ them. Longer tests are run on request:
 ```sh
 # random programs against QEMU after every step; needs qemu-system-riscv32 and 64
 cargo test --release --test lockstep -- --ignored
-# the devices of `virt` against QEMU's
+# the devices of `virt` and `virt-gicv3` against QEMU's; needs qemu-system-riscv64 and aarch64
 cargo test --release --test devices -- --ignored
 # random programs for AArch64 against QEMU after every step; needs qemu-system-aarch64
 cargo test --release --test aarch64_lockstep -- --ignored

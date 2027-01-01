@@ -42,7 +42,7 @@ one, such as `console=ttyAMA0`, and press *Start again*.
   click a pixel to find the instruction that drew it.
 - **Sensor monitor** waits for numbers. Its source is in `studio/demo`.
 
-Linux runs here too. It is not included; `crates/lemu/tests/linux` says how
+Linux for RISC-V runs here too. It is not included; `crates/lemu/tests/linux` says how
 to build one. Open `linux.elf` and `disk.img` together, with `kernel/vmlinux` and
 `init` for the names, and press *Run*.
 
