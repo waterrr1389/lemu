@@ -30,7 +30,20 @@ jobs:
           uname -r
           getconf PAGESIZE
           rustc -V
-      - run: |
+      # With `bash` named, a test that fails is not hidden by `tee` behind it.
+      - shell: bash
+        run: |
           mkdir -p target
           cc -O1 -o target/stepper crates/lemu/tests/aarch64-native/stepper.c
-          LEMU_STEPPER=target/stepper cargo test --release --test aarch64_native --locked -- --ignored --nocapture
+          LEMU_STEPPER=target/stepper cargo test --release --test aarch64_native --locked -- --ignored --nocapture |
+            tee target/comparison.txt
+      # For the page of the run, also if programs differ. It is printed as well, since `gh`
+      # does not show that page. The long list of instructions on lanes is only in the log.
+      - if: ${{ !cancelled() }}
+        run: |
+          {
+            echo '```text'
+            grep -E 'programs from seed|instructions attempted|(not executed|signals): |does not have|rows of the table' \
+              target/comparison.txt || echo 'The comparison printed no results.'
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
