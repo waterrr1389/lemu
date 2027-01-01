@@ -1,12 +1,12 @@
 #!/bin/sh
-# Builds the programs, each from its C file and the two that all have in common, and
-# `image` as a kernel image, whose header is in image.S. Needs clang, lld and
-# llvm-objcopy. The names of the sources in them are relative to this
+# Builds the programs, each from its C file, its NAME.S if it has one, and the two that
+# all have in common, and `image` as a kernel image, whose header is in image.S. Needs
+# clang, lld and llvm-objcopy. The names of the sources in them are relative to this
 # directory, so that they are the same wherever they were built.
 set -eu
 cd "$(dirname "$0")"
 
-for name in serial echo calls exceptions psci semihosting reset spaces interrupts cores race image; do
+for name in serial echo calls exceptions psci semihosting reset spaces interrupts cores race copy image; do
 	script=link.ld
 	[ ! -f "$name.ld" ] || script=$name.ld
 	head=

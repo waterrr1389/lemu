@@ -1,8 +1,8 @@
 # Programs for the AArch64 machine
 
 Bare-metal programs for the board `virt`, written for these tests. `build.sh`
-makes each `NAME.elf` from its C file, `start.S` and `board.h`, and `NAME.txt` is
-what QEMU prints for it:
+makes each `NAME.elf` from its C file, `NAME.S` if there is one, `start.S` and
+`board.h`, and `NAME.txt` is what QEMU prints for it:
 
 ```sh
 qemu-system-aarch64 -M virt -cpu cortex-a57 -semihosting -no-reboot -display none \
@@ -34,6 +34,7 @@ cores go on, so there is no `race.txt`.
 | `interrupts` | is interrupted by both timers and by two shared peripheral interrupts, one of them during another interrupt, and sleeps in between |
 | `cores` | starts two more cores and turns one off. All three count together with exclusive instructions and a lock, wait for each other by events, and interrupt each other |
 | `race` | adds to one variable on two cores without a lock, and says so if some of it is lost |
+| `copy` | allows vector registers, and copies 16 bytes twice by way of V0 |
 | `image` | tells which registers, command line and RAM disk a boot loader passes to a kernel |
 | `semihosting` | prints through the debugger, and ends with a code |
 | `checksum` | fills and copies memory at several lengths and alignments, and prints a checksum of bytes after each |

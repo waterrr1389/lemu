@@ -15,7 +15,7 @@ use std::{
 const PROGRAMS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/aarch64-programs");
 /// How many cores each program needs, and its exit code. What it prints is given in
 /// `NAME.txt`. All of it is what QEMU does.
-const EXPECTED: [(&str, u8, u64); 12] = [
+const EXPECTED: [(&str, u8, u64); 13] = [
     ("serial", 1, 0),
     ("calls", 1, 31),
     ("exceptions", 1, 7),
@@ -28,6 +28,7 @@ const EXPECTED: [(&str, u8, u64); 12] = [
     ("checksum", 1, 0),
     ("doubles", 1, 0),
     ("numeric", 1, 0),
+    ("copy", 1, 0),
 ];
 
 /// The program that is started as a kernel, and what it is given.
