@@ -36,5 +36,13 @@ cores go on, so there is no `race.txt`.
 | `race` | adds to one variable on two cores without a lock, and says so if some of it is lost |
 | `image` | tells which registers, command line and RAM disk a boot loader passes to a kernel |
 | `semihosting` | prints through the debugger, and ends with a code |
+| `checksum` | fills and copies memory at several lengths and alignments, and prints a checksum of bytes after each |
+| `doubles` | prints doubles as decimal numbers, with a fixed number of digits and with an exponent |
+| `numeric` | multiplies matrices of doubles, takes square roots of singles, converts between singles and integers, and prints the results as decimal numbers and as bits |
+
+The last three use vector registers: `build.sh` lets the compiler do so and turns loops into
+vector code. They allow that in `CPACR_EL1` and turn on translation first, both with
+`vectors.h`. Without translation RAM is Device memory, where an access that is not aligned is
+a fault, and vector code makes such accesses.
 
 `tests/aarch64_virt.rs` runs them here, and with `--ignored` in QEMU.

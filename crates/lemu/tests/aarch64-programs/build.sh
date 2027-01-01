@@ -17,5 +17,13 @@ for name in serial echo calls exceptions psci semihosting reset spaces interrupt
 		-nostdlib -static -fuse-ld=lld -Wl,--build-id=none -Wl,-z,max-page-size=4096 -T "$script" \
 		-o "$name.elf" start.S $head "$name.c"
 done
+# With vector registers, and optimized so that loops become vector code.
+for name in checksum doubles numeric; do
+	clang --target=aarch64-none-elf -march=armv8-a \
+		-g -O2 -fno-math-errno -Wall -Wextra -ffreestanding -fno-pic -fno-stack-protector \
+		-fno-asynchronous-unwind-tables -ffile-prefix-map="$PWD=." \
+		-nostdlib -static -fuse-ld=lld -Wl,--build-id=none -Wl,-z,max-page-size=4096 -T link.ld \
+		-o "$name.elf" start.S "$name.c"
+done
 llvm-objcopy -O binary image.elf image.bin
 rm image.elf
