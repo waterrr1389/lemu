@@ -119,6 +119,16 @@ impl Qemu {
         self.set_pc(pc);
     }
 
+    /// The first step after a restart, of an instruction at `pc` that goes on elsewhere.
+    /// A new QEMU now and then ends it before the instruction, and has to be asked again.
+    pub fn first_step(&mut self, pc: u64) {
+        let hart = self.hart;
+        self.step(hart);
+        if self.registers().pc == pc {
+            self.step(hart);
+        }
+    }
+
     /// Waits until a processor is on that another one has started. That does not happen
     /// in the step that asks for it.
     pub fn wait_for_start(&mut self, hart: u8, pc: u64) {

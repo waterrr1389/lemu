@@ -786,6 +786,8 @@ impl Round<'_> {
         if last.inst == Some(WFE) {
             self.seen.waits += 1;
             self.qemu.set_pc(pc + 4);
+        } else if self.seen.steps == 1 {
+            self.qemu.first_step(pc);
         } else {
             self.qemu.step(hart);
         }

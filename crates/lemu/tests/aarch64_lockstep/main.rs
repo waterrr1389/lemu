@@ -417,7 +417,8 @@ impl<'a> Round<'a> {
         } = program;
         qemu.restart(BASE);
         qemu.write(BASE, &image);
-        for _ in 0..WORDS_OF_SETUP {
+        qemu.first_step(BASE);
+        for _ in 1..WORDS_OF_SETUP {
             qemu.step(0);
         }
         qemu.set_general(&general);
