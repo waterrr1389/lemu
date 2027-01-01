@@ -112,36 +112,53 @@ pub extern "C" fn rv_length() -> usize {
     with(|instance| instance.result.len())
 }
 
-/// Opens the program in the buffer. It begins with three lines: the name of the
-/// board, perhaps empty; that of the program; and the size of a disk, or nothing
-/// if there is none. The disk follows, and then the program. Returns an error,
-/// or nothing.
+/// Opens the program in the buffer. It begins with four lines: the name of the
+/// board, perhaps empty; that of the program; and the sizes of a disk and of a RAM
+/// disk, each or nothing if there is none. The disk follows, then the RAM disk, and
+/// then the program. Returns an error, or nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn rv_open() -> *const u8 {
     let given = take();
-    let mut parts = given.splitn(4, |&byte| byte == b'\n');
+    let mut parts = given.splitn(5, |&byte| byte == b'\n');
     let mut text = || String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned();
-    let (board, name, size) = (text(), text(), text());
-    let files = parts.next().unwrap_or_default();
-    let (disk, file) = match size.parse() {
-        Ok(size) => {
-            let (disk, file) = files.split_at_checked(size).unwrap_or_default();
-            (Some(disk), file)
-        }
-        Err(_) => (None, files),
+    let (board, name, disk, initrd) = (text(), text(), text(), text());
+    let mut file = parts.next().unwrap_or_default();
+    let mut part = |size: &str| {
+        let size = size.parse().ok()?;
+        let (part, rest) = file.split_at_checked(size).unwrap_or_default();
+        file = rest;
+        Some(part)
     };
+    let (disk, initrd) = (part(&disk), part(&initrd));
     let open = || -> Result<Open, String> {
         let program = Program::load(&name, file)?;
         Ok(match program.instruction_set() {
-            InstructionSet::Riscv(_) => {
-                Open::Riscv(Box::new(Session::start(program, file, &board, disk)?))
-            }
-            InstructionSet::Aarch64 => {
-                Open::Aarch64(Box::new(Session::start(program, file, &board, disk)?))
-            }
+            InstructionSet::Riscv(_) => Open::Riscv(Box::new(Session::start(
+                program, file, &board, disk, initrd,
+            )?)),
+            InstructionSet::Aarch64 => Open::Aarch64(Box::new(Session::start(
+                program, file, &board, disk, initrd,
+            )?)),
         })
     };
     opened(open())
+}
+
+/// Starts the open program again with the command line in the buffer, see
+/// [`Session::start_again`]. Returns an error, after which what was open stays, or
+/// nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn rv_start_again() -> *const u8 {
+    let append = take_text();
+    let again = with(|instance| {
+        Some(match instance.session.as_ref()? {
+            Open::Riscv(open) => open.start_again(&append).map(|s| Open::Riscv(Box::new(s))),
+            Open::Aarch64(open) => open
+                .start_again(&append)
+                .map(|s| Open::Aarch64(Box::new(s))),
+        })
+    });
+    opened(again.unwrap_or_else(|| Err("no program is open".into())))
 }
 
 /// Begins to open the saved execution in the buffer, for [`rv_work`]. Returns
@@ -425,7 +442,7 @@ mod tests {
     #[test]
     fn a_page_learns_whether_a_key_arrived() {
         let press = |board: &str, key: &str| {
-            let open = [board.as_bytes(), b"\nx\n\n", &[0x13, 0, 0, 0]].concat();
+            let open = [board.as_bytes(), b"\nx\n\n\n", &[0x13, 0, 0, 0]].concat();
             with(|instance| instance.given = open);
             rv_open();
             assert_eq!(rv_length(), 0, "the program is open");
@@ -446,7 +463,7 @@ mod tests {
     }
 
     fn open(board: &str, name: &str, file: &[u8]) -> String {
-        let head = format!("{board}\n{name}\n\n");
+        let head = format!("{board}\n{name}\n\n\n");
         with(|instance| instance.given = [head.as_bytes(), file].concat());
         rv_open();
         result()
@@ -536,5 +553,42 @@ mod tests {
         // What was open stays.
         rv_state();
         assert_eq!(result(), state);
+    }
+
+    /// Starts the open program again, as the page does.
+    fn start_again(append: &str) -> String {
+        with(|instance| instance.given = append.into());
+        rv_start_again();
+        result()
+    }
+
+    #[test]
+    fn a_kernel_gets_a_disk_and_a_ram_disk_and_a_command_line() {
+        let kernel = include_bytes!("../../lemu/tests/aarch64-programs/image.bin");
+        let given = [b"\nimage.bin\n1024\n5\n", &[0; 1024][..], b"hello", kernel].concat();
+        with(|instance| instance.given = given);
+        rv_open();
+        assert_eq!(result(), "");
+        let run = || {
+            assert!(!rv_advance(1 << 20, u64::MAX));
+            rv_output(0);
+            result()
+        };
+        let printed = run();
+        assert!(printed.contains("bootargs = none\n") && printed.ends_with("\nhello"));
+        rv_state();
+        let state = result();
+        assert!(state.contains(r#""disk":1024,"#), "{state}");
+
+        let refused = start_again("a\0b");
+        assert_eq!(refused, "a command line cannot have a NUL character");
+        rv_state();
+        assert_eq!(result(), state);
+
+        assert_eq!(start_again("quiet"), "");
+        rv_state();
+        assert!(result().contains(r#""append":"quiet","position":0,"#));
+        assert!(result().contains(r#""disk":1024,"#));
+        assert_eq!(run(), printed.replace("= none", "= quiet"));
     }
 }

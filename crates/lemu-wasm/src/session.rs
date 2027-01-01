@@ -99,9 +99,15 @@ struct Known {
 impl<C: Kind> Session<C> {
     /// Opens a program on the board with this name, or without one on the board
     /// that it seems to be built for. The disk is for a board that has a place
-    /// for one.
-    pub fn open(name: &str, file: &[u8], board: &str, disk: Option<&[u8]>) -> Result<Self, String> {
-        Self::start(Program::load(name, file)?, file, board, disk)
+    /// for one, and the RAM disk for a program for AArch64.
+    pub fn open(
+        name: &str,
+        file: &[u8],
+        board: &str,
+        disk: Option<&[u8]>,
+        initrd: Option<&[u8]>,
+    ) -> Result<Self, String> {
+        Self::start(Program::load(name, file)?, file, board, disk, initrd)
     }
 
     /// As [`open`](Self::open), with the program that was loaded from `file`
@@ -111,6 +117,7 @@ impl<C: Kind> Session<C> {
         file: &[u8],
         board: &str,
         disk: Option<&[u8]>,
+        initrd: Option<&[u8]>,
     ) -> Result<Self, String> {
         let board = match board {
             "" => C::board(&program, disk.is_some()),
@@ -123,13 +130,32 @@ impl<C: Kind> Session<C> {
             rv64: false,
             memory: None,
             disk: disk.map(Into::into),
-            initrd: None,
+            initrd: initrd.map(Into::into),
             arguments: None,
             harts: 1,
             turns: Turns::default(),
         };
         let machine = C::boot(&program, &source)?;
         Ok(Self::new(source, program, Execution::new(machine)))
+    }
+
+    /// The same program from its first step on, with this command line, or with none
+    /// if it is empty. The names that were added, the disk and the RAM disk stay.
+    pub fn start_again(&self, append: &str) -> Result<Self, String> {
+        let source = Source {
+            arguments: (!append.is_empty()).then(|| append.into()),
+            ..self.source.clone()
+        };
+        let program = self.program.clone();
+        let machine = C::boot(&program, &source)?;
+        Ok(Self::new(source, program, Execution::new(machine)))
+    }
+
+    /// The command line of a kernel, empty if it has none. `None` if the program is no
+    /// kernel image.
+    fn append(&self) -> Option<&str> {
+        let append = self.source.arguments.as_deref().unwrap_or_default();
+        Program::is_kernel(&self.source.file).then_some(append)
     }
 
     /// Prepares to open what [`save`](Self::save) returned.
@@ -379,7 +405,8 @@ impl<C: Kind> Session<C> {
         let machine = self.hart();
         let isa = machine.isa();
         let all = 0..isa.registers.len() as u8;
-        let floats = all.clone().filter(|&index| isa.is_float(index));
+        let is_number = |index: &u8| C::FLOATS_ARE_NUMBERS && isa.is_float(*index);
+        let floats = all.clone().filter(is_number);
         let numbers = floats.map(|index| quote(&C::float_text(machine.register(index))));
         let registers = all.map(|index| hex(machine.register(index)));
         let pc = machine.pc();
@@ -389,6 +416,7 @@ impl<C: Kind> Session<C> {
             .text("name", &self.source.name)
             .text("isa", isa.name)
             .text("board", &self.source.board)
+            .maybe("append", self.append())
             .raw("position", self.position())
             .raw("start", self.recording().start())
             .raw("end", self.recording().end())
@@ -397,6 +425,7 @@ impl<C: Kind> Session<C> {
             .hex("pc", pc)
             .maybe("place", name(machine, &self.scope(), pc).as_deref())
             .raw("registers", array(registers))
+            .raw("floats", C::FLOATS_ARE_NUMBERS)
             .raw("numbers", array(numbers))
             .raw(
                 "zero",
@@ -476,7 +505,8 @@ impl<C: Kind> Session<C> {
     }
 
     /// Names of all registers. If there are more than 32, those after are for
-    /// floating point.
+    /// floating point, or halves of vector registers if `floats` of the
+    /// [state](Self::state) is false.
     pub fn registers(&self) -> String {
         array(
             self.machine()
@@ -1030,7 +1060,7 @@ mod tests {
 
     #[test]
     fn the_panic_is_traced_back_to_the_write_that_caused_it() {
-        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None, None).unwrap();
         session.advance(1 << 20, 200_000);
         type_line(&mut session, "rename 1 primefinder");
         assert!(!session.advance(1 << 24, FOREVER));
@@ -1071,7 +1101,7 @@ mod tests {
 
     #[test]
     fn the_past_repeats_until_something_else_arrives() {
-        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None, None).unwrap();
         session.advance(1 << 20, 200_000);
         let before = session.position();
         type_line(&mut session, "echo one");
@@ -1104,7 +1134,7 @@ mod tests {
 
     #[test]
     fn what_cannot_happen_leaves_the_future_as_it_is() {
-        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None, None).unwrap();
         session.advance(1 << 20, 200_000);
         let end = session.position();
         session.go(10);
@@ -1123,7 +1153,7 @@ mod tests {
 
     #[test]
     fn a_breakpoint_stops_a_run_once() {
-        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None, None).unwrap();
         let entry = session.find("trap_entry").unwrap();
         session.toggle_breakpoint(entry);
         assert!(!session.advance(1 << 20, FOREVER));
@@ -1142,7 +1172,7 @@ mod tests {
             0x0000_0013,    // nop
         ];
         let file: Vec<u8> = program.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let mut session = Session::open("mapped", &file, "virt", None).unwrap();
+        let mut session = Session::open("mapped", &file, "virt", None, None).unwrap();
         // The first GiB of addresses is the RAM.
         let entry: u64 = 0x8000_0000 >> 12 << 10 | 0xcf;
         session
@@ -1202,7 +1232,7 @@ mod tests {
             0x0000_006f,    // j .
         ];
         let file: Vec<u8> = program.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let mut session = Session::open("firmware", &file, "virt", None).unwrap();
+        let mut session = Session::open("firmware", &file, "virt", None, None).unwrap();
         // For supervisor mode, other memory is at the start of RAM.
         for (addr, value) in [
             (0x8000_1010, 0x2000_0801u32),
@@ -1237,8 +1267,17 @@ mod tests {
     }
 
     #[test]
+    fn floating_point_registers_are_numbers() {
+        let kernel = include_bytes!("../../../web/programs/xv6/kernel");
+        let session = Session::open("kernel", kernel, "virt", None, None).unwrap();
+        let numbers = array(vec![quote("0.0"); 32]);
+        let expected = format!(r#""floats":true,"numbers":{numbers},"#);
+        assert!(session.state().contains(&expected), "{}", session.state());
+    }
+
+    #[test]
     fn a_saved_session_opens_where_it_was() {
-        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None, None).unwrap();
         session.advance(1 << 20, 200_000);
         type_line(&mut session, "ps");
         session.advance(1 << 20, 1_000_000);
@@ -1250,7 +1289,7 @@ mod tests {
 
     #[test]
     fn a_saved_machine_with_several_harts_is_refused() {
-        let session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
+        let session = Session::open("system-nemu.elf", SYSTEM, "nemu", None, None).unwrap();
         let source = Source {
             harts: 2,
             ..session.source.clone()
@@ -1263,7 +1302,7 @@ mod tests {
 
     #[test]
     fn an_answer_is_the_same_whatever_was_asked_before() {
-        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None, None).unwrap();
         session.advance(1 << 20, 200_000);
         session
             .edit(Edit::Register {
@@ -1302,7 +1341,7 @@ mod tests {
 
     #[test]
     fn a_question_ends_with_what_it_was_about() {
-        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None, None).unwrap();
         session.advance(1 << 20, 200_000);
         session.ask_write(Place::Machine(register(3)));
         assert_eq!(session.search(1), None);
@@ -1317,7 +1356,7 @@ mod tests {
 
     #[test]
     fn typed_lines_are_as_the_program_keeps_them() {
-        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None, None).unwrap();
         session.advance(1 << 20, 200_000);
         let first = session.position();
         type_line(&mut session, "pz\x08s");
@@ -1332,7 +1371,7 @@ mod tests {
 
     #[test]
     fn the_last_run_of_a_function_is_found() {
-        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None, None).unwrap();
         session.advance(1 << 20, 200_000);
         let entry = session.find("trap_entry").unwrap();
         session.ask_execution(entry);
@@ -1354,7 +1393,7 @@ mod tests {
         const STATUS: u64 = 0x8000_6000;
         // sw a1, 0(a0)
         let program = 0x00b5_2023u32.to_le_bytes();
-        let mut session = Session::open("disk", &program, "virt", Some(&[3; 1024])).unwrap();
+        let mut session = Session::open("disk", &program, "virt", Some(&[3; 1024]), None).unwrap();
         let write = |session: &mut Session, addr, bytes: Vec<u8>| {
             session.edit(Edit::Memory { addr, bytes }).unwrap();
         };
@@ -1435,7 +1474,7 @@ mod tests {
 
     #[test]
     fn the_calls_that_led_here_are_named() {
-        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None).unwrap();
+        let mut session = Session::open("system-nemu.elf", SYSTEM, "nemu", None, None).unwrap();
         session.advance(1 << 20, 200_000);
         session.ask_calls();
         assert!(session.search_left() > 0);

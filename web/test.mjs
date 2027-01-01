@@ -4,7 +4,8 @@
 //
 // Needs `web/build.sh` to have run. CHROMIUM names the browser if it is not
 // `chromium`. LEMU_LINUX names the output of
-// `crates/lemu/tests/linux/build.sh`; without it Linux is left out.
+// `crates/lemu/tests/linux/build.sh`, and LEMU_AARCH64_LINUX that of
+// `crates/lemu/tests/aarch64-linux/build.sh`; without them these Linuxes are left out.
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -784,6 +785,163 @@ const scenarios = {
     await type("cat note\r");
     await until("the error", consoleShows("cat: cannot open note"));
     assert.ok(await evaluate(`!document.querySelector("#other").hidden`));
+  },
+
+  async "a step over a load of a vector register is taken back"() {
+    await open(page);
+    await chooseFiles([join(aarch64, "aarch64-programs/copy.elf")]);
+    await until("the program", onAarch64);
+    const cells = () => evaluate(`[${register("v0.lo")}, ${register("v0.hi")}]
+      .map((cell) => cell.lastChild.textContent + (cell.classList.contains("changed") ? " changed" : ""))
+      .join()`);
+    const first = ["1122334455667788", "99aabbccddeeff00"];
+    const second = ["0123456789abcdef", "fedcba9876543210"];
+    const changed = (halves) => halves.map((half) => `${half} changed`).join();
+
+    await showFunction("copy");
+    await click("#stop");
+    const stopped = `document.querySelector("#message").textContent.includes("breakpoint")`;
+    await until("the first call", stopped);
+    const before = await position();
+    await click("#run");
+    await until("the second call", `${stopped}
+      && Number(document.querySelector("#position").value.replaceAll(",", "")) > ${before}`);
+    assert.equal(await text("#place"), "copy");
+    assert.equal(await cells(), first.join());
+    await click("#step");
+    assert.equal(await cells(), changed(second));
+    const headings = `[...document.querySelectorAll("#registers h3")].map((h3) => h3.textContent).join()`;
+    assert.equal(await evaluate(headings), "Vectors");
+    await click("#back");
+    assert.equal(await cells(), changed(first));
+    await click("#step");
+
+    // The bits once: nothing tells what they stand for.
+    await evaluate(`${register("v0.hi")}.click()`);
+    await explains(/^0xfedcba9876543210Written at position [\d,]+ in copy:ldr q0, \[x1\]/);
+    await evaluate(`${register("v0.hi")}.scrollIntoView()`);
+    await picture("aarch64-vectors");
+    await follow();
+    assert.equal(await text("#selected"), "second+0x8");
+
+    const change = async (value) => {
+      await evaluate(`${register("v0.hi")}.click()`);
+      await evaluate(`{
+        document.querySelector("#new").value = "${value}";
+        document.querySelector("#change").requestSubmit();
+      }`);
+      return evaluate(`${register("v0.hi")}.lastChild.textContent`);
+    };
+    assert.equal(await change("1.5"), first[1]);
+    assert.equal(await text("#notice"), "That is not a number");
+    assert.ok(await evaluate(`document.querySelector("#other").hidden`));
+    assert.equal(await change("0x5"), "0000000000000005");
+  },
+
+  async "a kernel gets a RAM disk, a disk and a command line"() {
+    const folder = await mkdtemp(join(tmpdir(), "lemu-kernel-"));
+    try {
+      const at = (name) => join(folder, name);
+      const kernel = join(aarch64, "aarch64-programs/image.bin");
+      const calls = join(aarch64, "aarch64-programs/calls.elf");
+      const inRam = "070701 is what a RAM disk begins with\n";
+      await writeFile(at("initrd"), inRam);
+      await writeFile(at("other-initrd"), inRam);
+      await writeFile(at("disk"), new Uint8Array(1 << 20));
+      await writeFile(at("other-disk"), new Uint8Array(1 << 20));
+      await writeFile(at("other.bin"), await readFile(kernel));
+      const given = `document.querySelector("#append").value`;
+      const asks = `!document.querySelector("#kernel").hidden`;
+
+      await open(page);
+      await chooseFiles([at("initrd"), at("disk"), kernel]);
+      await until("the kernel", onAarch64);
+      assert.ok(await evaluate(`!document.querySelector("#disk").hidden`));
+      assert.ok(await evaluate(asks));
+      assert.equal(await evaluate(given), "");
+      await click("#run");
+      await until("the end", `document.querySelector("#message").textContent === "The program ended."`);
+      assert.ok(await evaluate(consoleShows("bootargs = none\n")));
+      assert.ok(await evaluate(consoleShows(inRam)));
+
+      const append = 'console=ttyAMA0 name="two words"';
+      await evaluate(`{
+        document.querySelector("#append").value = ${quoted(append)};
+        document.querySelector("#kernel").requestSubmit();
+      }`);
+      assert.equal(await position(), 0);
+      assert.equal(await text("#run"), "Run");
+      assert.equal(await text("#console"), "");
+      assert.equal(await text("#end"), "of 0");
+      await picture("aarch64-kernel");
+      await click("#run");
+      await until("the end", `document.querySelector("#message").textContent === "The program ended."`);
+      assert.ok(await evaluate(consoleShows(`bootargs = ${append}\n`)));
+      assert.ok(await evaluate(consoleShows(inRam)));
+
+      await click("#link");
+      await until("the link", `location.hash.startsWith("#run=")`);
+      const [link, end] = [await evaluate("location.href"), await position()];
+      await open(link);
+      assert.equal(await position(), end);
+      assert.ok(await evaluate(asks));
+      assert.equal(await evaluate(given), append);
+
+      await chooseFiles([calls]);
+      const name = `document.querySelector("#program").value`;
+      await until("the other program", `${name} === "calls.elf"`);
+      assert.equal(await evaluate(asks), false);
+
+      for (const files of [[kernel, at("other.bin")], [at("initrd"), kernel, at("other-initrd")],
+        [at("disk"), at("other-disk"), kernel]]) {
+        await evaluate(`document.querySelector("#message").textContent = ""`);
+        await chooseFiles(files);
+        await until("the refusal", `document.querySelector("#message").textContent !== ""`);
+        assert.match(await text("#message"), /a kernel comes alone or with one RAM disk, one disk/);
+        assert.equal(await evaluate(name), "calls.elf");
+      }
+      await pick("system-nemu.elf");
+      assert.equal(await evaluate(asks), false);
+    } finally {
+      await rm(folder, { recursive: true });
+    }
+  },
+
+  async "Linux for AArch64 is opened from files"() {
+    const folder = process.env.LEMU_AARCH64_LINUX;
+    if (!folder) return "no LEMU_AARCH64_LINUX";
+    await open(page);
+    await chooseFiles(["Image", "initrd.cpio", "vmlinux", "init"].map((name) => join(folder, name)));
+    await until("the kernel", onAarch64);
+    await evaluate(`{
+      document.querySelector("#append").value = "console=ttyAMA0";
+      document.querySelector("#kernel").requestSubmit();
+    }`);
+    await click("#run");
+    const began = Date.now();
+    await until("the end", `document.querySelector("#message").textContent === "The program ended."`, 120_000);
+    const seconds = ((Date.now() - began) / 1000).toFixed(1);
+    const steps = await position();
+    const shown = await text("#console");
+    let from = 0;
+    for (const line of ["Kernel command line: console=ttyAMA0", "Run /init as init process",
+      "Hello from the RAM disk", "reboot: Power down"]) {
+      const at = shown.indexOf(line, from);
+      assert.ok(at >= 0, `${line} is not in its place in:\n${shown}`);
+      from = at + line.length;
+    }
+    assert.doesNotMatch(shown, /Unhandled|Internal error|WARNING:|Kernel panic/);
+    await picture("aarch64-linux");
+
+    // The names of `vmlinux` stay when the kernel is started again.
+    await showFunction("kernel_power_off");
+    assert.equal(await text("#place"), "kernel_power_off");
+    await click("#ran");
+    await until("its last run", `document.querySelector("#listing .now") !== null
+      && document.querySelector("#elsewhere").hidden`, 60_000);
+    assert.equal(await text("#place"), "kernel_power_off");
+    assert.ok(await position() < steps);
+    return `the end after ${seconds} s and ${steps} steps`;
   },
 
   async "it fits a narrow window"() {

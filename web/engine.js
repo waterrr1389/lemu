@@ -50,11 +50,13 @@ export class Engine {
     return decoder.decode(this.bytes(at));
   }
 
-  // A disk is what it contains, for the board virt.
-  open(name, file, board = "", disk = null) {
+  // A disk is what it contains, for the board virt, and so is a RAM disk, for a
+  // kernel.
+  open(name, file, board = "", disk = null, initrd = null) {
     const line = name.replaceAll("\n", " ");
-    const head = encoder.encode(`${board}\n${line}\n${disk ? disk.length : ""}\n`);
-    const parts = disk ? [head, disk, file] : [head, file];
+    const sizes = [disk, initrd].map((part) => part?.length ?? "");
+    const head = encoder.encode([board, line, ...sizes, ""].join("\n"));
+    const parts = [head, disk, initrd, file].filter(Boolean);
     const given = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
     let at = 0;
     for (const part of parts) {
@@ -65,6 +67,14 @@ export class Engine {
       this.give(given);
       return this.text(this.wasm.rv_open());
     });
+  }
+
+  // The same program from its first step on, with this command line, or none if it
+  // is empty. If that fails, what was open stays.
+  startAgain(append) {
+    this.give(encoder.encode(append));
+    const error = this.text(this.wasm.rv_start_again());
+    if (error) throw new Error(error);
   }
 
   // Another engine that opens a saved execution. Its `work` has to be done
@@ -148,7 +158,9 @@ export class Engine {
 
   // What is shown. `isa` names the instruction set, `zero` is the number of the
   // register that is always zero, or null if there is none, and `sp` the
-  // number of the stack pointer.
+  // number of the stack pointer. `floats` tells whether the registers after the
+  // first 32 hold numbers of floating point, `numbers` has those as texts, and
+  // `append` is the command line of a kernel, or null for any other program.
   state() {
     const state = JSON.parse(this.text(this.wasm.rv_state()));
     state.pc = BigInt(`0x${state.pc}`);
@@ -158,7 +170,7 @@ export class Engine {
   }
 
   // Names of all registers. If there are more than 32, those after are for
-  // floating point, and `numbers` of the state has them as texts.
+  // floating point, or halves of vector registers.
   registers() {
     return JSON.parse(this.text(this.wasm.rv_registers()));
   }

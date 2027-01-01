@@ -8,7 +8,7 @@ const PROGRAMS = [
   { name: "monitor.elf", board: "basic", about: "Sensor monitor that asks for numbers" },
 ];
 
-const INTEGERS = 32;            // registers; those after are for floating point
+const INTEGERS = 32;            // registers; those after are for floating point or vectors
 
 // Keys of the machine whose names differ from those of the browser.
 const KEYS = {
@@ -127,14 +127,15 @@ const showWork = (shown) => $("work").append(shown);
 
 // Opening
 
-function opened() {
+// `named` tells whether the engine has the names of the programs on the disk.
+function opened(named = false) {
   running = false;
   before = null;
   selection = null;
   picture = -1;
   state = engine.state();
   registers = engine.registers();
-  if (state.disk) {
+  if (state.disk && !named) {
     const read = (offset, size) => engine.disk(offset, size);
     for (const { name, bytes } of programsOfXv6(read)) engine.addNames(name, bytes, true);
   }
@@ -148,6 +149,8 @@ function opened() {
   codeAt = null;
   $("code").value = "";
   $("disk").hidden = !state.disk;
+  $("kernel").hidden = state.append === null;
+  $("append").value = state.append ?? "";
   showStorage(false);
   $("notice").textContent = "";
   $("message").className = "";
@@ -155,7 +158,7 @@ function opened() {
   refresh(true);
 }
 
-function attempt(open) {
+function attempt(open, named) {
   stopWork("opening");
   try {
     stopWork("search");
@@ -164,8 +167,14 @@ function attempt(open) {
     fail(error);
     return false;
   }
-  opened();
+  opened(named);
   return true;
+}
+
+// Starts a kernel again with the command line that was typed.
+function startAgain(event) {
+  event.preventDefault();
+  attempt(() => engine.startAgain($("append").value), true);
 }
 
 function fail(error) {
@@ -178,6 +187,19 @@ function fail(error) {
 const begins = (bytes, text) => new TextDecoder().decode(bytes.subarray(0, text.length)) === text;
 const isSaved = (bytes) => begins(bytes, "LEMU");
 const isElf = (bytes) => begins(bytes, "\x7fELF");
+// The `Image` of a Linux kernel for AArch64, by its header of 64 bytes.
+const isKernel = (bytes) => bytes.length >= 64 && begins(bytes.subarray(56), "ARM\x64");
+// How the archives begin that Linux takes for a RAM disk. Studio has the same list,
+// in studio/src/ui/workspace.rs.
+const RAM_DISKS = [
+  [0x30, 0x37, 0x30, 0x37, 0x30, 0x31], [0x30, 0x37, 0x30, 0x37, 0x30, 0x32], // cpio
+  [0x1f, 0x8b],                         // gzip
+  [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00], // xz
+  [0x28, 0xb5, 0x2f, 0xfd],             // zstd
+  [0x02, 0x21, 0x4c, 0x18],             // lz4
+];
+const isRamDisk = (bytes) =>
+  RAM_DISKS.some((first) => first.every((byte, at) => bytes[at] === byte));
 
 async function openIncluded({ name, at = "", disk, board }) {
   const load = async (file) => {
@@ -220,7 +242,8 @@ function ram(bytes) {
 
 // One file, or several in any order: a program, what its disk contains, and
 // ELF files that name what the program loads, such as a kernel and what runs in
-// its processes.
+// its processes. A kernel image is the program whatever else is there, and can have
+// a RAM disk as well.
 async function openFiles(list) {
   const files = await Promise.all(Array.from(list, async (file) => (
     { name: file.name, bytes: new Uint8Array(await file.arrayBuffer()) })));
@@ -229,16 +252,24 @@ async function openFiles(list) {
     return fail(new Error("a saved run is opened on its own, without other files"));
   }
   const elves = files.filter(({ bytes }) => isElf(bytes) && bytes.length >= 64);
-  const disks = files.filter((file) => !elves.includes(file));
+  const kernels = files.filter((file) => !elves.includes(file) && isKernel(file.bytes));
+  const others = files.filter((file) => !elves.includes(file) && !kernels.includes(file));
+  // Without a kernel nothing would read a RAM disk, so any file is the disk.
+  const initrds = others.filter(({ bytes }) => kernels.length > 0 && isRamDisk(bytes));
+  const disks = others.filter((file) => !initrds.includes(file));
+  if (kernels.length > 0 && Math.max(kernels.length, initrds.length, disks.length) > 1) {
+    return fail(new Error("a kernel comes alone or with one RAM disk, one disk, and ELF files for names"));
+  }
   // The first in memory is what the machine starts.
   const order = (a, b) => (entry(a.bytes) < entry(b.bytes) ? -1 : 1);
   const [first] = elves.filter(({ bytes }) => entry(bytes) >= ram(bytes)).sort(order);
-  const program = files.length === 1 ? files[0] : first ?? elves[0];
+  const program = files.length === 1 ? files[0] : kernels[0] ?? first ?? elves[0];
   if (!program || (files.length > 1 && disks.length > 1)) {
     return fail(new Error("it takes one program, or ELF files and one disk"));
   }
   const disk = files.length > 1 ? disks[0]?.bytes : undefined;
-  if (!attempt(() => engine.open(program.name, program.bytes, "", disk))) return;
+  const initrd = initrds[0]?.bytes;
+  if (!attempt(() => engine.open(program.name, program.bytes, "", disk, initrd))) return;
   for (const { name, bytes } of elves) {
     if (bytes === program.bytes) continue;
     const error = engine.addNames(name, bytes, entry(bytes) < ram(bytes));
@@ -505,6 +536,10 @@ function showScreen(jumped) {
   canvas.getContext("2d").putImageData(image, 0, 0);
 }
 
+// Whether a register holds a number of floating point, and not bits that can be
+// anything.
+const isFloat = (register) => state.floats && register >= INTEGERS;
+
 function showRegisters() {
   const box = $("registers");
   box.classList.toggle("wide", state.bits === 64);
@@ -517,7 +552,9 @@ function showRegisters() {
     const shown = registers.map((name, index) => ({ name, index }))
       .filter(({ index }) => index !== state.zero);
     for (const { name, index } of [{ name: "pc" }, ...shown]) {
-      if (index === INTEGERS) box.append(element("h3", "", "Floating point"));
+      if (index === INTEGERS) {
+        box.append(element("h3", "", state.floats ? "Floating point" : "Vectors"));
+      }
       const cell = element("button", "cell");
       cell.append(element("span", "name", name), element("span"));
       if (index === undefined) {
@@ -535,7 +572,7 @@ function showRegisters() {
     const index = Number(cell.dataset.index);
     const value = isRegister ? state.registers[index] : state.pc;
     const text = cell.lastChild;
-    text.textContent = index >= INTEGERS ? state.numbers[index - INTEGERS] : hex(value, digits());
+    text.textContent = isFloat(index) ? state.numbers[index - INTEGERS] : hex(value, digits());
     text.className = value === 0n ? "zero" : "";
     const changed = isRegister && stepped && before.registers[index] !== value;
     cell.classList.toggle("changed", changed);
@@ -814,15 +851,18 @@ async function showCause() {
     box.replaceChildren(element("p", "quiet", HIDDEN));
     return;
   }
-  const number = register >= INTEGERS ? state.numbers[register - INTEGERS]
+  const bits = `0x${hex(value, 1)}`;
+  const number = isFloat(register) ? state.numbers[register - INTEGERS]
     : BigInt.asIntN(register !== undefined ? state.bits : 32, value);
-  const described = element("p", "mono", `0x${hex(value, 1)}  ${number}`);
+  // Nothing tells what is in half a vector register.
+  const isHalf = register >= INTEGERS && !isFloat(register);
+  const described = element("p", "mono", isHalf ? bits : `${bits}  ${number}`);
   // Programs may begin at 0, but a small value is rather a number.
   const meaning = register >= INTEGERS || value < 100_000n ? "" : engine.label(value);
   if (meaning) described.append(element("span", "quiet", `  ${meaning}`));
 
   if (document.activeElement !== $("new")) {
-    $("new").value = register >= INTEGERS ? number : `0x${hex(value, 1)}`;
+    $("new").value = isFloat(register) ? number : bits;
   }
 
   // The value is known at once. Going step by step, the last explanation stays
@@ -900,7 +940,7 @@ function parseFloating(text) {
 function change(event) {
   event.preventDefault();
   const { register, addr } = selection;
-  const isFloating = register >= INTEGERS;
+  const isFloating = isFloat(register);
   const value = (isFloating ? parseFloating : parseNumber)($("new").value);
   if (value === null) return notify("That is not a number");
   const error = register !== undefined
@@ -1014,6 +1054,7 @@ $("screen").onblur = () => {
   for (const name of held) engine.sendKey(name, false);
   held.clear();
 };
+$("kernel").onsubmit = startAgain;
 $("answer").onsubmit = answer;
 $("change").onsubmit = change;
 $("goto").onsubmit = goToStorage;

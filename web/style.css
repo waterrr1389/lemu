@@ -59,6 +59,9 @@ h1 { margin-right: 12px; }
 #position { width: 118px; text-align: right; font: 12px var(--mono); }
 #end { min-width: 110px; font: 12px var(--mono); }
 
+#kernel { display: flex; align-items: center; gap: 8px; padding: 8px 16px 0; }
+#append { flex: 1; min-width: 0; }
+
 .typed { display: flex; align-items: center; gap: 12px; padding: 8px 16px 0; white-space: nowrap; }
 #typed { display: flex; gap: 6px; overflow-x: auto; }
 #typed button { height: 24px; max-width: 32ch; flex: none; overflow: hidden; text-overflow: ellipsis; font: inherit; }

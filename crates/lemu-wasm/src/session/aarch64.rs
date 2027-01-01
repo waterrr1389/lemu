@@ -8,6 +8,15 @@ type Session = super::Session<Machine>;
 const CALLS: &[u8] = include_bytes!("../../../lemu/tests/aarch64-programs/calls.elf");
 const PRINTED: &str = include_str!("../../../lemu/tests/aarch64-programs/calls.txt");
 const EXCEPTIONS: &[u8] = include_bytes!("../../../lemu/tests/aarch64-programs/exceptions.elf");
+/// Copies 16 bytes twice through V0, each time in `copy`, whose first instruction loads it.
+const COPY: &[u8] = include_bytes!("../../../lemu/tests/aarch64-programs/copy.elf");
+const V0_HIGH: Location = Location::Register { hart: 0, index: 33 };
+/// A kernel image that prints what a boot loader has passed on to it, and what it prints
+/// for the RAM disk and the command line here.
+const KERNEL: &[u8] = include_bytes!("../../../lemu/tests/aarch64-programs/image.bin");
+const KERNEL_PRINTED: &str = include_str!("../../../lemu/tests/aarch64-programs/image.txt");
+const INITRD: &[u8] = b"a text from the RAM disk\nand its last line\n";
+const COMMAND_LINE: &str = "console=ttyAMA0 name=\"two words\"";
 const FOREVER: u64 = u64::MAX;
 const X0: Location = Location::Register { hart: 0, index: 0 };
 
@@ -43,7 +52,7 @@ fn number(json: &str, name: &str) -> u64 {
 /// The program, stopped at the third call of `add`, which gets the square of
 /// three: 10, where 9 is right.
 fn at_the_wrong_sum() -> Session {
-    let mut session = Session::open("calls.elf", CALLS, "", None).unwrap();
+    let mut session = Session::open("calls.elf", CALLS, "", None, None).unwrap();
     assert!(!session.advance(1 << 20, FOREVER));
     assert!(
         session.state().contains("exit code 31"),
@@ -176,7 +185,7 @@ fn a_saved_session_opens_where_it_was() {
 
 #[test]
 fn a_saved_machine_with_several_harts_is_refused() {
-    let session = Session::open("calls.elf", CALLS, "", None).unwrap();
+    let session = Session::open("calls.elf", CALLS, "", None, None).unwrap();
     let source = Source {
         harts: 2,
         ..session.source.clone()
@@ -189,7 +198,7 @@ fn a_saved_machine_with_several_harts_is_refused() {
 
 #[test]
 fn nothing_failed_in_a_program_that_only_calls_its_system() {
-    let mut session = Session::open("calls.elf", CALLS, "", None).unwrap();
+    let mut session = Session::open("calls.elf", CALLS, "", None, None).unwrap();
     assert!(!session.advance(1 << 20, FOREVER));
     session.ask_failure();
     assert_eq!(answer(&mut session), "null");
@@ -197,7 +206,7 @@ fn nothing_failed_in_a_program_that_only_calls_its_system() {
 
 #[test]
 fn the_last_failure_is_found_with_the_register_that_held_its_address() {
-    let mut session = Session::open("exceptions.elf", EXCEPTIONS, "", None).unwrap();
+    let mut session = Session::open("exceptions.elf", EXCEPTIONS, "", None, None).unwrap();
     assert!(!session.advance(1 << 20, FOREVER));
     assert!(session.state().contains(r#""kind":"end""#));
     let end = session.position();
@@ -233,7 +242,7 @@ fn the_last_failure_is_found_with_the_register_that_held_its_address() {
 /// Asks for the cause of the failure of a program whose first instruction is a load from
 /// `x3`, which has no address.
 fn failure_of_a_load(raw: u32) -> String {
-    let mut session = Session::open("calls.elf", CALLS, "", None).unwrap();
+    let mut session = Session::open("calls.elf", CALLS, "", None, None).unwrap();
     let start = session.machine().pc();
     let (vectors, handler) = (0x4000_0000, 0x4000_0200);
     session.set_word(start, raw).unwrap();
@@ -270,4 +279,73 @@ fn a_load_of_a_vector_register_that_failed_names_its_base() {
 fn a_load_of_a_structure_that_failed_names_its_base() {
     let failure = failure_of_a_load(0x4c40_7c60); // ld1 {v0.2d}, [x3]
     assert_eq!(failure, r#"{"position":0,"source":{"register":3}}"#);
+}
+
+#[test]
+fn a_step_over_a_load_of_a_vector_register_is_taken_back() {
+    let mut session = Session::open("copy.elf", COPY, "", None, None).unwrap();
+    let copy = session.find("copy").unwrap();
+    session.toggle_breakpoint(copy);
+    for _ in 0..2 {
+        assert!(!session.advance(1 << 20, FOREVER));
+        assert_eq!(session.machine().pc(), copy);
+    }
+    let shows = |session: &Session, halves: &str| {
+        let state = session.state();
+        let (_, registers) = state.split_once(r#""registers":["#).unwrap();
+        let registers: Vec<_> = registers.split(']').next().unwrap().split(',').collect();
+        assert_eq!(registers[32..34].join(","), halves);
+        assert!(state.contains(r#""floats":false,"numbers":[],"#), "{state}");
+    };
+    let first = r#""1122334455667788","99aabbccddeeff00""#;
+    shows(&session, first);
+    let called = session.position();
+    assert!(session.advance(1, FOREVER));
+    shows(&session, r#""123456789abcdef","fedcba9876543210""#);
+
+    let written = last_write(&mut session, Place::Machine(V0_HIGH));
+    assert_eq!(number(&written, "position"), called);
+    assert_eq!(member(&written, "place"), "copy");
+    assert!(written.contains(r#""text":"ldr q0, [x1]""#), "{written}");
+    let source = u64::from_str_radix(member(&written, "addr"), 16).expect(&written);
+    assert_eq!(session.label(source).as_deref(), Some("second+0x8"));
+
+    session.go(called);
+    shows(&session, first);
+}
+
+#[test]
+fn a_kernel_starts_again_with_a_command_line() {
+    let calls = Session::open("calls.elf", CALLS, "", None, None).unwrap();
+    assert!(calls.state().contains(r#""append":null,"#));
+
+    let finished = |mut session: Session| {
+        assert!(!session.advance(1 << 20, FOREVER));
+        assert!(session.state().contains("The program ended."));
+        session
+    };
+    let empty = r#""append":"","#;
+    let first = Session::open("image.bin", KERNEL, "", None, Some(INITRD)).unwrap();
+    assert!(first.state().contains(empty), "{}", first.state());
+    let first = finished(first);
+    assert!(output(&first).contains("bootargs = none\n"));
+
+    let second = first.start_again(COMMAND_LINE).unwrap();
+    assert_eq!((second.position(), output(&second).as_str()), (0, ""));
+    let given = r#""append":"console=ttyAMA0 name=\"two words\"","#;
+    assert!(second.state().contains(given), "{}", second.state());
+    let mut second = finished(second);
+    assert_eq!(output(&second), KERNEL_PRINTED);
+
+    second.go(second.position() - 100);
+    let mut opening = Session::open_saved(&second.save()).unwrap();
+    while !opening.run(1000).unwrap() {}
+    let opened = opening.finish().unwrap();
+    assert_eq!(opened.state(), second.state());
+    assert!(opened.state().contains(given));
+
+    // Also without one again, and from a run that was saved.
+    let third = opened.start_again("").unwrap();
+    assert!(third.state().contains(empty));
+    assert_eq!(output(&finished(third)), output(&first));
 }

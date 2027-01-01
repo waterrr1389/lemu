@@ -16,7 +16,7 @@
       <span class="quiet">Program</span>
       <select id="program"></select>
     </label>
-    <button id="open" type="button" title="A program, a program and its disk, or a saved execution">Open file</button>
+    <button id="open" type="button" title="A program, perhaps with its disk; a kernel, perhaps with its RAM disk; or a saved execution">Open file</button>
     <input id="file" type="file" multiple hidden>
     <span id="board" class="quiet"></span>
     <span class="space"></span>
@@ -37,6 +37,12 @@
       <span id="end" class="quiet"></span>
     </label>
   </section>
+
+  <form id="kernel" hidden>
+    <label for="append">Command line of the kernel</label>
+    <input id="append" class="mono" autocomplete="off" spellcheck="false" placeholder="such as console=ttyAMA0">
+    <button type="submit" title="From the first step, with this command line">Start again</button>
+  </form>
 
   <div class="typed" hidden>
     <span class="quiet">Before you typed</span>

@@ -87,7 +87,9 @@ may change the interface.
   does with them: it goes back, follows a value to where it came from, begins
   another future, finds the cause of a failure, shows the calls, and names the
   programs on a disk of xv6. The line beside the program names the instruction
-  set with the board.
+  set with the board. It opens a kernel image together with its RAM disk, a disk and
+  files with names, and starts it again with a command line that is typed. Halves of
+  vector registers are shown, and changed, as bits in hexadecimal.
 - Studio opens programs for AArch64 and saved runs of them, also with a disk,
   `--harts`, `--symbols` and `--user-symbols`. The machine menu lists the boards
   of the instruction set of the program, the status line tells the exception
