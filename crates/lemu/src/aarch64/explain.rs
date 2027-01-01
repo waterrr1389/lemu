@@ -324,7 +324,7 @@ impl Hart for Tracker<'_> {
     fn compute_saturated<const N: usize, const M: usize>(
         &mut self,
         operands: [[Value; N]; M],
-        _: impl Fn([u64; N]) -> (u64, bool),
+        _: impl Fn(u8, [u64; N]) -> (u64, bool),
     ) -> [Value; M] {
         self.add_status(sources(operands.iter().flatten()));
         operands.map(|operands| Derivation::Computed(sources(&operands)).into())

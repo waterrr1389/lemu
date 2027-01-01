@@ -1344,11 +1344,12 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
     fn compute_saturated<const N: usize, const M: usize>(
         &mut self,
         operands: [[u64; N]; M],
-        f: impl Fn([u64; N]) -> (u64, bool),
+        f: impl Fn(u8, [u64; N]) -> (u64, bool),
     ) -> [u64; M] {
-        let mut raised = 0;
+        let (mut raised, mut halves) = (0, 0..);
         let results = operands.map(|operands| {
-            let (value, is_saturated) = f(operands);
+            let half = halves.next().expect("it counts on");
+            let (value, is_saturated) = f(half, operands);
             raised |= if is_saturated { QC } else { 0 };
             value
         });

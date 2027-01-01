@@ -242,6 +242,12 @@ fn floating_point_and_vectors_are_trapped_as_fpen_says() {
         0x0e12_3c20,     // umov w0, v1.h[4]
         0x4e13_1c20,     // mov v0.b[9], w1
         0x0e31_b820,     // addv b0, v1.8b
+        0x0e22_0020,     // saddl v0.8h, v1.8b, v2.8b
+        0x5e62_d020,     // sqdmull s0, h1, h2
+        0x4f0f_0420,     // sshr v0.16b, v1.16b, #1
+        0x5f0f_9420,     // sqshrn b0, h1, #1
+        0x0f52_8820,     // mul v0.4h, v1.4h, v2.h[5]
+        0x5f72_c820,     // sqdmulh h0, h1, v2.h[7]
     ];
     for (mode, fpen, allowed) in [
         (El0, 0b00, false),
@@ -301,6 +307,14 @@ fn an_undefined_instruction_comes_before_the_trap_and_the_stack_pointer_after_it
         (0x0eb1_b820, 0, 0x0200_0000), // addv s0, v1.2s, which is reserved
         (0x2e02_4020, 0, 0x0200_0000), // ext v0.8b, v1.8b, v2.8b, #8, which is reserved
         (0x0e00_3c20, 0, 0x0200_0000), // umov w0 from a lane without a size
+        // Reserved: saddl and sqdmull of lanes of a size that they do not have, sshr of one lane
+        // of 64 bits, shrn of lanes of 128 bits, mul by an element of 8 bits.
+        (0x0ee2_0020, 0, 0x0200_0000),
+        (0x0e22_d020, 0, 0x0200_0000),
+        (0x0f40_0420, 0, 0x0200_0000),
+        (0x0f40_8420, 0, 0x0200_0000),
+        (0x0f02_8020, 0, 0x0200_0000),
+        (0x0f00_8c20, 0, 0x0200_0000), // rshrn of lanes without a size
     ] {
         let mut machine = machine(El1h, &[raw]);
         machine.set("cpacr_el1", fpen);
@@ -805,7 +819,7 @@ type Halves = [u64; 2];
 type OnLanes = (u32, Halves, Halves, Halves, u64);
 /// The values follow from Arm's pseudocode, such as `SatQ`, `Reduce`, `PolynomialMult`,
 /// `AdvSIMDExpandImm` and `UnsignedRecipEstimate`, and the functions that execute each
-/// instruction.
+/// instruction, such as `shift_right_narrow_uniform_sisd`.
 #[rustfmt::skip]
 const ON_LANES: &[OnLanes] = &[
     // add v0.8b, v1.8b, v2.8b
@@ -910,6 +924,135 @@ const ON_LANES: &[OnLanes] = &[
     (0x2f03_86a0, [0, 0], [0, 0], [0xff8a_ff8a_ff8a_ff8a, 0], 0),
     // movi d0, #0xff0000ffffffff00
     (0x2f04_e7c0, [0, 0], [0, 0], [0xff00_00ff_ffff_ff00, 0], 0),
+    // saddl v0.8h, v1.8b, v2.8b
+    (0x0e22_0020, [0x807f_01ff_00ff_8010, 5], [0x8001_0101_0101_8001, 6], [0x1_0000_ff00_0011, 0xff00_0080_0002_0000], 0),
+    // uaddl2 v0.8h, v1.16b, v2.16b
+    (0x6e22_0020, [7, 0xff00_0000_0000_0001], [9, 0xff00_0000_0000_0002], [3, 0x1fe_0000_0000_0000], 0),
+    // saddw v0.4s, v1.4s, v2.4h
+    (0x0e62_1020, [0x1_0000_0000, 0x7fff_ffff_0000_0005], [0x1_fffe_8000_ffff, 3], [0xffff_8001_ffff_ffff, 0x8000_0000_0000_0003], 0),
+    // uaddw2 v0.2d, v1.2d, v2.4s
+    (0x6ea2_1020, [0xffff_ffff_ffff_ffff, 1], [5, 0xffff_ffff_0000_0001], [0, 0x1_0000_0000], 0),
+    // ssubl v0.2d, v1.2s, v2.2s
+    (0x0ea2_2020, [0x8000_0000_0000_0001, 0], [0x7fff_ffff_0000_0002, 0], [0xffff_ffff_ffff_ffff, 0xffff_ffff_0000_0001], 0),
+    // usubw v0.8h, v1.8h, v2.8b
+    (0x2e22_3020, [1, 0], [0x80, 0], [0xff81, 0], 0),
+    // addhn v0.8b, v1.8h, v2.8h
+    (0x0e22_4020, [0xfff0_7f80, 0x1234_0000_0000_0000], [0x10_0080, 0x100_0000_0000_0000], [0x1300_0000_0000_0080, 0], 0),
+    // raddhn2 v0.16b, v1.8h, v2.8h
+    (0x6e22_4020, [0xff80_007f_0080, 0], [0, 0], [0xffff_ffff_ffff_ffff, 1], 0),
+    // subhn v0.2s, v1.2d, v2.2d
+    (0x0ea2_6020, [0, 0x5_0000_0000], [1, 0x3_0000_0001], [0x1_ffff_ffff, 0], 0),
+    // rsubhn v0.4h, v1.4s, v2.4s
+    (0x2e62_6020, [0x1_8000_0001_8000, 0], [1, 0], [0x2_0001, 0], 0),
+    // sabal v0.8h, v1.8b, v2.8b
+    (0x0e22_5020, [0x807f, 0], [0x7f80, 0], [0xffff_ffff_00fe_00fe, 0xffff_ffff_ffff_ffff], 0),
+    // uabal2 v0.4s, v1.8h, v2.8h
+    (0x6e62_5020, [0, 0xffff], [0, 1], [0xffff_ffff_0000_fffd, 0xffff_ffff_ffff_ffff], 0),
+    // sabdl v0.8h, v1.8b, v2.8b
+    (0x0e22_7020, [0x8001, 0], [0x7f03, 0], [0xff_0002, 0], 0),
+    // smlal v0.4s, v1.4h, v2.4h
+    (0x0e62_8020, [0x8000_ffff, 0], [0x8000_0002, 0], [0x3fff_ffff_ffff_fffd, 0xffff_ffff_ffff_ffff], 0),
+    // umlsl v0.4s, v1.4h, v2.4h
+    (0x2e62_a020, [0x8000_ffff, 0], [0x8000_0002, 0], [0xbfff_ffff_fffe_0001, 0xffff_ffff_ffff_ffff], 0),
+    // smull2 v0.2d, v1.4s, v2.4s
+    (0x4ea2_c020, [1, 0x8000_0000_ffff_ffff], [2, 0x8000_0000_ffff_ffff], [1, 0x4000_0000_0000_0000], 0),
+    // umull2 v0.2d, v1.4s, v2.4s
+    (0x6ea2_c020, [1, 0x8000_0000_ffff_ffff], [2, 0x8000_0000_ffff_ffff], [0xffff_fffe_0000_0001, 0x4000_0000_0000_0000], 0),
+    // pmull v0.8h, v1.8b, v2.8b
+    (0x0e22_e020, [0xff03, 0], [0xff03, 0], [0x5555_0005, 0], 0),
+    // sqdmull s0, h1, h2
+    (0x5e62_d020, [0x8000, 0], [0x8000, 0], [0x7fff_ffff, 0], QC),
+    // sqdmull v0.2d, v1.2s, v2.2s
+    (0x0ea2_d020, [0x7fff_ffff_0000_0003, 0], [0x8000_0000_ffff_fffe, 0], [0xffff_ffff_ffff_fff4, 0x8000_0001_0000_0000], 0),
+    // sqdmlal s0, h1, h2
+    (0x5e62_9020, [0x8000, 0], [0x8000, 0], [0x7fff_fffe, 0], QC),
+    // sqdmlsl s0, h1, h2
+    (0x5e62_b020, [0x8000, 0], [0x8000, 0], [0x8000_0000, 0], QC),
+    // sqdmlal2 v0.4s, v1.8h, v2.8h
+    (0x4e62_9020, [0, 0x3_7fff], [0, 0x5_7fff], [0x1d_7ffe_0001, 0xffff_ffff_ffff_ffff], 0),
+    // sshr d0, d1, #64
+    (0x5f40_0420, [0x8000_0000_0000_0000, 0], [0, 0], [0xffff_ffff_ffff_ffff, 0], 0),
+    // ushr d0, d1, #64
+    (0x7f40_0420, [0x8000_0000_0000_0000, 0], [0, 0], [0, 0], 0),
+    // sshr v0.8b, v1.8b, #3
+    (0x0f0d_0420, [0x80f7_087f, 0], [0, 0], [0xf0fe_010f, 0], 0),
+    // srshr d0, d1, #64
+    (0x5f40_2420, [0x8000_0000_0000_0000, 0], [0, 0], [0, 0], 0),
+    // urshr d0, d1, #64
+    (0x7f40_2420, [0x8000_0000_0000_0000, 0], [0, 0], [1, 0], 0),
+    // srshr v0.4h, v1.4h, #1
+    (0x0f1f_2420, [0x8001_7fff_ffff_0001, 0], [0, 0], [0xc001_4000_0000_0001, 0], 0),
+    // ssra v0.4h, v1.4h, #15
+    (0x0f11_1420, [0x8000_0001_7fff, 0], [0, 0], [0xffff_fffe_ffff_ffff, 0], 0),
+    // srsra v0.2s, v1.2s, #32
+    (0x0f20_3420, [0x8000_0000_7fff_ffff, 0], [0, 0], [0xffff_ffff_ffff_ffff, 0], 0),
+    // ursra v0.2s, v1.2s, #32
+    (0x2f20_3420, [0x8000_0000_7fff_ffff, 0], [0, 0], [0xffff_ffff, 0], 0),
+    // shl v0.8b, v1.8b, #7
+    (0x0f0f_5420, [0x2_03ff, 0], [0, 0], [0x8080, 0], 0),
+    // sli v0.8b, v1.8b, #4
+    (0x2f0c_5420, [0xa50f, 0], [0, 0], [0xf0f_0f0f_0f0f_5fff, 0], 0),
+    // sri v0.8b, v1.8b, #4
+    (0x2f0c_4420, [0xa50f, 0], [0, 0], [0xf0f0_f0f0_f0f0_faf0, 0], 0),
+    // sri d0, d1, #64
+    (0x7f40_4420, [0, 0], [0, 0], [0xffff_ffff_ffff_ffff, 0], 0),
+    // sqshl b0, b1, #1
+    (0x5f09_7420, [0xc0, 0], [0, 0], [0x80, 0], 0),
+    (0x5f09_7420, [0xbf, 0], [0, 0], [0x80, 0], QC),
+    // uqshl v0.4h, v1.4h, #15
+    (0x2f1f_7420, [1, 0], [0, 0], [0x8000, 0], 0),
+    (0x2f1f_7420, [2, 0], [0, 0], [0xffff, 0], QC),
+    // sqshlu b0, b1, #0
+    (0x7f08_6420, [0xff, 0], [0, 0], [0, 0], QC),
+    // sqshlu b0, b1, #1
+    (0x7f09_6420, [0x7f, 0], [0, 0], [0xfe, 0], 0),
+    // shrn2 v0.16b, v1.8h, #4
+    (0x4f0c_8420, [0x1234_fff0_7fff_0010, 0], [0, 0], [0xffff_ffff_ffff_ffff, 0x23ff_ff01], 0),
+    // rshrn v0.2s, v1.2d, #32
+    (0x0f20_8c20, [0xffff_ffff_8000_0000, 0x1_7fff_ffff], [0, 0], [0x1_0000_0000, 0], 0),
+    // sqshrn b0, h1, #8
+    (0x5f08_9420, [0x7fff, 0], [0, 0], [0x7f, 0], 0),
+    // sqrshrn b0, h1, #8
+    (0x5f08_9c20, [0x7fff, 0], [0, 0], [0x7f, 0], QC),
+    // uqshrn s0, d1, #32
+    (0x7f20_9420, [0xffff_ffff_ffff_ffff, 0], [0, 0], [0xffff_ffff, 0], 0),
+    // uqrshrn s0, d1, #32
+    (0x7f20_9c20, [0xffff_ffff_ffff_ffff, 0], [0, 0], [0xffff_ffff, 0], QC),
+    // sqshrun b0, h1, #1
+    (0x7f0f_8420, [0xffff, 0], [0, 0], [0, 0], QC),
+    // sqrshrun b0, h1, #1
+    (0x7f0f_8c20, [0xffff, 0], [0, 0], [0, 0], 0),
+    // sqshrun2 v0.8h, v1.4s, #16
+    (0x6f10_8420, [0xffff_ffff_7fff_ffff, 0x8000_0000], [0, 0], [0xffff_ffff_ffff_ffff, 0x7fff], QC),
+    // sshll v0.8h, v1.8b, #1
+    (0x0f09_a420, [0x8001_0203_0405_06ff, 5], [0, 0], [0x8_000a_000c_fffe, 0xff00_0002_0004_0006], 0),
+    // ushll2 v0.2d, v1.4s, #31
+    (0x6f3f_a420, [9, 0xffff_ffff_0000_0001], [0, 0], [0x8000_0000, 0x7fff_ffff_8000_0000], 0),
+    // mul v0.4h, v1.4h, v2.h[5]
+    (0x0f52_8820, [0x100_0003_0002_0001, 0], [0, 0x103_0000], [0x300_0309_0206_0103, 0], 0),
+    // mla v0.2s, v1.2s, v2.s[3]
+    (0x2fa2_0820, [0x3_0000_0002, 0], [0, 0x5_0000_0000], [0xe_0000_0009, 0], 0),
+    // mls v0.2s, v1.2s, v2.s[3]
+    (0x2fa2_4820, [0x3_0000_0002, 0], [0, 0x5_0000_0000], [0xffff_fff0_ffff_fff5, 0], 0),
+    // smull v0.4s, v1.4h, v2.h[7]
+    (0x0f72_a820, [0x8000_0001_ffff_0002, 0], [0, 0x8000_0000_0000_0000], [0x8000_ffff_0000, 0x4000_0000_ffff_8000], 0),
+    // umlal2 v0.2d, v1.4s, v2.s[1]
+    (0x6fa2_2020, [7, 0xffff_ffff_0000_0002], [0xffff_ffff_0000_0000, 0], [0x1_ffff_fffd, 0xffff_fffe_0000_0000], 0),
+    // smlsl2 v0.2d, v1.4s, v2.s[1]
+    (0x4fa2_6020, [7, 0xffff_ffff_0000_0002], [0xffff_ffff_0000_0000, 0], [1, 0xffff_ffff_ffff_fffe], 0),
+    // sqdmull d0, s1, v2.s[2]
+    (0x5f82_b820, [0x8000_0000, 0], [0, 0x8000_0000], [0x7fff_ffff_ffff_ffff, 0], QC),
+    // sqdmlal v0.4s, v1.4h, v2.h[3]
+    (0x0f72_3020, [0x8000_0001, 0], [0x8000_0000_0000_0000, 0], [0x7fff_fffe_fffe_ffff, 0xffff_ffff_ffff_ffff], QC),
+    // sqdmlsl s0, h1, v2.h[3]
+    (0x5f72_7020, [3, 0], [0x5_0000_0000_0000, 0], [0xffff_ffe1, 0], 0),
+    // sqdmulh h0, h1, v2.h[7]
+    (0x5f72_c820, [0x8000, 0], [0, 0x8000_0000_0000_0000], [0x7fff, 0], QC),
+    // sqrdmulh v0.4h, v1.4h, v2.h[0]
+    (0x0f42_d020, [0x4000_c000, 0], [1, 0], [0x1_0000, 0], 0),
+    // movi v0.2s, #0x1 and bic v0.4h, #0x1, whose words are those of shifts without a size
+    (0x0f00_0420, [0, 0], [0, 0], [0x1_0000_0001, 0], 0),
+    (0x2f00_9420, [0, 0], [0, 0], [0xfffe_fffe_fffe_fffe, 0], 0),
 ];
 
 fn with_vectors(program: &[u32], vectors: &[(u8, Halves)]) -> Machine {
@@ -956,6 +1099,98 @@ fn a_destination_on_lanes_can_be_an_operand() {
     ] {
         let before = with_vectors(&[raw], &[(1, BYTES), (2, INDEXES)]);
         assert_changed(raw, &before, &[(register, low), (register + 1, high)], 0);
+    }
+
+    const NUMBERS: Halves = [0x0706_0504_0302_0100, 0x0300_0201_0504_0706];
+    for (raw, register, [low, high]) in [
+        // smull v1.4s, v1.4h, v2.4h
+        (
+            0x0e62_c021,
+            V1,
+            [0x0039_5c24_0011_1000, 0x00a2_2484_0069_b850],
+        ),
+        // smull2 v2.4s, v1.8h, v2.8h
+        (
+            0x4e62_c022,
+            V2,
+            [0x0087_ee68_00b0_3e90, 0x005d_5a00_003a_551c],
+        ),
+        // uaddw v1.8h, v1.8h, v2.8b
+        (
+            0x2e22_1021,
+            V1,
+            [0x1719_1516_1313_1110, 0x1f25_1d22_1b1f_191c],
+        ),
+        // ushll v1.8h, v1.8b, #1
+        (
+            0x2f09_a421,
+            V1,
+            [0x0026_0024_0022_0020, 0x002e_002c_002a_0028],
+        ),
+        // mul v1.4s, v1.4s, v1.s[0]
+        (
+            0x4f81_8021,
+            V1,
+            [0xe02f_a540_c763_2100, 0x11c8_adc0_f8fc_2980],
+        ),
+        // umlal2 v1.4s, v1.8h, v1.h[0]
+        (
+            0x6f41_2021,
+            V1,
+            [0x18e4_80b4_14be_3a90, 0x2131_0cfc_1d0a_c6d8],
+        ),
+        // addhn2 v1.16b, v1.8h, v2.8h
+        (
+            0x4e22_4021,
+            V1,
+            [0x1716_1514_1312_1110, 0x221f_2020_1e1a_1612],
+        ),
+        // shrn2 v1.16b, v1.8h, #8
+        (
+            0x4f08_8421,
+            V1,
+            [0x1716_1514_1312_1110, 0x1f1d_1b19_1715_1311],
+        ),
+    ] {
+        let before = with_vectors(&[raw], &[(1, BYTES), (2, NUMBERS)]);
+        assert_changed(raw, &before, &[(register, low), (register + 1, high)], 0);
+    }
+}
+
+#[test]
+fn a_sum_of_products_saturates_beside_its_product() {
+    for (raw, v0, v1, v2) in [
+        // sqdmlsl s0, h1, h2
+        (0x5e62_b020, 0x8000_0000, 1, 1),
+        // sqdmlal d0, s1, v2.s[1]
+        (0x5fa2_3020, 0x7fff_ffff_ffff_ffff, 1, 0x1_0000_0000),
+    ] {
+        let before = with_vectors(&[raw], &[(0, [v0, 0]), (1, [v1, 0]), (2, [v2, 0])]);
+        assert_changed(raw, &before, &[], QC);
+    }
+}
+
+#[test]
+fn an_element_is_in_one_of_32_registers_or_of_16() {
+    for (raw, v1, elements, result) in [
+        // mul v0.2s, v1.2s, v18.s[3]
+        (
+            0x0fb2_8820,
+            0x2_0000_0003,
+            [(18, 0x7_0000_0000), (2, 0x9_0000_0000)],
+            0xe_0000_0015,
+        ),
+        // mul v0.4h, v1.4h, v15.h[7]
+        (
+            0x0f7f_8820,
+            0x2_0003,
+            [(15, 0x0007_0000_0000_0000), (31, 0x0009_0000_0000_0000)],
+            0xe_0015,
+        ),
+    ] {
+        let [a, b] = elements.map(|(register, high)| (register, [0, high]));
+        let before = with_vectors(&[raw], &[(1, [v1, 0]), a, b]);
+        assert_changed(raw, &before, &[(V0, result), (V0 + 1, 0)], 0);
     }
 }
 
@@ -1029,6 +1264,17 @@ fn saturation_stays_and_changes_no_other_flag() {
         let mut before = with_vectors(&[SQADD], &[(1, [a, 0]), (2, [1, 0])]);
         before.set("fpsr", status);
         assert_changed(SQADD, &before, &[(V0, result), (V0 + 1, 0)], expected);
+    }
+    const UQRSHRN: u32 = 0x7f20_9c20; // uqrshrn s0, d1, #32
+    for (status, a, result, expected) in [
+        (QC | IXC | IDC, u64::MAX, 0xffff_ffff, QC | IXC | IDC),
+        (QC | UFC, 1 << 32, 1, QC | UFC),
+        (IOC | OFC, u64::MAX, 0xffff_ffff, QC | IOC | OFC),
+        (IOC | OFC, 1 << 32, 1, IOC | OFC),
+    ] {
+        let mut before = with_vectors(&[UQRSHRN], &[(1, [a, 0])]);
+        before.set("fpsr", status);
+        assert_changed(UQRSHRN, &before, &[(V0, result), (V0 + 1, 0)], expected);
     }
 }
 
@@ -1687,16 +1933,28 @@ fn a_moved_number_depends_on_nothing_else() {
 #[test]
 fn only_a_step_that_saturates_first_reports_it() {
     const SQADD: u32 = 0x4e62_0c20; // sqadd v0.8h, v1.8h, v2.8h
+    const SQDMULL2: u32 = 0x4e62_d020; // sqdmull2 v0.4s, v1.8h, v2.8h
+    const LEAST: u64 = 0x8000;
     let register = |index| Location::Register { hart: 0, index };
-    // The lane that saturates is in one half only.
-    for v1 in [[0x7fff_0000, 0], [0, 0x7fff_0000]] {
-        let start = with_vectors(&[SQADD; 2], &[(1, v1), (2, [0x0001_0001; 2])]);
+    let low = [V1, V2];
+    let high = [V1_HI, V2 + 1];
+    // The lane of the result that saturates is in one half only. What each half is made of
+    // comes last, where both are made of the same operands for the second instruction.
+    for (raw, v1, v2, sources) in [
+        (SQADD, [0x7fff_0000, 0], [0x0001_0001; 2], [low, high]),
+        (SQADD, [0, 0x7fff_0000], [0x0001_0001; 2], [low, high]),
+        (SQDMULL2, [0, LEAST], [0, LEAST], [high, high]),
+        (SQDMULL2, [0, LEAST << 32], [0, LEAST << 32], [high, high]),
+    ] {
+        let start = with_vectors(&[raw; 2], &[(1, v1), (2, v2)]);
         let number = start.number("fpsr");
         let fpsr = Location::Control {
             hart: 0,
             index: number,
         };
-        let all = [V1, V2, V1_HI, V2 + 1].map(register);
+        let mut all = sources.concat();
+        all.truncate(if sources[0] == sources[1] { 2 } else { 4 });
+        let all: Vec<_> = all.into_iter().map(register).collect();
         let mut machine = start.clone();
         for saturates_first in [true, false] {
             let before = machine.clone();
@@ -1708,7 +1966,7 @@ fn only_a_step_that_saturates_first_reports_it() {
             assert_eq!(explanation.reads, everything);
             let status = saturates_first.then_some((fpsr, Derivation::Computed(everything)));
             let halves = [0, 1].map(|half| {
-                let from = vec![register(V1 + half), register(V2 + half)];
+                let from = sources[usize::from(half)].map(register).to_vec();
                 (register(V0 + half), Derivation::Computed(from))
             });
             assert_eq!(
@@ -1759,6 +2017,37 @@ fn the_past_of_a_lane_leads_through_registers_of_both_kinds() {
             (register(halves(3)[1]), Some(1), 7),
             (register(V1_HI), Some(0), 7),
             (memory(DATA + 8), None, 7),
+        ]
+    );
+}
+
+#[test]
+fn the_past_of_a_lengthened_lane_leads_to_what_was_loaded() {
+    let program = [
+        0xfd40_0001, // ldr d1, [x0]
+        0x0f20_a422, // sxtl v2.2d, v1.2s
+        0xfd00_0022, // str d2, [x1]
+    ];
+    let mut start = machine(El1h, &program);
+    start.set("cpacr_el1", FPEN);
+    assert!(start.write(DATA, &7_u64.to_le_bytes()));
+    let mut run = Execution::new(start);
+    assert_eq!(run.run(3), Stop::Limit);
+    let memory = |addr| Location::Memory { addr, size: 8 };
+    let register = |index| Location::Register { hart: 0, index };
+    let trace = Trace::new(run.recording(), 0..3, Arc::default()).unwrap();
+    let path = trace.origin(memory(DATA + 0x80), trace.end());
+    let path: Vec<_> = path
+        .iter()
+        .map(|hop| (hop.location, hop.step, hop.value))
+        .collect();
+    assert_eq!(
+        path,
+        [
+            (memory(DATA + 0x80), Some(2), 7),
+            (register(V2), Some(1), 7),
+            (register(V1), Some(0), 7),
+            (memory(DATA), None, 7),
         ]
     );
 }
@@ -1834,6 +2123,74 @@ fn a_half_is_made_of_what_its_instruction_names() {
             0x4e21_2820,
             vec![(V0, copy(V0)), (v0_hi, computed(&[V1, V1_HI]))],
             &[V1, V1_HI, V0],
+        ),
+        // mul v0.4s, v1.4s, v2.s[3]
+        (
+            0x4fa2_8820,
+            vec![
+                (V0, computed(&[V1, v2_hi])),
+                (v0_hi, computed(&[V1_HI, v2_hi])),
+            ],
+            &[V1, v2_hi, V1_HI],
+        ),
+        // uaddw2 v0.2d, v1.2d, v2.4s
+        (
+            0x6ea2_1020,
+            vec![
+                (V0, computed(&[V1, v2_hi])),
+                (v0_hi, computed(&[V1_HI, v2_hi])),
+            ],
+            &[V1, v2_hi, V1_HI],
+        ),
+        // smlal v0.4s, v1.4h, v2.h[7]
+        (
+            0x0f72_2820,
+            vec![
+                (V0, computed(&[V1, v2_hi, V0])),
+                (v0_hi, computed(&[V1, v2_hi, v0_hi])),
+            ],
+            &[V1, v2_hi, V0, v0_hi],
+        ),
+        // addhn v0.8b, v1.8h, v2.8h
+        (
+            0x0e22_4020,
+            vec![(V0, computed(&[V1, V1_HI, V2, v2_hi])), (v0_hi, Constant)],
+            &[V1, V1_HI, V2, v2_hi],
+        ),
+        // shrn2 v0.16b, v1.8h, #4
+        (
+            0x4f0c_8420,
+            vec![(V0, copy(V0)), (v0_hi, computed(&[V1, V1_HI]))],
+            &[V1, V1_HI, V0],
+        ),
+        // sli v0.2d, v1.2d, #8, and by 0
+        (
+            0x6f48_5420,
+            vec![
+                (V0, computed(&[V1, V0])),
+                (v0_hi, computed(&[V1_HI, v0_hi])),
+            ],
+            &[V1, V0, V1_HI, v0_hi],
+        ),
+        (
+            0x6f40_5420,
+            vec![
+                (V0, computed(&[V1, V0])),
+                (v0_hi, computed(&[V1_HI, v0_hi])),
+            ],
+            &[V1, V0, V1_HI, v0_hi],
+        ),
+        // shl v0.2d, v1.2d, #0
+        (
+            0x4f40_5420,
+            vec![(V0, copy(V1)), (v0_hi, copy(V1_HI))],
+            &[V1, V1_HI],
+        ),
+        // uxtl2 v0.2d, v1.4s
+        (
+            0x6f20_a420,
+            vec![(V0, copy(V1_HI)), (v0_hi, computed(&[V1_HI]))],
+            &[V1_HI],
         ),
     ] {
         let before = computer(&[raw], &[], 0);

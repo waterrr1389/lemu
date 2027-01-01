@@ -58,6 +58,12 @@ CLASSES = {
     "asimdmisc",
     "asisdmisc",
     "asisdpair",
+    "asimddiff",
+    "asisddiff",
+    "asimdshf",
+    "asisdshf",
+    "asimdelem",
+    "asisdelem",
 }
 
 # How the names of instructions for floating point begin, in the classes of Advanced SIMD.

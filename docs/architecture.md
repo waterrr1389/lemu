@@ -142,8 +142,11 @@ For AArch64 also:
 - An instruction on the lanes of vectors computes each half of its result by itself, from
   the halves that it needs, and both before it writes either. If it uses 64 bits of its
   registers or only their lowest lane, the rest of the result is zero. Only those that put
-  one lane into a register (`INS`) or narrow lanes into its upper half (`XTN2` and its kin)
-  keep the other lanes, and a half that stays is reported as a copy of itself.
+  one lane into a register (`INS`) or smaller lanes into its upper half keep the other lanes,
+  and a half that stays is reported as a copy of itself. The latter are `XTN2` and its kin,
+  the shifts that narrow, such as `SHRN2`, and the upper halves of sums, such as `ADDHN2`.
+- `SLI` and `SRI` shift a lane into `Rd` and keep the bits of `Rd` that the shift leaves free,
+  so each half of the result depends on both registers, even if the distance is 0.
 - FPSR is reported by an instruction that changes it, so not if the flags that it raises
   were set before. An instruction for floating point that can raise one always depends on
   FPCR and FPSR. One on lanes that can saturate depends on FPSR, whose QC it sets, and not

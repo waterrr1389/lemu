@@ -508,13 +508,20 @@ impl Writer<'_> {
         if random.one_in(40) {
             return noise;
         }
-        // Few numbers are zero, and only a division has a flag for that.
+        // Few numbers are zero, and only a division has a flag for that. Atomic instructions
+        // are compared on one model only.
         let is_division = |op: Op| match op {
             Op::Float(Float::Arithmetic { f, .. }) => f == Arithmetic::Div,
             _ => false,
         };
-        let divides = random.one_in(100);
-        let rows = TABLE.iter().filter(|row| !divides || is_division(row.op));
+        let is_atomic = |op: Op| matches!(op, Op::Atomic { .. } | Op::CompareSwap { .. });
+        let share = random.below(100);
+        let has_atomics = self.model == Model::A76;
+        let rows = TABLE.iter().filter(|row| match share {
+            0 => is_division(row.op),
+            1..=8 if has_atomics => is_atomic(row.op),
+            _ => true,
+        });
         let row = random.pick(&rows.collect::<Vec<_>>());
         // Most programs should not only consist of exceptions.
         if matches!(row.op, Op::Exception(_)) && !random.one_in(4) {
@@ -593,10 +600,18 @@ impl Writer<'_> {
             // A part of an immediate or of the number of a lane is in the same place.
             let (has_rn, has_rm) = match row.format {
                 Format::FloatImmediate | Format::LanesImmediate => (false, false),
-                Format::FromLane | Format::ToLanes | Format::ToLane | Format::LaneToLane => {
-                    (true, false)
-                }
+                Format::FromLane
+                | Format::ToLanes
+                | Format::ToLane
+                | Format::LaneToLane
+                | Format::LanesShift => (true, false),
                 _ => (true, true),
+            };
+            // Beside an element, the highest bit of the register is one of the number of the lane
+            // for lanes of 16 bits.
+            let bits_of_rm = match row.format {
+                Format::LanesElement => 4,
+                _ => 5,
             };
             let most = if random.one_in(4) { 31 } else { 15 };
             let (rn, rm) = (noise >> 5 & most, noise >> 16 & most);
@@ -604,7 +619,7 @@ impl Writer<'_> {
                 put(5, 5, rn);
             }
             if has_rm {
-                put(16, 5, rm);
+                put(16, bits_of_rm, rm);
             }
         }
         let pointer = random.pick(&POINTERS);
@@ -795,15 +810,15 @@ impl Writer<'_> {
                     msr(ELR, 18),
                     0xd69f_03e0, // eret
                 ]);
-                code.push(match self.random.below(7) {
-                    0 | 1 => msr(number, 16),
-                    2 | 3 => msr(number, register(self.random)) | 1 << 21,
+                code.push(match self.random.below(8) {
+                    0 => msr(number, 16),
+                    1 => msr(number, register(self.random)) | 1 << 21,
                     kind => loop {
                         let raw = self.instruction();
                         let fits = match Inst::decode(raw).map(|inst| inst.op) {
-                            Some(Op::Float(_)) => kind == 4,
-                            Some(Op::LoadVector { .. } | Op::StoreVector { .. }) => kind == 5,
-                            Some(Op::Vector(_)) => kind == 6,
+                            Some(Op::Float(_)) => kind / 2 == 1,
+                            Some(Op::LoadVector { .. } | Op::StoreVector { .. }) => kind / 2 == 2,
+                            Some(Op::Vector(_)) => kind / 2 == 3,
                             _ => false,
                         };
                         if fits {

@@ -508,10 +508,39 @@ pub enum OfTwo {
     AnyCommonBit,
 }
 
-/// How a number gets into half of its bits.
+/// Functions of two lanes whose result has twice their size. Whether the lanes are signed is
+/// told beside the function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LongOfTwo {
+    /// `a + b`
+    Add,
+    /// `a - b`
+    Sub,
+    /// The magnitude of `a - b`.
+    Distance,
+    /// `a * b`
+    Mul,
+    /// The product of two polynomials whose coefficients are bits.
+    MulPolynomials,
+    /// `2 * a * b`, saturated. So is the sum if it is accumulated.
+    DoubledMul,
+}
+
+/// What becomes of the number that a lane of `rd` had.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Accumulation {
+    /// The result replaces it.
+    None,
+    /// The result is added to it.
+    Add,
+    /// The result is subtracted from it.
+    Sub,
+}
+
+/// How a number gets into a lane that may be too small for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Narrowing {
-    /// It loses the upper ones.
+    /// It loses its upper bits.
     Cut,
     /// A signed one saturates to a signed one.
     Signed,
@@ -547,11 +576,14 @@ pub enum Choice {
 ///
 /// [`Inst::lane_size`] tells how large they are, and [`Inst::amount`] has the number of a lane
 /// and how many bytes of each register are used: 8 or 16. What is above these in `rd` gets
-/// zeros, if nothing else is said.
+/// zeros, if nothing else is said. Where the lanes of two registers differ in size, all 16
+/// bytes of the one with the larger lanes are used, and half of the other one: its low half,
+/// or with 16 bytes its high one.
 /// A result that does not fit its lane loses its upper bits. One that saturates is the
 /// nearest number that fits instead, and sets QC of `FPSR` if that is another one.
 ///
-/// If it is `scalar`, only the lowest lane of each register is used.
+/// If it is `scalar`, only the lowest lane of each register is used, or the one that the
+/// instruction names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Vector {
     /// Each lane of `rd` gets a function of that of `rn`.
@@ -616,17 +648,88 @@ pub enum Vector {
     Bitwise(Alu),
     /// Bits of `rd` are replaced.
     Choose(Choice),
-    /// The lanes of `rd` get those of `rn`, which are twice as large. With all 16 bytes of
-    /// `rd` they go to its high half, and the low one stays.
+    /// The lanes of `rd` get those of `rn`, which are twice as large, shifted right by the
+    /// immediate. It is 0 for an instruction without one. In the high half of `rd`, the low
+    /// one stays.
     Narrow {
+        /// What happens to a number that does not fit.
+        how: Narrowing,
+        /// Whether the shift rounds to the nearest number, or down.
+        rounds: bool,
+        /// Whether there is only one.
+        scalar: bool,
+    },
+    /// The lanes of `rd`, which are twice as large, get those of `rn` shifted left by the
+    /// immediate.
+    Widen {
+        /// Whether they are signed.
+        signed: bool,
+    },
+    /// The lanes of `rd`, which are twice as large, get a function of those of `rn` and `rm`.
+    Long {
+        /// The function.
+        f: LongOfTwo,
+        /// Whether its operands are signed.
+        signed: bool,
+        /// Whether `rd` is replaced or changed.
+        accumulation: Accumulation,
+        /// Whether the second operand is always the lane of `rm` that the instruction names.
+        by_element: bool,
+        /// Whether there is only one.
+        scalar: bool,
+    },
+    /// The lanes of `rd` get those of `rn`, which are as large, plus those of `rm`, which are
+    /// half as large.
+    Wide {
+        /// Whether these are signed.
+        signed: bool,
+        /// Whether they are subtracted instead.
+        sub: bool,
+    },
+    /// The lanes of `rd` get the upper halves of the sums of those of `rn` and `rm`, which are
+    /// twice as large. In the high half of `rd`, the low one stays.
+    HighHalf {
+        /// Whether `rm` is subtracted instead.
+        sub: bool,
+        /// Whether the upper half is rounded to the nearest number, or down.
+        rounds: bool,
+    },
+    /// Each lane of `rd` gets a function of that of `rn` and the one of `rm` that the
+    /// instruction names. Both are signed.
+    ByElement {
+        /// The function.
+        f: OfTwo,
+        /// Whether `rd` is replaced or changed.
+        accumulation: Accumulation,
+        /// Whether there is only one.
+        scalar: bool,
+    },
+    /// Each lane of `rd` gets that of `rn` shifted left by the immediate.
+    ShiftLeft {
         /// What happens to a number that does not fit.
         how: Narrowing,
         /// Whether there is only one.
         scalar: bool,
     },
-    /// The lanes of `rd`, which are twice as large, get those of the low half of `rn`
-    /// shifted left by their size. With all 16 bytes of `rn` it is the high half.
-    Widen,
+    /// Each lane of `rd` gets that of `rn` shifted right by the immediate, at most by its
+    /// size.
+    ShiftRight {
+        /// Whether it is signed.
+        signed: bool,
+        /// Whether the shift rounds to the nearest number, or down.
+        rounds: bool,
+        /// Whether `rd` gets it added to what it has.
+        accumulates: bool,
+        /// Whether there is only one.
+        scalar: bool,
+    },
+    /// The same, or left, where the bits of `rd` stay that get none of `rn`.
+    ShiftInsert {
+        /// Whether it is shifted right, or left.
+        right: bool,
+        /// Whether there is only one.
+        scalar: bool,
+    },
     /// `rd` gets lanes of `rn` and `rm`.
     Permute {
         /// Which, and where.
@@ -687,7 +790,11 @@ impl Vector {
                     }
             ),
             Self::AddOther { .. } => true,
-            Self::Narrow { how, .. } => !matches!(how, Narrowing::Cut),
+            Self::ByElement { f, .. } => matches!(f, OfTwo::DoubledHigh { .. }),
+            Self::Narrow { how, .. } | Self::ShiftLeft { how, .. } => {
+                !matches!(how, Narrowing::Cut)
+            }
+            Self::Long { f, .. } => matches!(f, LongOfTwo::DoubledMul),
             _ => false,
         }
     }
@@ -700,11 +807,17 @@ impl Vector {
                 | Self::Two { scalar: true, .. }
                 | Self::AddOther { scalar: true, .. }
                 | Self::Narrow { scalar: true, .. }
+                | Self::Long { scalar: true, .. }
+                | Self::ByElement { scalar: true, .. }
+                | Self::ShiftLeft { scalar: true, .. }
+                | Self::ShiftRight { scalar: true, .. }
+                | Self::ShiftInsert { scalar: true, .. }
                 | Self::Duplicate { scalar: true }
         )
     }
 
-    /// The least and the largest lane that it can have, as binary logarithms of bytes.
+    /// The least and the largest lane that it can have, as binary logarithms of bytes, and of
+    /// two sizes the smaller one.
     /// Other sizes are reserved, as are lanes of 8 bytes where only 8 bytes of a register
     /// are used.
     const fn lane_sizes(self) -> (u8, u8) {
@@ -732,13 +845,25 @@ impl Vector {
             | Self::PairSums { .. }
             | Self::Reduce { .. }
             | Self::Narrow { .. }
-            | Self::Widen => (0, 2),
+            | Self::Widen { .. }
+            | Self::Wide { .. }
+            | Self::HighHalf { .. } => (0, 2),
+            Self::Long { f, by_element, .. } => match f {
+                LongOfTwo::MulPolynomials => (0, 0),
+                LongOfTwo::DoubledMul => (1, 2),
+                _ if by_element => (1, 2),
+                _ => (0, 2),
+            },
+            Self::ByElement { .. } => (1, 2),
             Self::ToGeneral { signed, width } => match (signed, width) {
                 (true, Width::W) => (0, 1),
                 (true, Width::X) | (false, Width::W) => (0, 2),
                 (false, Width::X) => (3, 3),
             },
             Self::AddOther { .. }
+            | Self::ShiftLeft { .. }
+            | Self::ShiftRight { .. }
+            | Self::ShiftInsert { .. }
             | Self::AddHalves
             | Self::Permute { .. }
             | Self::Duplicate { .. }
@@ -1249,6 +1374,10 @@ pub enum Format {
     LanesTwo,
     /// `rd, rn, rm`, written like that.
     LanesThree,
+    /// `rd, rn, rm[lane]`, where `rd` and `rn` are written like that.
+    LanesElement,
+    /// `rd, rn, #imm`, written like that, the immediate being the distance of a shift.
+    LanesShift,
     /// `rd, rn, #0`, written like that.
     LanesZero,
     /// `rd, rn, #size`, written like that, with the size of a lane of `rn` in bits.
@@ -1279,7 +1408,9 @@ pub enum Format {
 pub struct Encoding {
     /// What the Arm manual calls it.
     pub name: &'static str,
-    /// Bits that identify the instruction.
+    /// Bits that identify the instruction. Those of a [`Format::LanesShift`] leave open words
+    /// that are not part of it: where bits 22 to 19 are 0, there is no size of a lane, and the
+    /// word is one of [`Format::LanesImmediate`] or none.
     pub mask: u32,
     /// What these bits are.
     pub bits: u32,
@@ -1287,6 +1418,14 @@ pub struct Encoding {
     pub format: Format,
     /// What it does.
     pub op: Op,
+}
+
+impl Encoding {
+    /// Whether a word is one of this instruction.
+    fn matches(&self, raw: u32) -> bool {
+        raw & self.mask == self.bits
+            && (self.format != Format::LanesShift || raw & SIZE_OF_SHIFT != 0)
+    }
 }
 
 /// A decoded instruction. What it does not have is 0.
@@ -1309,8 +1448,8 @@ pub struct Inst {
     /// The immediate in its final form: scaled, shifted, expanded, and
     /// sign-extended to 64 bits. An operand of 32 bits has zeros above, and so has a
     /// number for floating point, of which it is the bits. Of a structure it is the size.
-    /// For the lanes of vector registers it is what each half gets, or the number of the
-    /// second lane that the instruction names.
+    /// For the lanes of vector registers it is what each half gets, the number of the
+    /// second lane that the instruction names, or the distance of a shift, from 0 to 64.
     pub imm: u64,
     /// A second, small number: an amount to shift by, or see [`Op`] and [`Float`]. Where
     /// these speak of bits behind the binary point, an integer has 0. Of a structure and of
@@ -1540,7 +1679,80 @@ const fn reduce(f: OfTwo, signed: bool, long: bool) -> Op {
 }
 
 const fn narrow(how: Narrowing) -> Op {
-    Op::Vector(Vector::Narrow { how, scalar: false })
+    Op::Vector(Vector::Narrow {
+        how,
+        rounds: false,
+        scalar: false,
+    })
+}
+
+const fn narrow_rounded(how: Narrowing) -> Op {
+    Op::Vector(Vector::Narrow {
+        how,
+        rounds: true,
+        scalar: false,
+    })
+}
+
+const fn widen(signed: bool) -> Op {
+    Op::Vector(Vector::Widen { signed })
+}
+
+const fn long(f: LongOfTwo, signed: bool, accumulation: Accumulation) -> Op {
+    Op::Vector(Vector::Long {
+        f,
+        signed,
+        accumulation,
+        by_element: false,
+        scalar: false,
+    })
+}
+
+/// The same with one lane of `rm`.
+const fn long_by_element(f: LongOfTwo, signed: bool, accumulation: Accumulation) -> Op {
+    Op::Vector(Vector::Long {
+        f,
+        signed,
+        accumulation,
+        by_element: true,
+        scalar: false,
+    })
+}
+
+const fn wide(signed: bool, sub: bool) -> Op {
+    Op::Vector(Vector::Wide { signed, sub })
+}
+
+const fn high_half(sub: bool, rounds: bool) -> Op {
+    Op::Vector(Vector::HighHalf { sub, rounds })
+}
+
+const fn by_element(f: OfTwo, accumulation: Accumulation) -> Op {
+    Op::Vector(Vector::ByElement {
+        f,
+        accumulation,
+        scalar: false,
+    })
+}
+
+const fn shift_left(how: Narrowing) -> Op {
+    Op::Vector(Vector::ShiftLeft { how, scalar: false })
+}
+
+const fn shift_right(signed: bool, rounds: bool, accumulates: bool) -> Op {
+    Op::Vector(Vector::ShiftRight {
+        signed,
+        rounds,
+        accumulates,
+        scalar: false,
+    })
+}
+
+const fn shift_insert(right: bool) -> Op {
+    Op::Vector(Vector::ShiftInsert {
+        right,
+        scalar: false,
+    })
 }
 
 const fn permute(how: Permutation, second: bool) -> Op {
@@ -1563,6 +1775,11 @@ const fn scalar(mut op: Op) -> Op {
             | Vector::Two { scalar, .. }
             | Vector::AddOther { scalar, .. }
             | Vector::Narrow { scalar, .. }
+            | Vector::Long { scalar, .. }
+            | Vector::ByElement { scalar, .. }
+            | Vector::ShiftLeft { scalar, .. }
+            | Vector::ShiftRight { scalar, .. }
+            | Vector::ShiftInsert { scalar, .. }
             | Vector::Duplicate { scalar },
         ) => *scalar = true,
         _ => panic!("no operation on lanes that can be about one"),
@@ -1639,6 +1856,17 @@ const LANE2: u32 = 0xff3f_fc00;
 const LANE3: u32 = 0xff20_fc00;
 /// Lanes of 32 bits. The upper bit of the size is 1.
 const WORDS: u32 = 0xbfbf_fc00;
+/// One lane of the third register, whose number is in three more bits, for lanes of any size
+/// and for the lowest lane only.
+const ELEMENT: u32 = 0xbf00_f400;
+const LANE_ELEMENT: u32 = 0xff00_f400;
+/// A shift of lanes by an immediate, which also has their size, the same for the lowest lane
+/// only, and for the lowest one if it has 64 bits. See [`Encoding::mask`].
+const LANES_SHIFT: u32 = 0xbf80_fc00;
+const LANE_SHIFT: u32 = 0xff80_fc00;
+const LANE_SHIFT_D: u32 = 0xffc0_fc00;
+/// The part of the immediate whose highest 1 tells the size of a lane.
+const SIZE_OF_SHIFT: u32 = 0xf << 19;
 const EXT: u32 = 0xbfe0_8400;
 const INS: u32 = 0xffe0_8400;
 /// A move to a general register of 64 bits, whose lane has 64 bits.
@@ -1670,6 +1898,9 @@ pub(super) const ROWS: &[Encoding] = {
     const ROUNDED_SHIFT: OfTwo = OfTwo::Shift { rounds: true, saturates: false };
     const SATURATED_SHIFT: OfTwo = OfTwo::Shift { rounds: false, saturates: true };
     const ROUNDED_SATURATED_SHIFT: OfTwo = OfTwo::Shift { rounds: true, saturates: true };
+    const REPLACES: Accumulation = Accumulation::None;
+    const ADDS: Accumulation = Accumulation::Add;
+    const SUBTRACTS: Accumulation = Accumulation::Sub;
     &[
         // Data processing with immediates.
         row("adr",       ADR, 0x1000_0000, PcRelative, Op::Adr { page: false }),
@@ -2558,7 +2789,7 @@ pub(super) const ROWS: &[Encoding] = {
         row("cmle",      LANES2, 0x2e20_9800, LanesZero, of_one(OfOne::IsNotPositive)),
         row("neg",       LANES2, 0x2e20_b800, LanesTwo, of_one(OfOne::Neg)),
         row("sqxtun",    LANES2, 0x2e21_2800, LanesTwo, narrow(Narrowing::SignedToUnsigned)),
-        row("shll",      LANES2, 0x2e21_3800, LanesSize, Op::Vector(Vector::Widen)),
+        row("shll",      LANES2, 0x2e21_3800, LanesSize, widen(false)),
         row("uqxtn",     LANES2, 0x2e21_4800, LanesTwo, narrow(Narrowing::Unsigned)),
         row("not",       WHOLE2, 0x2e20_5800, BytesTwo, of_one(OfOne::Not)),
         row("rbit",      WHOLE2, 0x2e60_5800, BytesTwo, of_one(OfOne::ReverseBits)),
@@ -2636,6 +2867,100 @@ pub(super) const ROWS: &[Encoding] = {
         row("mvni",      SHIFTED_ONES, 0x2f00_c400, LanesImmediate, Op::Vector(Vector::Constant { inverted: true })),
         row("movi",      MASK, 0x2f00_e400, LanesImmediate, Op::Vector(Vector::Constant { inverted: false })),
         row("movi",      MASK, 0x6f00_e400, LanesImmediate, Op::Vector(Vector::Constant { inverted: false })),
+        // Arithmetic with lanes of two sizes, shifts by an immediate, and multiplication by one
+        // element.
+        row("sqdmlal",   LANE3, 0x5e20_9000, LanesThree, scalar(long(LongOfTwo::DoubledMul, true, ADDS))),
+        row("sqdmlsl",   LANE3, 0x5e20_b000, LanesThree, scalar(long(LongOfTwo::DoubledMul, true, SUBTRACTS))),
+        row("sqdmull",   LANE3, 0x5e20_d000, LanesThree, scalar(long(LongOfTwo::DoubledMul, true, REPLACES))),
+        row("sshr",      LANE_SHIFT_D, 0x5f40_0400, LanesShift, scalar(shift_right(true, false, false))),
+        row("ssra",      LANE_SHIFT_D, 0x5f40_1400, LanesShift, scalar(shift_right(true, false, true))),
+        row("srshr",     LANE_SHIFT_D, 0x5f40_2400, LanesShift, scalar(shift_right(true, true, false))),
+        row("srsra",     LANE_SHIFT_D, 0x5f40_3400, LanesShift, scalar(shift_right(true, true, true))),
+        row("shl",       LANE_SHIFT_D, 0x5f40_5400, LanesShift, scalar(shift_left(Narrowing::Cut))),
+        row("sqshl",     LANE_SHIFT, 0x5f00_7400, LanesShift, scalar(shift_left(Narrowing::Signed))),
+        row("sqshrn",    LANE_SHIFT, 0x5f00_9400, LanesShift, scalar(narrow(Narrowing::Signed))),
+        row("sqrshrn",   LANE_SHIFT, 0x5f00_9c00, LanesShift, scalar(narrow_rounded(Narrowing::Signed))),
+        row("ushr",      LANE_SHIFT_D, 0x7f40_0400, LanesShift, scalar(shift_right(false, false, false))),
+        row("usra",      LANE_SHIFT_D, 0x7f40_1400, LanesShift, scalar(shift_right(false, false, true))),
+        row("urshr",     LANE_SHIFT_D, 0x7f40_2400, LanesShift, scalar(shift_right(false, true, false))),
+        row("ursra",     LANE_SHIFT_D, 0x7f40_3400, LanesShift, scalar(shift_right(false, true, true))),
+        row("sri",       LANE_SHIFT_D, 0x7f40_4400, LanesShift, scalar(shift_insert(true))),
+        row("sli",       LANE_SHIFT_D, 0x7f40_5400, LanesShift, scalar(shift_insert(false))),
+        row("sqshlu",    LANE_SHIFT, 0x7f00_6400, LanesShift, scalar(shift_left(Narrowing::SignedToUnsigned))),
+        row("uqshl",     LANE_SHIFT, 0x7f00_7400, LanesShift, scalar(shift_left(Narrowing::Unsigned))),
+        row("sqshrun",   LANE_SHIFT, 0x7f00_8400, LanesShift, scalar(narrow(Narrowing::SignedToUnsigned))),
+        row("sqrshrun",  LANE_SHIFT, 0x7f00_8c00, LanesShift, scalar(narrow_rounded(Narrowing::SignedToUnsigned))),
+        row("uqshrn",    LANE_SHIFT, 0x7f00_9400, LanesShift, scalar(narrow(Narrowing::Unsigned))),
+        row("uqrshrn",   LANE_SHIFT, 0x7f00_9c00, LanesShift, scalar(narrow_rounded(Narrowing::Unsigned))),
+        row("sqdmlal",   LANE_ELEMENT, 0x5f00_3000, LanesElement, scalar(long_by_element(LongOfTwo::DoubledMul, true, ADDS))),
+        row("sqdmlsl",   LANE_ELEMENT, 0x5f00_7000, LanesElement, scalar(long_by_element(LongOfTwo::DoubledMul, true, SUBTRACTS))),
+        row("sqdmull",   LANE_ELEMENT, 0x5f00_b000, LanesElement, scalar(long_by_element(LongOfTwo::DoubledMul, true, REPLACES))),
+        row("sqdmulh",   LANE_ELEMENT, 0x5f00_c000, LanesElement, scalar(by_element(OfTwo::DoubledHigh { rounds: false }, REPLACES))),
+        row("sqrdmulh",  LANE_ELEMENT, 0x5f00_d000, LanesElement, scalar(by_element(OfTwo::DoubledHigh { rounds: true }, REPLACES))),
+        row("saddl",     LANES3, 0x0e20_0000, LanesThree, long(LongOfTwo::Add, true, REPLACES)),
+        row("saddw",     LANES3, 0x0e20_1000, LanesThree, wide(true, false)),
+        row("ssubl",     LANES3, 0x0e20_2000, LanesThree, long(LongOfTwo::Sub, true, REPLACES)),
+        row("ssubw",     LANES3, 0x0e20_3000, LanesThree, wide(true, true)),
+        row("addhn",     LANES3, 0x0e20_4000, LanesThree, high_half(false, false)),
+        row("sabal",     LANES3, 0x0e20_5000, LanesThree, long(LongOfTwo::Distance, true, ADDS)),
+        row("subhn",     LANES3, 0x0e20_6000, LanesThree, high_half(true, false)),
+        row("sabdl",     LANES3, 0x0e20_7000, LanesThree, long(LongOfTwo::Distance, true, REPLACES)),
+        row("smlal",     LANES3, 0x0e20_8000, LanesThree, long(LongOfTwo::Mul, true, ADDS)),
+        row("sqdmlal",   LANES3, 0x0e20_9000, LanesThree, long(LongOfTwo::DoubledMul, true, ADDS)),
+        row("smlsl",     LANES3, 0x0e20_a000, LanesThree, long(LongOfTwo::Mul, true, SUBTRACTS)),
+        row("sqdmlsl",   LANES3, 0x0e20_b000, LanesThree, long(LongOfTwo::DoubledMul, true, SUBTRACTS)),
+        row("smull",     LANES3, 0x0e20_c000, LanesThree, long(LongOfTwo::Mul, true, REPLACES)),
+        row("sqdmull",   LANES3, 0x0e20_d000, LanesThree, long(LongOfTwo::DoubledMul, true, REPLACES)),
+        row("pmull",     LANES3, 0x0e20_e000, LanesThree, long(LongOfTwo::MulPolynomials, false, REPLACES)),
+        row("uaddl",     LANES3, 0x2e20_0000, LanesThree, long(LongOfTwo::Add, false, REPLACES)),
+        row("uaddw",     LANES3, 0x2e20_1000, LanesThree, wide(false, false)),
+        row("usubl",     LANES3, 0x2e20_2000, LanesThree, long(LongOfTwo::Sub, false, REPLACES)),
+        row("usubw",     LANES3, 0x2e20_3000, LanesThree, wide(false, true)),
+        row("raddhn",    LANES3, 0x2e20_4000, LanesThree, high_half(false, true)),
+        row("uabal",     LANES3, 0x2e20_5000, LanesThree, long(LongOfTwo::Distance, false, ADDS)),
+        row("rsubhn",    LANES3, 0x2e20_6000, LanesThree, high_half(true, true)),
+        row("uabdl",     LANES3, 0x2e20_7000, LanesThree, long(LongOfTwo::Distance, false, REPLACES)),
+        row("umlal",     LANES3, 0x2e20_8000, LanesThree, long(LongOfTwo::Mul, false, ADDS)),
+        row("umlsl",     LANES3, 0x2e20_a000, LanesThree, long(LongOfTwo::Mul, false, SUBTRACTS)),
+        row("umull",     LANES3, 0x2e20_c000, LanesThree, long(LongOfTwo::Mul, false, REPLACES)),
+        row("sshr",      LANES_SHIFT, 0x0f00_0400, LanesShift, shift_right(true, false, false)),
+        row("ssra",      LANES_SHIFT, 0x0f00_1400, LanesShift, shift_right(true, false, true)),
+        row("srshr",     LANES_SHIFT, 0x0f00_2400, LanesShift, shift_right(true, true, false)),
+        row("srsra",     LANES_SHIFT, 0x0f00_3400, LanesShift, shift_right(true, true, true)),
+        row("shl",       LANES_SHIFT, 0x0f00_5400, LanesShift, shift_left(Narrowing::Cut)),
+        row("sqshl",     LANES_SHIFT, 0x0f00_7400, LanesShift, shift_left(Narrowing::Signed)),
+        row("shrn",      LANES_SHIFT, 0x0f00_8400, LanesShift, narrow(Narrowing::Cut)),
+        row("rshrn",     LANES_SHIFT, 0x0f00_8c00, LanesShift, narrow_rounded(Narrowing::Cut)),
+        row("sqshrn",    LANES_SHIFT, 0x0f00_9400, LanesShift, narrow(Narrowing::Signed)),
+        row("sqrshrn",   LANES_SHIFT, 0x0f00_9c00, LanesShift, narrow_rounded(Narrowing::Signed)),
+        row("sshll",     LANES_SHIFT, 0x0f00_a400, LanesShift, widen(true)),
+        row("ushr",      LANES_SHIFT, 0x2f00_0400, LanesShift, shift_right(false, false, false)),
+        row("usra",      LANES_SHIFT, 0x2f00_1400, LanesShift, shift_right(false, false, true)),
+        row("urshr",     LANES_SHIFT, 0x2f00_2400, LanesShift, shift_right(false, true, false)),
+        row("ursra",     LANES_SHIFT, 0x2f00_3400, LanesShift, shift_right(false, true, true)),
+        row("sri",       LANES_SHIFT, 0x2f00_4400, LanesShift, shift_insert(true)),
+        row("sli",       LANES_SHIFT, 0x2f00_5400, LanesShift, shift_insert(false)),
+        row("sqshlu",    LANES_SHIFT, 0x2f00_6400, LanesShift, shift_left(Narrowing::SignedToUnsigned)),
+        row("uqshl",     LANES_SHIFT, 0x2f00_7400, LanesShift, shift_left(Narrowing::Unsigned)),
+        row("sqshrun",   LANES_SHIFT, 0x2f00_8400, LanesShift, narrow(Narrowing::SignedToUnsigned)),
+        row("sqrshrun",  LANES_SHIFT, 0x2f00_8c00, LanesShift, narrow_rounded(Narrowing::SignedToUnsigned)),
+        row("uqshrn",    LANES_SHIFT, 0x2f00_9400, LanesShift, narrow(Narrowing::Unsigned)),
+        row("uqrshrn",   LANES_SHIFT, 0x2f00_9c00, LanesShift, narrow_rounded(Narrowing::Unsigned)),
+        row("ushll",     LANES_SHIFT, 0x2f00_a400, LanesShift, widen(false)),
+        row("smlal",     ELEMENT, 0x0f00_2000, LanesElement, long_by_element(LongOfTwo::Mul, true, ADDS)),
+        row("sqdmlal",   ELEMENT, 0x0f00_3000, LanesElement, long_by_element(LongOfTwo::DoubledMul, true, ADDS)),
+        row("smlsl",     ELEMENT, 0x0f00_6000, LanesElement, long_by_element(LongOfTwo::Mul, true, SUBTRACTS)),
+        row("sqdmlsl",   ELEMENT, 0x0f00_7000, LanesElement, long_by_element(LongOfTwo::DoubledMul, true, SUBTRACTS)),
+        row("mul",       ELEMENT, 0x0f00_8000, LanesElement, by_element(OfTwo::Mul, REPLACES)),
+        row("smull",     ELEMENT, 0x0f00_a000, LanesElement, long_by_element(LongOfTwo::Mul, true, REPLACES)),
+        row("sqdmull",   ELEMENT, 0x0f00_b000, LanesElement, long_by_element(LongOfTwo::DoubledMul, true, REPLACES)),
+        row("sqdmulh",   ELEMENT, 0x0f00_c000, LanesElement, by_element(OfTwo::DoubledHigh { rounds: false }, REPLACES)),
+        row("sqrdmulh",  ELEMENT, 0x0f00_d000, LanesElement, by_element(OfTwo::DoubledHigh { rounds: true }, REPLACES)),
+        row("mla",       ELEMENT, 0x2f00_0000, LanesElement, by_element(OfTwo::Mul, ADDS)),
+        row("umlal",     ELEMENT, 0x2f00_2000, LanesElement, long_by_element(LongOfTwo::Mul, false, ADDS)),
+        row("mls",       ELEMENT, 0x2f00_4000, LanesElement, by_element(OfTwo::Mul, SUBTRACTS)),
+        row("umlsl",     ELEMENT, 0x2f00_6000, LanesElement, long_by_element(LongOfTwo::Mul, false, SUBTRACTS)),
+        row("umull",     ELEMENT, 0x2f00_a000, LanesElement, long_by_element(LongOfTwo::Mul, false, REPLACES)),
     ]
 };
 
@@ -2747,9 +3072,8 @@ impl Inst {
     /// word unallocated or its fields make it UNDEFINED, in a machine whose
     /// optional features are FEAT_CRC32 and FEAT_LSE.
     ///
-    /// Some instructions of Advanced SIMD count as unallocated: widening and narrowing
-    /// arithmetic with two operands, shifts by an immediate, multiplication by an element,
-    /// and floating point on vectors. So do the optional ones of floating point.
+    /// The instructions for floating point on vectors count as unallocated, and so do the
+    /// optional ones of floating point and of Advanced SIMD.
     ///
     /// Words whose behaviour is CONSTRAINED UNPREDICTABLE do decode, such as a
     /// load of the same register twice, and so do system registers, operations
@@ -2757,10 +3081,8 @@ impl Inst {
     /// be anything. A range prefetch, `RPRFM` of FEAT_RPRFM, decodes as the
     /// prefetch whose encoding it shares: without the feature it does nothing.
     pub fn decode(raw: u32) -> Option<Self> {
-        let row = *candidates(raw).iter().find(|&&row| {
-            let encoding = &TABLE[row as usize];
-            raw & encoding.mask == encoding.bits
-        })?;
+        let mut rows = candidates(raw).iter();
+        let row = *rows.find(|&&row| TABLE[row as usize].matches(raw))?;
         let encoding = &TABLE[row as usize];
         let op = encoding.op;
         let register = |low| field(raw, low + 4, low) as u8;
@@ -3070,6 +3392,8 @@ impl Inst {
             Format::FromUpper | Format::ToUpper => Self { rd, rn, ..none },
             Format::LanesTwo
             | Format::LanesThree
+            | Format::LanesElement
+            | Format::LanesShift
             | Format::LanesZero
             | Format::LanesSize
             | Format::BytesTwo
@@ -3085,10 +3409,14 @@ impl Inst {
                     unreachable!("the row has such a format");
                 };
                 let is_whole = field(raw, 30, 30) as u8;
-                let has_rm = matches!(
-                    encoding.format,
-                    Format::LanesThree | Format::BytesThree | Format::BytesExtract | Format::Table
-                );
+                let mut rm = match encoding.format {
+                    Format::LanesThree
+                    | Format::LanesElement
+                    | Format::BytesThree
+                    | Format::BytesExtract
+                    | Format::Table => rm,
+                    _ => 0,
+                };
                 let mut imm = 0;
                 let (size, lane) = match encoding.format {
                     Format::FromLane | Format::ToLanes | Format::ToLane | Format::LaneToLane => {
@@ -3113,6 +3441,36 @@ impl Inst {
                             _ => 0,
                         };
                         (size, bytes)
+                    }
+                    Format::LanesElement => {
+                        let size = field(raw, 23, 22) as u8;
+                        // H, L and M. The last one is a part of the register for lanes of 32
+                        // bits.
+                        let mut lane = (field(raw, 11, 11) << 1 | field(raw, 21, 21)) as u8;
+                        if size == 1 {
+                            lane = lane << 1 | rm >> 4;
+                            rm &= 15;
+                        }
+                        (size, lane)
+                    }
+                    Format::LanesShift => {
+                        // The size has the highest 1. Distances to the left count up from
+                        // there, and those to the right down from twice as much.
+                        let size = (raw & SIZE_OF_SHIFT).ilog2() - 19;
+                        let (bits, distance) = (8 << size, field(raw, 22, 16));
+                        imm = match vector {
+                            Vector::ShiftLeft { .. }
+                            | Vector::ShiftInsert { right: false, .. }
+                            | Vector::Widen { .. } => distance - bits,
+                            _ => 2 * bits - distance,
+                        }
+                        .into();
+                        (size as u8, 0)
+                    }
+                    Format::LanesSize => {
+                        let size = field(raw, 23, 22) as u8;
+                        imm = 8 << size;
+                        (size, 0)
                     }
                     Format::BytesExtract => (0, field(raw, 14, 11) as u8),
                     Format::BytesTwo | Format::BytesThree | Format::Table => (0, 0),
@@ -3144,7 +3502,7 @@ impl Inst {
                     } else {
                         rn
                     },
-                    rm: if has_rm { rm } else { 0 },
+                    rm,
                     imm,
                     amount: is_whole << 6 | size << 4 | lane,
                     ..none
@@ -3174,8 +3532,8 @@ impl Inst {
     }
 
     /// The size of a lane that an [`Op::Vector`] takes from vector registers or puts into
-    /// them, in bytes, or 0 for another instruction. Where it makes smaller or larger ones of
-    /// them, it is the size of the smaller ones.
+    /// them, in bytes, or 0 for another instruction. Where its registers have lanes of two
+    /// sizes, it is the smaller one.
     pub fn lane_size(&self) -> u8 {
         match self.op {
             Op::Vector(_) => 1 << (self.amount >> 4 & 3),
@@ -3233,18 +3591,32 @@ impl Inst {
                 Vector::One { .. }
                 | Vector::Reduce { .. }
                 | Vector::AddHalves
-                | Vector::Widen
+                | Vector::Widen { .. }
+                | Vector::ShiftLeft { .. }
                 | Vector::Duplicate { .. }
                 | Vector::ToGeneral { .. } => (0, [false, true, false, false]),
-                Vector::PairSums { accumulates, .. } => (0, [accumulates, true, false, false]),
+                Vector::PairSums { accumulates, .. } | Vector::ShiftRight { accumulates, .. } => {
+                    (0, [accumulates, true, false, false])
+                }
                 // The low half stays.
                 Vector::Narrow { .. } => {
                     let keeps = self.register_size() == 16;
                     (0, [keeps, true, false, false])
                 }
-                Vector::AddOther { .. } | Vector::Insert => (0, [true, true, false, false]),
+                Vector::HighHalf { .. } => {
+                    let keeps = self.register_size() == 16;
+                    (0, [keeps, true, true, false])
+                }
+                Vector::Long { accumulation, .. } | Vector::ByElement { accumulation, .. } => {
+                    let changes = accumulation != Accumulation::None;
+                    (0, [changes, true, true, false])
+                }
+                Vector::AddOther { .. } | Vector::ShiftInsert { .. } | Vector::Insert => {
+                    (0, [true, true, false, false])
+                }
                 Vector::Two { .. }
                 | Vector::Pairs { .. }
+                | Vector::Wide { .. }
                 | Vector::Bitwise(_)
                 | Vector::Permute { .. }
                 | Vector::Extract => (0, [false, true, true, false]),
@@ -3281,10 +3653,14 @@ mod tests {
         for (i, a) in TABLE.iter().enumerate() {
             assert_eq!(a.bits & !a.mask, 0, "{} has bits outside its mask", a.name);
             for b in &TABLE[i + 1..] {
+                // Words of both, of which a shift does not have those without a size.
+                let (mask, bits) = (a.mask | b.mask, a.bits | b.bits);
+                let has_shift = [a, b].iter().any(|row| row.format == Format::LanesShift);
+                let is_without_size =
+                    mask & SIZE_OF_SHIFT == SIZE_OF_SHIFT && bits & SIZE_OF_SHIFT == 0;
                 let common = a.mask & b.mask;
-                assert_ne!(
-                    a.bits & common,
-                    b.bits & common,
+                assert!(
+                    a.bits & common != b.bits & common || has_shift && is_without_size,
                     "{} {:#010x} and {} {:#010x}",
                     a.name,
                     a.bits,

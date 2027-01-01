@@ -19,9 +19,9 @@ may change the interface.
   from and to half precision: arithmetic, comparison, selection, conversion, rounding,
   immediates and moves, which obey FPCR and set the flags of FPSR. Of Advanced SIMD it has
   moves of lanes, permutations, tables, immediates, logic, and arithmetic, comparison,
-  shifts by a register and reductions of integers, which set QC of FPSR where they
-  saturate. Widening and narrowing arithmetic with two operands, shifts by an immediate,
-  multiplication by an element, and floating point on vectors are still UNDEFINED. It
+  shifts by a register or an immediate and reductions of integers, also with lanes of two
+  sizes, which it widens or narrows, and multiplication by one element. They set QC of FPSR
+  where they saturate. Of Advanced SIMD only floating point is still UNDEFINED. It
   has up to eight cores, which take turns as harts of RISC-V do. `Computer` and
   everything written against it, such as history, work with it.
 - Its board `virt` has a GICv2 interrupt controller, a PL011 serial line, places for

@@ -281,7 +281,7 @@ const WITHOUT_ROW: &[(&str, Without)] = &[
 
 #[test]
 fn the_table_has_the_encodings_of_arm() {
-    assert_eq!(ENCODINGS.len(), 1010);
+    assert_eq!(ENCODINGS.len(), 1102);
     let encoding = |name: &str| ENCODINGS.iter().find(|e| e.name == name).unwrap();
     for (name, why) in WITHOUT_ROW {
         let (mask, bits) = (encoding(name).mask, encoding(name).bits);
@@ -315,7 +315,7 @@ fn the_table_has_the_encodings_of_arm() {
         missing.is_empty() && extra.is_empty(),
         "missing: {missing:#?}\nextra: {extra:#?}"
     );
-    assert_eq!(TABLE.len(), 942, "a row is there twice");
+    assert_eq!(TABLE.len(), 1034, "a row is there twice");
 }
 
 /// Every bitmask immediate by its fields `N:immr:imms`, made from what it means:
@@ -485,7 +485,8 @@ const REFUSALS: &[Refusal] = &[
         names: &["DUP_asimdins_DV_v", "DUP_asimdins_DR_r"],
         refuses: |raw| field(raw, 30, 30) == 0 && field(raw, 19, 16) == 8,
     },
-    // `decode_smax_advsimd_…`, `decode_xtn_advsimd_…`, `decode_addv_advsimd_…` and their kin.
+    // `decode_smax_advsimd_…`, `decode_xtn_advsimd_…`, `decode_addv_advsimd_…`,
+    // `decode_saddl_advsimd_…`, `decode_addhn_advsimd_…` and their kin.
     Refusal {
         reason: "lanes of 64 bits that the operation does not have",
         names: &[
@@ -532,10 +533,33 @@ const REFUSALS: &[Refusal] = &[
             "SMINV_asimdall_only",
             "UMAXV_asimdall_only",
             "UMINV_asimdall_only",
+            "SADDL_asimddiff_L",
+            "UADDL_asimddiff_L",
+            "SADDW_asimddiff_W",
+            "UADDW_asimddiff_W",
+            "SSUBL_asimddiff_L",
+            "USUBL_asimddiff_L",
+            "SSUBW_asimddiff_W",
+            "USUBW_asimddiff_W",
+            "ADDHN_asimddiff_N",
+            "RADDHN_asimddiff_N",
+            "SUBHN_asimddiff_N",
+            "RSUBHN_asimddiff_N",
+            "SABAL_asimddiff_L",
+            "UABAL_asimddiff_L",
+            "SABDL_asimddiff_L",
+            "UABDL_asimddiff_L",
+            "SMLAL_asimddiff_L",
+            "UMLAL_asimddiff_L",
+            "SMLSL_asimddiff_L",
+            "UMLSL_asimddiff_L",
+            "SMULL_asimddiff_L",
+            "UMULL_asimddiff_L",
         ],
         refuses: |raw| field(raw, 23, 22) == 3,
     },
-    // `decode_sqdmulh_advsimd_vec_…`.
+    // `decode_sqdmulh_advsimd_vec_…`, `decode_sqdmull_advsimd_vec_…`,
+    // `decode_mul_advsimd_elt_…` and their kin.
     Refusal {
         reason: "a multiplication of lanes that are neither 16 nor 32 bits",
         names: &[
@@ -543,16 +567,24 @@ const REFUSALS: &[Refusal] = &[
             "SQRDMULH_asimdsame_only",
             "SQDMULH_asisdsame_only",
             "SQRDMULH_asisdsame_only",
+            "SQDMULL_asimddiff_L",
+            "SQDMLAL_asimddiff_L",
+            "SQDMLSL_asimddiff_L",
+            "_asisddiff_",
+            "_asimdelem_",
+            "_asisdelem_",
         ],
         refuses: |raw| matches!(field(raw, 23, 22), 0 | 3),
     },
-    // `decode_cnt_advsimd_…`, `decode_rev16_advsimd_…` and `decode_pmul_advsimd_…`.
+    // `decode_cnt_advsimd_…`, `decode_rev16_advsimd_…`, `decode_pmul_advsimd_…` and
+    // `decode_pmull_advsimd_…`, where a product of 64 bits each is FEAT_PMULL.
     Refusal {
         reason: "lanes of more than a byte",
         names: &[
             "CNT_asimdmisc_R",
             "REV16_asimdmisc_R",
             "PMUL_asimdsame_only",
+            "PMULL_asimddiff_L",
         ],
         refuses: |raw| field(raw, 23, 22) != 0,
     },
@@ -613,6 +645,18 @@ const REFUSALS: &[Refusal] = &[
         reason: "a lane of 64 bits for 32 bits, or with a sign for 64",
         names: &["SMOV_asimdins_X_x", "UMOV_asimdins_W_w"],
         refuses: |raw| field(raw, 19, 16) == 8,
+    },
+    // `decode_sshr_advsimd_…_simd` and its kin.
+    Refusal {
+        reason: "a shift of a lane of 64 bits in a vector of 64",
+        names: &["_asimdshf_R"],
+        refuses: |raw| field(raw, 22, 22) == 1 && field(raw, 30, 30) == 0,
+    },
+    // `decode_shrn_advsimd_…`, `decode_sshll_advsimd_…` and their kin.
+    Refusal {
+        reason: "a shift between lanes of 64 bits and larger ones",
+        names: &["_asimdshf_N", "_asimdshf_L", "_asisdshf_N"],
+        refuses: |raw| field(raw, 22, 22) == 1,
     },
 ];
 
@@ -722,7 +766,7 @@ fn words() -> Vec<u32> {
         }
         // Few enough numbers to have them all: positions of a bit field, bitmask
         // immediates, conditions, hints, barriers, system registers, immediates of `FMOV`
-        // and `MOVI`, places of a binary point and of lanes.
+        // and `MOVI`, places of a binary point and of lanes, distances of a shift.
         let numbers = match row.format {
             Format::Bitfield => 10..=21,
             // The only one with an alias that depends on the number.
@@ -737,6 +781,7 @@ fn words() -> Vec<u32> {
             Format::BytesExtract => 11..=14,
             // The number and its shift, with fixed bits between them.
             Format::LanesImmediate => 5..=18,
+            Format::LanesShift => 16..=22,
             Format::Hint
             | Format::Domain
             | Format::Optional
@@ -749,9 +794,14 @@ fn words() -> Vec<u32> {
         };
         let largest = field(u32::MAX, *numbers.end(), *numbers.start());
         let mask = largest << numbers.start();
-        for register in [31, 3] {
+        // The name of a shift can depend on the half of a register, which is bit 30.
+        let has_halves = row.format == Format::LanesShift && row.mask >> 30 & 1 == 0;
+        let halves = if has_halves { &[0, 1 << 30][..] } else { &[0] };
+        let starts = halves.iter().flat_map(|half| [half | 31, half | 3]);
+        for start in starts {
             for number in 0..=largest {
-                let raw = register | register << 5 | register << 16;
+                let register = start & 31;
+                let raw = start | register << 5 | register << 16;
                 let raw = raw & !mask | number << numbers.start();
                 if (raw ^ row.bits) & row.mask & mask == 0 {
                     all.push(raw & !row.mask | row.bits);
@@ -1057,6 +1107,7 @@ const ALIASES: &str = "
     sxtb sxth sxtw uxtb uxth cset csetm cinc cinv cneg mul mneg smull smnegl umull umnegl ret
     nop yield wfe wfi sev sevl csdb ssbb pssbb ic dc at tlbi
     stadd staddl staddb staddlh stclr steor stset stsmax stsmin stumax stumin
+    sxtl sxtl2 uxtl uxtl2
     movz movn orr orn and sub subs sbc extr csinc csinv csneg madd msub smaddl umsubl hint sys
     ldadd ldaddal swp";
 

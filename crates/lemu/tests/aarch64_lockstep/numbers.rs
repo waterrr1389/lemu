@@ -8,7 +8,7 @@ use crate::{
 use lemu::{
     aarch64::{
         Machine,
-        inst::{Arithmetic, Encoding, Float, Inst, OfOne, OfTwo, Op, TABLE, Vector},
+        inst::{Arithmetic, Encoding, Float, Inst, LongOfTwo, OfOne, OfTwo, Op, TABLE, Vector},
     },
     float::Format,
 };
@@ -169,8 +169,9 @@ enum Operands {
     Any,
 }
 
-/// Changes a machine before about half of the instructions that can set a flag of `FPSR`. The
-/// vector registers that were changed, or `None` if the whole machine is as it was.
+/// Changes a machine before about half of the instructions that can set a flag of `FPSR`, and
+/// before two of three on lanes, which have more cases to show. The vector registers that were
+/// changed, or `None` if the whole machine is as it was.
 ///
 /// The flags are cleared, since they accumulate: one that is set already hides whether the
 /// instruction sets it. The other instructions show that they stay. One that can saturate also
@@ -184,7 +185,11 @@ pub fn prepare(random: &mut Random, machine: &mut Machine, inst: &Inst) -> Optio
         }
         _ => return None,
     };
-    if !random.one_in(2) {
+    let changes = match inst.op {
+        Op::Vector(_) => !random.one_in(3),
+        _ => random.one_in(2),
+    };
+    if !changes {
         return None;
     }
     assert!(machine.set_control(FPSR, 0));
@@ -194,6 +199,11 @@ pub fn prepare(random: &mut Random, machine: &mut Machine, inst: &Inst) -> Optio
     let size = match inst.op {
         Op::Vector(Vector::Narrow { .. }) => 2 * inst.lane_size(),
         _ => inst.lane_size(),
+    };
+    // The sum of products is twice as large as their factors.
+    let size_of = |register| match inst.op {
+        Op::Vector(Vector::Long { .. }) if ![inst.rn, inst.rm].contains(&register) => 2 * size,
+        _ => size,
     };
     let kinds = match inst.op {
         op if is_comparison(op) => [
@@ -208,15 +218,31 @@ pub fn prepare(random: &mut Random, machine: &mut Machine, inst: &Inst) -> Optio
             | Vector::Two {
                 f: OfTwo::DoubledHigh { .. },
                 ..
-            },
+            }
+            | Vector::ByElement { .. },
         ) => [
             Operands::Least,
             Operands::Least,
             Operands::Ends,
             Operands::Any,
         ],
+        // So does a product here, and a sum at an end of the range. A single one seldom does.
+        Op::Vector(Vector::Long {
+            f: LongOfTwo::DoubledMul,
+            scalar,
+            ..
+        }) => [
+            Operands::Least,
+            if scalar {
+                Operands::Least
+            } else {
+                Operands::Ends
+            },
+            Operands::Small,
+            Operands::Any,
+        ],
         // Of many lanes one saturates nearly always.
-        Op::Vector(Vector::Narrow { .. }) => [
+        Op::Vector(Vector::Narrow { .. } | Vector::ShiftLeft { .. }) => [
             Operands::Ends,
             Operands::Small,
             Operands::Small,
@@ -235,6 +261,7 @@ pub fn prepare(random: &mut Random, machine: &mut Machine, inst: &Inst) -> Optio
         false => random_lanes(random, size),
     };
     for &register in &operands {
+        let size = size_of(register);
         let end = random.pick(&[0, u64::MAX, least(size), least(size), least(size) - 1]);
         for half in [0, 1] {
             let value = match kind {
@@ -252,10 +279,15 @@ pub fn prepare(random: &mut Random, machine: &mut Machine, inst: &Inst) -> Optio
         ..
     }) = inst.op
     {
-        // Distances that leave something of a lane, and some that do not.
+        // Distances that leave something of a lane, and some that do not. Only those to the left
+        // saturate.
         let most = 8 * u64::from(size) + 2;
         for half in [0, 1] {
-            let distance = random.below(2 * most).wrapping_sub(most);
+            let distance = random.below(most);
+            let distance = match random.one_in(3) {
+                true => distance.wrapping_neg(),
+                false => distance,
+            };
             machine.set_register(32 + 2 * inst.rm + half, repeated(size, distance));
         }
     }

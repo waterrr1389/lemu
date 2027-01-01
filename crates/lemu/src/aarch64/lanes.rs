@@ -8,7 +8,7 @@
 //! A function that can saturate also tells whether it did, in any lane.
 
 use super::{
-    inst::{OfOne, OfTwo, Permutation},
+    inst::{Accumulation, LongOfTwo, Narrowing, OfOne, OfTwo, Permutation},
     semantics::extend,
 };
 use crate::float;
@@ -231,28 +231,166 @@ pub fn reduce(f: OfTwo, signed: bool, long: bool, size: u8, halves: &[u64]) -> u
     all.expect("there are lanes") & ones(to)
 }
 
-/// The first `count` of the lanes of `2 * size` bytes of two halves, each as one of `size`
-/// bytes. `from` and `to` say whether they are signed before and after.
+impl Narrowing {
+    /// Whether the number is signed.
+    fn is_from_signed(self) -> bool {
+        matches!(self, Self::Signed | Self::SignedToUnsigned)
+    }
+
+    /// A number as it gets into a lane, perhaps with bits above it, and whether it saturated.
+    fn put(self, value: i128, size: u8) -> (u64, bool) {
+        match self {
+            Self::Cut => (value as u64, false),
+            _ => saturate(value, size, self == Self::Signed),
+        }
+    }
+}
+
+/// The first `count` of the lanes of `2 * size` bytes of two halves, each shifted right by
+/// `distance` into one of `size` bytes.
 #[inline(never)]
-pub fn narrow(from: bool, to: bool, size: u8, count: u8, [first, second]: [u64; 2]) -> (u64, bool) {
+pub fn narrow(
+    how: Narrowing,
+    rounds: bool,
+    distance: u8,
+    size: u8,
+    count: u8,
+    [first, second]: [u64; 2],
+) -> (u64, bool) {
     join_saturated(size, count, |i| {
         let wide = lane_of_both(first, second, 2 * size, i);
-        saturate(number(wide, 2 * size, from), size, to)
+        let value = number(wide, 2 * size, how.is_from_signed());
+        how.put(shift(value, -(distance as i8), rounds), size)
     })
 }
 
-/// The same lanes without their upper halves.
-#[inline(never)]
-pub fn cut(size: u8, first: u64, second: u64) -> u64 {
-    join(size, 8 / size, |i| lane_of_both(first, second, 2 * size, i))
+/// The number of the first lane in the lower or the upper part of a half.
+fn first_of(upper: bool, size: u8) -> u8 {
+    if upper { 4 / size } else { 0 }
 }
 
-/// The lanes of the lower or upper half of `a`, each shifted left into one of twice the size.
+/// The lanes of the lower or upper part of `a`, each shifted left into one of twice the size.
 #[inline(never)]
-pub fn widen(size: u8, upper: bool, a: u64) -> u64 {
-    let first = if upper { 4 / size } else { 0 };
+pub fn widen(signed: bool, distance: u8, size: u8, upper: bool, a: u64) -> u64 {
+    let first = first_of(upper, size);
     join(2 * size, 4 / size, |i| {
-        lane(a, size, first + i) << (8 * size)
+        extend(lane(a, size, first + i), size, signed) << distance
+    })
+}
+
+/// The first `count` lanes of `2 * size` bytes that the function `f` gives for the lanes of
+/// the lower or upper part of `a` and `b`, or what these make of those of `old`.
+#[inline(never)]
+pub fn long(
+    (f, signed): (LongOfTwo, bool),
+    accumulation: Accumulation,
+    size: u8,
+    upper: bool,
+    count: u8,
+    [a, b, old]: [u64; 3],
+) -> (u64, bool) {
+    let (first, to) = (first_of(upper, size), 2 * size);
+    join_saturated(to, count, |i| {
+        let [a, b] = [a, b].map(|half| lane(half, size, first + i));
+        let old = lane(old, to, i);
+        let f = match f {
+            LongOfTwo::Add => OfTwo::Add,
+            LongOfTwo::Sub => OfTwo::Sub,
+            LongOfTwo::Distance => OfTwo::Distance,
+            LongOfTwo::Mul => OfTwo::Mul,
+            LongOfTwo::MulPolynomials => OfTwo::MulPolynomials,
+            LongOfTwo::DoubledMul => {
+                let product = number(a, size, true) * number(b, size, true);
+                let (product, is_beyond) = saturate(2 * product, to, true);
+                let sum = match accumulation {
+                    Accumulation::None => return (product, is_beyond),
+                    Accumulation::Add => OfTwo::SaturatedAdd,
+                    Accumulation::Sub => OfTwo::SaturatedSub,
+                };
+                // The sum can saturate as well, or come back into the range.
+                let (sum, is_sum_beyond) = on_lanes(sum, true, to, old, product);
+                return (sum, is_beyond || is_sum_beyond);
+            }
+        };
+        let (value, _) = on_lanes(f, signed, size, a, b);
+        let result = match accumulation {
+            Accumulation::None => value,
+            Accumulation::Add => old.wrapping_add(value),
+            Accumulation::Sub => old.wrapping_sub(value),
+        };
+        (result, false)
+    })
+}
+
+/// The lanes of `a`, plus or minus those of half their size in the lower or upper part of `b`.
+#[inline(never)]
+pub fn wide(signed: bool, sub: bool, size: u8, upper: bool, a: u64, b: u64) -> u64 {
+    let first = first_of(upper, size);
+    join(2 * size, 4 / size, |i| {
+        let (a, b) = (lane(a, 2 * size, i), lane(b, size, first + i));
+        let b = extend(b, size, signed);
+        if sub {
+            a.wrapping_sub(b)
+        } else {
+            a.wrapping_add(b)
+        }
+    })
+}
+
+/// The upper halves of the sums or differences of lanes of `2 * size` bytes: of those of the
+/// first two halves and those of the other two.
+#[inline(never)]
+pub fn high_half(sub: bool, rounds: bool, size: u8, [a, b, c, d]: [u64; 4]) -> u64 {
+    let half = if rounds { 1 << (8 * size - 1) } else { 0 };
+    join(size, 8 / size, |i| {
+        let x = lane_of_both(a, b, 2 * size, i);
+        let y = lane_of_both(c, d, 2 * size, i);
+        let sum = if sub {
+            x.wrapping_sub(y)
+        } else {
+            x.wrapping_add(y)
+        };
+        sum.wrapping_add(half) >> (8 * size)
+    })
+}
+
+/// The first `count` lanes of `a`, each shifted left by less than its size.
+#[inline(never)]
+pub fn shift_left(how: Narrowing, distance: u8, size: u8, count: u8, a: u64) -> (u64, bool) {
+    join_saturated(size, count, |i| {
+        let value = number(lane(a, size, i), size, how.is_from_signed());
+        how.put(value << distance, size)
+    })
+}
+
+/// The first `count` lanes of `old`, each plus that of `a` shifted right by at most its size.
+#[inline(never)]
+pub fn shift_right(
+    signed: bool,
+    rounds: bool,
+    distance: u8,
+    size: u8,
+    count: u8,
+    [a, old]: [u64; 2],
+) -> u64 {
+    join(size, count, |i| {
+        let value = number(lane(a, size, i), size, signed);
+        let shifted = shift(value, -(distance as i8), rounds);
+        lane(old, size, i).wrapping_add(shifted as u64)
+    })
+}
+
+/// The first `count` lanes of `a`, each shifted left by less than its size or right by at most
+/// that, with the bits of `old` in the places that are left free.
+#[inline(never)]
+pub fn shift_insert(right: bool, distance: u8, size: u8, count: u8, [a, old]: [u64; 2]) -> u64 {
+    let shifted = |bits: u64| match right {
+        true => bits.checked_shr(distance.into()).unwrap_or(0),
+        false => bits << distance,
+    };
+    let filled = shifted(ones(size));
+    join(size, count, |i| {
+        shifted(lane(a, size, i)) | lane(old, size, i) & !filled
     })
 }
 

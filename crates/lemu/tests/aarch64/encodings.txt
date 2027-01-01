@@ -1,7 +1,7 @@
 # Made by extract.py from Arm's Instructions.json; see LICENSE.
 # Release 2026-12_rel, SHA-256
 # ff4fc8bb82e15ffa1831bfb234b20b445643ccd2c4656eabdd42e72bbef2fcd4
-# 1010 encodings: NAME MASK BITS, then !MASK:BITS for what is not part of one.
+# 1102 encodings: NAME MASK BITS, then !MASK:BITS for what is not part of one.
 UDF_only_perm_undef ffff0000 00000000
 EXTR_32_extract ffe08000 13800000
 EXTR_64_extract ffe00000 93c00000
@@ -724,6 +724,9 @@ NEG_asisdmisc_R fffffc00 7ee0b800
 SQXTUN_asisdmisc_N ff3ffc00 7e212800
 UQXTN_asisdmisc_N ff3ffc00 7e214800
 ADDP_asisdpair_only fffffc00 5ef1b800
+SQDMLAL_asisddiff_only ff20fc00 5e209000
+SQDMLSL_asisddiff_only ff20fc00 5e20b000
+SQDMULL_asisddiff_only ff20fc00 5e20d000
 SQADD_asisdsame_only ff20fc00 5e200c00
 SQSUB_asisdsame_only ff20fc00 5e202c00
 CMGT_asisdsame_only ffe0fc00 5ee03400
@@ -746,6 +749,31 @@ UQRSHL_asisdsame_only ff20fc00 7e205c00
 SUB_asisdsame_only ffe0fc00 7ee08400
 CMEQ_asisdsame_only ffe0fc00 7ee08c00
 SQRDMULH_asisdsame_only ff20fc00 7e20b400
+SSHR_asisdshf_R ffc0fc00 5f400400
+SSRA_asisdshf_R ffc0fc00 5f401400
+SRSHR_asisdshf_R ffc0fc00 5f402400
+SRSRA_asisdshf_R ffc0fc00 5f403400
+SHL_asisdshf_R ffc0fc00 5f405400
+SQSHL_asisdshf_R ff80fc00 5f007400 !00780000:00000000
+SQSHRN_asisdshf_N ff80fc00 5f009400 !00780000:00000000
+SQRSHRN_asisdshf_N ff80fc00 5f009c00 !00780000:00000000
+USHR_asisdshf_R ffc0fc00 7f400400
+USRA_asisdshf_R ffc0fc00 7f401400
+URSHR_asisdshf_R ffc0fc00 7f402400
+URSRA_asisdshf_R ffc0fc00 7f403400
+SRI_asisdshf_R ffc0fc00 7f404400
+SLI_asisdshf_R ffc0fc00 7f405400
+SQSHLU_asisdshf_R ff80fc00 7f006400 !00780000:00000000
+UQSHL_asisdshf_R ff80fc00 7f007400 !00780000:00000000
+SQSHRUN_asisdshf_N ff80fc00 7f008400 !00780000:00000000
+SQRSHRUN_asisdshf_N ff80fc00 7f008c00 !00780000:00000000
+UQSHRN_asisdshf_N ff80fc00 7f009400 !00780000:00000000
+UQRSHRN_asisdshf_N ff80fc00 7f009c00 !00780000:00000000
+SQDMLAL_asisdelem_L ff00f400 5f003000
+SQDMLSL_asisdelem_L ff00f400 5f007000
+SQDMULL_asisdelem_L ff00f400 5f00b000
+SQDMULH_asisdelem_R ff00f400 5f00c000
+SQRDMULH_asisdelem_R ff00f400 5f00d000
 TBL_asimdtbl_L1_1 bfe0fc00 0e000000
 TBX_asimdtbl_L1_1 bfe0fc00 0e001000
 TBL_asimdtbl_L2_2 bfe0fc00 0e002000
@@ -806,6 +834,32 @@ ADDV_asimdall_only bf3ffc00 0e31b800
 UADDLV_asimdall_only bf3ffc00 2e303800
 UMAXV_asimdall_only bf3ffc00 2e30a800
 UMINV_asimdall_only bf3ffc00 2e31a800
+SADDL_asimddiff_L bf20fc00 0e200000
+SADDW_asimddiff_W bf20fc00 0e201000
+SSUBL_asimddiff_L bf20fc00 0e202000
+SSUBW_asimddiff_W bf20fc00 0e203000
+ADDHN_asimddiff_N bf20fc00 0e204000
+SABAL_asimddiff_L bf20fc00 0e205000
+SUBHN_asimddiff_N bf20fc00 0e206000
+SABDL_asimddiff_L bf20fc00 0e207000
+SMLAL_asimddiff_L bf20fc00 0e208000
+SQDMLAL_asimddiff_L bf20fc00 0e209000
+SMLSL_asimddiff_L bf20fc00 0e20a000
+SQDMLSL_asimddiff_L bf20fc00 0e20b000
+SMULL_asimddiff_L bf20fc00 0e20c000
+SQDMULL_asimddiff_L bf20fc00 0e20d000
+PMULL_asimddiff_L bf20fc00 0e20e000
+UADDL_asimddiff_L bf20fc00 2e200000
+UADDW_asimddiff_W bf20fc00 2e201000
+USUBL_asimddiff_L bf20fc00 2e202000
+USUBW_asimddiff_W bf20fc00 2e203000
+RADDHN_asimddiff_N bf20fc00 2e204000
+UABAL_asimddiff_L bf20fc00 2e205000
+RSUBHN_asimddiff_N bf20fc00 2e206000
+UABDL_asimddiff_L bf20fc00 2e207000
+UMLAL_asimddiff_L bf20fc00 2e208000
+UMLSL_asimddiff_L bf20fc00 2e20a000
+UMULL_asimddiff_L bf20fc00 2e20c000
 SHADD_asimdsame_only bf20fc00 0e200400
 SQADD_asimdsame_only bf20fc00 0e200c00
 SRHADD_asimdsame_only bf20fc00 0e201400
@@ -872,6 +926,44 @@ BIC_asimdimm_L_hl bff8dc00 2f009400
 MVNI_asimdimm_M_sm bff8ec00 2f00c400
 MOVI_asimdimm_D_ds fff8fc00 2f00e400
 MOVI_asimdimm_D2_d fff8fc00 6f00e400
+SSHR_asimdshf_R bf80fc00 0f000400 !00780000:00000000
+SSRA_asimdshf_R bf80fc00 0f001400 !00780000:00000000
+SRSHR_asimdshf_R bf80fc00 0f002400 !00780000:00000000
+SRSRA_asimdshf_R bf80fc00 0f003400 !00780000:00000000
+SHL_asimdshf_R bf80fc00 0f005400 !00780000:00000000
+SQSHL_asimdshf_R bf80fc00 0f007400 !00780000:00000000
+SHRN_asimdshf_N bf80fc00 0f008400 !00780000:00000000
+RSHRN_asimdshf_N bf80fc00 0f008c00 !00780000:00000000
+SQSHRN_asimdshf_N bf80fc00 0f009400 !00780000:00000000
+SQRSHRN_asimdshf_N bf80fc00 0f009c00 !00780000:00000000
+SSHLL_asimdshf_L bf80fc00 0f00a400 !00780000:00000000
+USHR_asimdshf_R bf80fc00 2f000400 !00780000:00000000
+USRA_asimdshf_R bf80fc00 2f001400 !00780000:00000000
+URSHR_asimdshf_R bf80fc00 2f002400 !00780000:00000000
+URSRA_asimdshf_R bf80fc00 2f003400 !00780000:00000000
+SRI_asimdshf_R bf80fc00 2f004400 !00780000:00000000
+SLI_asimdshf_R bf80fc00 2f005400 !00780000:00000000
+SQSHLU_asimdshf_R bf80fc00 2f006400 !00780000:00000000
+UQSHL_asimdshf_R bf80fc00 2f007400 !00780000:00000000
+SQSHRUN_asimdshf_N bf80fc00 2f008400 !00780000:00000000
+SQRSHRUN_asimdshf_N bf80fc00 2f008c00 !00780000:00000000
+UQSHRN_asimdshf_N bf80fc00 2f009400 !00780000:00000000
+UQRSHRN_asimdshf_N bf80fc00 2f009c00 !00780000:00000000
+USHLL_asimdshf_L bf80fc00 2f00a400 !00780000:00000000
+SMLAL_asimdelem_L bf00f400 0f002000
+SQDMLAL_asimdelem_L bf00f400 0f003000
+SMLSL_asimdelem_L bf00f400 0f006000
+SQDMLSL_asimdelem_L bf00f400 0f007000
+MUL_asimdelem_R bf00f400 0f008000
+SMULL_asimdelem_L bf00f400 0f00a000
+SQDMULL_asimdelem_L bf00f400 0f00b000
+SQDMULH_asimdelem_R bf00f400 0f00c000
+SQRDMULH_asimdelem_R bf00f400 0f00d000
+MLA_asimdelem_R bf00f400 2f000000
+UMLAL_asimdelem_L bf00f400 2f002000
+MLS_asimdelem_R bf00f400 2f004000
+UMLSL_asimdelem_L bf00f400 2f006000
+UMULL_asimdelem_L bf00f400 2f00a000
 SCVTF_S32_float2fix ffff0000 1e020000
 UCVTF_S32_float2fix ffff0000 1e030000
 FCVTZS_32S_float2fix ffff0000 1e180000

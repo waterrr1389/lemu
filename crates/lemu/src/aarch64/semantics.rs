@@ -7,9 +7,9 @@
 
 use super::{
     inst::{
-        Alu, Arithmetic, Choice, Exception, Float, Inst, Jump, Lanes, Mode, Modifier, Narrowing,
-        NewSign, Op, Other, Part, Permutation, ROWS, Rest, Second, Shift, Structure, Update,
-        Vector, Width,
+        Accumulation, Alu, Arithmetic, Choice, Exception, Float, Inst, Jump, Lanes, Mode, Modifier,
+        Narrowing, NewSign, Op, Other, Part, Permutation, ROWS, Rest, Second, Shift, Structure,
+        Update, Vector, Width,
     },
     lanes,
     sysreg::{DAIF, SPSEL},
@@ -99,12 +99,13 @@ pub trait Hart {
         f: impl FnOnce([u64; N], u64) -> (u64, u64),
     ) -> Self::Value;
     /// The results of `f` for some halves of a vector register, each with the operands that it
-    /// is made from. Where `f` says that a lane has saturated, QC is set in `FPSR`. It is never
-    /// cleared. None of this depends on `FPCR`.
+    /// is made from. `f` also gets the number of the half, from 0 on: two halves can need
+    /// different lanes of the same operands. Where it says that a lane has saturated, QC is set
+    /// in `FPSR`. It is never cleared. None of this depends on `FPCR`.
     fn compute_saturated<const N: usize, const M: usize>(
         &mut self,
         operands: [[Self::Value; N]; M],
-        f: impl Fn([u64; N]) -> (u64, bool),
+        f: impl Fn(u8, [u64; N]) -> (u64, bool),
     ) -> [Self::Value; M];
     /// Where execution goes on: at `offset` from this instruction if `taken` is
     /// not zero, or behind it.
@@ -1077,29 +1078,27 @@ fn compute_lanes<H: Hart>(hart: &mut H, inst: &Inst, vector: Vector) -> Result<(
     let Inst {
         rd, rn, rm, imm, ..
     } = *inst;
-    let (size, lane) = (inst.lane_size(), inst.lane());
+    let (size, lane, distance) = (inst.lane_size(), inst.lane(), imm as u8);
     let is_whole = inst.register_size() == 16;
     // How many lanes of a half are used.
     let count = if vector.is_scalar() { 1 } else { 8 / size };
     let result = match vector {
-        Vector::One { f, .. } if vector.saturates() => {
-            saturated_halves(hart, inst, [rn], |[a]| lanes::of_one(f, size, count, a))
-        }
-        Vector::One { f, .. } => halves(hart, inst, [rn], |[a]| lanes::of_one(f, size, count, a).0),
-        Vector::Two { f, signed, .. } if vector.saturates() => {
-            saturated_halves(hart, inst, [rn, rm], |[a, b]| {
+        Vector::One { f, .. } => either_half(hart, vector, is_whole, same([rn]), |_, [a]| {
+            lanes::of_one(f, size, count, a)
+        }),
+        Vector::Two { f, signed, .. } => {
+            either_half(hart, vector, is_whole, same([rn, rm]), |_, [a, b]| {
                 lanes::of_two(f, signed, size, count, a, b)
             })
         }
-        Vector::Two { f, signed, .. } => halves(hart, inst, [rn, rm], |[a, b]| {
-            lanes::of_two(f, signed, size, count, a, b).0
-        }),
         Vector::Accumulate { f, signed, sub } => halves(hart, inst, [rn, rm, rd], |operands| {
             lanes::accumulate(f, signed, sub, size, operands)
         }),
-        Vector::AddOther { signed, .. } => saturated_halves(hart, inst, [rd, rn], |[a, other]| {
-            lanes::add_other(signed, size, count, a, other)
-        }),
+        Vector::AddOther { signed, .. } => {
+            either_half(hart, vector, is_whole, same([rd, rn]), |_, [a, other]| {
+                lanes::add_other(signed, size, count, a, other)
+            })
+        }
         Vector::Pairs { f, signed } => each_half(hart, is_whole, |hart, half| {
             let operands = neighbours(inst, half).map(|half| hart.vector(half));
             hart.compute(Made::Computed, operands, |[a, b]| {
@@ -1147,42 +1146,127 @@ fn compute_lanes<H: Hart>(hart: &mut H, inst: &Inst, vector: Vector) -> Result<(
             };
             a & selector | b & !selector
         }),
-        Vector::Narrow { how, scalar } => {
-            let (from, to) = match how {
-                Narrowing::Cut | Narrowing::Unsigned => (false, false),
-                Narrowing::Signed => (true, true),
-                Narrowing::SignedToUnsigned => (true, false),
-            };
+        Vector::Narrow {
+            how,
+            rounds,
+            scalar,
+        } => {
             let low = hart.vector(2 * rn);
-            let value = if scalar {
-                let [value] = hart
-                    .compute_saturated([[low]], |[a]| lanes::narrow(from, to, size, count, [a, 0]));
-                value
-            } else {
-                let operands = [low, hart.vector(2 * rn + 1)];
-                if how == Narrowing::Cut {
-                    hart.compute(Made::Computed, operands, |[a, b]| lanes::cut(size, a, b))
-                } else {
-                    let [value] = hart.compute_saturated([operands], |halves| {
-                        lanes::narrow(from, to, size, count, halves)
-                    });
+            let high = match scalar {
+                true => hart.constant(0),
+                false => hart.vector(2 * rn + 1),
+            };
+            let operands = [low, high];
+            let f = |halves| lanes::narrow(how, rounds, distance, size, count, halves);
+            let value = match vector.saturates() {
+                true => {
+                    let [value] = hart.compute_saturated([operands], |_, halves| f(halves));
                     value
                 }
+                false => hart.compute(Made::Computed, operands, |halves| f(halves).0),
             };
-            match is_whole {
-                true => [hart.vector(2 * rd), value],
-                false => [value, hart.constant(0)],
-            }
+            in_one_half(hart, inst, value)
         }
-        Vector::Widen => {
+        Vector::HighHalf { sub, rounds } => {
+            let operands = [2 * rn, 2 * rn + 1, 2 * rm, 2 * rm + 1].map(|half| hart.vector(half));
+            let value = hart.compute(Made::Computed, operands, |halves| {
+                lanes::high_half(sub, rounds, size, halves)
+            });
+            in_one_half(hart, inst, value)
+        }
+        Vector::Widen { signed } => {
             let source = 2 * rn + u8::from(is_whole);
-            [false, true].map(|upper| {
+            each_half(hart, true, |hart, half| {
                 let operand = hart.vector(source);
-                hart.compute(Made::Computed, [operand], |[a]| {
-                    lanes::widen(size, upper, a)
+                // The low lane with its sign or zeros above it.
+                let made = copied_if(half == 0 && size == 4 && distance == 0);
+                hart.compute(made, [operand], |[a]| {
+                    lanes::widen(signed, distance, size, half == 1, a)
                 })
             })
         }
+        Vector::Long {
+            f,
+            signed,
+            accumulation,
+            by_element,
+            scalar,
+        } => {
+            // Both halves of the result come from the same one of each operand.
+            let source = u8::from(is_whole);
+            let (second, place) = match by_element {
+                true => place_of(lane, size),
+                false => (source, 0),
+            };
+            let operands = |hart: &mut H, half| {
+                let [a, b] = [2 * rn + source, 2 * rm + second].map(|half| hart.vector(half));
+                [a, b, accumulated(hart, accumulation, 2 * rd + half)]
+            };
+            let count = if scalar { 1 } else { 4 / size };
+            either_half(hart, vector, !scalar, operands, |half, [a, b, old]| {
+                let b = if by_element {
+                    lanes::repeat(size, b >> place)
+                } else {
+                    b
+                };
+                let halves = [a, b, old];
+                lanes::long((f, signed), accumulation, size, half == 1, count, halves)
+            })
+        }
+        Vector::Wide { signed, sub } => {
+            let source = 2 * rm + u8::from(is_whole);
+            each_half(hart, true, |hart, half| {
+                let operands = [2 * rn + half, source].map(|half| hart.vector(half));
+                hart.compute(Made::Computed, operands, |[a, b]| {
+                    lanes::wide(signed, sub, size, half == 1, a, b)
+                })
+            })
+        }
+        Vector::ByElement {
+            f, accumulation, ..
+        } => {
+            let (second, place) = place_of(lane, size);
+            let operands = |hart: &mut H, half| {
+                let [a, b] = [2 * rn + half, 2 * rm + second].map(|half| hart.vector(half));
+                [a, b, accumulated(hart, accumulation, 2 * rd + half)]
+            };
+            either_half(hart, vector, is_whole, operands, |_, [a, b, old]| {
+                let b = lanes::repeat(size, b >> place);
+                if accumulation == Accumulation::None {
+                    return lanes::of_two(f, true, size, count, a, b);
+                }
+                let sub = accumulation == Accumulation::Sub;
+                (lanes::accumulate(f, true, sub, size, [a, b, old]), false)
+            })
+        }
+        // A move.
+        Vector::ShiftLeft {
+            how: Narrowing::Cut,
+            ..
+        } if distance == 0 => each_half(hart, is_whole, |hart, half| hart.vector(2 * rn + half)),
+        Vector::ShiftLeft { how, .. } => {
+            either_half(hart, vector, is_whole, same([rn]), |_, [a]| {
+                lanes::shift_left(how, distance, size, count, a)
+            })
+        }
+        Vector::ShiftRight {
+            signed,
+            rounds,
+            accumulates,
+            ..
+        } => each_half(hart, is_whole, |hart, half| {
+            let old = match accumulates {
+                true => hart.vector(2 * rd + half),
+                false => hart.constant(0),
+            };
+            let operands = [hart.vector(2 * rn + half), old];
+            hart.compute(Made::Computed, operands, |halves| {
+                lanes::shift_right(signed, rounds, distance, size, count, halves)
+            })
+        }),
+        Vector::ShiftInsert { right, .. } => halves(hart, inst, [rn, rd], |halves| {
+            lanes::shift_insert(right, distance, size, count, halves)
+        }),
         // Each of them takes the same lanes of 64 bits.
         Vector::Permute { second, .. } if size == 8 => {
             [rn, rm].map(|register| hart.vector(2 * register + u8::from(second)))
@@ -1303,27 +1387,57 @@ fn halves<H: Hart, const N: usize>(
     f: impl Fn([u64; N]) -> u64,
 ) -> [H::Value; 2] {
     each_half(hart, inst.register_size() == 16, |hart, half| {
-        let operands = registers.map(|register| hart.vector(2 * register + half));
+        let operands = same(registers)(hart, half);
         hart.compute(Made::Computed, operands, &f)
     })
 }
 
-/// The same for a function that can saturate. Both halves are one computation then, as they
-/// change one register besides their own.
-fn saturated_halves<H: Hart, const N: usize>(
+/// The operands of a half that is made from the same one of some registers.
+fn same<H: Hart, const N: usize>(registers: [u8; N]) -> impl Fn(&mut H, u8) -> [H::Value; N] {
+    move |hart, half| registers.map(|register| hart.vector(2 * register + half))
+}
+
+/// Both halves of a result, as [`each_half`] gives them, of an instruction that may be one
+/// that can saturate. `f` gets the number of a half and its operands. For one that can, both
+/// halves are one computation, as they change one register besides their own.
+fn either_half<H: Hart, const N: usize>(
     hart: &mut H,
-    inst: &Inst,
-    registers: [u8; N],
-    f: impl Fn([u64; N]) -> (u64, bool),
+    vector: Vector,
+    is_whole: bool,
+    mut operands: impl FnMut(&mut H, u8) -> [H::Value; N],
+    f: impl Fn(u8, [u64; N]) -> (u64, bool),
 ) -> [H::Value; 2] {
-    let mut operands = |half| registers.map(|register| hart.vector(2 * register + half));
-    let low = operands(0);
-    if inst.register_size() == 16 {
-        let high = operands(1);
+    if !vector.saturates() {
+        return each_half(hart, is_whole, |hart, half| {
+            let operands = operands(hart, half);
+            hart.compute(Made::Computed, operands, |all| f(half, all).0)
+        });
+    }
+    let low = operands(hart, 0);
+    if is_whole {
+        let high = operands(hart, 1);
         return hart.compute_saturated([low, high], f);
     }
     let [low] = hart.compute_saturated([low], f);
     [low, hart.constant(0)]
+}
+
+/// The old value of half of `rd` if a result changes it. One that replaces it does not depend
+/// on it.
+fn accumulated<H: Hart>(hart: &mut H, accumulation: Accumulation, half: u8) -> H::Value {
+    match accumulation {
+        Accumulation::None => hart.constant(0),
+        Accumulation::Add | Accumulation::Sub => hart.vector(half),
+    }
+}
+
+/// `rd` with a result of 8 bytes: in its high half if the instruction uses all 16 bytes, where
+/// the low one stays, else with zeros above it.
+fn in_one_half<H: Hart>(hart: &mut H, inst: &Inst, value: H::Value) -> [H::Value; 2] {
+    match inst.register_size() {
+        16 => [hart.vector(2 * inst.rd), value],
+        _ => [value, hart.constant(0)],
+    }
 }
 
 /// The two halves whose neighbouring lanes give half of a result: both of `rn` or both of `rm`,

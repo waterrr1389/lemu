@@ -676,7 +676,7 @@ fn programs_reach_every_instruction() {
     println!("{:?}, not executed: {:?}", counts.faults, counts.rules);
     println!("flags of FPSR: {:?}", counts.happened.flags());
     let lanes = counts.happened.lanes();
-    assert_eq!(lanes.len(), 2 * 34 + 2 * 22);
+    assert_eq!(lanes.len(), 2 * 68 + 2 * 22);
     println!(
         "instructions on lanes, {} cases:\n{}",
         lanes.len(),

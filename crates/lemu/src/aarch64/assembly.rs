@@ -386,7 +386,19 @@ impl Inst {
             Vector::AddHalves => (self::vector(self.rd, size), named(self.rn, size)),
             Vector::Narrow { scalar: true, .. } => (named(self.rd, size), named(self.rn, 2 * size)),
             Vector::Narrow { .. } => (named(self.rd, size), with_lanes(self.rn, 2 * size, 16)),
-            Vector::Widen => (with_lanes(self.rd, 2 * size, 16), named(self.rn, size)),
+            Vector::Widen { .. } => (with_lanes(self.rd, 2 * size, 16), named(self.rn, size)),
+            Vector::Long { scalar, .. } => {
+                let result = match scalar {
+                    true => self::vector(self.rd, 2 * size),
+                    false => with_lanes(self.rd, 2 * size, 16),
+                };
+                (result, named(self.rn, size))
+            }
+            Vector::Wide { .. } => (
+                with_lanes(self.rd, 2 * size, 16),
+                with_lanes(self.rn, 2 * size, 16),
+            ),
+            Vector::HighHalf { .. } => (named(self.rd, size), with_lanes(self.rn, 2 * size, 16)),
             Vector::Duplicate { .. } => (named(self.rd, size), one(self.rn, self.lane().into())),
             Vector::DuplicateGeneral => (named(self.rd, size), general(self.rn)),
             Vector::Insert => (one(self.rd, self.lane().into()), one(self.rn, self.imm)),
@@ -400,7 +412,15 @@ impl Inst {
             }
             _ => (named(self.rd, size), named(self.rn, size)),
         };
-        [rd, rn, named(self.rm, size)]
+        let rm = match vector {
+            Vector::ByElement { .. }
+            | Vector::Long {
+                by_element: true, ..
+            } => one(self.rm, self.lane().into()),
+            Vector::HighHalf { .. } => with_lanes(self.rm, 2 * size, 16),
+            _ => named(self.rm, size),
+        };
+        [rd, rn, rm]
     }
 
     /// `rm` as it is modified. Nothing is written about a shift left by 0.
@@ -603,9 +623,11 @@ impl Inst {
             | Format::ToLanes
             | Format::ToLane
             | Format::LaneToLane => format!("{rd}, {rn}"),
-            Format::LanesThree | Format::BytesThree => format!("{rd}, {rn}, {rm}"),
+            Format::LanesThree | Format::LanesElement | Format::BytesThree => {
+                format!("{rd}, {rn}, {rm}")
+            }
             Format::LanesZero => format!("{rd}, {rn}, #0"),
-            Format::LanesSize => format!("{rd}, {rn}, #{}", 8 * self.lane_size()),
+            Format::LanesShift | Format::LanesSize => format!("{rd}, {rn}, #{}", self.imm),
             Format::BytesExtract => format!("{rd}, {rn}, {rm}, #{}", self.lane()),
             Format::Table => {
                 let Op::Vector(Vector::Table { registers, .. }) = self.op else {
@@ -617,11 +639,22 @@ impl Inst {
             Format::LanesImmediate => format!("{rd}, {}", self.lanes_immediate()),
         };
         // These use the upper half of the narrower register.
-        let second = match self.op {
-            Op::Vector(Vector::Narrow { .. } | Vector::Widen) if self.register_size() == 16 => "2",
+        format!("{}{} {operands}", encoding.name, self.half())
+    }
+
+    /// What is behind the name of an instruction whose registers have lanes of two sizes if it
+    /// uses the upper half of one with the smaller lanes.
+    fn half(&self) -> &'static str {
+        match self.op {
+            Op::Vector(
+                Vector::Narrow { .. }
+                | Vector::Widen { .. }
+                | Vector::Long { .. }
+                | Vector::Wide { .. }
+                | Vector::HighHalf { .. },
+            ) if self.register_size() == 16 => "2",
             _ => "",
-        };
-        format!("{}{second} {operands}", encoding.name)
+        }
     }
 
     /// The form that the Arm manual prefers, if it is another one.
@@ -742,6 +775,10 @@ impl Inst {
             Op::Vector(
                 Vector::Insert | Vector::InsertGeneral | Vector::Duplicate { scalar: true },
             ) => format!("mov {rd}, {rn}"),
+            Op::Vector(Vector::Widen { signed }) if imm == 0 => {
+                let name = if signed { "sxtl" } else { "uxtl" };
+                format!("{name}{} {rd}, {rn}", self.half())
+            }
             // A lane that is as large as the register.
             Op::Vector(Vector::ToGeneral {
                 signed: false,
@@ -864,6 +901,19 @@ mod tests {
             (0x6f00_e420, "movi v0.2d, #0xff"),
             (0x2f03_86a0, "mvni v0.4h, #0x75"),
             (0x2e21_3820, "shll v0.8h, v1.8b, #8"),
+            (0x0f08_a420, "sxtl v0.8h, v1.8b"),
+            (0x6f20_a420, "uxtl2 v0.2d, v1.4s"),
+            (0x4ea2_1020, "saddw2 v0.2d, v1.2d, v2.4s"),
+            (0x6e22_4020, "raddhn2 v0.16b, v1.8h, v2.8h"),
+            (0x0e22_e020, "pmull v0.8h, v1.8b, v2.8b"),
+            (0x6f08_8c20, "sqrshrun2 v0.16b, v1.8h, #8"),
+            (0x5f20_9420, "sqshrn s0, d1, #32"),
+            (0x5f40_0420, "sshr d0, d1, #64"),
+            (0x6f48_5420, "sli v0.2d, v1.2d, #8"),
+            (0x5ea2_b020, "sqdmlsl d0, s1, s2"),
+            (0x6f7f_0820, "mla v0.8h, v1.8h, v15.h[7]"),
+            (0x5fa2_c820, "sqdmulh s0, s1, v2.s[3]"),
+            (0x6fa2_2020, "umlal2 v0.2d, v1.4s, v2.s[1]"),
             (0x6e70_a820, "umaxv h0, v1.8h"),
             (0x0e70_3820, "saddlv s0, v1.4h"),
             (0x2e20_6820, "uadalp v0.4h, v1.8b"),
