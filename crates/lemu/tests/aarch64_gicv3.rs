@@ -226,9 +226,9 @@ fn is_undefined(machine: &Machine, raw: u32, el: u64) -> bool {
 #[test]
 fn only_a_gicv3_has_the_registers_of_its_interface() {
     let programs: [(Config, u64); 3] = [
-        (Config::default(), 0x1100_0000_00ff_0011),
-        (Config::virt(), 0x1100_0000_00ff_0011),
-        (Config::virt_gicv3(), 0x1100_0000_01ff_0011),
+        (Config::default(), 0x1100_0000_0000_0011),
+        (Config::virt(), 0x1100_0000_0000_0011),
+        (Config::virt_gicv3(), 0x1100_0000_0100_0011),
     ];
     for (config, features) in programs {
         let mut machine = start(config, &[mrs(PFR0)]);

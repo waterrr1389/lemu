@@ -1902,9 +1902,9 @@ fn a_program_reads_what_fpcr_and_fpsr_have_kept() {
     assert_eq!(machine.run(4), Stop::Limit);
     let read = [3, 4].map(|index| machine.register(index));
     assert_eq!(read, [0x07c0_0000, 0x0800_009f]);
-    // Nothing says that there is floating point before all of it is there.
+    // Floating point and Advanced SIMD are there, without half precision.
     const ID_AA64PFR0: u16 = 0xc020;
-    assert_eq!(machine.control(ID_AA64PFR0), Some(0x1100_0000_00ff_0011));
+    assert_eq!(machine.control(ID_AA64PFR0), Some(0x1100_0000_0000_0011));
 }
 
 #[test]

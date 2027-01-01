@@ -23,9 +23,9 @@ may change the interface.
   sizes, which it widens or narrows, and multiplication by one element. They set QC of FPSR
   where they saturate. Lanes of singles and doubles have what scalars have, and also pairs,
   reductions, comparisons that give masks, estimates and steps of reciprocals, and
-  multiplication by one element. So it has all of FEAT_FP and FEAT_AdvSIMD of Armv8.0. It
-  has up to eight cores, which take turns as harts of RISC-V do. `Computer` and
-  everything written against it, such as history, work with it.
+  multiplication by one element. So it has all of FEAT_FP and FEAT_AdvSIMD of Armv8.0, and
+  `ID_AA64PFR0_EL1` tells of both. It has up to eight cores, which take turns as harts of
+  RISC-V do. `Computer` and everything written against it, such as history, work with it.
 - Its board `virt` has a GICv2 interrupt controller, a PL011 serial line, places for
   virtio disks, a devicetree, PSCI over `HVC`, by which a program starts the other
   cores, and semihosting, by which it can print and end with an exit code. The addresses and interrupts are those of the

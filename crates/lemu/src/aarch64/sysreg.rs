@@ -248,9 +248,10 @@ const ROWS: &[Register] = {
         row((3, 0, 0, 0, 0),   "midr_el1", RO, Nothing, 0xf << 16 | 1 << 4, 0),
         row((3, 0, 0, 0, 5),   "mpidr_el1", RO, Nothing, 1 << 31, 0),
         row((3, 0, 0, 0, 6),   "revidr_el1", RO, Nothing, 0, 0),
-        // EL0 and EL1 in AArch64 only, no floating point. CSV2 and CSV3: there
-        // is no speculation that could leak anything.
-        row((3, 0, 0, 4, 0),   "id_aa64pfr0_el1", RO, Nothing, 1 << 60 | 1 << 56 | 0xff << 16 | 0x11, 0),
+        // EL0 and EL1 in AArch64 only. Floating point and Advanced SIMD are there,
+        // without half precision. CSV2 and CSV3: there is no speculation that could
+        // leak anything.
+        row((3, 0, 0, 4, 0),   "id_aa64pfr0_el1", RO, Nothing, 1 << 60 | 1 << 56 | 0x11, 0),
         row((3, 0, 0, 4, 1),   "id_aa64pfr1_el1", RO, Nothing, 0, 0),
         // Two breakpoints and two watchpoints, the least number there can be, by the
         // debug architecture of Armv8.0.

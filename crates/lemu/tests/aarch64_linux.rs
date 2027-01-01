@@ -94,7 +94,15 @@ fn check(output: &str, found: Found) {
         let at = at.unwrap_or_else(|| panic!("no {line:?} at its place in: {output}"));
         rest = &rest[at + line.len()..];
     }
-    for trouble in ["Unhandled", "Internal error", "WARNING:", "Kernel panic"] {
+    for trouble in [
+        "Unhandled",
+        "Internal error",
+        "WARNING:",
+        "Kernel panic",
+        // From `fpsimd_init`, when ID_AA64PFR0_EL1 does not tell of them.
+        "Floating-point is not implemented",
+        "Advanced SIMD is not implemented",
+    ] {
         assert!(!output.contains(trouble), "{trouble:?} in: {output}");
     }
     assert_eq!(output.contains("GICv3:"), spis.is_some(), "{output}");
