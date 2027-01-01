@@ -261,7 +261,7 @@ impl<O: Observer<Machine>> Active<'_, O> {
     /// Executes the instruction at `pc`, and says where to go on.
     #[inline(always)]
     fn advance(&mut self, pc: u64) -> Result<u64, Ended> {
-        let Some(Decoded { inst, raw }) = self.decoded(pc) else {
+        let Some(&Decoded { inst, raw }) = self.decoded(pc) else {
             return self.advance_slowly(pc);
         };
         self.observer.fetch(pc, raw, 4);
@@ -273,13 +273,16 @@ impl<O: Observer<Machine>> Active<'_, O> {
     }
 
     /// The instruction at `pc` if it is in the current page of decoded ones.
+    ///
+    /// A reference, to be copied once it is known to be there: the compiler copies an
+    /// `Option` in parts that overlap, and the host waits in every step to read across them.
     #[inline(always)]
-    fn decoded(&self, pc: u64) -> Option<Decoded> {
+    fn decoded(&self, pc: u64) -> Option<&Decoded> {
         // The lowest bits have to be zero, as in `here`.
         if pc & !(PAGE as u64 - 4) != self.machine.caches.here {
             return None;
         }
-        self.tables.current.decoded[pc as usize % PAGE / 4]
+        self.tables.current.decoded[pc as usize % PAGE / 4].as_ref()
     }
 
     /// The same for one that is not. Remembers it if the page is all RAM.
@@ -299,7 +302,7 @@ impl<O: Observer<Machine>> Active<'_, O> {
             self.tables.enter(page);
             caches.here = pc & !(PAGE as u64 - 1);
         }
-        let known = self.decoded(pc);
+        let known = self.decoded(pc).copied();
         let ram = &mut self.machine.ram;
         let raw = u32::from_le_bytes(ram.get(place));
         let Some(inst) = known.map(|known| known.inst).or_else(|| Inst::decode(raw)) else {
