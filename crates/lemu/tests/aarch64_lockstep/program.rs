@@ -352,13 +352,33 @@ pub fn is_unpredictable(raw: u32, inst: &Inst) -> bool {
     }
 }
 
-/// Whether both machines are supposed to do the same with an instruction.
+/// Masks and bits of the instructions of Armv8.0 that QEMU's Cortex-A57 has and our machine does
+/// not.
+const CRYPTOGRAPHIC: &[(u32, u32)] = &[
+    (0xffff_fc00, 0x4e28_4800), // AESE
+    (0xffff_fc00, 0x4e28_5800), // AESD
+    (0xffff_fc00, 0x4e28_6800), // AESMC
+    (0xffff_fc00, 0x4e28_7800), // AESIMC
+    (0xffff_fc00, 0x5e28_0800), // SHA1H
+    (0xffff_fc00, 0x5e28_1800), // SHA1SU1
+    (0xffff_fc00, 0x5e28_2800), // SHA256SU0
+    (0xffe0_fc00, 0x5e00_0000), // SHA1C
+    (0xffe0_fc00, 0x5e00_1000), // SHA1P
+    (0xffe0_fc00, 0x5e00_2000), // SHA1M
+    (0xffe0_fc00, 0x5e00_3000), // SHA1SU0
+    (0xffe0_fc00, 0x5e00_4000), // SHA256H
+    (0xffe0_fc00, 0x5e00_5000), // SHA256H2
+    (0xffe0_fc00, 0x5e00_6000), // SHA256SU1
+    (0xbfe0_fc00, 0x0ee0_e000), // PMULL and PMULL2 of 64 bits
+];
+
+/// Whether both machines are supposed to do the same with an instruction. A word that is none
+/// is UNDEFINED for both, also where later versions have an instruction. QEMU's Cortex-A76 has
+/// some of these.
 pub fn is_comparable(model: Model, raw: u32) -> bool {
     let Some(inst) = Inst::decode(raw) else {
-        // Floating point, vectors and what has bits 28:25 = 0b0010, which later
-        // versions use. QEMU's Cortex-A76 has more instructions than these.
-        let group = raw >> 25 & 15;
-        return model == Model::A57 && group & 7 != 7 && group & 0b0110 != 0b0110 && group != 2;
+        let mut others = CRYPTOGRAPHIC.iter();
+        return model == Model::A57 && !others.any(|&(mask, bits)| raw & mask == bits);
     };
     let number = inst.imm as u16;
     match inst.op {

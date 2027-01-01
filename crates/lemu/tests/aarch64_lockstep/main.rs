@@ -356,6 +356,9 @@ struct Counts {
     /// Loads of structures that faulted behind the first element, and where all but their
     /// registers was compared.
     half_loaded: usize,
+    /// Words that are no instruction and were compared as such: in the space of floating point
+    /// and vectors, and in that of SVE.
+    undefined: [usize; 2],
     /// Instructions that were not compared, and the reasons for those that were
     /// supposed to be.
     skipped: usize,
@@ -372,6 +375,7 @@ impl Counts {
             half_aligned: 0,
             moved: vec![[0; 2]; TABLE.len()],
             half_loaded: 0,
+            undefined: [0; 2],
             skipped: 0,
             differences: BTreeMap::new(),
         }
@@ -394,6 +398,9 @@ impl Counts {
             *sum += count;
         }
         self.half_loaded += other.half_loaded;
+        for (sum, count) in self.undefined.iter_mut().zip(other.undefined) {
+            *sum += count;
+        }
         self.skipped += other.skipped;
         for (&difference, count) in &other.differences {
             *self.differences.entry(difference).or_default() += count;
@@ -695,6 +702,12 @@ impl<'a> Round<'a> {
             }
             for index in named_vectors(&inst) {
                 self.compare_vector(index, &mut different);
+            }
+        }
+        if inst.is_none() {
+            let spaces = [upcoming >> 26 & 3 == 3, upcoming >> 25 & 15 == 2];
+            for (count, is_there) in self.counts.undefined.iter_mut().zip(spaces) {
+                *count += usize::from(is_there);
             }
         }
         let inst = decoded.filter(|_| last.trap.is_none());
@@ -1086,6 +1099,10 @@ fn random_programs() {
         "loads of structures that faulted behind their first element: {}",
         counts.half_loaded
     );
+    println!(
+        "words without an instruction of floating point and vectors, and of SVE: {:?}",
+        counts.undefined
+    );
     let shown = failures.iter().take(6).cloned().collect::<Vec<_>>();
     assert!(
         failures.is_empty(),
@@ -1147,6 +1164,11 @@ fn random_programs() {
             "a structure loaded in part: {}",
             counts.half_loaded
         ));
+    }
+    for (count, least) in counts.undefined.into_iter().zip([500, 100]) {
+        if rounds >= 1000 && count < least {
+            rare.push(format!("words without an instruction: {count} of {least}"));
+        }
     }
     assert!(rare.is_empty(), "seldom happened:\n{}", rare.join("\n"));
 }
