@@ -139,8 +139,15 @@ For AArch64 also:
   double, writes all 128 bits, with zeros above the number. What is above an operand in
   its register has no influence. Only `FMOV` to the upper half of a register keeps the
   lower one, which is reported as a copy of itself.
+- An instruction on the lanes of vectors computes each half of its result by itself, from
+  the halves that it needs, and both before it writes either. If it uses 64 bits of its
+  registers or only their lowest lane, the rest of the result is zero. Only those that put
+  one lane into a register (`INS`) or narrow lanes into its upper half (`XTN2` and its kin)
+  keep the other lanes, and a half that stays is reported as a copy of itself.
 - FPSR is reported by an instruction that changes it, so not if the flags that it raises
-  were set before. An instruction that can raise one always depends on FPCR and FPSR.
+  were set before. An instruction for floating point that can raise one always depends on
+  FPCR and FPSR. One on lanes that can saturate depends on FPSR, whose QC it sets, and not
+  on FPCR; FPSR is then one result of both halves together.
 - A Q register in memory is reported as two accesses of 8 bytes, the lower address
   first, but aligned as one: where alignment is required, the address is a multiple of
   16, for each register of a pair as well. A load or store of two vector registers that

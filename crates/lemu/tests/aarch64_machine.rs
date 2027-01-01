@@ -235,6 +235,13 @@ fn floating_point_and_vectors_are_trapped_as_fpen_says() {
         0x1e22_2020,     // fcmp s1, s2
         0x1e26_0020,     // fmov w0, s1
         0x1e6e_1000,     // fmov d0, #1.0
+        0x4e22_8420,     // add v0.16b, v1.16b, v2.16b
+        0x5e22_0c20,     // sqadd b0, b1, b2
+        0x0e02_0020,     // tbl v0.8b, {v1.16b}, v2.8b
+        0x6f00_e420,     // movi v0.2d, #0xff
+        0x0e12_3c20,     // umov w0, v1.h[4]
+        0x4e13_1c20,     // mov v0.b[9], w1
+        0x0e31_b820,     // addv b0, v1.8b
     ];
     for (mode, fpen, allowed) in [
         (El0, 0b00, false),
@@ -290,6 +297,10 @@ fn an_undefined_instruction_comes_before_the_trap_and_the_stack_pointer_after_it
         (0x4c40_07e1, 0, NO_VECTORS),  // ld4 {v1.8h-v4.8h}, [sp]
         (0x4c40_07e1, FPEN, 0x9a00_0000),
         (0x1e02_7c00, 0, 0x0200_0000), // scvtf s0, w0 with a reserved scale
+        (0x0ee2_8420, 0, 0x0200_0000), // add v0.1d, v1.1d, v2.1d, which is reserved
+        (0x0eb1_b820, 0, 0x0200_0000), // addv s0, v1.2s, which is reserved
+        (0x2e02_4020, 0, 0x0200_0000), // ext v0.8b, v1.8b, v2.8b, #8, which is reserved
+        (0x0e00_3c20, 0, 0x0200_0000), // umov w0 from a lane without a size
     ] {
         let mut machine = machine(El1h, &[raw]);
         machine.set("cpacr_el1", fpen);
@@ -656,6 +667,7 @@ const OFC: u64 = 1 << 2;
 const UFC: u64 = 1 << 3;
 const IXC: u64 = 1 << 4;
 const IDC: u64 = 1 << 7;
+const QC: u64 = 1 << 27;
 
 const X0: u8 = 0;
 const X1: u8 = 1;
@@ -783,6 +795,241 @@ fn a_computation_has_the_result_and_the_flags_of_arm() {
     // fmov v0.d[1], x1, which keeps the low half.
     let before = computer(&[0x9eaf_0020], &[(X1, 7)], 0);
     assert_changed(0x9eaf_0020, &before, &[(V0 + 1, 7)], 0);
+}
+
+/// A vector register, the low half first.
+type Halves = [u64; 2];
+
+/// An instruction, V1 and V2, what V0 has afterwards, and FPSR, which was 0. Before, V0 has
+/// ones in all bits.
+type OnLanes = (u32, Halves, Halves, Halves, u64);
+/// The values follow from Arm's pseudocode, such as `SatQ`, `Reduce`, `PolynomialMult`,
+/// `AdvSIMDExpandImm` and `UnsignedRecipEstimate`, and the functions that execute each
+/// instruction.
+#[rustfmt::skip]
+const ON_LANES: &[OnLanes] = &[
+    // add v0.8b, v1.8b, v2.8b
+    (0x0e22_8420, [0xff7f_01ff_00ff_8010, 5], [0x0101_0101_0101_8001, 6], [0x0080_0200_0100_0011, 0], 0),
+    // uqadd b0, b1, b2
+    (0x7e22_0c20, [0x12ff, 0], [0x3401, 0], [0xff, 0], QC),
+    // sqadd v0.4h, v1.4h, v2.4h
+    (0x0e62_0c20, [0x7fff_8000_0001_7ffe, 0], [0x0001_ffff_0001_0001, 0], [0x7fff_8000_0002_7fff, 0], QC),
+    // uqsub v0.2s, v1.2s, v2.2s
+    (0x2ea2_2c20, [0x1_0000_0005, 0], [0x2_0000_0003, 0], [0x2, 0], QC),
+    // suqadd b0, b1
+    (0x5e20_3820, [0xff, 0], [0, 0], [0x7f, 0], QC),
+    // usqadd b0, b1
+    (0x7e20_3820, [0xff, 0], [0, 0], [0xfe, 0], 0),
+    // sqabs b0, b1
+    (0x5e20_7820, [0x80, 0], [0, 0], [0x7f, 0], QC),
+    // abs v0.8b, v1.8b
+    (0x0e20_b820, [0x80ff, 0], [0, 0], [0x8001, 0], 0),
+    // sqneg h0, h1
+    (0x7e60_7820, [0x8000, 0], [0, 0], [0x7fff, 0], QC),
+    // sqdmulh h0, h1, h2
+    (0x5e62_b420, [0x8000, 0], [0x8000, 0], [0x7fff, 0], QC),
+    (0x5e62_b420, [0x4000, 0], [1, 0], [0, 0], 0),
+    // sqrdmulh h0, h1, h2
+    (0x7e62_b420, [0x4000, 0], [1, 0], [1, 0], 0),
+    // sqxtn2 v0.8h, v1.4s
+    (0x4e61_4820, [0x0001_0000_0000_7fff, 0x8000_7fff_ffff_8000], [0, 0], [0xffff_ffff_ffff_ffff, 0x8000_8000_7fff_7fff], QC),
+    // sqxtun b0, h1
+    (0x7e21_2820, [0xffff, 0], [0, 0], [0, 0], QC),
+    // uqxtn s0, d1
+    (0x7ea1_4820, [0x1_0000_0000, 0], [0, 0], [0xffff_ffff, 0], QC),
+    // xtn v0.8b, v1.8h
+    (0x0e21_2820, [0x0504_0603_0702_0801, 0x0108_0207_0306_0405], [0, 0], [0x0807_0605_0403_0201, 0], 0),
+    // shll v0.8h, v1.8b, #8
+    (0x2e21_3820, [0x8001_0203_0405_06ff, 9], [0, 0], [0x0400_0500_0600_ff00, 0x8000_0100_0200_0300], 0),
+    // sshl v0.4h, v1.4h, v2.4h
+    (0x0e62_4420, [0x8001_8001_4001_8001, 0], [0x00ff_0110_0001_01f0, 0], [0xc000_0000_8002_ffff, 0], 0),
+    // ushl d0, d1, d2
+    (0x7ee2_4420, [1 << 63, 0], [0xc0, 0], [0, 0], 0),
+    // srshl d0, d1, d2
+    (0x5ee2_5420, [0xffff_ffff_ffff_ffff, 0], [0xff, 0], [0, 0], 0),
+    // urshl d0, d1, d2
+    (0x7ee2_5420, [1 << 63, 0], [0xc0, 0], [1, 0], 0),
+    // sqshl b0, b1, b2
+    (0x5e22_4c20, [0xc0, 0], [1, 0], [0x80, 0], 0),
+    (0x5e22_4c20, [0xc0, 0], [2, 0], [0x80, 0], QC),
+    // uqrshl b0, b1, b2
+    (0x7e22_5c20, [0xff, 0], [0xff, 0], [0x80, 0], 0),
+    // urhadd v0.8b, v1.8b, v2.8b
+    (0x2e22_1420, [0xff01, 0], [0xff02, 0], [0xff02, 0], 0),
+    // uhsub v0.8b, v1.8b, v2.8b
+    (0x2e22_2420, [0, 0], [1, 0], [0xff, 0], 0),
+    // sabd v0.8b, v1.8b, v2.8b
+    (0x0e22_7420, [0x8001, 0], [0x7f03, 0], [0xff02, 0], 0),
+    // cmgt v0.8b, v1.8b, v2.8b
+    (0x0e22_3420, [0x7f_8001, 0], [0x80_7f01, 0], [0xff_0000, 0], 0),
+    // cmhi v0.8b, v1.8b, v2.8b
+    (0x2e22_3420, [0x7f_8001, 0], [0x80_7f01, 0], [0xff00, 0], 0),
+    // cmtst v0.2s, v1.2s, v2.2s
+    (0x0ea2_8c20, [0x1_0000_0006, 0], [0x2_0000_0004, 0], [0xffff_ffff, 0], 0),
+    // mls v0.8b, v1.8b, v2.8b
+    (0x2e22_9420, [0x1003, 0], [0x1004, 0], [0xffff_ffff_ffff_fff3, 0], 0),
+    // pmul v0.8b, v1.8b, v2.8b
+    (0x2e22_9c20, [0xff03, 0], [0xff03, 0], [0x5505, 0], 0),
+    // addp v0.4h, v1.4h, v2.4h
+    (0x0e62_bc20, [0x0004_0003_0002_0001, 0], [0x0040_0030_0020_0010, 0], [0x0070_0030_0007_0003, 0], 0),
+    // addv b0, v1.8b
+    (0x0e31_b820, [0xff02_0000_0000_0001, 7], [0, 0], [0x2, 0], 0),
+    // saddlv s0, v1.4h
+    (0x0e70_3820, [0xffff_ffff_0000_0000, 0], [0, 0], [0xffff_fffe, 0], 0),
+    // umaxv h0, v1.8h
+    (0x6e70_a820, [0x7fff, 0x8000_0000_0000_0000], [0, 0], [0x8000, 0], 0),
+    // uadalp v0.4h, v1.8b
+    (0x2e20_6820, [0xffff_0001_0000_0000, 0], [0, 0], [0x01fd_0000_ffff_ffff, 0], 0),
+    // cls v0.4h, v1.4h
+    (0x0e60_4820, [0x0000_ffff_8000_c000, 0], [0, 0], [0x000f_000f_0000_0001, 0], 0),
+    // rev32 v0.8b, v1.8b
+    (0x2e20_0820, [0x0102_0304_0506_0708, 0], [0, 0], [0x0403_0201_0807_0605, 0], 0),
+    // urecpe v0.4s, v1.4s
+    (0x4ea1_c820, [0xffff_ffff_c000_0000, 0x7fff_ffff_8000_0000], [0, 0], [0x8000_0000_aa80_0000, 0xffff_ffff_ff80_0000], 0),
+    // ursqrte v0.4s, v1.4s
+    (0x6ea1_c820, [0xffff_ffff_8000_0000, 0x3fff_ffff_4000_0000], [0, 0], [0x8000_0000_b480_0000, 0xffff_ffff_ff80_0000], 0),
+    // tbx v0.8b, {v1.16b}, v2.8b
+    (0x0e02_1020, [0x1716_1514_1312_1110, 0x1f1e_1d1c_1b1a_1918], [0xff10_0f08_0700, 0], [0x1010_ffff_1f18_1710, 0], 0),
+    // tbl v0.8b, {v1.16b}, v2.8b
+    (0x0e02_0020, [0x1716_1514_1312_1110, 0x1f1e_1d1c_1b1a_1918], [0xff10_0f08_0700, 0], [0x1010_0000_1f18_1710, 0], 0),
+    // ext v0.8b, v1.8b, v2.8b, #3
+    (0x2e02_1820, [0x0706_0504_0302_0100, 1], [0x1716_1514_1312_1110, 1], [0x1211_1007_0605_0403, 0], 0),
+    // trn2 v0.4h, v1.4h, v2.4h
+    (0x0e42_6820, [0x0003_0002_0001_0000, 0], [0x0013_0012_0011_0010, 0], [0x0013_0003_0011_0001, 0], 0),
+    // mov h0, v1.h[7]
+    (0x5e1e_0420, [0, 0x1234_0000_0000_0000], [0, 0], [0x1234, 0], 0),
+    // bit v0.16b, v1.16b, v2.16b
+    (0x6ea2_1c20, [0, 0], [0xff00, 0xff], [0xffff_ffff_ffff_00ff, 0xffff_ffff_ffff_ff00], 0),
+    // bif v0.16b, v1.16b, v2.16b
+    (0x6ee2_1c20, [0, 0], [0xff00, 0xff], [0xff00, 0xff], 0),
+    // bic v0.4s, #0xe9, lsl #16
+    (0x6f07_5520, [0, 0], [0, 0], [0xff16_ffff_ff16_ffff; 2], 0),
+    // movi v0.2s, #0x4f, msl #16
+    (0x0f02_d5e0, [0, 0], [0, 0], [0x004f_ffff_004f_ffff, 0], 0),
+    // mvni v0.4h, #0x75
+    (0x2f03_86a0, [0, 0], [0, 0], [0xff8a_ff8a_ff8a_ff8a, 0], 0),
+    // movi d0, #0xff0000ffffffff00
+    (0x2f04_e7c0, [0, 0], [0, 0], [0xff00_00ff_ffff_ff00, 0], 0),
+];
+
+fn with_vectors(program: &[u32], vectors: &[(u8, Halves)]) -> Machine {
+    let operands: Vec<_> = vectors
+        .iter()
+        .flat_map(|&(register, values)| halves(register).into_iter().zip(values))
+        .collect();
+    computer(program, &operands, 0)
+}
+
+#[test]
+fn an_instruction_on_lanes_has_the_result_of_arm() {
+    for &(raw, v1, v2, [low, high], fpsr) in ON_LANES {
+        let before = with_vectors(&[raw], &[(1, v1), (2, v2)]);
+        assert_changed(raw, &before, &[(V0, low), (V0 + 1, high)], fpsr);
+    }
+}
+
+#[test]
+fn a_destination_on_lanes_can_be_an_operand() {
+    const BYTES: Halves = [0x1716_1514_1312_1110, 0x1f1e_1d1c_1b1a_1918];
+    const INDEXES: Halves = [0x0706_0504_0302_0100, 0x0300_0201_0f0e_1000];
+    for (raw, register, [low, high]) in [
+        // zip1 v1.4s, v1.4s, v2.4s
+        (
+            0x4e82_3821,
+            V1,
+            [0x0302_0100_1312_1110, 0x0706_0504_1716_1514],
+        ),
+        // uzp1 v2.16b, v1.16b, v2.16b
+        (
+            0x4e02_1822,
+            V2,
+            [0x1e1c_1a18_1614_1210, 0x0001_0e00_0604_0200],
+        ),
+        // tbl v1.16b, {v1.16b}, v2.16b
+        (
+            0x4e02_0021,
+            V1,
+            [0x1716_1514_1312_1110, 0x1310_1211_1f1e_0010],
+        ),
+        // dup v1.16b, v1.b[3]
+        (0x4e07_0421, V1, [0x1313_1313_1313_1313; 2]),
+    ] {
+        let before = with_vectors(&[raw], &[(1, BYTES), (2, INDEXES)]);
+        assert_changed(raw, &before, &[(register, low), (register + 1, high)], 0);
+    }
+}
+
+#[test]
+fn a_table_goes_on_at_v0_behind_v31() {
+    const TBL: u32 = 0x0e02_23e0; // tbl v0.8b, {v31.16b-v0.16b}, v2.8b
+    let vectors = [(31, [0xaa, 0]), (0, [0xbb, 0]), (2, [0x1f_1000, 0])];
+    let before = with_vectors(&[TBL], &vectors);
+    assert_changed(TBL, &before, &[(V0, 0xaaaa_aaaa_aa00_bbaa), (V0 + 1, 0)], 0);
+}
+
+#[test]
+fn a_lane_moves_to_and_from_a_general_register() {
+    const ONES: u64 = u64::MAX;
+    for (raw, operand, changed) in [
+        // mov v0.b[9], w1
+        (
+            0x4e13_1c20,
+            (X1, 0x1234),
+            &[(V0 + 1, 0xffff_ffff_ffff_34ff)][..],
+        ),
+        // dup v0.8h, w1
+        (
+            0x4e02_0c20,
+            (X1, 0xabcd_1234),
+            &[(V0, 0x1234_1234_1234_1234), (V0 + 1, 0x1234_1234_1234_1234)],
+        ),
+        // smov w0, v1.b[9]
+        (0x0e13_2c20, (V1_HI, 0x8000), &[(X0, 0xffff_ff80)]),
+        // smov x0, v1.h[4]
+        (0x4e12_2c20, (V1_HI, 0x8000), &[(X0, 0xffff_ffff_ffff_8000)]),
+        // umov w0, v1.h[4]
+        (0x0e12_3c20, (V1_HI, 0x8001), &[(X0, 0x8001)]),
+        // mov x0, v1.d[1]
+        (
+            0x4e18_3c20,
+            (V1_HI, 0x1122_3344_5566_7788),
+            &[(X0, 0x1122_3344_5566_7788)],
+        ),
+        // mov v0.h[1], v1.h[6], also with a bit of `imm4` that has no meaning
+        (
+            0x6e06_6420,
+            (V1_HI, 0xaaaa_5678_bbbb_cccc),
+            &[(V0, 0xffff_ffff_5678_ffff)],
+        ),
+        (
+            0x6e06_6c20,
+            (V1_HI, 0xaaaa_5678_bbbb_cccc),
+            &[(V0, 0xffff_ffff_5678_ffff)],
+        ),
+        // mov v0.d[1], xzr
+        (0x4e18_1fe0, (X1, ONES), &[(V0 + 1, 0)]),
+    ] {
+        let before = computer(&[raw], &[operand], 0);
+        assert_changed(raw, &before, changed, 0);
+    }
+    // smov w31, v1.b[0], which is the zero register.
+    let before = computer(&[0x0e01_2c3f], &[(V1, 0x80)], 0);
+    assert_changed(0x0e01_2c3f, &before, &[], 0);
+}
+
+#[test]
+fn saturation_stays_and_changes_no_other_flag() {
+    const SQADD: u32 = 0x5e22_0c20; // sqadd b0, b1, b2
+    for (status, a, result, expected) in [
+        (QC | IXC | IDC, 0x7f, 0x7f, QC | IXC | IDC),
+        (QC | UFC, 1, 2, QC | UFC),
+        (IOC | OFC, 0x7f, 0x7f, QC | IOC | OFC),
+        (IOC | OFC, 1, 2, IOC | OFC),
+    ] {
+        let mut before = with_vectors(&[SQADD], &[(1, [a, 0]), (2, [1, 0])]);
+        before.set("fpsr", status);
+        assert_changed(SQADD, &before, &[(V0, result), (V0 + 1, 0)], expected);
+    }
 }
 
 #[test]
@@ -1434,6 +1681,168 @@ fn a_moved_number_depends_on_nothing_else() {
             results.map(|(index, origin)| (register(index), origin)),
             "{raw:#x}"
         );
+    }
+}
+
+#[test]
+fn only_a_step_that_saturates_first_reports_it() {
+    const SQADD: u32 = 0x4e62_0c20; // sqadd v0.8h, v1.8h, v2.8h
+    let register = |index| Location::Register { hart: 0, index };
+    // The lane that saturates is in one half only.
+    for v1 in [[0x7fff_0000, 0], [0, 0x7fff_0000]] {
+        let start = with_vectors(&[SQADD; 2], &[(1, v1), (2, [0x0001_0001; 2])]);
+        let number = start.number("fpsr");
+        let fpsr = Location::Control {
+            hart: 0,
+            index: number,
+        };
+        let all = [V1, V2, V1_HI, V2 + 1].map(register);
+        let mut machine = start.clone();
+        for saturates_first in [true, false] {
+            let before = machine.clone();
+            let step = Step::take(&mut machine).unwrap();
+            let reported = saturates_first.then_some((number, QC));
+            assert_eq!(step.controls, Vec::from_iter(reported));
+            let explanation = before.explain(&step, &|_| None);
+            let everything = [&all[..], &[fpsr]].concat();
+            assert_eq!(explanation.reads, everything);
+            let status = saturates_first.then_some((fpsr, Derivation::Computed(everything)));
+            let halves = [0, 1].map(|half| {
+                let from = vec![register(V1 + half), register(V2 + half)];
+                (register(V0 + half), Derivation::Computed(from))
+            });
+            assert_eq!(
+                explanation.results,
+                Vec::from_iter(status.into_iter().chain(halves))
+            );
+        }
+
+        let mut run = Execution::new(start);
+        assert_eq!(run.run(2), Stop::Limit);
+        let trace = Trace::new(run.recording(), 0..2, Arc::default()).unwrap();
+        for (location, step) in [(fpsr, 0), (register(V0), 1), (register(V0 + 1), 1)] {
+            let written = Some(WrittenBy::Step(step));
+            assert_eq!(trace.last_write(location, trace.end()), written);
+            assert_eq!(run.recording().last_write(location, 2), written);
+        }
+    }
+}
+
+#[test]
+fn the_past_of_a_lane_leads_through_registers_of_both_kinds() {
+    let program = [
+        0x3dc0_0001, // ldr q1, [x0]
+        0x4ea1_1c23, // mov v3.16b, v1.16b
+        0x4e18_3c62, // mov x2, v3.d[1]
+        0x4e08_1c44, // mov v4.d[0], x2
+        0xfd00_0024, // str d4, [x1]
+    ];
+    let mut start = machine(El1h, &program);
+    start.set("cpacr_el1", FPEN);
+    assert!(start.write(DATA + 8, &7_u64.to_le_bytes()));
+    let mut run = Execution::new(start);
+    assert_eq!(run.run(5), Stop::Limit);
+    let memory = |addr| Location::Memory { addr, size: 8 };
+    let register = |index| Location::Register { hart: 0, index };
+    let trace = Trace::new(run.recording(), 0..5, Arc::default()).unwrap();
+    let path = trace.origin(memory(DATA + 0x80), trace.end());
+    let path: Vec<_> = path
+        .iter()
+        .map(|hop| (hop.location, hop.step, hop.value))
+        .collect();
+    assert_eq!(
+        path,
+        [
+            (memory(DATA + 0x80), Some(4), 7),
+            (register(halves(4)[0]), Some(3), 7),
+            (register(2), Some(2), 7),
+            (register(halves(3)[1]), Some(1), 7),
+            (register(V1_HI), Some(0), 7),
+            (memory(DATA + 8), None, 7),
+        ]
+    );
+}
+
+#[test]
+fn a_half_is_made_of_what_its_instruction_names() {
+    use Derivation::{Computed, Constant, Copy};
+    let register = |index| Location::Register { hart: 0, index };
+    let computed = |from: &[u8]| Computed(from.iter().map(|&i| register(i)).collect());
+    let copy = |index| Copy(register(index));
+    let (v0_hi, v2_hi) = (V0 + 1, V2 + 1);
+    // The results, and everything that is read.
+    for (raw, results, reads) in [
+        // mov v0.b[9], w1
+        (
+            0x4e13_1c20,
+            vec![(V0, copy(V0)), (v0_hi, computed(&[X1, v0_hi]))],
+            &[X1, V0, v0_hi][..],
+        ),
+        // and v0.16b, v1.16b, v2.16b
+        (
+            0x4e22_1c20,
+            vec![
+                (V0, computed(&[V1, V2])),
+                (v0_hi, computed(&[V1_HI, v2_hi])),
+            ],
+            &[V1, V2, V1_HI, v2_hi],
+        ),
+        // movi v0.2d, #0xff
+        (0x6f00_e420, vec![(V0, Constant), (v0_hi, Constant)], &[]),
+        // ext v0.16b, v1.16b, v2.16b, #8
+        (
+            0x6e02_4020,
+            vec![(V0, copy(V1_HI)), (v0_hi, copy(V2))],
+            &[V1_HI, V2],
+        ),
+        // ext v0.16b, v1.16b, v2.16b, #9
+        (
+            0x6e02_4820,
+            vec![
+                (V0, computed(&[V1_HI, V2])),
+                (v0_hi, computed(&[V2, v2_hi])),
+            ],
+            &[V1_HI, V2, v2_hi],
+        ),
+        // trn2 v0.2d, v1.2d, v2.2d
+        (
+            0x4ec2_6820,
+            vec![(V0, copy(V1_HI)), (v0_hi, copy(v2_hi))],
+            &[V1_HI, v2_hi],
+        ),
+        // dup v0.2d, v1.d[1]
+        (
+            0x4e18_0420,
+            vec![(V0, copy(V1_HI)), (v0_hi, copy(V1_HI))],
+            &[V1_HI],
+        ),
+        // mov s0, v1.s[2], and then v1.s[3]
+        (
+            0x5e14_0420,
+            vec![(V0, copy(V1_HI)), (v0_hi, Constant)],
+            &[V1_HI],
+        ),
+        (
+            0x5e1c_0420,
+            vec![(V0, computed(&[V1_HI])), (v0_hi, Constant)],
+            &[V1_HI],
+        ),
+        // smov x0, v1.h[4]
+        (0x4e12_2c20, vec![(X0, copy(V1_HI))], &[V1_HI]),
+        // xtn2 v0.16b, v1.8h
+        (
+            0x4e21_2820,
+            vec![(V0, copy(V0)), (v0_hi, computed(&[V1, V1_HI]))],
+            &[V1, V1_HI, V0],
+        ),
+    ] {
+        let before = computer(&[raw], &[], 0);
+        let step = Step::take(&mut before.clone()).unwrap();
+        let explanation = before.explain(&step, &|_| None);
+        let reads: Vec<_> = reads.iter().map(|&index| register(index)).collect();
+        assert_eq!(explanation.reads, reads, "{raw:#x}");
+        let results = results.into_iter().map(|(i, origin)| (register(i), origin));
+        assert_eq!(explanation.results, Vec::from_iter(results), "{raw:#x}");
     }
 }
 

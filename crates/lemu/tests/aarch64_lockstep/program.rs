@@ -7,7 +7,7 @@ use crate::{
 };
 use lemu::aarch64::{
     Machine,
-    inst::{Arithmetic, Exception, Float, Format, Inst, Mode, Op, Structure, TABLE, Width},
+    inst::{Arithmetic, Exception, Float, Format, Inst, Mode, Op, Structure, TABLE, Vector},
 };
 
 /// Where a program is loaded, out of the way of what QEMU puts into RAM.
@@ -524,6 +524,10 @@ impl Writer<'_> {
         if random.one_in(24) {
             return raw;
         }
+        // A row of whose words most are reserved would be rare otherwise.
+        while Inst::decode(raw).is_none() {
+            raw = random.next() as u32 & !row.mask | row.bits;
+        }
         let structure_size = Inst::decode(raw).map_or(0, |inst| inst.structure_size());
         let mut put = |at: u32, width: u32, value: u32| {
             let field = ((1 << width) - 1) << at & !row.mask;
@@ -570,6 +574,7 @@ impl Writer<'_> {
             | Op::LoadStructure(_)
             | Op::StoreStructure(_) => true,
             Op::Float(float) => float.numbers()[0].is_some(),
+            Op::Vector(vector) => !matches!(vector, Vector::ToGeneral { .. }),
             _ => false,
         };
         let destination = row.mask & 31 == 0 && !reads_only && !is_for_vectors;
@@ -581,14 +586,25 @@ impl Writer<'_> {
         }
         // Most results stay out of the lower registers, where most operands come from.
         // Otherwise all registers would soon have NaNs and other usual results.
-        if matches!(row.op, Op::Float(_)) {
+        if matches!(row.op, Op::Float(_) | Op::Vector(_)) {
             if is_for_vectors && !random.one_in(4) {
                 put(0, 5, rd | 16);
             }
-            // A part of an immediate is in the same place.
-            if row.format != Format::FloatImmediate && !random.one_in(4) {
-                put(5, 5, noise >> 5 & 15);
-                put(16, 5, noise >> 16 & 15);
+            // A part of an immediate or of the number of a lane is in the same place.
+            let (has_rn, has_rm) = match row.format {
+                Format::FloatImmediate | Format::LanesImmediate => (false, false),
+                Format::FromLane | Format::ToLanes | Format::ToLane | Format::LaneToLane => {
+                    (true, false)
+                }
+                _ => (true, true),
+            };
+            let most = if random.one_in(4) { 31 } else { 15 };
+            let (rn, rm) = (noise >> 5 & most, noise >> 16 & most);
+            if has_rn {
+                put(5, 5, rn);
+            }
+            if has_rm {
+                put(16, 5, rm);
             }
         }
         let pointer = random.pick(&POINTERS);
@@ -674,15 +690,6 @@ impl Writer<'_> {
             Op::Atomic { .. } => put(5, 5, pointer),
             Op::MultiplyHigh { .. } => put(10, 5, 31),
             Op::Float(Float::Compare { zero: true, .. }) => put(16, 5, 0),
-            // The binary point is not below 32 bits.
-            Op::Float(
-                Float::ToInteger {
-                    width: Width::W, ..
-                }
-                | Float::FromInteger {
-                    width: Width::W, ..
-                },
-            ) if row.format == Format::FixedPoint => put(15, 1, 1),
             Op::Branch { .. } => put(0, 26, (random.below(64) as u32).wrapping_sub(16)),
             Op::BranchIf | Op::BranchOnZero { .. } => {
                 put(5, 19, (random.below(64) as u32).wrapping_sub(16));
@@ -788,7 +795,7 @@ impl Writer<'_> {
                     msr(ELR, 18),
                     0xd69f_03e0, // eret
                 ]);
-                code.push(match self.random.below(6) {
+                code.push(match self.random.below(7) {
                     0 | 1 => msr(number, 16),
                     2 | 3 => msr(number, register(self.random)) | 1 << 21,
                     kind => loop {
@@ -796,6 +803,7 @@ impl Writer<'_> {
                         let fits = match Inst::decode(raw).map(|inst| inst.op) {
                             Some(Op::Float(_)) => kind == 4,
                             Some(Op::LoadVector { .. } | Op::StoreVector { .. }) => kind == 5,
+                            Some(Op::Vector(_)) => kind == 6,
                             _ => false,
                         };
                         if fits {

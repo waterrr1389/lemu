@@ -41,7 +41,7 @@ use lemu::{
     },
 };
 // The generator expects `Model` and `control` here, as in the comparison with QEMU.
-use numbers::{Happened, clears_status};
+use numbers::Happened;
 use program::{
     BASE, CODE, CODE_SIZE, DATA, DATA_SIZE, FPCR, FPCR_BITS, FPSR, FPSR_BITS, Model, SIZE, TABLES,
     Vectors, control, is_unpredictable, random_data, random_instruction,
@@ -320,7 +320,7 @@ struct Counts {
     attempted: usize,
     /// How often each row of the table completed.
     completed: Vec<usize>,
-    /// What the instructions did that compute with numbers.
+    /// What the instructions did that compute with numbers or on lanes.
     happened: Happened,
     faults: BTreeMap<Kind, usize>,
     /// How often a rule kept an instruction from the processor.
@@ -449,11 +449,8 @@ impl Round {
         let Some(inst) = self.upcoming() else {
             return false;
         };
-        let clears = clears_status(&mut self.random, &inst);
-        if clears {
-            self.machine.set_control(FPSR, 0);
-        }
-        self.clean_source(&inst) || clears
+        let changes = numbers::prepare(&mut self.random, &mut self.machine, &inst).is_some();
+        self.clean_source(&inst) || changes
     }
 
     /// Takes bits out of the register that an instruction writes to `FPCR` or `FPSR`
@@ -479,7 +476,7 @@ impl Round {
     /// our machine is already where both go on.
     fn attempt(&mut self) -> Result<Option<Made>, Failure> {
         let pc = self.machine.pc();
-        let computes = |inst: Inst| matches!(inst.op, Op::Float(_));
+        let computes = |inst: Inst| matches!(inst.op, Op::Float(_) | Op::Vector(_));
         let before = self.upcoming().is_some_and(computes);
         let before = before.then(|| self.machine.clone());
         let mut last = Last::default();
@@ -678,6 +675,13 @@ fn programs_reach_every_instruction() {
     }
     println!("{:?}, not executed: {:?}", counts.faults, counts.rules);
     println!("flags of FPSR: {:?}", counts.happened.flags());
+    let lanes = counts.happened.lanes();
+    assert_eq!(lanes.len(), 2 * 34 + 2 * 22);
+    println!(
+        "instructions on lanes, {} cases:\n{}",
+        lanes.len(),
+        numbers::lines(&lanes)
+    );
     let rare = counts.rare(features, 10);
     assert!(rare.is_empty(), "seldom completed:\n{}", rare.join("\n"));
     let percentage = counts.percentage();
@@ -1042,6 +1046,12 @@ mod native {
         println!("signals: {:?}", counts.faults);
         let flags = counts.happened.flags();
         println!("flags of FPSR: {flags:?}");
+        let lanes = counts.happened.lanes();
+        println!(
+            "instructions on lanes, {} cases:\n{}",
+            lanes.len(),
+            numbers::lines(&lanes)
+        );
         let able = TABLE.iter().zip(&counts.completed);
         let able = able.filter(|(row, _)| can_complete(row.op, features));
         println!(
@@ -1059,6 +1069,8 @@ mod native {
         assert!(rare.is_empty(), "seldom completed:\n{}", rare.join("\n"));
         let rare = numbers::rare(&flags, 20);
         assert!(rare.is_empty(), "seldom set:\n{}", rare.join("\n"));
+        let rare = numbers::rare(&lanes, 20);
+        assert!(rare.is_empty(), "seldom happened:\n{}", rare.join("\n"));
         assert!(percentage >= 80);
         for kind in [
             Kind::Fetch,

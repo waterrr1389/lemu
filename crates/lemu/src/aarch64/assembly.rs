@@ -3,8 +3,8 @@
 
 use super::{
     inst::{
-        Alu, Barrier, Float, Format, Inst, Jump, Lanes, Mode, Modifier, Op, Other, Rest, Second,
-        Shift, Update, Width,
+        Alu, Barrier, Float, Format, Inst, Jump, Lanes, Mode, Modifier, OfOne, Op, Other, Rest,
+        Second, Shift, Update, Vector, Width,
     },
     sysreg,
 };
@@ -247,6 +247,24 @@ fn vector(number: u8, size: u8) -> String {
     format!("{}{number}", names[size.trailing_zeros() as usize])
 }
 
+/// The letter of a lane of this many bytes.
+fn letter(size: u8) -> &'static str {
+    ["b", "h", "s", "d"][size.trailing_zeros() as usize]
+}
+
+/// A vector register with this many bytes in lanes.
+fn with_lanes(number: u8, size: u8, bytes: u8) -> String {
+    format!("v{number}.{}{}", bytes / size, letter(size))
+}
+
+/// Registers in braces: two or more as a range.
+fn range(names: &[String]) -> String {
+    match names {
+        [first, .., last] => format!("{{{first}-{last}}}"),
+        _ => format!("{{{}}}", names.concat()),
+    }
+}
+
 /// A number for floating point with 18 digits behind the point.
 fn decimal(format: float::Format, bits: u64) -> String {
     let value = match format {
@@ -331,6 +349,10 @@ impl Inst {
                 });
             return std::array::from_fn(|_| names.next().expect("there are four"));
         }
+        if let Op::Vector(vector) = self.op {
+            let [rd, rn, rm] = self.vector_registers(vector);
+            return [rd, rn, rm, String::new()];
+        }
         let (rd, ra) = match self.op {
             Op::LoadVector { size, .. }
             | Op::StoreVector { size, .. }
@@ -344,6 +366,41 @@ impl Inst {
             register(self.rm, m),
             ra,
         ]
+    }
+
+    /// The names of `rd`, `rn` and `rm` with their lanes, or as one where there is only one.
+    fn vector_registers(&self, vector: Vector) -> [String; 3] {
+        let (size, bytes) = (self.lane_size(), self.register_size());
+        let named = |number, size| match vector.is_scalar() {
+            true => self::vector(number, size),
+            false => with_lanes(number, size, bytes),
+        };
+        let one = |number, lane| format!("v{number}.{}[{lane}]", letter(size));
+        let general = |number| register(number, holds(size));
+        let (rd, rn) = match vector {
+            Vector::PairSums { .. } => (named(self.rd, 2 * size), named(self.rn, size)),
+            Vector::Reduce { long, .. } => {
+                let result = self::vector(self.rd, if long { 2 * size } else { size });
+                (result, named(self.rn, size))
+            }
+            Vector::AddHalves => (self::vector(self.rd, size), named(self.rn, size)),
+            Vector::Narrow { scalar: true, .. } => (named(self.rd, size), named(self.rn, 2 * size)),
+            Vector::Narrow { .. } => (named(self.rd, size), with_lanes(self.rn, 2 * size, 16)),
+            Vector::Widen => (with_lanes(self.rd, 2 * size, 16), named(self.rn, size)),
+            Vector::Duplicate { .. } => (named(self.rd, size), one(self.rn, self.lane().into())),
+            Vector::DuplicateGeneral => (named(self.rd, size), general(self.rn)),
+            Vector::Insert => (one(self.rd, self.lane().into()), one(self.rn, self.imm)),
+            Vector::InsertGeneral => (one(self.rd, self.lane().into()), general(self.rn)),
+            Vector::ToGeneral { width, .. } => {
+                (register(self.rd, width), one(self.rn, self.lane().into()))
+            }
+            // An immediate for all 64 bits goes to one or to both of them.
+            Vector::Constant { .. } if size == 8 && bytes == 8 => {
+                (self::vector(self.rd, size), String::new())
+            }
+            _ => (named(self.rd, size), named(self.rn, size)),
+        };
+        [rd, rn, named(self.rm, size)]
     }
 
     /// `rm` as it is modified. Nothing is written about a shift left by 0.
@@ -421,16 +478,36 @@ impl Inst {
     /// The registers of a structure with their lanes: two or more as a range.
     fn structure(&self, lanes: Lanes) -> String {
         let size = self.element_size();
-        let letter = ["b", "h", "s", "d"][size.trailing_zeros() as usize];
-        let (count, lane) = match lanes {
-            Lanes::One { .. } => (String::new(), format!("[{}]", self.lane())),
-            _ => ((self.register_size() / size).to_string(), String::new()),
+        let (name, lane): (&dyn Fn(u8) -> String, _) = match lanes {
+            Lanes::One { .. } => (
+                &|register| format!("v{register}.{}", letter(size)),
+                format!("[{}]", self.lane()),
+            ),
+            _ => (
+                &|register| with_lanes(register, size, self.register_size()),
+                String::new(),
+            ),
         };
-        let name = |register| format!("v{register}.{count}{letter}");
-        let first = name(self.rd);
-        match self.structure_registers().skip(1).last() {
-            Some(last) => format!("{{{first}-{}}}{lane}", name(last)),
-            None => format!("{{{first}}}{lane}"),
+        let names: Vec<_> = self.structure_registers().map(name).collect();
+        range(&names) + &lane
+    }
+
+    /// An immediate for each lane: the 8 bits and how far they are shifted, or all 64.
+    fn lanes_immediate(&self) -> String {
+        let (size, shift) = (self.lane_size(), 8 * self.lane());
+        let low = self.imm >> shift;
+        if size == 8 {
+            return format!("#{low:#x}");
+        }
+        // With ones below it, and not zeros.
+        let kind = if self.imm & 1 == 1 && shift > 0 {
+            "msl"
+        } else {
+            "lsl"
+        };
+        match shift {
+            0 => format!("#{:#x}", low & 0xff),
+            _ => format!("#{:#x}, {kind} #{shift}", low & 0xff),
         }
     }
 
@@ -520,8 +597,31 @@ impl Inst {
             Format::FixedPoint => format!("{rd}, {rn}, #{amount}"),
             Format::FromUpper => format!("{rd}, v{}.d[1]", self.rn),
             Format::ToUpper => format!("v{}.d[1], {rn}", self.rd),
+            Format::LanesTwo
+            | Format::BytesTwo
+            | Format::FromLane
+            | Format::ToLanes
+            | Format::ToLane
+            | Format::LaneToLane => format!("{rd}, {rn}"),
+            Format::LanesThree | Format::BytesThree => format!("{rd}, {rn}, {rm}"),
+            Format::LanesZero => format!("{rd}, {rn}, #0"),
+            Format::LanesSize => format!("{rd}, {rn}, #{}", 8 * self.lane_size()),
+            Format::BytesExtract => format!("{rd}, {rn}, {rm}, #{}", self.lane()),
+            Format::Table => {
+                let Op::Vector(Vector::Table { registers, .. }) = self.op else {
+                    unreachable!("the row has this format");
+                };
+                let table = (0..registers).map(|i| with_lanes((self.rn + i) % 32, 1, 16));
+                format!("{rd}, {}, {rm}", range(&table.collect::<Vec<_>>()))
+            }
+            Format::LanesImmediate => format!("{rd}, {}", self.lanes_immediate()),
         };
-        format!("{} {operands}", encoding.name)
+        // These use the upper half of the narrower register.
+        let second = match self.op {
+            Op::Vector(Vector::Narrow { .. } | Vector::Widen) if self.register_size() == 16 => "2",
+            _ => "",
+        };
+        format!("{}{second} {operands}", encoding.name)
     }
 
     /// The form that the Arm manual prefers, if it is another one.
@@ -637,6 +737,16 @@ impl Inst {
             Op::Atomic { f, order, .. } if f != Update::Swap && !order.acquire && zero(self.rd) => {
                 format!("st{} {rm}, [{rn}]", &encoding.name[2..])
             }
+            Op::Vector(Vector::Bitwise(Alu::Or)) if self.rn == self.rm => format!("mov {rd}, {rn}"),
+            Op::Vector(Vector::One { f: OfOne::Not, .. }) => format!("mvn {rd}, {rn}"),
+            Op::Vector(
+                Vector::Insert | Vector::InsertGeneral | Vector::Duplicate { scalar: true },
+            ) => format!("mov {rd}, {rn}"),
+            // A lane that is as large as the register.
+            Op::Vector(Vector::ToGeneral {
+                signed: false,
+                width,
+            }) if 8 * self.lane_size() == width.bits() => format!("mov {rd}, {rn}"),
             _ => return None,
         })
     }
@@ -735,6 +845,30 @@ mod tests {
             (0x9eaf_03e0, "fmov v0.d[1], xzr"),
             (0x1e23_c020, "fcvt h0, s1"),
             (0x1f22_8c3f, "fnmsub s31, s1, s2, s3"),
+            (0x4ea1_1c20, "mov v0.16b, v1.16b"),
+            (0x6e20_5820, "mvn v0.16b, v1.16b"),
+            (0x4e13_1c20, "mov v0.b[9], w1"),
+            (0x6e06_6420, "mov v0.h[1], v1.h[6]"),
+            (0x5e18_0420, "mov d0, v1.d[1]"),
+            (0x0e04_3c20, "mov w0, v1.s[0]"),
+            (0x4e18_3c20, "mov x0, v1.d[1]"),
+            (0x0e09_3c20, "umov w0, v1.b[4]"),
+            (0x4e02_63e0, "tbl v0.16b, {v31.16b-v2.16b}, v2.16b"),
+            (0x0e02_1020, "tbx v0.8b, {v1.16b}, v2.8b"),
+            (0x7ee0_9820, "cmle d0, d1, #0"),
+            (0x4e21_2820, "xtn2 v0.16b, v1.8h"),
+            (0x7e21_2820, "sqxtun b0, h1"),
+            (0x0f02_d5e0, "movi v0.2s, #0x4f, msl #16"),
+            (0x0f00_27e0, "movi v0.2s, #0x1f, lsl #8"),
+            (0x2f04_e7c0, "movi d0, #0xff0000ffffffff00"),
+            (0x6f00_e420, "movi v0.2d, #0xff"),
+            (0x2f03_86a0, "mvni v0.4h, #0x75"),
+            (0x2e21_3820, "shll v0.8h, v1.8b, #8"),
+            (0x6e70_a820, "umaxv h0, v1.8h"),
+            (0x0e70_3820, "saddlv s0, v1.4h"),
+            (0x2e20_6820, "uadalp v0.4h, v1.8b"),
+            (0x5ef1_b820, "addp d0, v1.2d"),
+            (0x2e02_1820, "ext v0.8b, v1.8b, v2.8b, #3"),
             (0x1000_0060, "adr x0, 0x8000000c"),
             (0xb000_0001, "adrp x1, 0x80001000"),
             (0x5800_0042, "ldr x2, 0x80000008"),

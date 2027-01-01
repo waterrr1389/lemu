@@ -17,10 +17,13 @@ may change the interface.
   to `LD4`, `ST1` to `ST4`, `LD1R` to `LD4R`), and traps their use as `CPACR_EL1`
   says. It has scalar floating point in single and double precision, with conversions
   from and to half precision: arithmetic, comparison, selection, conversion, rounding,
-  immediates and moves, which obey FPCR and set the flags of FPSR. The instructions of
-  Advanced SIMD that compute are UNDEFINED. It has up to eight cores, which take turns
-  as harts of RISC-V do. `Computer` and everything written against it,
-  such as history, work with it.
+  immediates and moves, which obey FPCR and set the flags of FPSR. Of Advanced SIMD it has
+  moves of lanes, permutations, tables, immediates, logic, and arithmetic, comparison,
+  shifts by a register and reductions of integers, which set QC of FPSR where they
+  saturate. Widening and narrowing arithmetic with two operands, shifts by an immediate,
+  multiplication by an element, and floating point on vectors are still UNDEFINED. It
+  has up to eight cores, which take turns as harts of RISC-V do. `Computer` and
+  everything written against it, such as history, work with it.
 - Its board `virt` has a GICv2 interrupt controller, a PL011 serial line, places for
   virtio disks, a devicetree, PSCI over `HVC`, by which a program starts the other
   cores, and semihosting, by which it can print and end with an exit code. The addresses and interrupts are those of the

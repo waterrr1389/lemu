@@ -415,6 +415,346 @@ impl Float {
     }
 }
 
+/// Functions of one lane. Those that count or reverse take its bits, the others a number,
+/// which is signed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OfOne {
+    /// The magnitude. The least number stays as it is.
+    Abs,
+    /// The magnitude, where that of the least number saturates.
+    SaturatedAbs,
+    /// `-a`. The least number stays as it is.
+    Neg,
+    /// `-a`, where the least number saturates.
+    SaturatedNeg,
+    /// `!a`
+    Not,
+    /// The bits in reverse order.
+    ReverseBits,
+    /// What another lane has: those of each part of a register are in reverse order.
+    Reverse {
+        /// Bytes in a part: 2, 4 or 8.
+        size: u8,
+    },
+    /// The number of ones.
+    CountOnes,
+    /// The number of zeros above the highest 1.
+    CountZeros,
+    /// The number of bits below the sign that equal it, up to the first that does not.
+    CountSigns,
+    /// Ones in all bits if `a == 0`, else 0.
+    IsZero,
+    /// The same for `a > 0`.
+    IsPositive,
+    /// The same for `a >= 0`.
+    IsNotNegative,
+    /// The same for `a < 0`.
+    IsNegative,
+    /// The same for `a <= 0`.
+    IsNotPositive,
+    /// An estimate of the reciprocal of an unsigned number of 32 bits.
+    Reciprocal,
+    /// The same of the reciprocal of its square root.
+    ReciprocalSquareRoot,
+}
+
+/// Functions of two lanes. Whether these are signed is told beside the function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OfTwo {
+    /// `a + b`
+    Add,
+    /// `a - b`
+    Sub,
+    /// `a * b`
+    Mul,
+    /// The product of two polynomials whose coefficients are bits.
+    MulPolynomials,
+    /// `a + b`, saturated.
+    SaturatedAdd,
+    /// `a - b`, saturated.
+    SaturatedSub,
+    /// `(a + b) / 2`, rounded down.
+    HalvedAdd,
+    /// `(a + b) / 2`, rounded up.
+    RoundedHalvedAdd,
+    /// `(a - b) / 2`, rounded down.
+    HalvedSub,
+    /// The larger one.
+    Max,
+    /// The smaller one.
+    Min,
+    /// The magnitude of `a - b`, which is unsigned.
+    Distance,
+    /// `a` shifted left by the signed number in the low byte of `b`, or right if that is
+    /// negative.
+    Shift {
+        /// Whether a shift to the right rounds to the nearest number, or down.
+        rounds: bool,
+        /// Whether what a shift to the left loses saturates.
+        saturates: bool,
+    },
+    /// The upper half of `2 * a * b`, saturated.
+    DoubledHigh {
+        /// Whether it is rounded to the nearest number, or down.
+        rounds: bool,
+    },
+    /// Ones in all bits if `a == b`, else 0.
+    Equal,
+    /// The same for `a > b`.
+    Greater,
+    /// The same for `a >= b`.
+    GreaterOrEqual,
+    /// The same for `a & b != 0`.
+    AnyCommonBit,
+}
+
+/// How a number gets into half of its bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Narrowing {
+    /// It loses the upper ones.
+    Cut,
+    /// A signed one saturates to a signed one.
+    Signed,
+    /// An unsigned one saturates to an unsigned one.
+    Unsigned,
+    /// A signed one saturates to an unsigned one.
+    SignedToUnsigned,
+}
+
+/// Orders of lanes of `rn` and `rm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Permutation {
+    /// Every other lane of `rn`, and then of `rm`.
+    Unzip,
+    /// Every other lane of `rn`, each with the one of `rm` in the same place behind it.
+    Transpose,
+    /// The lanes of half of `rn`, each with the one of `rm` in the same place behind it.
+    Zip,
+}
+
+/// Which bits of `rd` change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Choice {
+    /// Those that are 1 get `rn`, and the others `rm`.
+    ByTarget,
+    /// Those get `rn` that are 1 in `rm`.
+    IfSet,
+    /// Those get `rn` that are 0 in `rm`.
+    IfClear,
+}
+
+/// What an instruction does with the lanes of vector registers, as bits and integers.
+///
+/// [`Inst::lane_size`] tells how large they are, and [`Inst::amount`] has the number of a lane
+/// and how many bytes of each register are used: 8 or 16. What is above these in `rd` gets
+/// zeros, if nothing else is said.
+/// A result that does not fit its lane loses its upper bits. One that saturates is the
+/// nearest number that fits instead, and sets QC of `FPSR` if that is another one.
+///
+/// If it is `scalar`, only the lowest lane of each register is used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Vector {
+    /// Each lane of `rd` gets a function of that of `rn`.
+    One {
+        /// The function.
+        f: OfOne,
+        /// Whether there is only one.
+        scalar: bool,
+    },
+    /// Each lane of `rd` gets a function of those of `rn` and `rm`.
+    Two {
+        /// The function.
+        f: OfTwo,
+        /// Whether its operands are signed.
+        signed: bool,
+        /// Whether there is only one.
+        scalar: bool,
+    },
+    /// Each lane of `rd` gets such a function added.
+    Accumulate {
+        /// The function.
+        f: OfTwo,
+        /// Whether its operands are signed.
+        signed: bool,
+        /// Whether it is subtracted instead.
+        sub: bool,
+    },
+    /// Each lane of `rd` gets that of `rn` added, saturated. One of them is signed.
+    AddOther {
+        /// Whether `rd` is the signed one.
+        signed: bool,
+        /// Whether there is only one.
+        scalar: bool,
+    },
+    /// The lanes of `rd` get a function of each two neighbours in `rn`, and then in `rm`.
+    Pairs {
+        /// The function.
+        f: OfTwo,
+        /// Whether its operands are signed.
+        signed: bool,
+    },
+    /// The lanes of `rd`, which are twice as large, get the sum of each two neighbours in
+    /// `rn`.
+    PairSums {
+        /// Whether these are signed.
+        signed: bool,
+        /// Whether they get it added to what they have.
+        accumulates: bool,
+    },
+    /// `rd` gets one lane, a function of all lanes of `rn`.
+    Reduce {
+        /// The function of two, which is applied until one is left.
+        f: OfTwo,
+        /// Whether its operands are signed.
+        signed: bool,
+        /// Whether the result is twice as large as a lane of `rn`.
+        long: bool,
+    },
+    /// The low half of `rd` gets the sum of both halves of `rn`.
+    AddHalves,
+    /// `rd` gets a function of all bits of `rn` and `rm`.
+    Bitwise(Alu),
+    /// Bits of `rd` are replaced.
+    Choose(Choice),
+    /// The lanes of `rd` get those of `rn`, which are twice as large. With all 16 bytes of
+    /// `rd` they go to its high half, and the low one stays.
+    Narrow {
+        /// What happens to a number that does not fit.
+        how: Narrowing,
+        /// Whether there is only one.
+        scalar: bool,
+    },
+    /// The lanes of `rd`, which are twice as large, get those of the low half of `rn`
+    /// shifted left by their size. With all 16 bytes of `rn` it is the high half.
+    Widen,
+    /// `rd` gets lanes of `rn` and `rm`.
+    Permute {
+        /// Which, and where.
+        how: Permutation,
+        /// Whether the odd lanes are taken, or the upper half, instead of the others.
+        second: bool,
+    },
+    /// `rd` gets the bytes of `rn` from the one with the number of a lane on, and those of `rm`
+    /// above them.
+    Extract,
+    /// Each byte of `rd` gets one of some registers from `rn` on, whose number is in `rm`.
+    Table {
+        /// How many registers, from 1 to 4. V0 follows V31.
+        registers: u8,
+        /// Whether `rd` keeps a byte for a number without one, or gets 0.
+        keeps: bool,
+    },
+    /// Each lane of `rd` gets the same one of `rn`.
+    Duplicate {
+        /// Whether there is only one.
+        scalar: bool,
+    },
+    /// Each lane of `rd` gets the low bits of the general register `rn`.
+    DuplicateGeneral,
+    /// A lane of `rd` gets one of `rn`, whose number is the immediate. The others stay.
+    Insert,
+    /// A lane of `rd` gets the low bits of the general register `rn`. The others stay.
+    InsertGeneral,
+    /// The general register `rd` gets a lane of `rn`.
+    ToGeneral {
+        /// Whether its sign fills the rest, or zeros.
+        signed: bool,
+        /// Width of the general register.
+        width: Width,
+    },
+    /// Each half of `rd` gets the immediate.
+    Constant {
+        /// Whether all its bits are inverted before.
+        inverted: bool,
+    },
+    /// Each half of `rd` gets a function of itself and the immediate.
+    BitwiseConstant(Alu),
+}
+
+impl Vector {
+    /// Whether it sets QC if a lane saturates.
+    pub const fn saturates(self) -> bool {
+        match self {
+            Self::One { f, .. } => matches!(f, OfOne::SaturatedAbs | OfOne::SaturatedNeg),
+            Self::Two { f, .. } => matches!(
+                f,
+                OfTwo::SaturatedAdd
+                    | OfTwo::SaturatedSub
+                    | OfTwo::DoubledHigh { .. }
+                    | OfTwo::Shift {
+                        saturates: true,
+                        ..
+                    }
+            ),
+            Self::AddOther { .. } => true,
+            Self::Narrow { how, .. } => !matches!(how, Narrowing::Cut),
+            _ => false,
+        }
+    }
+
+    /// Whether it is about the lowest lane of each register only.
+    pub const fn is_scalar(self) -> bool {
+        matches!(
+            self,
+            Self::One { scalar: true, .. }
+                | Self::Two { scalar: true, .. }
+                | Self::AddOther { scalar: true, .. }
+                | Self::Narrow { scalar: true, .. }
+                | Self::Duplicate { scalar: true }
+        )
+    }
+
+    /// The least and the largest lane that it can have, as binary logarithms of bytes.
+    /// Other sizes are reserved, as are lanes of 8 bytes where only 8 bytes of a register
+    /// are used.
+    const fn lane_sizes(self) -> (u8, u8) {
+        match self {
+            Self::One { f, .. } => match f {
+                OfOne::Not | OfOne::ReverseBits | OfOne::CountOnes => (0, 0),
+                OfOne::Reverse { size } => (0, size.trailing_zeros() as u8 - 1),
+                OfOne::CountZeros | OfOne::CountSigns => (0, 2),
+                OfOne::Reciprocal | OfOne::ReciprocalSquareRoot => (2, 2),
+                _ => (0, 3),
+            },
+            Self::Two { f, .. } | Self::Pairs { f, .. } => match f {
+                OfTwo::MulPolynomials => (0, 0),
+                OfTwo::DoubledHigh { .. } => (1, 2),
+                OfTwo::Mul
+                | OfTwo::HalvedAdd
+                | OfTwo::RoundedHalvedAdd
+                | OfTwo::HalvedSub
+                | OfTwo::Max
+                | OfTwo::Min
+                | OfTwo::Distance => (0, 2),
+                _ => (0, 3),
+            },
+            Self::Accumulate { .. }
+            | Self::PairSums { .. }
+            | Self::Reduce { .. }
+            | Self::Narrow { .. }
+            | Self::Widen => (0, 2),
+            Self::ToGeneral { signed, width } => match (signed, width) {
+                (true, Width::W) => (0, 1),
+                (true, Width::X) | (false, Width::W) => (0, 2),
+                (false, Width::X) => (3, 3),
+            },
+            Self::AddOther { .. }
+            | Self::AddHalves
+            | Self::Permute { .. }
+            | Self::Duplicate { .. }
+            | Self::DuplicateGeneral
+            | Self::Insert
+            | Self::InsertGeneral => (0, 3),
+            Self::Bitwise(_)
+            | Self::Choose(_)
+            | Self::Extract
+            | Self::Table { .. }
+            | Self::Constant { .. }
+            | Self::BitwiseConstant(_) => (0, 0),
+        }
+    }
+}
+
 /// What an instruction does. Sizes are in bytes.
 ///
 /// Number 31 names the zero register, except where [`Op::rd_is_sp`] and
@@ -649,6 +989,8 @@ pub enum Op {
     StoreStructure(Structure),
     /// Computes with numbers for floating point, or moves them between registers.
     Float(Float),
+    /// Computes with the lanes of vector registers, or moves them.
+    Vector(Vector),
     /// Says that memory will be needed, which has no effect here. `rd` is the
     /// kind of access.
     Prefetch,
@@ -726,6 +1068,7 @@ impl Op {
             | Self::CountSigns(width)
             | Self::BranchOnZero { width, .. } => width,
             Self::Float(float) => float.width(),
+            Self::Vector(Vector::ToGeneral { width, .. }) => width,
             _ => Width::X,
         }
     }
@@ -902,6 +1245,33 @@ pub enum Format {
     FromUpper,
     /// `rd, rn`, where `rd` is the upper half of a vector register.
     ToUpper,
+    /// `rd, rn`, each written with its lanes, or as one if it has only one.
+    LanesTwo,
+    /// `rd, rn, rm`, written like that.
+    LanesThree,
+    /// `rd, rn, #0`, written like that.
+    LanesZero,
+    /// `rd, rn, #size`, written like that, with the size of a lane of `rn` in bits.
+    LanesSize,
+    /// `rd, rn`, each written with its bytes.
+    BytesTwo,
+    /// `rd, rn, rm`, written like that.
+    BytesThree,
+    /// `rd, rn, rm, #lane`, written like that.
+    BytesExtract,
+    /// `rd, {registers}, rm`, written like that.
+    Table,
+    /// `rd, rn[lane]`
+    FromLane,
+    /// `rd, rn`, where `rn` is a general register and `rd` is written with its lanes.
+    ToLanes,
+    /// `rd[lane], rn`, where `rn` is a general register.
+    ToLane,
+    /// `rd[lane], rn[imm]`
+    LaneToLane,
+    /// `rd, #imm`, made of 8 bits that are shifted left in each lane of `rd`, or of ones and
+    /// zeros in whole bytes. `rd` is written with its lanes.
+    LanesImmediate,
 }
 
 /// One row of the table.
@@ -939,12 +1309,15 @@ pub struct Inst {
     /// The immediate in its final form: scaled, shifted, expanded, and
     /// sign-extended to 64 bits. An operand of 32 bits has zeros above, and so has a
     /// number for floating point, of which it is the bits. Of a structure it is the size.
+    /// For the lanes of vector registers it is what each half gets, or the number of the
+    /// second lane that the instruction names.
     pub imm: u64,
     /// A second, small number: an amount to shift by, or see [`Op`] and [`Float`]. Where
-    /// these speak of bits behind the binary point, an integer has 0. Of a structure it
-    /// has the number of a lane in bits 3 to 0, the binary logarithm of the size of an
-    /// element in bits 5 and 4, and in bit 6 whether 16 bytes of each register are used,
-    /// or 8.
+    /// these speak of bits behind the binary point, an integer has 0. Of a structure and of
+    /// an [`Op::Vector`] it has the number of a lane in bits 3 to 0, the binary logarithm of
+    /// the size of an element or a lane in bits 5 and 4, and in bit 6 whether 16 bytes of
+    /// each register are used, or 8. An immediate for each lane has in place of the number
+    /// of a lane how many bytes it was shifted by.
     pub amount: u8,
     /// A condition as the Arm manual numbers them, from 0 to 15.
     pub cond: u8,
@@ -1128,6 +1501,75 @@ const fn from_integer(signed: bool, width: Width, format: float::Format) -> Op {
     })
 }
 
+const fn of_one(f: OfOne) -> Op {
+    Op::Vector(Vector::One { f, scalar: false })
+}
+
+const fn of_two(f: OfTwo, signed: bool) -> Op {
+    Op::Vector(Vector::Two {
+        f,
+        signed,
+        scalar: false,
+    })
+}
+
+const fn pairs(f: OfTwo, signed: bool) -> Op {
+    Op::Vector(Vector::Pairs { f, signed })
+}
+
+const fn accumulate(f: OfTwo, signed: bool, sub: bool) -> Op {
+    Op::Vector(Vector::Accumulate { f, signed, sub })
+}
+
+const fn add_other(signed: bool) -> Op {
+    Op::Vector(Vector::AddOther {
+        signed,
+        scalar: false,
+    })
+}
+
+const fn pair_sums(signed: bool, accumulates: bool) -> Op {
+    Op::Vector(Vector::PairSums {
+        signed,
+        accumulates,
+    })
+}
+
+const fn reduce(f: OfTwo, signed: bool, long: bool) -> Op {
+    Op::Vector(Vector::Reduce { f, signed, long })
+}
+
+const fn narrow(how: Narrowing) -> Op {
+    Op::Vector(Vector::Narrow { how, scalar: false })
+}
+
+const fn permute(how: Permutation, second: bool) -> Op {
+    Op::Vector(Vector::Permute { how, second })
+}
+
+const fn table(registers: u8, keeps: bool) -> Op {
+    Op::Vector(Vector::Table { registers, keeps })
+}
+
+const fn to_general(signed: bool, width: Width) -> Op {
+    Op::Vector(Vector::ToGeneral { signed, width })
+}
+
+/// The same for the lowest lane of each register only.
+const fn scalar(mut op: Op) -> Op {
+    match &mut op {
+        Op::Vector(
+            Vector::One { scalar, .. }
+            | Vector::Two { scalar, .. }
+            | Vector::AddOther { scalar, .. }
+            | Vector::Narrow { scalar, .. }
+            | Vector::Duplicate { scalar },
+        ) => *scalar = true,
+        _ => panic!("no operation on lanes that can be about one"),
+    }
+    op
+}
+
 const fn atomic(f: Update, size: u8, order: Order) -> Op {
     Op::Atomic { f, size, order }
 }
@@ -1187,6 +1629,27 @@ const WITH_RM: u32 = !(31 << 16);
 const FIXED: u32 = 0xffff_0000;
 const FCMP: u32 = 0xffe0_fc1f;
 const FMOV: u32 = 0xffe0_1fe0;
+/// Two and three vector registers with lanes of any size, and with lanes whose size
+/// belongs to the operation. The last ones of each are for the lowest lane only.
+const LANES2: u32 = 0xbf3f_fc00;
+const LANES3: u32 = 0xbf20_fc00;
+const WHOLE2: u32 = 0xbfff_fc00;
+const WHOLE3: u32 = 0xbfe0_fc00;
+const LANE2: u32 = 0xff3f_fc00;
+const LANE3: u32 = 0xff20_fc00;
+/// Lanes of 32 bits. The upper bit of the size is 1.
+const WORDS: u32 = 0xbfbf_fc00;
+const EXT: u32 = 0xbfe0_8400;
+const INS: u32 = 0xffe0_8400;
+/// A move to a general register of 64 bits, whose lane has 64 bits.
+const UMOV_X: u32 = 0xffef_fc00;
+/// An immediate of 8 bits for each lane: shifted by multiples of 8 in 32 bits and in 16, by 8
+/// or 16 with ones below, for bytes, and for each bit a byte.
+const SHIFTED_S: u32 = 0xbff8_9c00;
+const SHIFTED_H: u32 = 0xbff8_dc00;
+const SHIFTED_ONES: u32 = 0xbff8_ec00;
+const BYTES: u32 = 0xbff8_fc00;
+const MASK: u32 = 0xfff8_fc00;
 const ALL: u32 = u32::MAX;
 
 /// Every instruction, in groups as the Arm manual has them.
@@ -1203,6 +1666,10 @@ pub(super) const ROWS: &[Encoding] = {
     const A: Order = order(true, false);
     const L: Order = order(false, true);
     const AL: Order = order(true, true);
+    const SHIFT: OfTwo = OfTwo::Shift { rounds: false, saturates: false };
+    const ROUNDED_SHIFT: OfTwo = OfTwo::Shift { rounds: true, saturates: false };
+    const SATURATED_SHIFT: OfTwo = OfTwo::Shift { rounds: false, saturates: true };
+    const ROUNDED_SATURATED_SHIFT: OfTwo = OfTwo::Shift { rounds: true, saturates: true };
     &[
         // Data processing with immediates.
         row("adr",       ADR, 0x1000_0000, PcRelative, Op::Adr { page: false }),
@@ -2004,6 +2471,171 @@ pub(super) const ROWS: &[Encoding] = {
         row("fmsub",     R4, 0x1f40_8000, Four, multiply_add(true, false, Double)),
         row("fnmadd",    R4, 0x1f60_0000, Four, multiply_add(true, true, Double)),
         row("fnmsub",    R4, 0x1f60_8000, Four, multiply_add(false, true, Double)),
+        // Advanced SIMD: moves, logic and integer arithmetic on lanes.
+        row("dup",       R3, 0x5e00_0400, FromLane, Op::Vector(Vector::Duplicate { scalar: true })),
+        row("suqadd",    LANE2, 0x5e20_3800, LanesTwo, scalar(add_other(true))),
+        row("sqabs",     LANE2, 0x5e20_7800, LanesTwo, scalar(of_one(OfOne::SaturatedAbs))),
+        row("cmgt",      R2, 0x5ee0_8800, LanesZero, scalar(of_one(OfOne::IsPositive))),
+        row("cmeq",      R2, 0x5ee0_9800, LanesZero, scalar(of_one(OfOne::IsZero))),
+        row("cmlt",      R2, 0x5ee0_a800, LanesZero, scalar(of_one(OfOne::IsNegative))),
+        row("abs",       R2, 0x5ee0_b800, LanesTwo, scalar(of_one(OfOne::Abs))),
+        row("sqxtn",     LANE2, 0x5e21_4800, LanesTwo, scalar(narrow(Narrowing::Signed))),
+        row("usqadd",    LANE2, 0x7e20_3800, LanesTwo, scalar(add_other(false))),
+        row("sqneg",     LANE2, 0x7e20_7800, LanesTwo, scalar(of_one(OfOne::SaturatedNeg))),
+        row("cmge",      R2, 0x7ee0_8800, LanesZero, scalar(of_one(OfOne::IsNotNegative))),
+        row("cmle",      R2, 0x7ee0_9800, LanesZero, scalar(of_one(OfOne::IsNotPositive))),
+        row("neg",       R2, 0x7ee0_b800, LanesTwo, scalar(of_one(OfOne::Neg))),
+        row("sqxtun",    LANE2, 0x7e21_2800, LanesTwo, scalar(narrow(Narrowing::SignedToUnsigned))),
+        row("uqxtn",     LANE2, 0x7e21_4800, LanesTwo, scalar(narrow(Narrowing::Unsigned))),
+        row("addp",      R2, 0x5ef1_b800, LanesTwo, Op::Vector(Vector::AddHalves)),
+        row("sqadd",     LANE3, 0x5e20_0c00, LanesThree, scalar(of_two(OfTwo::SaturatedAdd, true))),
+        row("sqsub",     LANE3, 0x5e20_2c00, LanesThree, scalar(of_two(OfTwo::SaturatedSub, true))),
+        row("cmgt",      R3, 0x5ee0_3400, LanesThree, scalar(of_two(OfTwo::Greater, true))),
+        row("cmge",      R3, 0x5ee0_3c00, LanesThree, scalar(of_two(OfTwo::GreaterOrEqual, true))),
+        row("sshl",      R3, 0x5ee0_4400, LanesThree, scalar(of_two(SHIFT, true))),
+        row("sqshl",     LANE3, 0x5e20_4c00, LanesThree, scalar(of_two(SATURATED_SHIFT, true))),
+        row("srshl",     R3, 0x5ee0_5400, LanesThree, scalar(of_two(ROUNDED_SHIFT, true))),
+        row("sqrshl",    LANE3, 0x5e20_5c00, LanesThree, scalar(of_two(ROUNDED_SATURATED_SHIFT, true))),
+        row("add",       R3, 0x5ee0_8400, LanesThree, scalar(of_two(OfTwo::Add, false))),
+        row("cmtst",     R3, 0x5ee0_8c00, LanesThree, scalar(of_two(OfTwo::AnyCommonBit, false))),
+        row("sqdmulh",   LANE3, 0x5e20_b400, LanesThree, scalar(of_two(OfTwo::DoubledHigh { rounds: false }, true))),
+        row("uqadd",     LANE3, 0x7e20_0c00, LanesThree, scalar(of_two(OfTwo::SaturatedAdd, false))),
+        row("uqsub",     LANE3, 0x7e20_2c00, LanesThree, scalar(of_two(OfTwo::SaturatedSub, false))),
+        row("cmhi",      R3, 0x7ee0_3400, LanesThree, scalar(of_two(OfTwo::Greater, false))),
+        row("cmhs",      R3, 0x7ee0_3c00, LanesThree, scalar(of_two(OfTwo::GreaterOrEqual, false))),
+        row("ushl",      R3, 0x7ee0_4400, LanesThree, scalar(of_two(SHIFT, false))),
+        row("uqshl",     LANE3, 0x7e20_4c00, LanesThree, scalar(of_two(SATURATED_SHIFT, false))),
+        row("urshl",     R3, 0x7ee0_5400, LanesThree, scalar(of_two(ROUNDED_SHIFT, false))),
+        row("uqrshl",    LANE3, 0x7e20_5c00, LanesThree, scalar(of_two(ROUNDED_SATURATED_SHIFT, false))),
+        row("sub",       R3, 0x7ee0_8400, LanesThree, scalar(of_two(OfTwo::Sub, false))),
+        row("cmeq",      R3, 0x7ee0_8c00, LanesThree, scalar(of_two(OfTwo::Equal, false))),
+        row("sqrdmulh",  LANE3, 0x7e20_b400, LanesThree, scalar(of_two(OfTwo::DoubledHigh { rounds: true }, true))),
+        row("tbl",       WHOLE3, 0x0e00_0000, Table, table(1, false)),
+        row("tbx",       WHOLE3, 0x0e00_1000, Table, table(1, true)),
+        row("tbl",       WHOLE3, 0x0e00_2000, Table, table(2, false)),
+        row("tbx",       WHOLE3, 0x0e00_3000, Table, table(2, true)),
+        row("tbl",       WHOLE3, 0x0e00_4000, Table, table(3, false)),
+        row("tbx",       WHOLE3, 0x0e00_5000, Table, table(3, true)),
+        row("tbl",       WHOLE3, 0x0e00_6000, Table, table(4, false)),
+        row("tbx",       WHOLE3, 0x0e00_7000, Table, table(4, true)),
+        row("uzp1",      LANES3, 0x0e00_1800, LanesThree, permute(Permutation::Unzip, false)),
+        row("trn1",      LANES3, 0x0e00_2800, LanesThree, permute(Permutation::Transpose, false)),
+        row("zip1",      LANES3, 0x0e00_3800, LanesThree, permute(Permutation::Zip, false)),
+        row("uzp2",      LANES3, 0x0e00_5800, LanesThree, permute(Permutation::Unzip, true)),
+        row("trn2",      LANES3, 0x0e00_6800, LanesThree, permute(Permutation::Transpose, true)),
+        row("zip2",      LANES3, 0x0e00_7800, LanesThree, permute(Permutation::Zip, true)),
+        row("ext",       EXT, 0x2e00_0000, BytesExtract, Op::Vector(Vector::Extract)),
+        row("dup",       WHOLE3, 0x0e00_0400, FromLane, Op::Vector(Vector::Duplicate { scalar: false })),
+        row("dup",       WHOLE3, 0x0e00_0c00, ToLanes, Op::Vector(Vector::DuplicateGeneral)),
+        row("smov",      R3, 0x0e00_2c00, FromLane, to_general(true, W)),
+        row("umov",      R3, 0x0e00_3c00, FromLane, to_general(false, W)),
+        row("ins",       R3, 0x4e00_1c00, ToLane, Op::Vector(Vector::InsertGeneral)),
+        row("smov",      R3, 0x4e00_2c00, FromLane, to_general(true, X)),
+        row("umov",      UMOV_X, 0x4e08_3c00, FromLane, to_general(false, X)),
+        row("ins",       INS, 0x6e00_0400, LaneToLane, Op::Vector(Vector::Insert)),
+        row("rev64",     LANES2, 0x0e20_0800, LanesTwo, of_one(OfOne::Reverse { size: 8 })),
+        row("rev16",     LANES2, 0x0e20_1800, LanesTwo, of_one(OfOne::Reverse { size: 2 })),
+        row("saddlp",    LANES2, 0x0e20_2800, LanesTwo, pair_sums(true, false)),
+        row("suqadd",    LANES2, 0x0e20_3800, LanesTwo, add_other(true)),
+        row("cls",       LANES2, 0x0e20_4800, LanesTwo, of_one(OfOne::CountSigns)),
+        row("cnt",       LANES2, 0x0e20_5800, LanesTwo, of_one(OfOne::CountOnes)),
+        row("sadalp",    LANES2, 0x0e20_6800, LanesTwo, pair_sums(true, true)),
+        row("sqabs",     LANES2, 0x0e20_7800, LanesTwo, of_one(OfOne::SaturatedAbs)),
+        row("cmgt",      LANES2, 0x0e20_8800, LanesZero, of_one(OfOne::IsPositive)),
+        row("cmeq",      LANES2, 0x0e20_9800, LanesZero, of_one(OfOne::IsZero)),
+        row("cmlt",      LANES2, 0x0e20_a800, LanesZero, of_one(OfOne::IsNegative)),
+        row("abs",       LANES2, 0x0e20_b800, LanesTwo, of_one(OfOne::Abs)),
+        row("xtn",       LANES2, 0x0e21_2800, LanesTwo, narrow(Narrowing::Cut)),
+        row("sqxtn",     LANES2, 0x0e21_4800, LanesTwo, narrow(Narrowing::Signed)),
+        row("urecpe",    WORDS, 0x0ea1_c800, LanesTwo, of_one(OfOne::Reciprocal)),
+        row("rev32",     LANES2, 0x2e20_0800, LanesTwo, of_one(OfOne::Reverse { size: 4 })),
+        row("uaddlp",    LANES2, 0x2e20_2800, LanesTwo, pair_sums(false, false)),
+        row("usqadd",    LANES2, 0x2e20_3800, LanesTwo, add_other(false)),
+        row("clz",       LANES2, 0x2e20_4800, LanesTwo, of_one(OfOne::CountZeros)),
+        row("uadalp",    LANES2, 0x2e20_6800, LanesTwo, pair_sums(false, true)),
+        row("sqneg",     LANES2, 0x2e20_7800, LanesTwo, of_one(OfOne::SaturatedNeg)),
+        row("cmge",      LANES2, 0x2e20_8800, LanesZero, of_one(OfOne::IsNotNegative)),
+        row("cmle",      LANES2, 0x2e20_9800, LanesZero, of_one(OfOne::IsNotPositive)),
+        row("neg",       LANES2, 0x2e20_b800, LanesTwo, of_one(OfOne::Neg)),
+        row("sqxtun",    LANES2, 0x2e21_2800, LanesTwo, narrow(Narrowing::SignedToUnsigned)),
+        row("shll",      LANES2, 0x2e21_3800, LanesSize, Op::Vector(Vector::Widen)),
+        row("uqxtn",     LANES2, 0x2e21_4800, LanesTwo, narrow(Narrowing::Unsigned)),
+        row("not",       WHOLE2, 0x2e20_5800, BytesTwo, of_one(OfOne::Not)),
+        row("rbit",      WHOLE2, 0x2e60_5800, BytesTwo, of_one(OfOne::ReverseBits)),
+        row("ursqrte",   WORDS, 0x2ea1_c800, LanesTwo, of_one(OfOne::ReciprocalSquareRoot)),
+        row("saddlv",    LANES2, 0x0e30_3800, LanesTwo, reduce(OfTwo::Add, true, true)),
+        row("smaxv",     LANES2, 0x0e30_a800, LanesTwo, reduce(OfTwo::Max, true, false)),
+        row("sminv",     LANES2, 0x0e31_a800, LanesTwo, reduce(OfTwo::Min, true, false)),
+        row("addv",      LANES2, 0x0e31_b800, LanesTwo, reduce(OfTwo::Add, false, false)),
+        row("uaddlv",    LANES2, 0x2e30_3800, LanesTwo, reduce(OfTwo::Add, false, true)),
+        row("umaxv",     LANES2, 0x2e30_a800, LanesTwo, reduce(OfTwo::Max, false, false)),
+        row("uminv",     LANES2, 0x2e31_a800, LanesTwo, reduce(OfTwo::Min, false, false)),
+        row("shadd",     LANES3, 0x0e20_0400, LanesThree, of_two(OfTwo::HalvedAdd, true)),
+        row("sqadd",     LANES3, 0x0e20_0c00, LanesThree, of_two(OfTwo::SaturatedAdd, true)),
+        row("srhadd",    LANES3, 0x0e20_1400, LanesThree, of_two(OfTwo::RoundedHalvedAdd, true)),
+        row("shsub",     LANES3, 0x0e20_2400, LanesThree, of_two(OfTwo::HalvedSub, true)),
+        row("sqsub",     LANES3, 0x0e20_2c00, LanesThree, of_two(OfTwo::SaturatedSub, true)),
+        row("cmgt",      LANES3, 0x0e20_3400, LanesThree, of_two(OfTwo::Greater, true)),
+        row("cmge",      LANES3, 0x0e20_3c00, LanesThree, of_two(OfTwo::GreaterOrEqual, true)),
+        row("sshl",      LANES3, 0x0e20_4400, LanesThree, of_two(SHIFT, true)),
+        row("sqshl",     LANES3, 0x0e20_4c00, LanesThree, of_two(SATURATED_SHIFT, true)),
+        row("srshl",     LANES3, 0x0e20_5400, LanesThree, of_two(ROUNDED_SHIFT, true)),
+        row("sqrshl",    LANES3, 0x0e20_5c00, LanesThree, of_two(ROUNDED_SATURATED_SHIFT, true)),
+        row("smax",      LANES3, 0x0e20_6400, LanesThree, of_two(OfTwo::Max, true)),
+        row("smin",      LANES3, 0x0e20_6c00, LanesThree, of_two(OfTwo::Min, true)),
+        row("sabd",      LANES3, 0x0e20_7400, LanesThree, of_two(OfTwo::Distance, true)),
+        row("saba",      LANES3, 0x0e20_7c00, LanesThree, accumulate(OfTwo::Distance, true, false)),
+        row("add",       LANES3, 0x0e20_8400, LanesThree, of_two(OfTwo::Add, false)),
+        row("cmtst",     LANES3, 0x0e20_8c00, LanesThree, of_two(OfTwo::AnyCommonBit, false)),
+        row("mla",       LANES3, 0x0e20_9400, LanesThree, accumulate(OfTwo::Mul, false, false)),
+        row("mul",       LANES3, 0x0e20_9c00, LanesThree, of_two(OfTwo::Mul, false)),
+        row("smaxp",     LANES3, 0x0e20_a400, LanesThree, pairs(OfTwo::Max, true)),
+        row("sminp",     LANES3, 0x0e20_ac00, LanesThree, pairs(OfTwo::Min, true)),
+        row("sqdmulh",   LANES3, 0x0e20_b400, LanesThree, of_two(OfTwo::DoubledHigh { rounds: false }, true)),
+        row("addp",      LANES3, 0x0e20_bc00, LanesThree, pairs(OfTwo::Add, false)),
+        row("and",       WHOLE3, 0x0e20_1c00, BytesThree, Op::Vector(Vector::Bitwise(Alu::And))),
+        row("bic",       WHOLE3, 0x0e60_1c00, BytesThree, Op::Vector(Vector::Bitwise(Alu::AndNot))),
+        row("orr",       WHOLE3, 0x0ea0_1c00, BytesThree, Op::Vector(Vector::Bitwise(Alu::Or))),
+        row("orn",       WHOLE3, 0x0ee0_1c00, BytesThree, Op::Vector(Vector::Bitwise(Alu::OrNot))),
+        row("uhadd",     LANES3, 0x2e20_0400, LanesThree, of_two(OfTwo::HalvedAdd, false)),
+        row("uqadd",     LANES3, 0x2e20_0c00, LanesThree, of_two(OfTwo::SaturatedAdd, false)),
+        row("urhadd",    LANES3, 0x2e20_1400, LanesThree, of_two(OfTwo::RoundedHalvedAdd, false)),
+        row("uhsub",     LANES3, 0x2e20_2400, LanesThree, of_two(OfTwo::HalvedSub, false)),
+        row("uqsub",     LANES3, 0x2e20_2c00, LanesThree, of_two(OfTwo::SaturatedSub, false)),
+        row("cmhi",      LANES3, 0x2e20_3400, LanesThree, of_two(OfTwo::Greater, false)),
+        row("cmhs",      LANES3, 0x2e20_3c00, LanesThree, of_two(OfTwo::GreaterOrEqual, false)),
+        row("ushl",      LANES3, 0x2e20_4400, LanesThree, of_two(SHIFT, false)),
+        row("uqshl",     LANES3, 0x2e20_4c00, LanesThree, of_two(SATURATED_SHIFT, false)),
+        row("urshl",     LANES3, 0x2e20_5400, LanesThree, of_two(ROUNDED_SHIFT, false)),
+        row("uqrshl",    LANES3, 0x2e20_5c00, LanesThree, of_two(ROUNDED_SATURATED_SHIFT, false)),
+        row("umax",      LANES3, 0x2e20_6400, LanesThree, of_two(OfTwo::Max, false)),
+        row("umin",      LANES3, 0x2e20_6c00, LanesThree, of_two(OfTwo::Min, false)),
+        row("uabd",      LANES3, 0x2e20_7400, LanesThree, of_two(OfTwo::Distance, false)),
+        row("uaba",      LANES3, 0x2e20_7c00, LanesThree, accumulate(OfTwo::Distance, false, false)),
+        row("sub",       LANES3, 0x2e20_8400, LanesThree, of_two(OfTwo::Sub, false)),
+        row("cmeq",      LANES3, 0x2e20_8c00, LanesThree, of_two(OfTwo::Equal, false)),
+        row("mls",       LANES3, 0x2e20_9400, LanesThree, accumulate(OfTwo::Mul, false, true)),
+        row("pmul",      LANES3, 0x2e20_9c00, LanesThree, of_two(OfTwo::MulPolynomials, false)),
+        row("umaxp",     LANES3, 0x2e20_a400, LanesThree, pairs(OfTwo::Max, false)),
+        row("uminp",     LANES3, 0x2e20_ac00, LanesThree, pairs(OfTwo::Min, false)),
+        row("sqrdmulh",  LANES3, 0x2e20_b400, LanesThree, of_two(OfTwo::DoubledHigh { rounds: true }, true)),
+        row("eor",       WHOLE3, 0x2e20_1c00, BytesThree, Op::Vector(Vector::Bitwise(Alu::Xor))),
+        row("bsl",       WHOLE3, 0x2e60_1c00, BytesThree, Op::Vector(Vector::Choose(Choice::ByTarget))),
+        row("bit",       WHOLE3, 0x2ea0_1c00, BytesThree, Op::Vector(Vector::Choose(Choice::IfSet))),
+        row("bif",       WHOLE3, 0x2ee0_1c00, BytesThree, Op::Vector(Vector::Choose(Choice::IfClear))),
+        row("movi",      SHIFTED_S, 0x0f00_0400, LanesImmediate, Op::Vector(Vector::Constant { inverted: false })),
+        row("orr",       SHIFTED_S, 0x0f00_1400, LanesImmediate, Op::Vector(Vector::BitwiseConstant(Alu::Or))),
+        row("movi",      SHIFTED_H, 0x0f00_8400, LanesImmediate, Op::Vector(Vector::Constant { inverted: false })),
+        row("orr",       SHIFTED_H, 0x0f00_9400, LanesImmediate, Op::Vector(Vector::BitwiseConstant(Alu::Or))),
+        row("movi",      SHIFTED_ONES, 0x0f00_c400, LanesImmediate, Op::Vector(Vector::Constant { inverted: false })),
+        row("movi",      BYTES, 0x0f00_e400, LanesImmediate, Op::Vector(Vector::Constant { inverted: false })),
+        row("mvni",      SHIFTED_S, 0x2f00_0400, LanesImmediate, Op::Vector(Vector::Constant { inverted: true })),
+        row("bic",       SHIFTED_S, 0x2f00_1400, LanesImmediate, Op::Vector(Vector::BitwiseConstant(Alu::AndNot))),
+        row("mvni",      SHIFTED_H, 0x2f00_8400, LanesImmediate, Op::Vector(Vector::Constant { inverted: true })),
+        row("bic",       SHIFTED_H, 0x2f00_9400, LanesImmediate, Op::Vector(Vector::BitwiseConstant(Alu::AndNot))),
+        row("mvni",      SHIFTED_ONES, 0x2f00_c400, LanesImmediate, Op::Vector(Vector::Constant { inverted: true })),
+        row("movi",      MASK, 0x2f00_e400, LanesImmediate, Op::Vector(Vector::Constant { inverted: false })),
+        row("movi",      MASK, 0x6f00_e400, LanesImmediate, Op::Vector(Vector::Constant { inverted: false })),
     ]
 };
 
@@ -2052,6 +2684,42 @@ fn small_number(format: float::Format, imm: u32) -> u64 {
     u64::from(sign) << (digits + exponent) | upper << (digits + 2) | u64::from(low) << (digits - 4)
 }
 
+/// What `MOVI` and its kin put into each half of a register, before they invert it, and how
+/// many bytes the number was shifted by. The Arm manual computes it in `AdvSIMDExpandImm`.
+/// `cmode` tells the lane and the shift, and `op` is bit 29.
+fn lanes_immediate(op: u32, cmode: u32, imm: u32) -> (u64, u8) {
+    let imm = u64::from(imm);
+    let (of_words, of_halves) = (0x1_0000_0001, 0x1_0001_0001_0001);
+    let of_bytes = u64::MAX / 0xff;
+    match cmode {
+        0..=7 => {
+            let bytes = cmode as u8 >> 1;
+            (of_words * (imm << (8 * bytes)), bytes)
+        }
+        8..=11 => {
+            let bytes = cmode as u8 >> 1 & 1;
+            (of_halves * (imm << (8 * bytes)), bytes)
+        }
+        12 | 13 => {
+            let bytes = cmode as u8 - 11;
+            (of_words * ((imm + 1) << (8 * bytes)) - of_words, bytes)
+        }
+        _ if op == 0 => (of_bytes * imm, 0),
+        // Each bit stands for a byte.
+        _ => {
+            let bytes = (0..8).map(|i| (imm >> i & 1) * (0xff << (8 * i)));
+            (bytes.sum(), 0)
+        }
+    }
+}
+
+/// The size of a lane that `imm5` of an instruction tells, as a binary logarithm of bytes,
+/// and the number of the lane. The lowest 1 is the size, and what is above it the number.
+fn lane_of(imm5: u32) -> Option<(u8, u8)> {
+    let size = imm5.trailing_zeros() as u8;
+    (size < 4).then(|| (size, (imm5 >> (size + 1)) as u8))
+}
+
 /// The low half of an immediate that belongs to registers of 32 bits.
 const fn of_width(imm: u64, width: Width) -> u64 {
     match width {
@@ -2079,8 +2747,9 @@ impl Inst {
     /// word unallocated or its fields make it UNDEFINED, in a machine whose
     /// optional features are FEAT_CRC32 and FEAT_LSE.
     ///
-    /// Of Advanced SIMD there are only the instructions that load and store; those that
-    /// compute count as unallocated. So do the optional ones of floating point.
+    /// Some instructions of Advanced SIMD count as unallocated: widening and narrowing
+    /// arithmetic with two operands, shifts by an immediate, multiplication by an element,
+    /// and floating point on vectors. So do the optional ones of floating point.
     ///
     /// Words whose behaviour is CONSTRAINED UNPREDICTABLE do decode, such as a
     /// load of the same register twice, and so do system registers, operations
@@ -2399,6 +3068,88 @@ impl Inst {
                 }
             }
             Format::FromUpper | Format::ToUpper => Self { rd, rn, ..none },
+            Format::LanesTwo
+            | Format::LanesThree
+            | Format::LanesZero
+            | Format::LanesSize
+            | Format::BytesTwo
+            | Format::BytesThree
+            | Format::BytesExtract
+            | Format::Table
+            | Format::FromLane
+            | Format::ToLanes
+            | Format::ToLane
+            | Format::LaneToLane
+            | Format::LanesImmediate => {
+                let Op::Vector(vector) = op else {
+                    unreachable!("the row has such a format");
+                };
+                let is_whole = field(raw, 30, 30) as u8;
+                let has_rm = matches!(
+                    encoding.format,
+                    Format::LanesThree | Format::BytesThree | Format::BytesExtract | Format::Table
+                );
+                let mut imm = 0;
+                let (size, lane) = match encoding.format {
+                    Format::FromLane | Format::ToLanes | Format::ToLane | Format::LaneToLane => {
+                        let (size, lane) = lane_of(field(raw, 20, 16))?;
+                        // The low bits have no meaning for a lane of more than a byte.
+                        if encoding.format == Format::LaneToLane {
+                            imm = u64::from(field(raw, 14, 11) >> size);
+                        }
+                        // The number means nothing if a register goes to all lanes.
+                        let is_used = encoding.format != Format::ToLanes;
+                        (size, if is_used { lane } else { 0 })
+                    }
+                    Format::LanesImmediate => {
+                        let (op, cmode) = (field(raw, 29, 29), field(raw, 15, 12));
+                        let bits = field(raw, 18, 16) << 5 | field(raw, 9, 5);
+                        let (value, bytes) = lanes_immediate(op, cmode, bits);
+                        imm = value;
+                        let size = match cmode {
+                            0..=7 | 12 | 13 => 2,
+                            8..=11 => 1,
+                            _ if op == 1 => 3,
+                            _ => 0,
+                        };
+                        (size, bytes)
+                    }
+                    Format::BytesExtract => (0, field(raw, 14, 11) as u8),
+                    Format::BytesTwo | Format::BytesThree | Format::Table => (0, 0),
+                    _ => (field(raw, 23, 22) as u8, 0),
+                };
+                let (least, largest) = vector.lane_sizes();
+                let is_reserved = match vector {
+                    Vector::Constant { .. } | Vector::BitwiseConstant(_) => false,
+                    // A lane of 64 bits in a general register needs no other one beside it.
+                    Vector::ToGeneral { .. } => !(least..=largest).contains(&size),
+                    // The position is in the bytes that are used.
+                    Vector::Extract => lane >> 3 > is_whole,
+                    // There would be only two lanes.
+                    Vector::Reduce { .. } if size == 2 && is_whole == 0 => true,
+                    _ => {
+                        let is_alone = size == 3 && is_whole == 0;
+                        is_alone && !vector.is_scalar() || !(least..=largest).contains(&size)
+                    }
+                };
+                if is_reserved {
+                    return None;
+                }
+                // There bit 30 is a part of the name.
+                let is_whole = if vector.is_scalar() { 0 } else { is_whole };
+                Self {
+                    rd,
+                    rn: if encoding.format == Format::LanesImmediate {
+                        0
+                    } else {
+                        rn
+                    },
+                    rm: if has_rm { rm } else { 0 },
+                    imm,
+                    amount: is_whole << 6 | size << 4 | lane,
+                    ..none
+                }
+            }
         })
     }
 
@@ -2422,14 +3173,97 @@ impl Inst {
         structure.map_or(0, |_| 1 << (self.amount >> 4 & 3))
     }
 
-    /// The number of the lane that a structure of [`Lanes::One`] is about.
+    /// The size of a lane that an [`Op::Vector`] takes from vector registers or puts into
+    /// them, in bytes, or 0 for another instruction. Where it makes smaller or larger ones of
+    /// them, it is the size of the smaller ones.
+    pub fn lane_size(&self) -> u8 {
+        match self.op {
+            Op::Vector(_) => 1 << (self.amount >> 4 & 3),
+            _ => 0,
+        }
+    }
+
+    /// The number of the lane that a structure of [`Lanes::One`] or an [`Op::Vector`] is
+    /// about.
     pub(super) fn lane(&self) -> u8 {
         self.amount & 15
     }
 
-    /// The bytes of each register that a structure of other lanes uses: 8 or 16.
+    /// The bytes of each register that a structure of other lanes or an [`Op::Vector`] uses:
+    /// 8 or 16.
     pub(super) fn register_size(&self) -> u8 {
         8 << (self.amount >> 6)
+    }
+
+    /// The vector registers that it writes. One that keeps a part of its value is also one
+    /// that it reads.
+    pub fn vectors_written(&self) -> impl Iterator<Item = u8> + use<> {
+        let (rd, ra) = (Some(self.rd), Some(self.ra));
+        let some = match self.op {
+            Op::LoadVector { .. } => [rd, None],
+            Op::LoadVectorPair { .. } => [rd, ra],
+            Op::Float(float) => [rd.filter(|_| float.numbers()[0].is_some()), None],
+            Op::Vector(Vector::ToGeneral { .. }) => [None; 2],
+            Op::Vector(_) => [rd, None],
+            _ => [None; 2],
+        };
+        let loads = matches!(self.op, Op::LoadStructure(_));
+        let structure = self.structure_registers().filter(move |_| loads);
+        some.into_iter().flatten().chain(structure)
+    }
+
+    /// The vector registers that it reads, with one that it names twice there twice: up to
+    /// six, for a table of four registers.
+    pub fn vectors_read(&self) -> impl Iterator<Item = u8> + use<> {
+        let Self { rd, rn, rm, ra, .. } = *self;
+        let named = |reads: [bool; 4]| {
+            let registers = [rd, rn, rm, ra].into_iter().zip(reads);
+            registers.filter(|(_, reads)| *reads).map(|(i, _)| i)
+        };
+        let (table, reads) = match self.op {
+            Op::StoreVector { .. } => (0, [true, false, false, false]),
+            Op::StoreVectorPair { .. } => (0, [true, false, false, true]),
+            Op::Float(float) => {
+                let mut reads = float.numbers().map(|number| number.is_some());
+                reads[0] = matches!(float, Float::FromGeneral(Part::High));
+                (0, reads)
+            }
+            Op::Vector(vector) => match vector {
+                Vector::Table { registers, keeps } => (registers, [keeps, false, true, false]),
+                Vector::One { .. }
+                | Vector::Reduce { .. }
+                | Vector::AddHalves
+                | Vector::Widen
+                | Vector::Duplicate { .. }
+                | Vector::ToGeneral { .. } => (0, [false, true, false, false]),
+                Vector::PairSums { accumulates, .. } => (0, [accumulates, true, false, false]),
+                // The low half stays.
+                Vector::Narrow { .. } => {
+                    let keeps = self.register_size() == 16;
+                    (0, [keeps, true, false, false])
+                }
+                Vector::AddOther { .. } | Vector::Insert => (0, [true, true, false, false]),
+                Vector::Two { .. }
+                | Vector::Pairs { .. }
+                | Vector::Bitwise(_)
+                | Vector::Permute { .. }
+                | Vector::Extract => (0, [false, true, true, false]),
+                Vector::Accumulate { .. } | Vector::Choose(_) => (0, [true, true, true, false]),
+                Vector::InsertGeneral | Vector::BitwiseConstant(_) => {
+                    (0, [true, false, false, false])
+                }
+                Vector::DuplicateGeneral | Vector::Constant { .. } => (0, [false; 4]),
+            },
+            _ => (0, [false; 4]),
+        };
+        let table = (0..table).map(move |i| (rn + i) % 32);
+        let stores = match self.op {
+            Op::StoreStructure(_) => true,
+            Op::LoadStructure(structure) => matches!(structure.lanes, Lanes::One { .. }),
+            _ => false,
+        };
+        let structure = self.structure_registers().filter(move |_| stores);
+        named(reads).chain(table).chain(structure)
     }
 
     /// The row of the [`TABLE`] that it was decoded from.

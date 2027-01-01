@@ -32,7 +32,7 @@ use lemu::{
         inst::{Inst, Lanes, Mode, Op, Structure, TABLE},
     },
 };
-use numbers::{Happened, clears_status};
+use numbers::{Happened, prepare};
 use program::{
     BASE, CODE, CODE_SIZE, Control, Model, Program, SIZE, TABLES, TRANSLATION, WORDS_OF_SETUP,
     control,
@@ -254,18 +254,12 @@ fn width(inst: &Inst) -> u64 {
     }
 }
 
-/// The vector registers that an instruction names.
+/// The vector registers that an instruction names, those that it writes first.
 fn named_vectors(inst: &Inst) -> impl Iterator<Item = u8> {
-    let is_named = match inst.op {
-        Op::LoadVector { .. } | Op::StoreVector { .. } => [true, false, false, false],
-        Op::LoadVectorPair { .. } | Op::StoreVectorPair { .. } => [true, false, false, true],
-        Op::Float(float) => float.numbers().map(|number| number.is_some()),
-        _ => [false; 4],
-    };
-    let registers = [inst.rd, inst.rn, inst.rm, inst.ra].into_iter();
-    let registers = registers.zip(is_named).filter(|(_, is_named)| *is_named);
-    let registers = registers.map(|(register, _)| register);
-    registers.chain(inst.structure_registers())
+    let written = inst.vectors_written();
+    let read = inst.vectors_read();
+    let other = read.filter(|register| inst.vectors_written().all(|other| other != *register));
+    written.chain(other)
 }
 
 /// Whether an abort is that of the second one of two vector registers, or of an element
@@ -324,8 +318,10 @@ enum Use {
     Control,
     /// A load or store.
     Memory,
-    /// An instruction with numbers in registers.
+    /// An instruction with numbers for floating point in registers.
     Numbers,
+    /// One on the lanes of registers.
+    Lanes,
 }
 
 /// One program on both machines.
@@ -350,7 +346,7 @@ struct Counts {
     /// value of `FPEN` in `CPACR_EL1`: trapped where that value says so, and completed
     /// where it does not.
     uses: BTreeMap<(u8, u64, Use), usize>,
-    /// What the instructions did that compute with numbers.
+    /// What the instructions did that compute with numbers or on lanes.
     happened: Happened,
     /// Aborts because an address of 16 bytes is only a multiple of 8.
     half_aligned: usize,
@@ -630,9 +626,12 @@ impl<'a> Round<'a> {
             return Ok(());
         };
         let inst = Inst::decode(upcoming);
-        if inst.is_some_and(|inst| clears_status(&mut self.random, &inst)) {
-            assert!(self.machine.set_control(program::FPSR, 0));
+        let changed = inst.and_then(|inst| prepare(&mut self.random, &mut self.machine, &inst));
+        if let Some(changed) = changed {
             self.qemu.set_fpsr(0);
+            for index in changed {
+                self.copy_vector(index);
+            }
         }
         let before = self.machine.clone();
         let mut last = Last::default();
@@ -687,8 +686,7 @@ impl<'a> Round<'a> {
                 && is_behind_first(&before, &inst, trap)
             {
                 for index in named_vectors(&inst).take(changed) {
-                    let halves = [0, 1].map(|half| self.machine.register(32 + 2 * index + half));
-                    self.qemu.set_vector(index, halves);
+                    self.copy_vector(index);
                 }
                 let count = self.counts.differences.entry(Difference::HalfLoaded);
                 *count.or_default() += 1;
@@ -750,6 +748,7 @@ impl<'a> Round<'a> {
                 Use::Control
             }
             Op::Float(_) => Use::Numbers,
+            Op::Vector(_) => Use::Lanes,
             _ if named_vectors(inst).next().is_some() => Use::Memory,
             _ => return,
         };
@@ -843,6 +842,12 @@ impl<'a> Round<'a> {
         if ours != theirs {
             different.push(format!("fpsr: {ours:#x}, QEMU {theirs:#x}"));
         }
+    }
+
+    /// Gives QEMU a vector register of ours.
+    fn copy_vector(&mut self, index: u8) {
+        let halves = [0, 1].map(|half| self.machine.register(32 + 2 * index + half));
+        self.qemu.set_vector(index, halves);
     }
 
     fn compare_vector(&mut self, index: u8, different: &mut Vec<String>) {
@@ -1057,6 +1062,12 @@ fn random_programs() {
     );
     let happened = [counts.happened.flags(), counts.happened.others()].concat();
     println!("instructions with numbers: {happened:?}");
+    let lanes = counts.happened.lanes();
+    println!(
+        "instructions on lanes, {} cases:\n{}",
+        lanes.len(),
+        numbers::lines(&lanes)
+    );
     println!(
         "aborts of 16 bytes at a multiple of 8: {}",
         counts.half_aligned
@@ -1102,7 +1113,7 @@ fn random_programs() {
     }
     for level in 0..2 {
         for allowed in 0..4 {
-            for kind in [Use::Control, Use::Memory, Use::Numbers] {
+            for kind in [Use::Control, Use::Memory, Use::Numbers, Use::Lanes] {
                 let case = (level, allowed, kind);
                 let count = counts.uses.get(&case).copied().unwrap_or(0);
                 if rounds >= 1000 && count < 20 {
@@ -1113,6 +1124,7 @@ fn random_programs() {
     }
     if rounds >= 1000 {
         rare.extend(numbers::rare(&happened, 20));
+        rare.extend(numbers::rare(&lanes, 20));
     }
     if rounds >= 1000 && counts.half_aligned < 20 {
         rare.push(format!(

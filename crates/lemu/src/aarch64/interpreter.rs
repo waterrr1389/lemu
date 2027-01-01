@@ -7,7 +7,7 @@ use super::{
     inst::{Alu, Exception as Call, Inst, Update, Width},
     machine::{Core, Exception, FIRST_VECTOR, Machine, Mark, ONE_WORD, SP, Syndrome},
     paging::{ALIGNMENT, EXTERNAL, EXTERNAL_ON_WALK, Leaf, Use, failed_par},
-    semantics::{Elements, Hart, Made, Way, execute, execute_any, extend},
+    semantics::{Elements, Hart, Made, QC, Way, execute, execute_any, extend},
     sysreg::{
         self, CURRENT_EL, DAIF, ELR, ESR, FAR, FPCR, FPSR, IL, INTERFACE_STATE, NZCV, Operation,
         PAR, Refusal, SCTLR, SCTLR_A, SCTLR_C, SCTLR_NTWE, SCTLR_NTWI, SCTLR_SA, SCTLR_SA0, SPSEL,
@@ -1206,6 +1206,17 @@ impl<O: Observer<Machine>> Active<'_, O> {
         }
     }
 
+    /// Sets bits of `FPSR`, and reports it if one of them was not set.
+    fn add_status(&mut self, raised: u64) {
+        let core = &mut self.machine.core;
+        let before = core.control::<FPSR>();
+        let status = before | raised;
+        if status != before {
+            core.write(FPSR, status);
+            self.observer.control(FPSR, status);
+        }
+    }
+
     /// The encoding of the instruction that is being executed.
     fn encoding(&self) -> u32 {
         match self.decoded(self.machine.core.pc) {
@@ -1326,15 +1337,23 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
         operands: [u64; N],
         f: impl FnOnce([u64; N], u64) -> (u64, u64),
     ) -> u64 {
-        let core = &mut self.machine.core;
-        let (value, raised) = f(operands, core.control::<FPCR>());
-        let before = core.control::<FPSR>();
-        let status = before | raised;
-        if status != before {
-            core.write(FPSR, status);
-            self.observer.control(FPSR, status);
-        }
+        let (value, raised) = f(operands, self.machine.core.control::<FPCR>());
+        self.add_status(raised);
         value
+    }
+    fn compute_saturated<const N: usize, const M: usize>(
+        &mut self,
+        operands: [[u64; N]; M],
+        f: impl Fn([u64; N]) -> (u64, bool),
+    ) -> [u64; M] {
+        let mut raised = 0;
+        let results = operands.map(|operands| {
+            let (value, is_saturated) = f(operands);
+            raised |= if is_saturated { QC } else { 0 };
+            value
+        });
+        self.add_status(raised);
+        results
     }
     #[inline(always)]
     fn branch(&mut self, taken: u64, offset: u64) -> Option<u64> {

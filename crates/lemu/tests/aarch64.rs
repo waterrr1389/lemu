@@ -281,7 +281,7 @@ const WITHOUT_ROW: &[(&str, Without)] = &[
 
 #[test]
 fn the_table_has_the_encodings_of_arm() {
-    assert_eq!(ENCODINGS.len(), 846);
+    assert_eq!(ENCODINGS.len(), 1010);
     let encoding = |name: &str| ENCODINGS.iter().find(|e| e.name == name).unwrap();
     for (name, why) in WITHOUT_ROW {
         let (mask, bits) = (encoding(name).mask, encoding(name).bits);
@@ -315,7 +315,7 @@ fn the_table_has_the_encodings_of_arm() {
         missing.is_empty() && extra.is_empty(),
         "missing: {missing:#?}\nextra: {extra:#?}"
     );
-    assert_eq!(TABLE.len(), 778, "a row is there twice");
+    assert_eq!(TABLE.len(), 942, "a row is there twice");
 }
 
 /// Every bitmask immediate by its fields `N:immr:imms`, made from what it means:
@@ -432,6 +432,188 @@ const REFUSALS: &[Refusal] = &[
         ],
         refuses: |raw| field(raw, 15, 15) == 0,
     },
+    // `decode_add_advsimd_aarch64_instrs_vector_arithmetic_binary_uniform_add_wrapping_single_simd`
+    // and its kin in the same. Where a name here is a part of another one, this is reserved
+    // there too.
+    Refusal {
+        reason: "a lane of 64 bits in a vector of 64",
+        names: &[
+            "ADD_asimdsame_only",
+            "SUB_asimdsame_only",
+            "ADDP_asimdsame_only",
+            "CMEQ_asimdsame_only",
+            "CMGE_asimdsame_only",
+            "CMGT_asimdsame_only",
+            "CMHI_asimdsame_only",
+            "CMHS_asimdsame_only",
+            "CMTST_asimdsame_only",
+            "SSHL_asimdsame_only",
+            "USHL_asimdsame_only",
+            "SRSHL_asimdsame_only",
+            "URSHL_asimdsame_only",
+            "SQSHL_asimdsame_only",
+            "UQSHL_asimdsame_only",
+            "SQRSHL_asimdsame_only",
+            "UQRSHL_asimdsame_only",
+            "SQADD_asimdsame_only",
+            "UQADD_asimdsame_only",
+            "SQSUB_asimdsame_only",
+            "UQSUB_asimdsame_only",
+            "UZP1_asimdperm_only",
+            "UZP2_asimdperm_only",
+            "TRN1_asimdperm_only",
+            "TRN2_asimdperm_only",
+            "ZIP1_asimdperm_only",
+            "ZIP2_asimdperm_only",
+            "CMEQ_asimdmisc_Z",
+            "CMGE_asimdmisc_Z",
+            "CMGT_asimdmisc_Z",
+            "CMLE_asimdmisc_Z",
+            "CMLT_asimdmisc_Z",
+            "SUQADD_asimdmisc_R",
+            "USQADD_asimdmisc_R",
+            "SQABS_asimdmisc_R",
+            "SQNEG_asimdmisc_R",
+            "ABS_asimdmisc_R",
+            "NEG_asimdmisc_R",
+        ],
+        refuses: |raw| field(raw, 30, 30) == 0 && field(raw, 23, 22) == 3,
+    },
+    // `decode_dup_advsimd_elt_…` and `decode_dup_advsimd_gen_…`.
+    Refusal {
+        reason: "a lane of 64 bits in a vector of 64, by its number",
+        names: &["DUP_asimdins_DV_v", "DUP_asimdins_DR_r"],
+        refuses: |raw| field(raw, 30, 30) == 0 && field(raw, 19, 16) == 8,
+    },
+    // `decode_smax_advsimd_…`, `decode_xtn_advsimd_…`, `decode_addv_advsimd_…` and their kin.
+    Refusal {
+        reason: "lanes of 64 bits that the operation does not have",
+        names: &[
+            "SHADD_asimdsame_only",
+            "UHADD_asimdsame_only",
+            "SRHADD_asimdsame_only",
+            "URHADD_asimdsame_only",
+            "SHSUB_asimdsame_only",
+            "UHSUB_asimdsame_only",
+            "SMAX_asimdsame_only",
+            "UMAX_asimdsame_only",
+            "SMIN_asimdsame_only",
+            "UMIN_asimdsame_only",
+            "SABD_asimdsame_only",
+            "UABD_asimdsame_only",
+            "SABA_asimdsame_only",
+            "UABA_asimdsame_only",
+            "SMAXP_asimdsame_only",
+            "UMAXP_asimdsame_only",
+            "SMINP_asimdsame_only",
+            "UMINP_asimdsame_only",
+            "MUL_asimdsame_only",
+            "MLA_asimdsame_only",
+            "MLS_asimdsame_only",
+            "SADDLP_asimdmisc_P",
+            "UADDLP_asimdmisc_P",
+            "SADALP_asimdmisc_P",
+            "UADALP_asimdmisc_P",
+            "CLS_asimdmisc_R",
+            "CLZ_asimdmisc_R",
+            "REV64_asimdmisc_R",
+            "XTN_asimdmisc_N",
+            "SQXTN_asimdmisc_N",
+            "UQXTN_asimdmisc_N",
+            "SQXTUN_asimdmisc_N",
+            "SHLL_asimdmisc_S",
+            "SQXTN_asisdmisc_N",
+            "UQXTN_asisdmisc_N",
+            "SQXTUN_asisdmisc_N",
+            "ADDV_asimdall_only",
+            "SADDLV_asimdall_only",
+            "UADDLV_asimdall_only",
+            "SMAXV_asimdall_only",
+            "SMINV_asimdall_only",
+            "UMAXV_asimdall_only",
+            "UMINV_asimdall_only",
+        ],
+        refuses: |raw| field(raw, 23, 22) == 3,
+    },
+    // `decode_sqdmulh_advsimd_vec_…`.
+    Refusal {
+        reason: "a multiplication of lanes that are neither 16 nor 32 bits",
+        names: &[
+            "SQDMULH_asimdsame_only",
+            "SQRDMULH_asimdsame_only",
+            "SQDMULH_asisdsame_only",
+            "SQRDMULH_asisdsame_only",
+        ],
+        refuses: |raw| matches!(field(raw, 23, 22), 0 | 3),
+    },
+    // `decode_cnt_advsimd_…`, `decode_rev16_advsimd_…` and `decode_pmul_advsimd_…`.
+    Refusal {
+        reason: "lanes of more than a byte",
+        names: &[
+            "CNT_asimdmisc_R",
+            "REV16_asimdmisc_R",
+            "PMUL_asimdsame_only",
+        ],
+        refuses: |raw| field(raw, 23, 22) != 0,
+    },
+    // `decode_rev32_advsimd_…`.
+    Refusal {
+        reason: "lanes that are not a part of 32 bits",
+        names: &["REV32_asimdmisc_R"],
+        refuses: |raw| field(raw, 23, 22) >= 2,
+    },
+    // `decode_urecpe_advsimd_…` and `decode_ursqrte_advsimd_…`.
+    Refusal {
+        reason: "an estimate of an integer that has not 32 bits",
+        names: &["URECPE_asimdmisc_R", "URSQRTE_asimdmisc_R"],
+        refuses: |raw| field(raw, 22, 22) == 1,
+    },
+    // `decode_addv_advsimd_…` and its kin.
+    Refusal {
+        reason: "two lanes of 32 bits made one",
+        names: &[
+            "ADDV_asimdall_only",
+            "SADDLV_asimdall_only",
+            "UADDLV_asimdall_only",
+            "SMAXV_asimdall_only",
+            "SMINV_asimdall_only",
+            "UMAXV_asimdall_only",
+            "UMINV_asimdall_only",
+        ],
+        refuses: |raw| field(raw, 30, 30) == 0 && field(raw, 23, 22) == 2,
+    },
+    // `decode_ext_advsimd_…`.
+    Refusal {
+        reason: "bytes from the unused half of a register",
+        names: &["EXT_asimdext_only"],
+        refuses: |raw| field(raw, 30, 30) == 0 && field(raw, 14, 14) == 1,
+    },
+    // `decode_dup_advsimd_elt_…`, `decode_ins_advsimd_gen_…`, `decode_smov_advsimd_…` and
+    // `decode_umov_advsimd_…`. The next two are from the last ones.
+    Refusal {
+        reason: "a lane without a size",
+        names: &[
+            "DUP_asimdins_DV_v",
+            "DUP_asimdins_DR_r",
+            "SMOV_asimdins_W_w",
+            "UMOV_asimdins_W_w",
+            "INS_asimdins_IR_r",
+            "SMOV_asimdins_X_x",
+            "INS_asimdins_IV_v",
+            "DUP_asisdone_only",
+        ],
+        refuses: |raw| field(raw, 19, 16) == 0,
+    },
+    Refusal {
+        reason: "a lane of 32 or 64 bits with a sign for 32 bits",
+        names: &["SMOV_asimdins_W_w"],
+        refuses: |raw| field(raw, 16, 16) == 0 && field(raw, 17, 17) == 0,
+    },
+    Refusal {
+        reason: "a lane of 64 bits for 32 bits, or with a sign for 64",
+        names: &["SMOV_asimdins_X_x", "UMOV_asimdins_W_w"],
+        refuses: |raw| field(raw, 19, 16) == 8,
+    },
 ];
 
 /// The encodings that may match words with the same top 11 bits, and for each the
@@ -540,7 +722,7 @@ fn words() -> Vec<u32> {
         }
         // Few enough numbers to have them all: positions of a bit field, bitmask
         // immediates, conditions, hints, barriers, system registers, immediates of `FMOV`
-        // and places of a binary point.
+        // and `MOVI`, places of a binary point and of lanes.
         let numbers = match row.format {
             Format::Bitfield => 10..=21,
             // The only one with an alias that depends on the number.
@@ -549,6 +731,12 @@ fn words() -> Vec<u32> {
             Format::BranchIf => 0..=3,
             Format::FloatImmediate => 13..=20,
             Format::FixedPoint => 10..=15,
+            Format::FromLane | Format::ToLanes | Format::ToLane => 16..=20,
+            // Two lanes.
+            Format::LaneToLane => 11..=20,
+            Format::BytesExtract => 11..=14,
+            // The number and its shift, with fixed bits between them.
+            Format::LanesImmediate => 5..=18,
             Format::Hint
             | Format::Domain
             | Format::Optional

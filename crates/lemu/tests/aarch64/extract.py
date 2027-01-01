@@ -6,7 +6,9 @@ Instructions.json is a part of Arm's machine-readable architecture specification
 "Features, Registers, A64, A32/T32", under the BSD 3-Clause licence (see LICENSE).
 It is too large to keep here. An encoding is taken unless its conditions need a
 feature that is not in FEATURES. Of those that need one in VECTORS only the classes
-in CLASSES are taken, because LeMU does not have all of them yet.
+in CLASSES are taken, and of these not the ones of Advanced SIMD that compute with
+floating point, because LeMU does not have all of them yet. Their names begin as one of
+FLOATING does.
 
 Each line is NAME MASK BITS, then !MASK:BITS for every pattern that Arm's conditions
 on fields take out of the encoding. Bits that only "should be" 0 or 1 are not part of
@@ -44,7 +46,22 @@ CLASSES = {
     "floatimm",
     "float2int",
     "float2fix",
+    "asimdins",
+    "asimdperm",
+    "asimdtbl",
+    "asimdext",
+    "asimdimm",
+    "asisdone",
+    "asimdall",
+    "asimdsame",
+    "asisdsame",
+    "asimdmisc",
+    "asisdmisc",
+    "asisdpair",
 }
+
+# How the names of instructions for floating point begin, in the classes of Advanced SIMD.
+FLOATING = ("F", "SCVTF", "UCVTF")
 
 EVERYTHING = (0, 0)
 
@@ -124,8 +141,10 @@ def encodings(node, features, conditions=(), fields={}):
 
 
 def is_wanted(name):
-    """Whether an encoding that needs one of VECTORS is in one of CLASSES."""
-    return any(f"_{group}_" in f"{name}_" for group in CLASSES)
+    """Whether an encoding that needs one of VECTORS is one of those that LeMU has."""
+    groups = [group for group in CLASSES if f"_{group}_" in f"{name}_"]
+    is_vector = any(group.startswith(("asimd", "asisd")) for group in groups)
+    return bool(groups) and not (is_vector and name.startswith(FLOATING))
 
 
 def main():

@@ -201,6 +201,17 @@ impl Tracker<'_> {
         }
     }
 
+    /// Reads `FPSR`, whose flags stay, and writes it if the step has changed it, which depends
+    /// on these locations too.
+    fn add_status(&mut self, mut from: Vec<Location>) {
+        let status = self.control_at(FPSR);
+        self.read(status);
+        if self.step.controls.iter().any(|control| control.0 == FPSR) {
+            from.push(status);
+            self.write(status, Derivation::Computed(from).into());
+        }
+    }
+
     /// The stack pointer, if another one has come into use.
     fn stack_pointer_changed(&mut self) {
         let sp = |r: &(u8, u64)| r.0 == SP;
@@ -305,14 +316,18 @@ impl Hart for Tracker<'_> {
         _: impl FnOnce([u64; N], u64) -> (u64, u64),
     ) -> Value {
         let settings = self.read(self.control_at(FPCR));
-        let value = Derivation::Computed(sources(operands.iter().chain([&settings])));
-        let before = self.read(self.control_at(FPSR));
-        if self.step.controls.iter().any(|control| control.0 == FPSR) {
-            let all = operands.iter().chain([&settings, &before]);
-            let status = Derivation::Computed(sources(all));
-            self.write(self.control_at(FPSR), status.into());
-        }
-        value.into()
+        let from = sources(operands.iter().chain([&settings]));
+        self.add_status(from.clone());
+        Derivation::Computed(from).into()
+    }
+    /// Here too, and it is one result of all operands.
+    fn compute_saturated<const N: usize, const M: usize>(
+        &mut self,
+        operands: [[Value; N]; M],
+        _: impl Fn([u64; N]) -> (u64, bool),
+    ) -> [Value; M] {
+        self.add_status(sources(operands.iter().flatten()));
+        operands.map(|operands| Derivation::Computed(sources(&operands)).into())
     }
     fn branch(&mut self, _: Value, _: u64) -> Option<Value> {
         None
