@@ -121,8 +121,9 @@ impl<C: Shown> Studio<C> {
                     )
                     .child(text(
                         "Drop a program for RISC-V or AArch64 on this window: an ELF file, \
-                         or a flat image for RISC-V. \
-                         An operating system can bring its disk along. \
+                         the kernel image of a Linux for AArch64, or a flat image for RISC-V. \
+                         An operating system can bring its disk along, \
+                         and a kernel image its RAM disk as well. \
                          A run saved with `lemu run --save` opens as well.",
                         MUTED,
                     ))

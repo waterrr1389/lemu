@@ -43,6 +43,9 @@ pub trait Kind: Boot + Inspect {
     fn missing(trap: &Self::Trap) -> Option<u64>;
     /// What a level of privilege is called in the middle of a sentence.
     fn level_name(level: u8) -> &'static str;
+    /// What the register is that comes `number` after the first one for floating
+    /// point, in words.
+    fn float_name(number: u8) -> String;
     fn has_keyboard(&self) -> bool;
     /// Whether there is a place for a disk, as in machines for operating
     /// systems.
@@ -99,6 +102,10 @@ impl Kind for Machine {
             1 => "supervisor mode",
             _ => "machine mode",
         }
+    }
+
+    fn float_name(number: u8) -> String {
+        format!("floating point register {number}")
     }
 
     fn has_keyboard(&self) -> bool {
@@ -167,6 +174,15 @@ impl Kind for aarch64::Machine {
             2 => "EL2",
             _ => "EL3",
         }
+    }
+
+    // Each vector register is two, the low half first.
+    fn float_name(number: u8) -> String {
+        let bits = match number % 2 {
+            0 => "63 to 0",
+            _ => "127 to 64",
+        };
+        format!("bits {bits} of V{}", number / 2)
     }
 
     fn has_keyboard(&self) -> bool {

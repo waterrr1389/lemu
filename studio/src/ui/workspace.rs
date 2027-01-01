@@ -25,10 +25,14 @@ pub const HARTS: std::ops::RangeInclusive<u8> = 1..=8;
 #[derive(Clone)]
 pub struct Source {
     pub name: String,
-    /// A program, or a saved run, which has its program and disk in it.
+    /// A program, or a saved run, which has its program and what goes with it in it.
     pub bytes: Arc<[u8]>,
     /// What the disk of the machine contains at the start.
     pub disk: Option<Arc<[u8]>>,
+    /// The RAM disk that a kernel finds in memory.
+    pub initrd: Option<Arc<[u8]>>,
+    /// The command line of a kernel.
+    pub append: Option<String>,
     /// Answers the program will ask for, if they are known in advance.
     pub answers: Vec<u64>,
     pub about: Option<&'static str>,
@@ -137,9 +141,14 @@ impl Repeating {
 /// What to open.
 #[derive(Clone, Default, PartialEq)]
 pub struct Files {
-    /// A program, which may come with a disk. Files that are chosen together
-    /// arrive in any order, so the program has to be recognizable then.
+    /// A program, which may come with a disk, and a kernel image also with a RAM
+    /// disk. Files that are chosen together arrive in any order, so the program has
+    /// to be recognizable then.
     pub opened: Vec<PathBuf>,
+    /// A RAM disk that somebody called one, whatever is in it.
+    pub initrd: Option<PathBuf>,
+    /// The command line of a kernel.
+    pub append: Option<String>,
     /// Files with further names, and whether they run in processes.
     pub names: Vec<(PathBuf, bool)>,
     /// How many harts the machine gets, if somebody said so.
@@ -164,6 +173,16 @@ impl Files {
             let user = match arg.to_str() {
                 Some("--symbols") => false,
                 Some("--user-symbols") => true,
+                Some("--initrd") => {
+                    let path = args.next().ok_or("A file has to follow --initrd")?;
+                    files.initrd = Some(path.into());
+                    continue;
+                }
+                Some("--append") => {
+                    let text = args.next().and_then(|text| text.into_string().ok());
+                    files.append = Some(text.ok_or("A text has to follow --append")?);
+                    continue;
+                }
                 Some("--harts") => {
                     let number = args.next();
                     let number = number.as_ref().and_then(|number| number.to_str());
@@ -189,6 +208,9 @@ impl Files {
         if files.opened.is_empty() && files.harts.is_some() {
             return Err("--harts is about a machine for a program, which is missing".into());
         }
+        if files.opened.is_empty() && (files.initrd.is_some() || files.append.is_some()) {
+            return Err("--initrd and --append are for a program, which is missing".into());
+        }
         Ok(files)
     }
 
@@ -198,6 +220,8 @@ impl Files {
         let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
         Self {
             opened: self.opened.into_iter().map(absolute).collect(),
+            initrd: self.initrd.map(absolute),
+            append: self.append,
             names: self
                 .names
                 .into_iter()
@@ -207,17 +231,24 @@ impl Files {
         }
     }
 
-    /// As one line of text: each file with a letter for what it is, and the number
-    /// of harts.
+    /// As one line of text: each file with a letter for what it is, the command line
+    /// and the number of harts.
     pub fn to_line(&self) -> Option<String> {
         let opened = self.opened.iter().map(|path| ('o', path));
         let names = self.names.iter();
         let names = names.map(|(path, user)| (if *user { 'u' } else { 'k' }, path));
+        let initrd = self.initrd.iter().map(|path| ('i', path));
         let mut fields = vec![];
-        for (kind, path) in opened.chain(names) {
+        for (kind, path) in opened.chain(initrd).chain(names) {
             // A name that would read as two cannot be kept.
             let path = path.to_str().filter(|path| !path.contains(['\t', '\n']))?;
             fields.push(format!("{kind}{path}"));
+        }
+        if let Some(append) = &self.append {
+            if append.contains(['\t', '\n', '\r']) {
+                return None;
+            }
+            fields.push(format!("a{append}"));
         }
         fields.extend(self.harts.map(|harts| format!("h{harts}")));
         Some(fields.join("\t"))
@@ -236,6 +267,8 @@ impl Files {
                     files.harts = Some(harts.filter(|harts| HARTS.contains(harts))?);
                 }
                 'o' => files.opened.push(path),
+                'i' => files.initrd = Some(path),
+                'a' => files.append = Some(rest.into()),
                 'k' | 'u' => files.names.push((path, kind == 'u')),
                 _ => return None,
             }
@@ -245,7 +278,8 @@ impl Files {
 
     /// The names of the files, and the folder of the first.
     pub fn title(&self) -> (String, String) {
-        let names = self.opened.iter().filter_map(|path| path.file_name());
+        let files = self.opened.iter().chain(&self.initrd);
+        let names = files.filter_map(|path| path.file_name());
         let names: Vec<_> = names.map(|name| name.to_string_lossy()).collect();
         let folder = self.opened.first().and_then(|path| path.parent());
         let folder = folder.map_or(String::new(), |folder| folder.display().to_string());
@@ -255,39 +289,138 @@ impl Files {
     }
 
     pub fn read(&self) -> Result<Source, String> {
+        let alone = self.opened.len() == 1
+            && self.harts.is_none()
+            && self.initrd.is_none()
+            && self.append.is_none();
         let mut files = Vec::new();
         for path in &self.opened {
-            let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            if Saved::is_saved(&bytes) && (self.opened.len() > 1 || self.harts.is_some()) {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let (path, bytes) = contents(path)?;
+            if Saved::is_saved(&bytes) && !alone {
                 return Err(format!(
-                    "{name} is a saved run, which has its program, disk and harts in it. Open it alone"
+                    "{} is a saved run, which has its program, disks, command line and harts in it. \
+                     Open it alone",
+                    file_name(path)
                 ));
             }
             files.push((path, bytes));
         }
-        files.sort_by_key(|(_, bytes)| !Program::is_elf(bytes));
-        let elves = files.iter().filter(|(_, b)| Program::is_elf(b)).count();
-        let mut files = files.into_iter();
-        let (Some((path, bytes)), disk, None) = (files.next(), files.next(), files.next()) else {
-            return Err("Open one program, alone or with its disk".into());
+        let given = self.initrd.as_deref().map(contents).transpose()?;
+        let Together {
+            program: (path, bytes),
+            disk,
+            initrd,
+        } = match files.iter().any(|(_, bytes)| Program::is_kernel(bytes)) {
+            true => Together::with_kernel(files, given)?,
+            false => Together::with_elf(files, given)?,
         };
-        if disk.is_some() && elves != 1 {
-            return Err("Of a program and its disk, exactly one has to be an ELF file".into());
-        }
         let names = self.names.iter();
         let names = names.map(|(path, user)| NameFile::read(path, *user));
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
         Ok(Source {
-            name: name.into_owned(),
+            name: file_name(path),
             bytes: bytes.into(),
             disk: disk.map(|(_, bytes)| bytes.into()),
+            initrd: initrd.map(|(_, bytes)| bytes.into()),
+            append: self.append.clone(),
             answers: vec![],
             about: None,
             names: names.collect::<Result<_, _>>()?,
             harts: self.harts.unwrap_or(1),
         })
     }
+}
+
+fn file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+type Contents<'a> = (&'a Path, Vec<u8>);
+
+fn contents(path: &Path) -> Result<Contents<'_>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((path, bytes))
+}
+
+/// What each file is of those that are opened together.
+struct Together<'a> {
+    program: Contents<'a>,
+    disk: Option<Contents<'a>>,
+    initrd: Option<Contents<'a>>,
+}
+
+impl<'a> Together<'a> {
+    /// Without a kernel image, a second file is the disk, whatever it begins with.
+    fn with_elf(
+        mut files: Vec<Contents<'a>>,
+        initrd: Option<Contents<'a>>,
+    ) -> Result<Self, String> {
+        files.sort_by_key(|(_, bytes)| !Program::is_elf(bytes));
+        let elves = files.iter().filter(|(_, b)| Program::is_elf(b)).count();
+        let mut files = files.into_iter();
+        let (Some(program), disk, None) = (files.next(), files.next(), files.next()) else {
+            return Err("Open one program, alone or with its disk".into());
+        };
+        if disk.is_some() && elves != 1 {
+            return Err(
+                "Of a program and its disk, exactly one has to be an ELF file or a kernel image"
+                    .into(),
+            );
+        }
+        Ok(Self {
+            program,
+            disk,
+            initrd,
+        })
+    }
+
+    /// `initrd` is a file that somebody called the RAM disk.
+    fn with_kernel(
+        files: Vec<Contents<'a>>,
+        mut initrd: Option<Contents<'a>>,
+    ) -> Result<Self, String> {
+        const TAKES: &str = "A kernel image opens alone, or with one RAM disk and one disk";
+        let (mut kernel, mut disk) = (None, None);
+        for file in files {
+            let (path, bytes) = &file;
+            if Program::is_elf(bytes) {
+                return Err(format!(
+                    "{TAKES}. For the names in {}, use --symbols or --user-symbols",
+                    file_name(path)
+                ));
+            }
+            let (place, what) = if Program::is_kernel(bytes) {
+                (&mut kernel, "kernel image")
+            } else if is_ram_disk(bytes) {
+                (&mut initrd, "RAM disk")
+            } else {
+                (&mut disk, "disk")
+            };
+            if let Some((_, second)) = place.replace(file).zip(place.as_ref()) {
+                let second = file_name(second.0);
+                return Err(format!("{TAKES}. {second} would be a second {what}"));
+            }
+        }
+        Ok(Self {
+            program: kernel.ok_or(TAKES)?,
+            disk,
+            initrd,
+        })
+    }
+}
+
+/// Whether a file begins as the archives do that Linux takes for a RAM disk. The page
+/// has the same list, in `web/main.js`.
+fn is_ram_disk(file: &[u8]) -> bool {
+    const FIRST: [&[u8]; 6] = [
+        b"070701", // cpio
+        b"070702",
+        b"\x1f\x8b",         // gzip
+        b"\xfd7zXZ\0",       // xz
+        b"\x28\xb5\x2f\xfd", // zstd
+        b"\x02\x21\x4c\x18", // lz4
+    ];
+    FIRST.iter().any(|first| file.starts_with(first))
 }
 
 impl<C: Kind> Prepared<C> {
@@ -390,8 +523,8 @@ impl<C: Kind> Prepared<C> {
             rv64: false,
             memory: None,
             disk: source.disk.as_ref().map(|disk| disk.to_vec()),
-            initrd: None,
-            arguments: None,
+            initrd: source.initrd.as_ref().map(|initrd| initrd.to_vec()),
+            arguments: source.append.clone(),
             harts: source.harts,
             turns: Default::default(),
         };
@@ -1169,6 +1302,12 @@ impl<C: Shown> Workspace<C> {
         let exists = |index| usize::from(index) < self.isa.registers.len();
         matches!(location, Location::Register { index, .. }
             if exists(index) && self.isa.is_float(index))
+    }
+
+    /// Whether this is a register that holds a number of floating point, and not bits
+    /// that can be anything.
+    pub fn is_number(&self, location: Location) -> bool {
+        C::FLOATS_ARE_NUMBERS && self.is_float(location)
     }
 
     pub fn bits(&self, location: Location) -> u32 {

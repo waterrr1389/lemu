@@ -94,7 +94,10 @@ may change the interface.
   `--harts`, `--symbols` and `--user-symbols`. The machine menu lists the boards
   of the instruction set of the program, the status line tells the exception
   level, and an interrupt is asked for by its number among the shared peripheral
-  interrupts.
+  interrupts. A kernel image opens with `--initrd` and `--append`, or together with its
+  RAM disk and a disk, and keeps them on another machine and among what was opened
+  before. Half a vector register is named by its bits, as "bits 127 to 64 of V0", and
+  shown and changed as bits.
 - `Computer::resumed_stack_pointer_of`, for machines whose traps change the
   stack pointer: calls are followed by the one that the return from a trap
   restores.

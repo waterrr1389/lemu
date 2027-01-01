@@ -1,7 +1,7 @@
 //! Programs for AArch64 in the window. They are opened as the command line
 //! opens them: in a window that begins with a machine of the other kind.
 
-use super::*;
+use super::{saved::Folder, *};
 use core::prelude::v1::test;
 use lemu::{
     Idle, Inspect, Saved, SavedInput,
@@ -25,6 +25,18 @@ const XV6: &str = concat!(
 /// A program for RISC-V.
 const OTHER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/demo/breakout.elf");
 const X0: Location = Location::Register { hart: 0, index: 0 };
+
+/// The halves of V0. `copy.elf` copies twice through it, each time in `copy`, whose first
+/// instruction loads it.
+const V0: [Location; 2] = [
+    Location::Register { hart: 0, index: 32 },
+    Location::Register { hart: 0, index: 33 },
+];
+const FIRST: [u64; 2] = [0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00];
+const SECOND: [u64; 2] = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
+/// What the kernel image `image.bin` has to be given to print `image.txt`.
+const INITRD: &str = "a text from the RAM disk\nand its last line\n";
+const COMMAND_LINE: &str = "console=ttyAMA0 name=\"two words\"";
 
 struct Rig<'a> {
     window: AnyWindowHandle,
@@ -142,6 +154,13 @@ impl Rig<'_> {
     fn press(&mut self, keys: &str) {
         let mut window = gpui::VisualTestContext::from_window(self.window, self.cx);
         window.simulate_keystrokes(keys);
+    }
+
+    fn click(&mut self, name: &'static str) {
+        let mut window = gpui::VisualTestContext::from_window(self.window, self.cx);
+        window.run_until_parked();
+        let at = window.debug_bounds(name).unwrap().center();
+        window.simulate_click(at, Modifiers::default());
     }
 
     /// Whether something with this name was drawn.
@@ -511,8 +530,8 @@ fn a_step_back_crosses_from_one_hart_to_the_other(cx: &mut TestAppContext) {
             format!("{XV6}/kernel").into(),
             format!("{XV6}/fs.img").into(),
         ],
-        names: vec![],
         harts: Some(2),
+        ..Files::default()
     };
     let mut rig = open(cx, files);
     rig.with(|studio, _| {
@@ -557,4 +576,238 @@ fn a_step_back_crosses_from_one_hart_to_the_other(cx: &mut TestAppContext) {
     rig.with(|studio, _| studio.workspace().look_at(own + 1));
     rig.until(|w| w.is_past() && !w.is_asking() && w.state().position() == own + 1);
     rig.with(|studio, _| assert_eq!(studio.workspace().state().hart(), 1));
+}
+
+fn kernel() -> PathBuf {
+    format!("{PROGRAMS}/image.bin").into()
+}
+
+fn halves(w: &Workspace) -> [Option<u64>; 2] {
+    V0.map(|half| w.value(half))
+}
+
+/// Opens `copy.elf` and runs it to its second copy, where V0 has what the first one left.
+fn at_the_second_copy<'a>(cx: &'a mut TestAppContext) -> Rig<'a> {
+    let mut rig = open(cx, Files::from(vec![format!("{PROGRAMS}/copy.elf").into()]));
+    rig.run_to("copy");
+    rig.run_to("copy");
+    rig.with(|studio, _| assert_eq!(halves(studio.workspace()), FIRST.map(Some)));
+    rig
+}
+
+#[gpui::test]
+fn a_step_over_a_load_of_a_vector_register_is_taken_back(cx: &mut TestAppContext) {
+    let mut rig = at_the_second_copy(cx);
+    let position = rig.with(|studio, _| studio.workspace().state().position());
+    rig.act(Action::Step);
+    rig.until(|w| !w.is_running() && w.frame.state.position() == position + 1);
+    rig.with(|studio, _| {
+        let w = studio.workspace();
+        assert!(!w.is_past());
+        assert_eq!(halves(w), SECOND.map(Some));
+    });
+    rig.act(Action::StepBack);
+    rig.until_past();
+    rig.with(|studio, _| {
+        let w = studio.workspace();
+        assert_eq!(w.state().position(), position);
+        assert_eq!(halves(w), FIRST.map(Some));
+    });
+}
+
+#[gpui::test]
+fn half_a_vector_register_is_named_by_its_bits(cx: &mut TestAppContext) {
+    let register = |index| Location::Register { hart: 0, index };
+    {
+        let mut rig = calls(cx);
+        rig.with(|studio, _| {
+            let view = studio.workspace().view();
+            for (index, name, detail) in [
+                (0, "x0", "register 0"),
+                (32, "v0.lo", "bits 63 to 0 of V0"),
+                (33, "v0.hi", "bits 127 to 64 of V0"),
+                (95, "v31.hi", "bits 127 to 64 of V31"),
+            ] {
+                let place = register(index);
+                assert_eq!(view.name(place), name);
+                assert_eq!(details::detail(&view, place), detail);
+            }
+        });
+    }
+    let mut rig = super::rig(cx, "virt", 0);
+    rig.with(|studio, _| {
+        let view = studio.workspace().view();
+        let fa0 = register(42);
+        assert_eq!(view.name(fa0), "fa0");
+        assert_eq!(details::detail(&view, fa0), "floating point register 10");
+    });
+}
+
+#[gpui::test]
+fn half_a_vector_register_is_changed_as_bits(cx: &mut TestAppContext) {
+    let mut rig = at_the_second_copy(cx);
+    let high = V0[1];
+    rig.with(|studio, _| studio.workspace().choose(high));
+    rig.act(Action::Change);
+    rig.with(|studio, _| {
+        let field = studio.field.as_ref().unwrap();
+        assert_eq!(field.input.text(), "0x99aabbccddeeff00");
+        let (title, help) = studio.prompt_words(field);
+        assert_eq!(title, "Change v0.hi");
+        assert!(help.iter().all(|line| !line.contains("double")), "{help:?}");
+        let view = studio.workspace().view();
+        assert_eq!(view.shown(high, FIRST[1]), "0x99aabbccddeeff00");
+    });
+    rig.press("1 . 5 enter");
+    rig.with(|studio, _| {
+        let problem = studio.field.as_ref().unwrap().problem.as_deref();
+        assert_eq!(problem, Some("Type a number such as 42, -1 or 0x2a."));
+        assert_eq!(halves(studio.workspace()), FIRST.map(Some));
+    });
+    rig.press("escape");
+    rig.act(Action::Change);
+    rig.press("0 x 5 enter");
+    rig.until(|w| w.value(high) == Some(5));
+    rig.with(|studio, _| assert_eq!(studio.workspace().value(V0[0]), Some(FIRST[0])));
+}
+
+#[gpui::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI knows places only with debug assertions"
+)]
+fn a_kernel_has_its_ram_disk_and_command_line_on_every_machine(cx: &mut TestAppContext) {
+    let folder = Folder::new("options");
+    let initrd = folder.file("initrd", INITRD.as_bytes());
+    let args = [
+        kernel().into(),
+        "--initrd".into(),
+        initrd.into(),
+        "--append".into(),
+        COMMAND_LINE.into(),
+    ];
+    let mut rig = open(cx, Files::from_args(args).unwrap());
+    let expected = std::fs::read_to_string(format!("{PROGRAMS}/image.txt")).unwrap();
+    let prints = |rig: &mut Rig, board: &str, harts: u8| {
+        rig.wait_for(|rig| {
+            rig.with(|studio, _| {
+                let idle = studio.opening.is_none();
+                let w = studio.workspace();
+                idle && w.board.name == board && w.state().harts() == harts
+            })
+        });
+        rig.act(Action::Run);
+        rig.until(|w| w.frame.status == Status::Halted(0));
+        let printed = rig.with(|studio, _| studio.workspace().frame.console.tail(10_000));
+        assert_eq!(printed, expected, "{board} with {harts} harts");
+    };
+    prints(&mut rig, "virt", 1);
+    for (choice, board, harts) in [
+        ("board-virt-gicv3", "virt-gicv3", 1),
+        ("harts-2", "virt-gicv3", 2),
+    ] {
+        rig.act(Action::ChooseMachine);
+        rig.click(choice);
+        prints(&mut rig, board, harts);
+    }
+}
+
+#[gpui::test]
+fn a_kernel_is_opened_together_with_its_disks_in_any_order(cx: &mut TestAppContext) {
+    let folder = Folder::new("together");
+    let text = "070701 is what a RAM disk begins with\n";
+    let initrd = folder.file("initrd", text.as_bytes());
+    let disk = folder.file("disk.img", &[0; 1024]);
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let files = [kernel(), initrd.clone(), disk.clone()];
+        let files = order.map(|at| files[at].clone());
+        let mut rig = open(cx, Files::from(files.to_vec()));
+        rig.act(Action::Run);
+        rig.until(|w| w.frame.status == Status::Halted(0));
+        rig.with(|studio, _| {
+            let w = studio.workspace();
+            assert_eq!(w.source.name, "image.bin");
+            assert_eq!(w.state().disk().and_then(|disk| disk.size()), Some(1024));
+            let printed = w.frame.console.tail(10_000);
+            assert!(printed.contains("bootargs = none\n"), "{printed}");
+            assert!(printed.ends_with(text), "{printed}");
+        });
+    }
+}
+
+#[test]
+fn what_does_not_go_with_a_kernel_is_refused() {
+    let folder = Folder::new("refused");
+    let second = folder.file("second.bin", &std::fs::read(kernel()).unwrap());
+    let initrd = folder.file("initrd", b"070701");
+    let packed = folder.file("initrd.gz", b"\x1f\x8b");
+    let disk = folder.file("disk", &[0; 512]);
+    let other = folder.file("other", &[1; 512]);
+    let calls = PathBuf::from(format!("{PROGRAMS}/calls.elf"));
+    let takes = "A kernel image opens alone, or with one RAM disk and one disk";
+    for (files, called, reason) in [
+        (vec![kernel(), calls.clone()], None, "--user-symbols"),
+        (vec![calls, kernel()], None, "--symbols"),
+        (vec![kernel(), second], None, "a second kernel image"),
+        (
+            vec![initrd.clone(), kernel(), packed.clone()],
+            None,
+            "initrd.gz would be a second RAM disk",
+        ),
+        (vec![kernel(), packed], Some(initrd), "a second RAM disk"),
+        (vec![disk, other, kernel()], None, "a second disk"),
+    ] {
+        let files = Files {
+            initrd: called,
+            ..Files::from(files)
+        };
+        let refusal = files.read().err().unwrap();
+        assert!(refusal.starts_with(takes), "{refusal}");
+        assert!(refusal.contains(reason), "{refusal}");
+    }
+
+    let run = Execution::new(calls_source().machine::<Machine>().unwrap().1);
+    let saved = Saved::new(calls_source(), &run, 0).to_bytes();
+    let saved = folder.file("run.lemu", &saved);
+    for option in ["--initrd", "--append"] {
+        let without = Files::from_args([option, "x"].map(Into::into));
+        let problem = without.err().unwrap();
+        assert!(problem.contains("a program, which is missing"), "{problem}");
+        assert!(Files::from_args([option].map(Into::into)).is_err());
+        let with =
+            Files::from_args([saved.as_os_str(), option.as_ref(), "x".as_ref()].map(Into::into));
+        let refusal = with.unwrap().read().err().unwrap();
+        assert!(refusal.contains("Open it alone"), "{refusal}");
+    }
+}
+
+#[test]
+fn a_ram_disk_and_a_command_line_are_kept_with_the_files() {
+    let args = ["Image", "--initrd", "first", "--append", "first"];
+    // The last one counts.
+    let last = ["--initrd", "boot/initrd.cpio", "--append", COMMAND_LINE];
+    let files = Files::from_args(args.iter().chain(&last).map(Into::into)).unwrap();
+    assert_eq!(files.initrd, Some("boot/initrd.cpio".into()));
+    assert_eq!(files.title().0, "Image and initrd.cpio");
+    let files = files.absolute();
+    let back = Files::from_line(&files.to_line().unwrap()).unwrap();
+    assert!(back == files);
+    let initrd = back.initrd.unwrap();
+    assert!(initrd.is_absolute() && initrd.ends_with("boot/initrd.cpio"));
+    assert_eq!(back.append.as_deref(), Some(COMMAND_LINE));
+    // What would read as another field or another line is not kept.
+    for append in ["a\tb", "a\nb", "a\r"] {
+        let files = Files {
+            append: Some(append.into()),
+            ..files.clone()
+        };
+        assert!(files.to_line().is_none(), "{append:?}");
+    }
 }

@@ -44,17 +44,17 @@ fn run(harts: u8, steps: u64) -> Execution<Machine> {
     run
 }
 
-struct Folder(PathBuf);
+pub(super) struct Folder(PathBuf);
 
 impl Folder {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let name = format!("lemu-studio-{name}-{}", std::process::id());
         let folder = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&folder).unwrap();
         Self(folder)
     }
 
-    fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+    pub(super) fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
         let path = self.0.join(name);
         std::fs::write(&path, bytes).unwrap();
         path
@@ -286,6 +286,8 @@ fn opening_something_else_ends_a_long_opening(cx: &mut TestAppContext) {
                 name: "long.lemu".into(),
                 bytes: bytes.into(),
                 disk: None,
+                initrd: None,
+                append: None,
                 answers: vec![],
                 about: None,
                 names: vec![],

@@ -55,14 +55,7 @@ impl<C: Shown> Studio<C> {
                 .child(text("Select a register or a word in memory.", FAINT))
                 .children(w.source.about.map(|about| text(about, MUTED)));
         };
-        let detail = match location {
-            Location::Register { index: r, .. } if w.is_float(location) => {
-                format!("floating point register {}", r - w.isa.first_float)
-            }
-            Location::Register { index: r, .. } => format!("register {r}"),
-            Location::Control { index: number, .. } => format!("control register {number:#x}"),
-            Location::Memory { addr, size } => format!("{size} bytes at 0x{}", w.address(addr)),
-        };
+        let detail = detail(w, location);
         let watched = matches!(location, Location::Memory { addr, size }
         if w.frame.stops.places.watches.iter().any(|watch| {
             (watch.addr, watch.size) == (addr, u64::from(size))
@@ -252,21 +245,34 @@ fn remove(id: (&'static str, u64)) -> Stateful<Div> {
         .child(icon("close", FAINT).size(px(12.)))
 }
 
+/// What a place is, beside its name.
+pub(super) fn detail<C: Shown>(w: &View<C>, location: Location) -> String {
+    match location {
+        Location::Register { index, .. } if w.is_float(location) => {
+            C::float_name(index - w.isa.first_float)
+        }
+        Location::Register { index, .. } => format!("register {index}"),
+        Location::Control { index, .. } => format!("control register {index:#x}"),
+        Location::Memory { addr, size } => format!("{size} bytes at 0x{}", w.address(addr)),
+    }
+}
+
 fn value_lines<C: Shown>(w: &View<C>, value: u64, location: Location) -> Div {
     let bits = w.bits(location);
     let signed = (value << (64 - bits)) as i64 >> (64 - bits);
     let name = w.scope.label(value).filter(|_| value >= SMALL);
     let mut also = vec![];
     if w.is_float(location) {
-        // Both are too long for one line.
-        return column()
-            .pt_1()
-            .child(
-                mono(C::float_text(value), TEXT)
-                    .text_size(px(17.))
-                    .line_height(px(24.)),
-            )
-            .child(mono(format!("0x{value:016x}"), MUTED));
+        let large = |line| mono(line, TEXT).text_size(px(17.)).line_height(px(24.));
+        let held = format!("0x{value:016x}");
+        return match w.is_number(location) {
+            // Both are too long for one line.
+            true => column()
+                .pt_1()
+                .child(large(C::float_text(value)))
+                .child(mono(held, MUTED)),
+            false => column().pt_1().child(large(held)),
+        };
     }
     if name.is_none() {
         also.push(signed.to_string());

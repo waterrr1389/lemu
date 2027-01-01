@@ -5,10 +5,13 @@ use std::process::ExitCode;
 use ui::Files;
 
 const USAGE: &str = "\
-Usage: lemu-studio [PROGRAM [DISK]] [--harts N] [--symbols FILE]... [--user-symbols FILE]...
+Usage: lemu-studio [PROGRAM [DISK]] [--harts N] [--initrd FILE] [--append TEXT]
+                   [--symbols FILE]... [--user-symbols FILE]...
        lemu-studio SAVED_RUN [--symbols FILE]... [--user-symbols FILE]...
 
   --harts N            a machine with N harts, from 1 to 8
+  --initrd FILE        the RAM disk that a kernel for AArch64 finds in memory
+  --append TEXT        the command line of a kernel for AArch64
   --symbols FILE       names of a kernel or firmware that the program loads
   --user-symbols FILE  names of a program that runs in processes";
 

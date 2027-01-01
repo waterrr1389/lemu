@@ -551,6 +551,8 @@ impl<C: Shown> Studio<C> {
             name: example.name.into(),
             bytes: example.file.into(),
             disk: example.disk.map(Into::into),
+            initrd: None,
+            append: None,
             answers: (example.answers)(),
             about: Some(example.about),
             names: vec![],
@@ -936,7 +938,7 @@ impl<C: Shown> Studio<C> {
                     let value = w.value(location).unwrap_or(0);
                     self.field = Some(Field {
                         purpose: Purpose::Change(location),
-                        input: TextInput::selected(match w.is_float(location) {
+                        input: TextInput::selected(match w.is_number(location) {
                             true => float_text::<C>(value),
                             false => format!("{value:#x}"),
                         }),
@@ -1378,7 +1380,7 @@ impl<C: Shown> Studio<C> {
         let text = field.input.text();
         match field.purpose {
             Purpose::Change(location) => {
-                let value = match w.is_float(location) {
+                let value = match w.is_number(location) {
                     true => parse_float(text)?,
                     false => parse_value(text, w.bits(location))?,
                 };

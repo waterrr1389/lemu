@@ -18,7 +18,7 @@ impl<C: Shown> Studio<C> {
                 } else {
                     "Enter changes the machine now."
                 }];
-                if w.is_float(location) {
+                if w.is_number(location) {
                     help.push("1.5 is a double, 1.5f a single.");
                 }
                 (format!("Change {}", w.name(location)), help)

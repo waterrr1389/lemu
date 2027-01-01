@@ -42,7 +42,8 @@ that both machines implement: `Target` in the command line; `Kind` in Python,
 for the names of control registers and the input that changes the turns; `Kind`
 in the module of the page, for the traps that are calls of a system and for the
 place a value was copied from; `Kind` in Studio, for the boards in its menu, the
-names of the levels and the words of its prompt for an interrupt.
+names of the levels and of the registers for floating point, which are halves of vector
+registers for AArch64, and the words of its prompt for an interrupt.
 
 ## Rules that everything relies on
 
