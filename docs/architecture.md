@@ -34,8 +34,9 @@ middle of its work, and none decodes an instruction: the parts of one, its
 length and what its values came from are told by the machine.
 
 `Inspect` has what at least two frontends ask of any machine: an instruction in
-parts, the register that is always zero, the level of a hart and why it rests,
-the clock, the RAM, the disk, the inputs that every machine takes. What only one
+parts, the register that is always zero, whether the registers for floating point
+hold numbers (`FLOATS_ARE_NUMBERS`), the level of a hart and why it rests, the
+clock, the RAM, the disk, the inputs that every machine takes. What only one
 frontend knows about each kind stays in that frontend, behind a trait of its own
 that both machines implement: `Target` in the command line; `Kind` in Python,
 for the names of control registers and the input that changes the turns; `Kind`

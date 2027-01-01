@@ -983,6 +983,8 @@ impl Boot for Machine {
 }
 
 impl Inspect for Machine {
+    const FLOATS_ARE_NUMBERS: bool = true;
+
     fn screen(&self) -> Option<Screen> {
         let display = self.devices.iter().find_map(|(_, device)| match device {
             Device::Display(display) => Some(display),

@@ -38,7 +38,8 @@ may change the interface.
   executions work with their machine.
 - `Program::load` takes the `Image` of a Linux kernel for AArch64, which it knows by
   its header, and places it as the boot protocol says. Kernels that are big-endian or
-  have pages of another size than 4 KiB are refused.
+  have pages of another size than 4 KiB are refused. `Program::is_kernel` tells whether
+  a file is one.
 - `initrd` and `arguments` of `Source` and `aarch64::Config` give a program for AArch64
   a RAM disk and a command line, which its devicetree tells of. A machine for RISC-V
   refuses them.
@@ -64,8 +65,10 @@ may change the interface.
   hart, of which the registers begin there.
 - `Inspect` tells what those need who show and drive any kind of machine: the
   length of an instruction and its assembly in parts, the register that is always
-  zero, the level of a hart and why it rests, the clock, the RAM, the disk,
-  whether there is a serial line, the inputs that every machine takes, and why
+  zero, whether the registers for floating point hold numbers
+  (`Inspect::FLOATS_ARE_NUMBERS`) or bits that can be anything, as the halves of a
+  vector register do, the level of a hart and why it rests, the clock, the RAM, the
+  disk, whether there is a serial line, the inputs that every machine takes, and why
   one was refused.
 - `aarch64::Pl011::unread` gives the characters that a program has not read
   from its serial line.

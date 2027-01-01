@@ -81,6 +81,12 @@ impl Program {
         elf::is_elf(file)
     }
 
+    /// Whether [`load`](Self::load) takes this for the `Image` of a Linux kernel for
+    /// AArch64. It may still refuse the kernel for what its header says.
+    pub fn is_kernel(file: &[u8]) -> bool {
+        !Self::is_elf(file) && !Saved::is_saved(file) && KernelHeader::find(file).is_some()
+    }
+
     /// An image without headers, placed at `addr` and entered there.
     pub fn flat(name: &str, image: &[u8], addr: u64) -> Result<Self, String> {
         if image.is_empty() {

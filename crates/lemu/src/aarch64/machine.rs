@@ -1186,6 +1186,8 @@ impl Boot for Machine {
 }
 
 impl Inspect for Machine {
+    const FLOATS_ARE_NUMBERS: bool = false;
+
     fn instruction_len(&self, _: u16) -> u8 {
         4
     }

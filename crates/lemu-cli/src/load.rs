@@ -183,9 +183,6 @@ pub fn boards() -> String {
 pub trait Target: Inspect + Boot {
     /// What somebody can do with the number of an interrupt, in words.
     const INTERRUPT: &'static str;
-    /// Whether a register from `first_float` on is a number of floating point. The half
-    /// of a vector register can be anything.
-    const FLOATS_ARE_NUMBERS: bool;
     /// What may help after a fault that no handler took.
     fn hint(trap: &Self::Trap, machine: OnHart<Self>) -> Option<Hint>;
 }
@@ -203,7 +200,6 @@ pub enum Hint {
 
 impl Target for riscv::Machine {
     const INTERRUPT: &'static str = "raise an interrupt: 3 software, 7 timer, 11 external";
-    const FLOATS_ARE_NUMBERS: bool = true;
 
     fn hint(trap: &Exception, machine: OnHart<Self>) -> Option<Hint> {
         let board = board_for(trap, machine).map(|(name, has)| Hint::Board { name, has });
@@ -214,7 +210,6 @@ impl Target for riscv::Machine {
 impl Target for aarch64::Machine {
     const INTERRUPT: &'static str =
         "raise a shared peripheral interrupt: 0 to 63, 1 is the serial line";
-    const FLOATS_ARE_NUMBERS: bool = false;
 
     // Boards differ only in the interrupt controller, about which no advice is given, and
     // what has to be turned on first is in the words for the exception.

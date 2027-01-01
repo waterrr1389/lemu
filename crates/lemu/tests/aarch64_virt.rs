@@ -539,6 +539,22 @@ fn a_kernel_image_is_placed_as_its_header_says() {
     saved[..4].copy_from_slice(b"LEMU");
     let error = Program::load("Image", &saved).unwrap_err();
     assert!(error.contains("saved execution"), "{error}");
+    assert!(!Program::is_kernel(&saved));
+}
+
+#[test]
+fn a_kernel_image_is_known_by_its_header() {
+    let kernel = std::fs::read(file(KERNEL)).unwrap();
+    assert!(Program::is_kernel(&kernel));
+    // One that the machine cannot run is a kernel, too.
+    assert!(Program::is_kernel(&image(0, 0x1000, KIB_4 | 1)));
+    assert!(!Program::is_kernel(&kernel[..63]));
+    assert!(!Program::is_kernel(&[0; 64]));
+    let calls = std::fs::read(file("calls.elf")).unwrap();
+    assert!(!Program::is_kernel(&calls));
+    let source = source(kernel);
+    let run = Execution::new(source.machine::<Machine>().unwrap().1);
+    assert!(!Program::is_kernel(&Saved::new(source, &run, 0).to_bytes()));
 }
 
 #[test]

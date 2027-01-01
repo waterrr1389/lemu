@@ -344,6 +344,10 @@ pub trait Computer: Clone + PartialEq + Send + Sync + 'static {
 /// history never asks for. Whoever shows any kind of machine is written against
 /// this.
 pub trait Inspect: Computer {
+    /// Whether a register from [`Isa::first_float`] on holds a number of floating point.
+    /// If not, its bits can be anything, as those of half a vector register.
+    const FLOATS_ARE_NUMBERS: bool;
+
     /// What the screen shows now, if there is one.
     fn screen(&self) -> Option<Screen> {
         None
