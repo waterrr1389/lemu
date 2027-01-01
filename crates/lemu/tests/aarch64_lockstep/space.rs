@@ -107,11 +107,13 @@ impl Space {
         self.window(random) + DATA + 0x400 + (random.below(DATA_SIZE - 0x800) & !15)
     }
 
-    /// One near the end of a page, or with a top byte that may not be part of it.
+    /// One near the end of a page, or where the page tables are, which EL0 may not even
+    /// load, or with a top byte that may not be part of it.
     pub fn odd_data(&self, random: &mut Random) -> u64 {
-        let addr = match random.one_in(4) {
-            true => self.window(random) + DATA + PAGE - random.below(48),
-            false => self.some_data(random),
+        let addr = match random.below(16) {
+            0..=3 => self.window(random) + DATA + PAGE - random.below(48),
+            4 => self.window(random) + TABLES + (random.below(PAGE) & !15),
+            _ => self.some_data(random),
         };
         self.tagged(random, addr)
     }

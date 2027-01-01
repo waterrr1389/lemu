@@ -9,8 +9,9 @@ use super::{
     paging::{ALIGNMENT, EXTERNAL, EXTERNAL_ON_WALK, Leaf, Use, failed_par},
     semantics::{Elements, Hart, Made, Way, execute, execute_any, extend},
     sysreg::{
-        self, CURRENT_EL, DAIF, ELR, ESR, FAR, IL, INTERFACE_STATE, NZCV, Operation, PAR, Refusal,
-        SCTLR, SCTLR_A, SCTLR_C, SCTLR_NTWE, SCTLR_NTWI, SCTLR_SA, SCTLR_SA0, SPSEL, SPSR,
+        self, CURRENT_EL, DAIF, ELR, ESR, FAR, FPCR, FPSR, IL, INTERFACE_STATE, NZCV, Operation,
+        PAR, Refusal, SCTLR, SCTLR_A, SCTLR_C, SCTLR_NTWE, SCTLR_NTWI, SCTLR_SA, SCTLR_SA0, SPSEL,
+        SPSR,
     },
 };
 use crate::{
@@ -1316,6 +1317,21 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
         f: impl FnOnce([u64; N]) -> u64,
     ) -> u64 {
         f(operands)
+    }
+    fn compute_float<const N: usize>(
+        &mut self,
+        operands: [u64; N],
+        f: impl FnOnce([u64; N], u64) -> (u64, u64),
+    ) -> u64 {
+        let core = &mut self.machine.core;
+        let (value, raised) = f(operands, core.control::<FPCR>());
+        let before = core.control::<FPSR>();
+        let status = before | raised;
+        if status != before {
+            core.write(FPSR, status);
+            self.observer.control(FPSR, status);
+        }
+        value
     }
     #[inline(always)]
     fn branch(&mut self, taken: u64, offset: u64) -> Option<u64> {

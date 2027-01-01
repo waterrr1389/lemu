@@ -182,15 +182,20 @@ impl Qemu {
         number(&self.gdb.register(self.hart, index))
     }
 
+    pub fn set_fpsr(&mut self, value: u64) {
+        let index = self.vectors["FPSR"];
+        let bytes = (value as u32).to_le_bytes();
+        self.gdb.set_register(self.hart, index, &bytes);
+    }
+
     pub fn set_vectors(&mut self, vectors: &Vectors) {
         for (index, halves) in (0..).zip(vectors.halves) {
             self.set_vector(index, halves);
         }
-        for (name, value) in [("FPSR", vectors.fpsr), ("FPCR", vectors.fpcr)] {
-            let index = self.vectors[name];
-            let bytes = (value as u32).to_le_bytes();
-            self.gdb.set_register(self.hart, index, &bytes);
-        }
+        self.set_fpsr(vectors.fpsr);
+        let index = self.vectors["FPCR"];
+        let bytes = (vectors.fpcr as u32).to_le_bytes();
+        self.gdb.set_register(self.hart, index, &bytes);
     }
 
     /// Forgets what it remembers of page tables. A program would have to ask for that by

@@ -56,8 +56,9 @@ Two things of the host are used to be faster, and neither can change an answer:
   what IEEE 754 leaves open, such as which NaN is the result, to every operation.
   The interpreter takes a shortcut through the host only where it can prove result
   and flags, and never for a NaN. The shortcuts take no rules, as they are for those
-  of RISC-V only. At its first instruction for floating point, each run computes a
-  few numbers whose results are known, since a program that embeds the library may
+  of RISC-V only: AArch64 takes none, and computes everything with integers. At its
+  first instruction for floating point, each run of a RISC-V machine computes a few
+  numbers whose results are known, since a program that embeds the library may
   have changed the rounding of its thread or turned subnormal numbers into zeros. If
   one is wrong, the run uses integers only. So those settings must not change during
   a run, as from an `Observer`, and exceptions for floating point must not be made to
@@ -134,6 +135,12 @@ For AArch64 also:
 - A vector register is two registers of 64 bits: `v0.lo` has bits 63 to 0 of V0, and
   `v0.hi` bits 127 to 64. An instruction that writes one writes both, the low one
   first.
+- An instruction that gives one number in a vector register, a half, a single or a
+  double, writes all 128 bits, with zeros above the number. What is above an operand in
+  its register has no influence. Only `FMOV` to the upper half of a register keeps the
+  lower one, which is reported as a copy of itself.
+- FPSR is reported by an instruction that changes it, so not if the flags that it raises
+  were set before. An instruction that can raise one always depends on FPCR and FPSR.
 - A Q register in memory is reported as two accesses of 8 bytes, the lower address
   first, but aligned as one: where alignment is required, the address is a multiple of
   16, for each register of a pair as well. A load or store of two vector registers that

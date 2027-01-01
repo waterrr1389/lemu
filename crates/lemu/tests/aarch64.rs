@@ -281,7 +281,7 @@ const WITHOUT_ROW: &[(&str, Without)] = &[
 
 #[test]
 fn the_table_has_the_encodings_of_arm() {
-    assert_eq!(ENCODINGS.len(), 706);
+    assert_eq!(ENCODINGS.len(), 846);
     let encoding = |name: &str| ENCODINGS.iter().find(|e| e.name == name).unwrap();
     for (name, why) in WITHOUT_ROW {
         let (mask, bits) = (encoding(name).mask, encoding(name).bits);
@@ -315,7 +315,7 @@ fn the_table_has_the_encodings_of_arm() {
         missing.is_empty() && extra.is_empty(),
         "missing: {missing:#?}\nextra: {extra:#?}"
     );
-    assert_eq!(TABLE.len(), 638, "a row is there twice");
+    assert_eq!(TABLE.len(), 778, "a row is there twice");
 }
 
 /// Every bitmask immediate by its fields `N:immr:imms`, made from what it means:
@@ -420,6 +420,17 @@ const REFUSALS: &[Refusal] = &[
             "ST4_asisdlse",
         ],
         refuses: |raw| field(raw, 30, 30) == 0 && field(raw, 11, 10) == 3,
+    },
+    // `decode_scvtf_float_fix_aarch64_instrs_float_convert_fix` and its kin in the same.
+    Refusal {
+        reason: "binary point below an integer of 32 bits",
+        names: &[
+            "CVTF_S32_float2fix",
+            "CVTF_D32_float2fix",
+            "_32S_float2fix",
+            "_32D_float2fix",
+        ],
+        refuses: |raw| field(raw, 15, 15) == 0,
     },
 ];
 
@@ -528,13 +539,16 @@ fn words() -> Vec<u32> {
             all.push(raw & !row.mask | row.bits);
         }
         // Few enough numbers to have them all: positions of a bit field, bitmask
-        // immediates, conditions, hints, barriers, system registers.
+        // immediates, conditions, hints, barriers, system registers, immediates of `FMOV`
+        // and places of a binary point.
         let numbers = match row.format {
             Format::Bitfield => 10..=21,
             // The only one with an alias that depends on the number.
             Format::Bitmask if row.name == "orr" => 10..=22,
             Format::Select => 12..=15,
             Format::BranchIf => 0..=3,
+            Format::FloatImmediate => 13..=20,
+            Format::FixedPoint => 10..=15,
             Format::Hint
             | Format::Domain
             | Format::Optional

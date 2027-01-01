@@ -6,8 +6,8 @@ use super::{
     machine::{FIRST_VECTOR, REGISTERS, SP},
     semantics::{Elements, Hart, Made, Way, execute_any},
     sysreg::{
-        CURRENT_EL, ELR, ICC_HPPIR0, ICC_HPPIR1, ICC_IAR0, ICC_IAR1, ICC_RPR, NZCV, PAR, SP_EL0,
-        SP_EL1, SPSEL, SPSR,
+        CURRENT_EL, ELR, FPCR, FPSR, ICC_HPPIR0, ICC_HPPIR1, ICC_IAR0, ICC_IAR1, ICC_RPR, NZCV,
+        PAR, SP_EL0, SP_EL1, SPSEL, SPSR,
     },
 };
 use crate::{Access, AccessKind, Derivation, Explanation, Flow, Location, Step};
@@ -296,6 +296,23 @@ impl Hart for Tracker<'_> {
             }
             _ => Derivation::Computed(sources(&operands)).into(),
         }
+    }
+    /// `FPSR` is a result only if the step has changed it. The instruction always depends
+    /// on it, as it keeps what is set there.
+    fn compute_float<const N: usize>(
+        &mut self,
+        operands: [Value; N],
+        _: impl FnOnce([u64; N], u64) -> (u64, u64),
+    ) -> Value {
+        let settings = self.read(self.control_at(FPCR));
+        let value = Derivation::Computed(sources(operands.iter().chain([&settings])));
+        let before = self.read(self.control_at(FPSR));
+        if self.step.controls.iter().any(|control| control.0 == FPSR) {
+            let all = operands.iter().chain([&settings, &before]);
+            let status = Derivation::Computed(sources(all));
+            self.write(self.control_at(FPSR), status.into());
+        }
+        value.into()
     }
     fn branch(&mut self, _: Value, _: u64) -> Option<Value> {
         None

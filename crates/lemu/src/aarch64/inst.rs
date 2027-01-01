@@ -5,6 +5,7 @@
 //! manual (DDI 0487): `Rd` or `Rt` is [`Inst::rd`], `Rm` or `Rs` is
 //! [`Inst::rm`], and so on.
 
+use crate::float;
 use std::sync::OnceLock;
 
 /// How many bits of the registers an operation uses. A result of 32 bits
@@ -223,6 +224,195 @@ pub struct Structure {
     /// Whether `rn` gets `rm` added after the access, or the immediate if `rm` is 31:
     /// post-indexed.
     pub moves_base: bool,
+}
+
+/// Functions of two numbers for floating point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Arithmetic {
+    /// `a + b`
+    Add,
+    /// `a - b`
+    Sub,
+    /// `a * b`
+    Mul,
+    /// `-(a * b)`, also if the product is a NaN.
+    NegMul,
+    /// `a / b`
+    Div,
+    /// The larger one, or a NaN if one of them is a NaN.
+    Max,
+    /// The smaller one, or a NaN if one of them is a NaN.
+    Min,
+    /// The larger one, where a number counts more than a quiet NaN.
+    MaxNum,
+    /// The smaller one, where a number counts more than a quiet NaN.
+    MinNum,
+}
+
+/// What a number gets for its sign.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NewSign {
+    /// The one that it has.
+    Kept,
+    /// None.
+    Cleared,
+    /// The other one.
+    Inverted,
+}
+
+/// The part of a vector register that moves to or from a general register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Part {
+    /// As many of the low bits as the general register has.
+    Low(Width),
+    /// Bits 127 to 64.
+    High,
+}
+
+impl Part {
+    /// The format of a number of this size.
+    const fn format(self) -> float::Format {
+        match self {
+            Self::Low(Width::W) => float::Format::Single,
+            Self::Low(Width::X) | Self::High => float::Format::Double,
+        }
+    }
+}
+
+/// What an instruction does with one number for floating point in each of its vector
+/// registers. A result has zeros above it in its register.
+///
+/// A rounding of `None` is the one that `FPCR` tells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Float {
+    /// `rd` gets `rn`.
+    Move {
+        /// What happens to its sign, also to that of a NaN.
+        sign: NewSign,
+        /// Format of both.
+        format: float::Format,
+    },
+    /// `rd` gets the immediate, which has the bits of a number.
+    Constant(float::Format),
+    /// `rd` gets `rn` if the condition holds, else `rm`.
+    Select(float::Format),
+    /// The general register `rd` gets a part of `rn`, with zeros above it.
+    ToGeneral(Part),
+    /// A part of `rd` gets the general register `rn`. Below the high half the register
+    /// stays as it is.
+    FromGeneral(Part),
+    /// `rd` gets a function of `rn` and `rm`.
+    Arithmetic {
+        /// The function.
+        f: Arithmetic,
+        /// Format of all operands.
+        format: float::Format,
+    },
+    /// `rd` gets `rn * rm + ra`, rounded once.
+    MultiplyAdd {
+        /// Whether `rn` gets the other sign before, also if it is a NaN.
+        negates_factor: bool,
+        /// Whether `ra` does.
+        negates_addend: bool,
+        /// Format of all operands.
+        format: float::Format,
+    },
+    /// `rd` gets the square root of `rn`.
+    SquareRoot(float::Format),
+    /// `rd` gets `rn` rounded to an integer, which is a number of the same format.
+    Round {
+        /// To which one.
+        rounding: Option<float::Rounding>,
+        /// Whether another number is inexact. Otherwise nothing tells that it is another one.
+        raises_inexact: bool,
+        /// Format of both.
+        format: float::Format,
+    },
+    /// `rd` gets `rn` in another format.
+    Convert {
+        /// That of `rn`.
+        from: float::Format,
+        /// That of `rd`.
+        to: float::Format,
+    },
+    /// Compares `rn` with `rm` and sets NZCV.
+    Compare {
+        /// Whether it is compared with zero instead.
+        zero: bool,
+        /// Whether any NaN is invalid, or only a signaling one.
+        signaling: bool,
+        /// Format of both.
+        format: float::Format,
+    },
+    /// The same if the condition holds. Otherwise NZCV gets the four bits in `amount`.
+    CompareIf {
+        /// Whether any NaN is invalid, or only a signaling one.
+        signaling: bool,
+        /// Format of both.
+        format: float::Format,
+    },
+    /// The general register `rd` gets the integer for `rn`, of whose bits `amount` are
+    /// behind the binary point.
+    ToInteger {
+        /// To which integer it is rounded.
+        rounding: float::Rounding,
+        /// Whether the integer is signed.
+        signed: bool,
+        /// Its width.
+        width: Width,
+        /// Format of `rn`.
+        format: float::Format,
+    },
+    /// `rd` gets the number for the integer in the general register `rn`, of whose bits
+    /// `amount` are behind the binary point.
+    FromInteger {
+        /// Whether the integer is signed.
+        signed: bool,
+        /// Its width.
+        width: Width,
+        /// Format of `rd`.
+        format: float::Format,
+    },
+}
+
+impl Float {
+    /// For `rd`, `rn`, `rm` and `ra`, the format of the number in this vector register.
+    /// `None` if it is a general register, or if the instruction does not have it.
+    pub const fn numbers(self) -> [Option<float::Format>; 4] {
+        match self {
+            Self::Constant(format) | Self::FromInteger { format, .. } => {
+                [Some(format), None, None, None]
+            }
+            Self::FromGeneral(part) => [Some(part.format()), None, None, None],
+            Self::ToGeneral(part) => [None, Some(part.format()), None, None],
+            Self::ToInteger { format, .. }
+            | Self::Compare {
+                zero: true, format, ..
+            } => [None, Some(format), None, None],
+            Self::Compare { format, .. } | Self::CompareIf { format, .. } => {
+                [None, Some(format), Some(format), None]
+            }
+            Self::Convert { from, to } => [Some(to), Some(from), None, None],
+            Self::Move { format, .. } | Self::SquareRoot(format) | Self::Round { format, .. } => {
+                [Some(format), Some(format), None, None]
+            }
+            Self::Select(format) | Self::Arithmetic { format, .. } => {
+                [Some(format), Some(format), Some(format), None]
+            }
+            Self::MultiplyAdd { format, .. } => [Some(format); 4],
+        }
+    }
+
+    /// Width of its general register. 64 bits if it has none.
+    const fn width(self) -> Width {
+        match self {
+            Self::ToGeneral(Part::Low(width))
+            | Self::FromGeneral(Part::Low(width))
+            | Self::ToInteger { width, .. }
+            | Self::FromInteger { width, .. } => width,
+            _ => Width::X,
+        }
+    }
 }
 
 /// What an instruction does. Sizes are in bytes.
@@ -457,6 +647,8 @@ pub enum Op {
     /// Memory at `rn` gets a structure from the vector registers from `rd` on, never of
     /// [`Lanes::Every`].
     StoreStructure(Structure),
+    /// Computes with numbers for floating point, or moves them between registers.
+    Float(Float),
     /// Says that memory will be needed, which has no effect here. `rd` is the
     /// kind of access.
     Prefetch,
@@ -533,6 +725,7 @@ impl Op {
             | Self::CountZeros(width)
             | Self::CountSigns(width)
             | Self::BranchOnZero { width, .. } => width,
+            Self::Float(float) => float.width(),
             _ => Width::X,
         }
     }
@@ -697,6 +890,18 @@ pub enum Format {
     /// `{registers}, [rn]`, and behind it what is added to `rn`. The registers are
     /// written with their lanes, or with the number of one.
     Structure,
+    /// `rn, rm`
+    Compare,
+    /// `rn, #0.0`
+    CompareZero,
+    /// `rd, #imm`, made of 8 bits and written as a decimal number.
+    FloatImmediate,
+    /// `rd, rn, #amount`
+    FixedPoint,
+    /// `rd, rn`, where `rn` is the upper half of a vector register.
+    FromUpper,
+    /// `rd, rn`, where `rd` is the upper half of a vector register.
+    ToUpper,
 }
 
 /// One row of the table.
@@ -732,10 +937,11 @@ pub struct Inst {
     /// loaded or stored.
     pub ra: u8,
     /// The immediate in its final form: scaled, shifted, expanded, and
-    /// sign-extended to 64 bits. An operand of 32 bits has zeros above. Of a structure
-    /// it is the size.
+    /// sign-extended to 64 bits. An operand of 32 bits has zeros above, and so has a
+    /// number for floating point, of which it is the bits. Of a structure it is the size.
     pub imm: u64,
-    /// A second, small number: an amount to shift by, or see [`Op`]. Of a structure it
+    /// A second, small number: an amount to shift by, or see [`Op`] and [`Float`]. Where
+    /// these speak of bits behind the binary point, an integer has 0. Of a structure it
     /// has the number of a lane in bits 3 to 0, the binary logarithm of the size of an
     /// element in bits 5 and 4, and in bit 6 whether 16 bytes of each register are used,
     /// or 8.
@@ -856,6 +1062,72 @@ const fn unprivileged(mut op: Op) -> Op {
     op
 }
 
+const fn arithmetic(f: Arithmetic, format: float::Format) -> Op {
+    Op::Float(Float::Arithmetic { f, format })
+}
+
+const fn multiply_add(negates_factor: bool, negates_addend: bool, format: float::Format) -> Op {
+    Op::Float(Float::MultiplyAdd {
+        negates_factor,
+        negates_addend,
+        format,
+    })
+}
+
+const fn move_number(sign: NewSign, format: float::Format) -> Op {
+    Op::Float(Float::Move { sign, format })
+}
+
+const fn round(
+    rounding: Option<float::Rounding>,
+    raises_inexact: bool,
+    format: float::Format,
+) -> Op {
+    Op::Float(Float::Round {
+        rounding,
+        raises_inexact,
+        format,
+    })
+}
+
+const fn convert(from: float::Format, to: float::Format) -> Op {
+    Op::Float(Float::Convert { from, to })
+}
+
+const fn compare(zero: bool, signaling: bool, format: float::Format) -> Op {
+    Op::Float(Float::Compare {
+        zero,
+        signaling,
+        format,
+    })
+}
+
+const fn compare_if(signaling: bool, format: float::Format) -> Op {
+    Op::Float(Float::CompareIf { signaling, format })
+}
+
+const fn to_integer(
+    rounding: float::Rounding,
+    signed: bool,
+    width: Width,
+    format: float::Format,
+) -> Op {
+    Op::Float(Float::ToInteger {
+        rounding,
+        signed,
+        width,
+        format,
+    })
+}
+
+const fn from_integer(signed: bool, width: Width, format: float::Format) -> Op {
+    Op::Float(Float::FromInteger {
+        signed,
+        width,
+        format,
+    })
+}
+
 const fn atomic(f: Update, size: u8, order: Order) -> Op {
     Op::Atomic { f, size, order }
 }
@@ -911,6 +1183,10 @@ const LANE_S: u32 = 0xbfff_ec00;
 const LANE_D: u32 = 0xbfff_fc00;
 /// What is left of each of these where there is `Rm`. Elsewhere its bits have to be 0.
 const WITH_RM: u32 = !(31 << 16);
+/// Conversions between integers and numbers, with a place for the binary point.
+const FIXED: u32 = 0xffff_0000;
+const FCMP: u32 = 0xffe0_fc1f;
+const FMOV: u32 = 0xffe0_1fe0;
 const ALL: u32 = u32::MAX;
 
 /// Every instruction, in groups as the Arm manual has them.
@@ -920,6 +1196,9 @@ pub static TABLE: &[Encoding] = ROWS;
 #[rustfmt::skip]
 pub(super) const ROWS: &[Encoding] = {
     use {Alu::*, Format::*, Lanes::*, Mode::*, Other::*, Rest::*, Second::*, Shift::*, Width::*};
+    use float::{Format::*, Rounding::*};
+    // That of FPCR. `None` is a format here.
+    const CURRENT: Option<float::Rounding> = Option::None;
     const PLAIN: Order = order(false, false);
     const A: Order = order(true, false);
     const L: Order = order(false, true);
@@ -1583,6 +1862,148 @@ pub(super) const ROWS: &[Encoding] = {
         row("ld4",       LANE_D & WITH_RM, 0x0de0_a400, Structure, moving(load_structure(4, One { size: 8 }))),
         row("ld2r",      LANES & WITH_RM, 0x0de0_c000, Structure, moving(load_structure(2, Every))),
         row("ld4r",      LANES & WITH_RM, 0x0de0_e000, Structure, moving(load_structure(4, Every))),
+
+        // Floating point.
+        row("scvtf",     FIXED, 0x1e02_0000, FixedPoint, from_integer(true, W, Single)),
+        row("ucvtf",     FIXED, 0x1e03_0000, FixedPoint, from_integer(false, W, Single)),
+        row("fcvtzs",    FIXED, 0x1e18_0000, FixedPoint, to_integer(TowardZero, true, W, Single)),
+        row("fcvtzu",    FIXED, 0x1e19_0000, FixedPoint, to_integer(TowardZero, false, W, Single)),
+        row("scvtf",     FIXED, 0x1e42_0000, FixedPoint, from_integer(true, W, Double)),
+        row("ucvtf",     FIXED, 0x1e43_0000, FixedPoint, from_integer(false, W, Double)),
+        row("fcvtzs",    FIXED, 0x1e58_0000, FixedPoint, to_integer(TowardZero, true, W, Double)),
+        row("fcvtzu",    FIXED, 0x1e59_0000, FixedPoint, to_integer(TowardZero, false, W, Double)),
+        row("scvtf",     FIXED, 0x9e02_0000, FixedPoint, from_integer(true, X, Single)),
+        row("ucvtf",     FIXED, 0x9e03_0000, FixedPoint, from_integer(false, X, Single)),
+        row("fcvtzs",    FIXED, 0x9e18_0000, FixedPoint, to_integer(TowardZero, true, X, Single)),
+        row("fcvtzu",    FIXED, 0x9e19_0000, FixedPoint, to_integer(TowardZero, false, X, Single)),
+        row("scvtf",     FIXED, 0x9e42_0000, FixedPoint, from_integer(true, X, Double)),
+        row("ucvtf",     FIXED, 0x9e43_0000, FixedPoint, from_integer(false, X, Double)),
+        row("fcvtzs",    FIXED, 0x9e58_0000, FixedPoint, to_integer(TowardZero, true, X, Double)),
+        row("fcvtzu",    FIXED, 0x9e59_0000, FixedPoint, to_integer(TowardZero, false, X, Double)),
+        row("fcvtns",    R2, 0x1e20_0000, Two, to_integer(NearestEven, true, W, Single)),
+        row("fcvtnu",    R2, 0x1e21_0000, Two, to_integer(NearestEven, false, W, Single)),
+        row("scvtf",     R2, 0x1e22_0000, Two, from_integer(true, W, Single)),
+        row("ucvtf",     R2, 0x1e23_0000, Two, from_integer(false, W, Single)),
+        row("fcvtas",    R2, 0x1e24_0000, Two, to_integer(NearestAway, true, W, Single)),
+        row("fcvtau",    R2, 0x1e25_0000, Two, to_integer(NearestAway, false, W, Single)),
+        row("fmov",      R2, 0x1e26_0000, Two, Op::Float(Float::ToGeneral(Part::Low(W)))),
+        row("fmov",      R2, 0x1e27_0000, Two, Op::Float(Float::FromGeneral(Part::Low(W)))),
+        row("fcvtps",    R2, 0x1e28_0000, Two, to_integer(Up, true, W, Single)),
+        row("fcvtpu",    R2, 0x1e29_0000, Two, to_integer(Up, false, W, Single)),
+        row("fcvtms",    R2, 0x1e30_0000, Two, to_integer(Down, true, W, Single)),
+        row("fcvtmu",    R2, 0x1e31_0000, Two, to_integer(Down, false, W, Single)),
+        row("fcvtzs",    R2, 0x1e38_0000, Two, to_integer(TowardZero, true, W, Single)),
+        row("fcvtzu",    R2, 0x1e39_0000, Two, to_integer(TowardZero, false, W, Single)),
+        row("fcvtns",    R2, 0x1e60_0000, Two, to_integer(NearestEven, true, W, Double)),
+        row("fcvtnu",    R2, 0x1e61_0000, Two, to_integer(NearestEven, false, W, Double)),
+        row("scvtf",     R2, 0x1e62_0000, Two, from_integer(true, W, Double)),
+        row("ucvtf",     R2, 0x1e63_0000, Two, from_integer(false, W, Double)),
+        row("fcvtas",    R2, 0x1e64_0000, Two, to_integer(NearestAway, true, W, Double)),
+        row("fcvtau",    R2, 0x1e65_0000, Two, to_integer(NearestAway, false, W, Double)),
+        row("fcvtps",    R2, 0x1e68_0000, Two, to_integer(Up, true, W, Double)),
+        row("fcvtpu",    R2, 0x1e69_0000, Two, to_integer(Up, false, W, Double)),
+        row("fcvtms",    R2, 0x1e70_0000, Two, to_integer(Down, true, W, Double)),
+        row("fcvtmu",    R2, 0x1e71_0000, Two, to_integer(Down, false, W, Double)),
+        row("fcvtzs",    R2, 0x1e78_0000, Two, to_integer(TowardZero, true, W, Double)),
+        row("fcvtzu",    R2, 0x1e79_0000, Two, to_integer(TowardZero, false, W, Double)),
+        row("fcvtns",    R2, 0x9e20_0000, Two, to_integer(NearestEven, true, X, Single)),
+        row("fcvtnu",    R2, 0x9e21_0000, Two, to_integer(NearestEven, false, X, Single)),
+        row("scvtf",     R2, 0x9e22_0000, Two, from_integer(true, X, Single)),
+        row("ucvtf",     R2, 0x9e23_0000, Two, from_integer(false, X, Single)),
+        row("fcvtas",    R2, 0x9e24_0000, Two, to_integer(NearestAway, true, X, Single)),
+        row("fcvtau",    R2, 0x9e25_0000, Two, to_integer(NearestAway, false, X, Single)),
+        row("fcvtps",    R2, 0x9e28_0000, Two, to_integer(Up, true, X, Single)),
+        row("fcvtpu",    R2, 0x9e29_0000, Two, to_integer(Up, false, X, Single)),
+        row("fcvtms",    R2, 0x9e30_0000, Two, to_integer(Down, true, X, Single)),
+        row("fcvtmu",    R2, 0x9e31_0000, Two, to_integer(Down, false, X, Single)),
+        row("fcvtzs",    R2, 0x9e38_0000, Two, to_integer(TowardZero, true, X, Single)),
+        row("fcvtzu",    R2, 0x9e39_0000, Two, to_integer(TowardZero, false, X, Single)),
+        row("fcvtns",    R2, 0x9e60_0000, Two, to_integer(NearestEven, true, X, Double)),
+        row("fcvtnu",    R2, 0x9e61_0000, Two, to_integer(NearestEven, false, X, Double)),
+        row("scvtf",     R2, 0x9e62_0000, Two, from_integer(true, X, Double)),
+        row("ucvtf",     R2, 0x9e63_0000, Two, from_integer(false, X, Double)),
+        row("fcvtas",    R2, 0x9e64_0000, Two, to_integer(NearestAway, true, X, Double)),
+        row("fcvtau",    R2, 0x9e65_0000, Two, to_integer(NearestAway, false, X, Double)),
+        row("fmov",      R2, 0x9e66_0000, Two, Op::Float(Float::ToGeneral(Part::Low(X)))),
+        row("fmov",      R2, 0x9e67_0000, Two, Op::Float(Float::FromGeneral(Part::Low(X)))),
+        row("fcvtps",    R2, 0x9e68_0000, Two, to_integer(Up, true, X, Double)),
+        row("fcvtpu",    R2, 0x9e69_0000, Two, to_integer(Up, false, X, Double)),
+        row("fcvtms",    R2, 0x9e70_0000, Two, to_integer(Down, true, X, Double)),
+        row("fcvtmu",    R2, 0x9e71_0000, Two, to_integer(Down, false, X, Double)),
+        row("fcvtzs",    R2, 0x9e78_0000, Two, to_integer(TowardZero, true, X, Double)),
+        row("fcvtzu",    R2, 0x9e79_0000, Two, to_integer(TowardZero, false, X, Double)),
+        row("fmov",      R2, 0x9eae_0000, FromUpper, Op::Float(Float::ToGeneral(Part::High))),
+        row("fmov",      R2, 0x9eaf_0000, ToUpper, Op::Float(Float::FromGeneral(Part::High))),
+        row("fmov",      R2, 0x1e20_4000, Two, move_number(NewSign::Kept, Single)),
+        row("fabs",      R2, 0x1e20_c000, Two, move_number(NewSign::Cleared, Single)),
+        row("fneg",      R2, 0x1e21_4000, Two, move_number(NewSign::Inverted, Single)),
+        row("fsqrt",     R2, 0x1e21_c000, Two, Op::Float(Float::SquareRoot(Single))),
+        row("fcvt",      R2, 0x1e22_c000, Two, convert(Single, Double)),
+        row("fcvt",      R2, 0x1e23_c000, Two, convert(Single, Half)),
+        row("frintn",    R2, 0x1e24_4000, Two, round(Some(NearestEven), false, Single)),
+        row("frintp",    R2, 0x1e24_c000, Two, round(Some(Up), false, Single)),
+        row("frintm",    R2, 0x1e25_4000, Two, round(Some(Down), false, Single)),
+        row("frintz",    R2, 0x1e25_c000, Two, round(Some(TowardZero), false, Single)),
+        row("frinta",    R2, 0x1e26_4000, Two, round(Some(NearestAway), false, Single)),
+        row("frintx",    R2, 0x1e27_4000, Two, round(CURRENT, true, Single)),
+        row("frinti",    R2, 0x1e27_c000, Two, round(CURRENT, false, Single)),
+        row("fmov",      R2, 0x1e60_4000, Two, move_number(NewSign::Kept, Double)),
+        row("fabs",      R2, 0x1e60_c000, Two, move_number(NewSign::Cleared, Double)),
+        row("fneg",      R2, 0x1e61_4000, Two, move_number(NewSign::Inverted, Double)),
+        row("fsqrt",     R2, 0x1e61_c000, Two, Op::Float(Float::SquareRoot(Double))),
+        row("fcvt",      R2, 0x1e62_4000, Two, convert(Double, Single)),
+        row("fcvt",      R2, 0x1e63_c000, Two, convert(Double, Half)),
+        row("frintn",    R2, 0x1e64_4000, Two, round(Some(NearestEven), false, Double)),
+        row("frintp",    R2, 0x1e64_c000, Two, round(Some(Up), false, Double)),
+        row("frintm",    R2, 0x1e65_4000, Two, round(Some(Down), false, Double)),
+        row("frintz",    R2, 0x1e65_c000, Two, round(Some(TowardZero), false, Double)),
+        row("frinta",    R2, 0x1e66_4000, Two, round(Some(NearestAway), false, Double)),
+        row("frintx",    R2, 0x1e67_4000, Two, round(CURRENT, true, Double)),
+        row("frinti",    R2, 0x1e67_c000, Two, round(CURRENT, false, Double)),
+        row("fcvt",      R2, 0x1ee2_4000, Two, convert(Half, Single)),
+        row("fcvt",      R2, 0x1ee2_c000, Two, convert(Half, Double)),
+        row("fcmp",      FCMP, 0x1e20_2000, Compare, compare(false, false, Single)),
+        row("fcmp",      FCMP, 0x1e20_2008, CompareZero, compare(true, false, Single)),
+        row("fcmpe",     FCMP, 0x1e20_2010, Compare, compare(false, true, Single)),
+        row("fcmpe",     FCMP, 0x1e20_2018, CompareZero, compare(true, true, Single)),
+        row("fcmp",      FCMP, 0x1e60_2000, Compare, compare(false, false, Double)),
+        row("fcmp",      FCMP, 0x1e60_2008, CompareZero, compare(true, false, Double)),
+        row("fcmpe",     FCMP, 0x1e60_2010, Compare, compare(false, true, Double)),
+        row("fcmpe",     FCMP, 0x1e60_2018, CompareZero, compare(true, true, Double)),
+        row("fmov",      FMOV, 0x1e20_1000, FloatImmediate, Op::Float(Float::Constant(Single))),
+        row("fmov",      FMOV, 0x1e60_1000, FloatImmediate, Op::Float(Float::Constant(Double))),
+        row("fccmp",     CCMP, 0x1e20_0400, CompareRegister, compare_if(false, Single)),
+        row("fccmpe",    CCMP, 0x1e20_0410, CompareRegister, compare_if(true, Single)),
+        row("fccmp",     CCMP, 0x1e60_0400, CompareRegister, compare_if(false, Double)),
+        row("fccmpe",    CCMP, 0x1e60_0410, CompareRegister, compare_if(true, Double)),
+        row("fmul",      R3, 0x1e20_0800, Three, arithmetic(Arithmetic::Mul, Single)),
+        row("fdiv",      R3, 0x1e20_1800, Three, arithmetic(Arithmetic::Div, Single)),
+        row("fadd",      R3, 0x1e20_2800, Three, arithmetic(Arithmetic::Add, Single)),
+        row("fsub",      R3, 0x1e20_3800, Three, arithmetic(Arithmetic::Sub, Single)),
+        row("fmax",      R3, 0x1e20_4800, Three, arithmetic(Arithmetic::Max, Single)),
+        row("fmin",      R3, 0x1e20_5800, Three, arithmetic(Arithmetic::Min, Single)),
+        row("fmaxnm",    R3, 0x1e20_6800, Three, arithmetic(Arithmetic::MaxNum, Single)),
+        row("fminnm",    R3, 0x1e20_7800, Three, arithmetic(Arithmetic::MinNum, Single)),
+        row("fnmul",     R3, 0x1e20_8800, Three, arithmetic(Arithmetic::NegMul, Single)),
+        row("fmul",      R3, 0x1e60_0800, Three, arithmetic(Arithmetic::Mul, Double)),
+        row("fdiv",      R3, 0x1e60_1800, Three, arithmetic(Arithmetic::Div, Double)),
+        row("fadd",      R3, 0x1e60_2800, Three, arithmetic(Arithmetic::Add, Double)),
+        row("fsub",      R3, 0x1e60_3800, Three, arithmetic(Arithmetic::Sub, Double)),
+        row("fmax",      R3, 0x1e60_4800, Three, arithmetic(Arithmetic::Max, Double)),
+        row("fmin",      R3, 0x1e60_5800, Three, arithmetic(Arithmetic::Min, Double)),
+        row("fmaxnm",    R3, 0x1e60_6800, Three, arithmetic(Arithmetic::MaxNum, Double)),
+        row("fminnm",    R3, 0x1e60_7800, Three, arithmetic(Arithmetic::MinNum, Double)),
+        row("fnmul",     R3, 0x1e60_8800, Three, arithmetic(Arithmetic::NegMul, Double)),
+        row("fcsel",     CSEL, 0x1e20_0c00, Select, Op::Float(Float::Select(Single))),
+        row("fcsel",     CSEL, 0x1e60_0c00, Select, Op::Float(Float::Select(Double))),
+        row("fmadd",     R4, 0x1f00_0000, Four, multiply_add(false, false, Single)),
+        row("fmsub",     R4, 0x1f00_8000, Four, multiply_add(true, false, Single)),
+        row("fnmadd",    R4, 0x1f20_0000, Four, multiply_add(true, true, Single)),
+        row("fnmsub",    R4, 0x1f20_8000, Four, multiply_add(false, true, Single)),
+        row("fmadd",     R4, 0x1f40_0000, Four, multiply_add(false, false, Double)),
+        row("fmsub",     R4, 0x1f40_8000, Four, multiply_add(true, false, Double)),
+        row("fnmadd",    R4, 0x1f60_0000, Four, multiply_add(true, true, Double)),
+        row("fnmsub",    R4, 0x1f60_8000, Four, multiply_add(false, true, Double)),
     ]
 };
 
@@ -1613,6 +2034,24 @@ fn bitmask(n: u32, immr: u32, imms: u32) -> Option<u64> {
     Some(all.rotate_right(immr))
 }
 
+/// The bits of a number for floating point that `FMOV` has as 8 bits, which the Arm manual
+/// computes in `VFPExpandImm`: a sign, an exponent from -3 to 4, and four bits behind the
+/// binary point.
+fn small_number(format: float::Format, imm: u32) -> u64 {
+    let (sign, small, low) = (imm >> 7, imm >> 6 & 1 == 1, imm & 0x3f);
+    // Bits behind the binary point, and bits of the exponent.
+    let (digits, exponent) = match format {
+        float::Format::Half => (10, 5),
+        float::Format::Single => (23, 8),
+        float::Format::Double => (52, 11),
+    };
+    // The low two bits of the exponent come from the immediate. Above them is one less
+    // than the half of what fits there, or this half.
+    let half = 1 << (exponent - 3);
+    let upper: u64 = if small { half - 1 } else { half };
+    u64::from(sign) << (digits + exponent) | upper << (digits + 2) | u64::from(low) << (digits - 4)
+}
+
 /// The low half of an immediate that belongs to registers of 32 bits.
 const fn of_width(imm: u64, width: Width) -> u64 {
     match width {
@@ -1640,8 +2079,8 @@ impl Inst {
     /// word unallocated or its fields make it UNDEFINED, in a machine whose
     /// optional features are FEAT_CRC32 and FEAT_LSE.
     ///
-    /// Of the instructions of floating point and vectors there are only those that load
-    /// and store; the others count as unallocated.
+    /// Of Advanced SIMD there are only the instructions that load and store; those that
+    /// compute count as unallocated. So do the optional ones of floating point.
     ///
     /// Words whose behaviour is CONSTRAINED UNPREDICTABLE do decode, such as a
     /// load of the same register twice, and so do system registers, operations
@@ -1933,6 +2372,33 @@ impl Inst {
                     ..none
                 }
             }
+            Format::Compare => Self { rn, rm, ..none },
+            // The bits of `rm` should be 0.
+            Format::CompareZero => Self { rn, ..none },
+            Format::FloatImmediate => {
+                let Op::Float(Float::Constant(format)) = op else {
+                    unreachable!("the row has this format");
+                };
+                Self {
+                    rd,
+                    imm: small_number(format, field(raw, 20, 13)),
+                    ..none
+                }
+            }
+            Format::FixedPoint => {
+                let amount = 64 - field(raw, 15, 10) as u8;
+                // The point is in the integer, or at one of its ends.
+                if amount > op.width().bits() {
+                    return None;
+                }
+                Self {
+                    rd,
+                    rn,
+                    amount,
+                    ..none
+                }
+            }
+            Format::FromUpper | Format::ToUpper => Self { rd, rn, ..none },
         })
     }
 

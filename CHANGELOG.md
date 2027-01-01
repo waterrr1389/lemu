@@ -15,8 +15,11 @@ may change the interface.
   V31, each as two halves of 64 bits, `v0.lo` and `v0.hi`, FPCR and FPSR, and the
   loads and stores of one vector register or two and of structures in up to four (`LD1`
   to `LD4`, `ST1` to `ST4`, `LD1R` to `LD4R`), and traps their use as `CPACR_EL1`
-  says; the other instructions of floating point and vectors are UNDEFINED. It has up to eight cores, which
-  take turns as harts of RISC-V do. `Computer` and everything written against it,
+  says. It has scalar floating point in single and double precision, with conversions
+  from and to half precision: arithmetic, comparison, selection, conversion, rounding,
+  immediates and moves, which obey FPCR and set the flags of FPSR. The instructions of
+  Advanced SIMD that compute are UNDEFINED. It has up to eight cores, which take turns
+  as harts of RISC-V do. `Computer` and everything written against it,
   such as history, work with it.
 - Its board `virt` has a GICv2 interrupt controller, a PL011 serial line, places for
   virtio disks, a devicetree, PSCI over `HVC`, by which a program starts the other

@@ -3,12 +3,12 @@
 
 use super::{
     inst::{
-        Alu, Barrier, Format, Inst, Jump, Lanes, Mode, Modifier, Op, Other, Rest, Second, Shift,
-        Update, Width,
+        Alu, Barrier, Float, Format, Inst, Jump, Lanes, Mode, Modifier, Op, Other, Rest, Second,
+        Shift, Update, Width,
     },
     sysreg,
 };
-use crate::Asm;
+use crate::{Asm, float};
 
 /// The instruction `raw` at address `pc`, or its bytes as data if there is no
 /// such instruction. `name` may give a name to the destination of a branch,
@@ -247,6 +247,19 @@ fn vector(number: u8, size: u8) -> String {
     format!("{}{number}", names[size.trailing_zeros() as usize])
 }
 
+/// A number for floating point with 18 digits behind the point.
+fn decimal(format: float::Format, bits: u64) -> String {
+    let value = match format {
+        float::Format::Double => f64::from_bits(bits),
+        // No immediate is a half.
+        float::Format::Half | float::Format::Single => f32::from_bits(bits as u32).into(),
+    };
+    let text = format!("{value:.18e}");
+    let (digits, exponent) = text.split_once('e').expect("it has an exponent");
+    let exponent: i32 = exponent.parse().expect("it is a number");
+    format!("{digits}e{exponent:+03}")
+}
+
 /// A kind of prefetch, in whose place a load has its register.
 fn prefetch(number: u8) -> String {
     let kind = ["pld", "pli", "pst"].get(usize::from(number >> 3));
@@ -308,6 +321,16 @@ impl Inst {
             _ => m,
         };
         let name = |sp| if sp { pointer } else { register };
+        if let Op::Float(float) = self.op {
+            let numbers = [self.rd, self.rn, self.rm, self.ra].into_iter();
+            let mut names = numbers
+                .zip(float.numbers())
+                .map(|(i, number)| match number {
+                    Some(format) => vector(i, format.size()),
+                    None => register(i, d),
+                });
+            return std::array::from_fn(|_| names.next().expect("there are four"));
+        }
         let (rd, ra) = match self.op {
             Op::LoadVector { size, .. }
             | Op::StoreVector { size, .. }
@@ -486,6 +509,17 @@ impl Inst {
                     (true, _) => format!("{registers}, [{rn}], {rm}"),
                 }
             }
+            Format::Compare => format!("{rn}, {rm}"),
+            Format::CompareZero => format!("{rn}, #0.0"),
+            Format::FloatImmediate => {
+                let Op::Float(Float::Constant(format)) = self.op else {
+                    unreachable!("the row has this format");
+                };
+                format!("{rd}, #{}", decimal(format, imm))
+            }
+            Format::FixedPoint => format!("{rd}, {rn}, #{amount}"),
+            Format::FromUpper => format!("{rd}, v{}.d[1]", self.rn),
+            Format::ToUpper => format!("v{}.d[1], {rn}", self.rd),
         };
         format!("{} {operands}", encoding.name)
     }
@@ -692,6 +726,15 @@ mod tests {
             (0x4cdf_005d, "ld4 {v29.16b-v0.16b}, [x2], #64"),
             (0x4d40_0401, "ld1 {v1.b}[9], [x0]"),
             (0x4de1_cc02, "ld2r {v2.2d-v3.2d}, [x0], x1"),
+            (0x1e78_3000, "fmov d0, #-1.328125000000000000e-01"),
+            (0x1e67_f01f, "fmov d31, #3.100000000000000000e+01"),
+            (0x1e25_2028, "fcmp s1, #0.0"),
+            (0x1e22_0435, "fccmpe s1, s2, #0x5, eq"),
+            (0x1e58_8020, "fcvtzs w0, d1, #32"),
+            (0x9eae_0020, "fmov x0, v1.d[1]"),
+            (0x9eaf_03e0, "fmov v0.d[1], xzr"),
+            (0x1e23_c020, "fcvt h0, s1"),
+            (0x1f22_8c3f, "fnmsub s31, s1, s2, s3"),
             (0x1000_0060, "adr x0, 0x8000000c"),
             (0xb000_0001, "adrp x1, 0x80001000"),
             (0x5800_0042, "ldr x2, 0x80000008"),

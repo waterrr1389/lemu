@@ -1,12 +1,13 @@
 //! Random programs, made so that most of their instructions complete.
 
 use crate::{
+    numbers::random_half,
     random::Random,
     space::{Space, translated},
 };
 use lemu::aarch64::{
     Machine,
-    inst::{Exception, Inst, Mode, Op, Structure, TABLE},
+    inst::{Arithmetic, Exception, Float, Format, Inst, Mode, Op, Structure, TABLE, Width},
 };
 
 /// Where a program is loaded, out of the way of what QEMU puts into RAM.
@@ -345,6 +346,8 @@ pub fn is_unpredictable(raw: u32, inst: &Inst) -> bool {
             second || rm == rd || rm == rn && rn != 31
         }
         Op::MultiplyHigh { .. } => no_second,
+        // Bits that should be 0, where the comparison of two registers has the second one.
+        Op::Float(Float::Compare { zero: true, .. }) => raw >> 16 & 31 != 0,
         _ => false,
     }
 }
@@ -421,7 +424,7 @@ pub struct Vectors {
 impl Vectors {
     pub fn random(random: &mut Random) -> Self {
         Self {
-            halves: std::array::from_fn(|_| [random.value(), random.value()]),
+            halves: std::array::from_fn(|_| [random_half(random), random_half(random)]),
             fpcr: random.next() & FPCR_BITS,
             fpsr: random.next() & FPSR_BITS,
         }
@@ -433,6 +436,14 @@ impl Vectors {
         }
         assert!(machine.set_control(FPCR, self.fpcr));
         assert!(machine.set_control(FPSR, self.fpsr));
+    }
+}
+
+/// 8 bytes of data, for registers of both kinds.
+pub fn random_data(random: &mut Random) -> u64 {
+    match random.one_in(2) {
+        true => random_half(random),
+        false => random.value(),
     }
 }
 
@@ -497,7 +508,14 @@ impl Writer<'_> {
         if random.one_in(40) {
             return noise;
         }
-        let row = random.pick(&TABLE.iter().collect::<Vec<_>>());
+        // Few numbers are zero, and only a division has a flag for that.
+        let is_division = |op: Op| match op {
+            Op::Float(Float::Arithmetic { f, .. }) => f == Arithmetic::Div,
+            _ => false,
+        };
+        let divides = random.one_in(100);
+        let rows = TABLE.iter().filter(|row| !divides || is_division(row.op));
+        let row = random.pick(&rows.collect::<Vec<_>>());
         // Most programs should not only consist of exceptions.
         if matches!(row.op, Op::Exception(_)) && !random.one_in(4) {
             return self.any_instruction();
@@ -544,21 +562,34 @@ impl Writer<'_> {
                 | Op::System
         );
         // Its registers are of another kind than those with a purpose.
-        let is_for_vectors = matches!(
-            row.op,
+        let is_for_vectors = match row.op {
             Op::LoadVector { .. }
-                | Op::StoreVector { .. }
-                | Op::LoadVectorPair { .. }
-                | Op::StoreVectorPair { .. }
-                | Op::LoadStructure(_)
-                | Op::StoreStructure(_)
-        );
+            | Op::StoreVector { .. }
+            | Op::LoadVectorPair { .. }
+            | Op::StoreVectorPair { .. }
+            | Op::LoadStructure(_)
+            | Op::StoreStructure(_) => true,
+            Op::Float(float) => float.numbers()[0].is_some(),
+            _ => false,
+        };
         let destination = row.mask & 31 == 0 && !reads_only && !is_for_vectors;
         if destination {
             put(0, 5, plain(rd));
         }
         if loads {
             put(10, 5, plain(rt2));
+        }
+        // Most results stay out of the lower registers, where most operands come from.
+        // Otherwise all registers would soon have NaNs and other usual results.
+        if matches!(row.op, Op::Float(_)) {
+            if is_for_vectors && !random.one_in(4) {
+                put(0, 5, rd | 16);
+            }
+            // A part of an immediate is in the same place.
+            if row.format != Format::FloatImmediate && !random.one_in(4) {
+                put(5, 5, noise >> 5 & 15);
+                put(16, 5, noise >> 16 & 15);
+            }
         }
         let pointer = random.pick(&POINTERS);
         let mut memory = |mode: Mode, size: u8, scaled: bool, pair: bool| {
@@ -585,7 +616,7 @@ impl Writer<'_> {
                 }
             }
         };
-        let scaled = row.format == lemu::aarch64::inst::Format::Scaled;
+        let scaled = row.format == Format::Scaled;
         match row.op {
             Op::Load { size, mode, .. }
             | Op::Store { size, mode, .. }
@@ -642,6 +673,16 @@ impl Writer<'_> {
             }
             Op::Atomic { .. } => put(5, 5, pointer),
             Op::MultiplyHigh { .. } => put(10, 5, 31),
+            Op::Float(Float::Compare { zero: true, .. }) => put(16, 5, 0),
+            // The binary point is not below 32 bits.
+            Op::Float(
+                Float::ToInteger {
+                    width: Width::W, ..
+                }
+                | Float::FromInteger {
+                    width: Width::W, ..
+                },
+            ) if row.format == Format::FixedPoint => put(15, 1, 1),
             Op::Branch { .. } => put(0, 26, (random.below(64) as u32).wrapping_sub(16)),
             Op::BranchIf | Op::BranchOnZero { .. } => {
                 put(5, 19, (random.below(64) as u32).wrapping_sub(16));
@@ -684,7 +725,7 @@ impl Writer<'_> {
         let (random, space) = (&mut *self.random, &mut self.space);
         let pointer = random.pick(&POINTERS);
         let register = |random: &mut Random| random.below(16) as u32;
-        match random.below(if space.is_translated() { 16 } else { 9 }) {
+        match random.below(if space.is_translated() { 19 } else { 12 }) {
             // Change what the processor does.
             0 | 1 => {
                 let writable = CONTROLS.iter().filter(|control| control.value.is_some());
@@ -733,9 +774,9 @@ impl Writer<'_> {
                 code.push(store);
                 code
             }
-            // Read or write the state of floating point, mostly at EL0, where programs
-            // are seldom for long.
-            5 => {
+            // Use floating point and vectors, mostly at EL0, where programs are seldom for
+            // long.
+            5 | 6 => {
                 let number = random.pick(&[FPCR, FPSR]);
                 let value = super::control(number).unwrap().value.unwrap()(space, random);
                 let state = random_state(random) & !0x10_000f | random.pick(&[0, 0, 5]);
@@ -746,19 +787,30 @@ impl Writer<'_> {
                     0x1000_0072, // adr x18, at + 24
                     msr(ELR, 18),
                     0xd69f_03e0, // eret
-                    match self.random.one_in(2) {
-                        true => msr(number, 16),
-                        false => msr(number, register(self.random)) | 1 << 21,
-                    },
                 ]);
+                code.push(match self.random.below(6) {
+                    0 | 1 => msr(number, 16),
+                    2 | 3 => msr(number, register(self.random)) | 1 << 21,
+                    kind => loop {
+                        let raw = self.instruction();
+                        let fits = match Inst::decode(raw).map(|inst| inst.op) {
+                            Some(Op::Float(_)) => kind == 4,
+                            Some(Op::LoadVector { .. } | Op::StoreVector { .. }) => kind == 5,
+                            _ => false,
+                        };
+                        if fits {
+                            break raw;
+                        }
+                    },
+                });
                 code
             }
             // Accesses with an address of their own each: a base that a structure has moved is
             // often not aligned for what follows. Atomic instructions always need that, and
             // only one model has them. Behind the end of the data is no page, so a structure
             // there faults in its first element or in a later one.
-            kind @ (6 | 7) => {
-                let is_atomic = kind == 7 && self.model == Model::A76;
+            kind @ 7..=10 => {
+                let is_atomic = kind >= 9 && self.model == Model::A76;
                 let mut code = vec![];
                 for at in [at, at + 8, at + 16] {
                     let pointer = self.random.pick(&POINTERS[..4]);
@@ -786,7 +838,7 @@ impl Writer<'_> {
                 code
             }
             // Change an entry of a page table.
-            9..=11 => {
+            12..=14 => {
                 let Some((addr, value)) = space.change(random) else {
                     return vec![self.instruction()];
                 };
@@ -799,7 +851,7 @@ impl Writer<'_> {
                 code
             }
             // Go on elsewhere, or with other data.
-            12 | 13 => {
+            15 | 16 => {
                 let register = random.pick(&[19, 20, 21, 22, 25, 26, 30, 31]);
                 let addr = match register {
                     31 => space.some_data(random),
@@ -814,7 +866,7 @@ impl Writer<'_> {
                 }
             }
             // Ask what an address stands for.
-            14 => {
+            17 => {
                 let operation = AT + random.below(4) as u16;
                 let asked = random.pick(&POINTERS[..4]);
                 vec![msr(operation, asked), msr(PAR, register(random)) | 1 << 21]
@@ -887,7 +939,7 @@ impl Program {
         let mut at = CODE;
         while at < CODE + CODE_SIZE {
             // Page tables need more changes until everything about them was seen.
-            let rate = if writer.space.is_translated() { 8 } else { 16 };
+            let rate = if writer.space.is_translated() { 7 } else { 14 };
             let code = if writer.random.one_in(rate) && at + 28 <= CODE + CODE_SIZE {
                 writer.group(at)
             } else {
@@ -899,7 +951,7 @@ impl Program {
             }
         }
         for at in (0..DATA_SIZE).step_by(8) {
-            let value = writer.random.value();
+            let value = random_data(writer.random);
             writer.put(DATA + at, &value.to_le_bytes());
         }
         let Writer {

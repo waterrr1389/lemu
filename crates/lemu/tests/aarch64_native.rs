@@ -19,6 +19,10 @@
 //!
 //! `LEMU_ROUNDS` sets how many programs run, `LEMU_SEED` which.
 
+// What a comparison has to have seen of numbers is more in the one with QEMU.
+#[allow(dead_code)]
+#[path = "aarch64_lockstep/numbers.rs"]
+mod numbers;
 // The generator has parts for exceptions, page tables and QEMU, which have no use here.
 #[allow(dead_code)]
 #[path = "aarch64_lockstep/program.rs"]
@@ -37,9 +41,10 @@ use lemu::{
     },
 };
 // The generator expects `Model` and `control` here, as in the comparison with QEMU.
+use numbers::{Happened, clears_status};
 use program::{
     BASE, CODE, CODE_SIZE, DATA, DATA_SIZE, FPCR, FPCR_BITS, FPSR, FPSR_BITS, Model, SIZE, TABLES,
-    Vectors, control, is_unpredictable, random_instruction,
+    Vectors, control, is_unpredictable, random_data, random_instruction,
 };
 use random::Random;
 use space::Space;
@@ -241,7 +246,7 @@ fn some_program(random: &mut Random, features: Features) -> Machine {
         assert!(machine.write(at, &raw.to_le_bytes()));
     }
     for at in (DATA_AT..END).step_by(8) {
-        assert!(machine.write(at, &random.value().to_le_bytes()));
+        assert!(machine.write(at, &random_data(random).to_le_bytes()));
     }
     for index in 0..32 {
         machine.set_register(index, first_value(random, index));
@@ -315,6 +320,8 @@ struct Counts {
     attempted: usize,
     /// How often each row of the table completed.
     completed: Vec<usize>,
+    /// What the instructions did that compute with numbers.
+    happened: Happened,
     faults: BTreeMap<Kind, usize>,
     /// How often a rule kept an instruction from the processor.
     rules: BTreeMap<Rule, usize>,
@@ -325,6 +332,7 @@ impl Counts {
         Self {
             attempted: 0,
             completed: vec![0; TABLE.len()],
+            happened: Happened::default(),
             faults: BTreeMap::new(),
             rules: BTreeMap::from(RULES.map(|rule| (rule, 0))),
         }
@@ -335,6 +343,7 @@ impl Counts {
         for (sum, count) in self.completed.iter_mut().zip(&other.completed) {
             *sum += count;
         }
+        self.happened.add(&other.happened);
         for (&kind, count) in &other.faults {
             *self.faults.entry(kind).or_default() += count;
         }
@@ -426,19 +435,32 @@ impl Round {
         }
     }
 
-    /// Takes bits out of the register that the next instruction writes to `FPCR` or `FPSR`
+    /// The next instruction, if there is one.
+    fn upcoming(&self) -> Option<Inst> {
+        let mut word = [0; 4];
+        let pc = self.machine.pc();
+        let is_code = (CODE_AT..DATA_AT).contains(&pc) && self.machine.read(pc, &mut word);
+        Inst::decode(u32::from_le_bytes(word)).filter(|_| is_code)
+    }
+
+    /// Changes our machine for the sake of the next instruction. Whether it did, so that the
+    /// processor needs its registers again.
+    fn prepare(&mut self) -> bool {
+        let Some(inst) = self.upcoming() else {
+            return false;
+        };
+        let clears = clears_status(&mut self.random, &inst);
+        if clears {
+            self.machine.set_control(FPSR, 0);
+        }
+        self.clean_source(&inst) || clears
+    }
+
+    /// Takes bits out of the register that an instruction writes to `FPCR` or `FPSR`
     /// which only processors with later or optional features keep, and which would change
     /// what follows: `FZ16`, `AH`, `FIZ`, `NEP`, `EBF`, `Len`, `Stride` and enabled traps;
     /// N, Z, C and V for AArch32. Whether there were any.
-    fn clean_source(&mut self) -> bool {
-        let mut word = [0; 4];
-        let pc = self.machine.pc();
-        if !(CODE_AT..DATA_AT).contains(&pc) || !self.machine.read(pc, &mut word) {
-            return false;
-        }
-        let Some(inst) = Inst::decode(u32::from_le_bytes(word)) else {
-            return false;
-        };
+    fn clean_source(&mut self, inst: &Inst) -> bool {
         let bits = match (inst.op, inst.imm as u16) {
             (Op::WriteControl, FPCR) => FPCR_BITS,
             (Op::WriteControl, FPSR) => FPSR_BITS,
@@ -457,6 +479,9 @@ impl Round {
     /// our machine is already where both go on.
     fn attempt(&mut self) -> Result<Option<Made>, Failure> {
         let pc = self.machine.pc();
+        let computes = |inst: Inst| matches!(inst.op, Op::Float(_));
+        let before = self.upcoming().is_some_and(computes);
+        let before = before.then(|| self.machine.clone());
         let mut last = Last::default();
         let stop = self.machine.run_with(1, &mut last);
         self.counts.attempted += 1;
@@ -475,7 +500,11 @@ impl Round {
         let trap = match stop {
             Stop::Limit => {
                 self.history.push(line);
-                let encoding = inst.expect("it was executed").encoding();
+                let inst = inst.expect("it was executed");
+                if let Some(before) = before {
+                    self.counts.happened.count(&before, &self.machine, &inst);
+                }
+                let encoding = inst.encoding();
                 let row = TABLE.iter().position(|row| std::ptr::eq(row, encoding));
                 self.counts.completed[row.expect("it is a row of the table")] += 1;
                 return Ok(Some(made));
@@ -638,7 +667,7 @@ fn programs_reach_every_instruction() {
     for seed in 1..=200 {
         let mut round = Round::new(seed, features);
         for _ in 0..STEPS {
-            round.clean_source();
+            round.prepare();
             match round.attempt() {
                 Ok(Some(made)) if made.fault.is_some() => round.go_on(),
                 Ok(_) => {}
@@ -648,6 +677,7 @@ fn programs_reach_every_instruction() {
         counts.add(&round.counts);
     }
     println!("{:?}, not executed: {:?}", counts.faults, counts.rules);
+    println!("flags of FPSR: {:?}", counts.happened.flags());
     let rare = counts.rare(features, 10);
     assert!(rare.is_empty(), "seldom completed:\n{}", rare.join("\n"));
     let percentage = counts.percentage();
@@ -868,7 +898,7 @@ mod native {
         /// One step of both. `change` may change our machine between its step and the
         /// comparison.
         fn step(&mut self, change: impl FnOnce(&mut Machine, &Made)) -> Result<(), Failure> {
-            if self.round.clean_source() {
+            if self.round.prepare() {
                 self.follow();
             }
             let Some(made) = self.round.attempt()? else {
@@ -1010,6 +1040,8 @@ mod native {
         );
         println!("not executed: {:?}", counts.rules);
         println!("signals: {:?}", counts.faults);
+        let flags = counts.happened.flags();
+        println!("flags of FPSR: {flags:?}");
         let able = TABLE.iter().zip(&counts.completed);
         let able = able.filter(|(row, _)| can_complete(row.op, features));
         println!(
@@ -1025,6 +1057,8 @@ mod native {
         }
         let rare = counts.rare(features, 20);
         assert!(rare.is_empty(), "seldom completed:\n{}", rare.join("\n"));
+        let rare = numbers::rare(&flags, 20);
+        assert!(rare.is_empty(), "seldom set:\n{}", rare.join("\n"));
         assert!(percentage >= 80);
         for kind in [
             Kind::Fetch,

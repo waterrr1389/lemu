@@ -35,6 +35,15 @@ CLASSES = {
     "asisdlsep",
     "asisdlso",
     "asisdlsop",
+    "floatdp1",
+    "floatdp2",
+    "floatdp3",
+    "floatcmp",
+    "floatccmp",
+    "floatsel",
+    "floatimm",
+    "float2int",
+    "float2fix",
 }
 
 EVERYTHING = (0, 0)

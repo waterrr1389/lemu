@@ -231,6 +231,10 @@ fn floating_point_and_vectors_are_trapped_as_fpen_says() {
         0x6d40_0420,     // ldp d0, d1, [x1]
         0xd53b_4400,     // mrs x0, fpcr
         0xd51b_4420,     // msr fpsr, x0
+        0x1e62_2820,     // fadd d0, d1, d2
+        0x1e22_2020,     // fcmp s1, s2
+        0x1e26_0020,     // fmov w0, s1
+        0x1e6e_1000,     // fmov d0, #1.0
     ];
     for (mode, fpen, allowed) in [
         (El0, 0b00, false),
@@ -285,6 +289,7 @@ fn an_undefined_instruction_comes_before_the_trap_and_the_stack_pointer_after_it
         (0x0c40_8c20, 0, 0x0200_0000), // ld2 {v0.1d-v1.1d}, [x1], which is reserved
         (0x4c40_07e1, 0, NO_VECTORS),  // ld4 {v1.8h-v4.8h}, [sp]
         (0x4c40_07e1, FPEN, 0x9a00_0000),
+        (0x1e02_7c00, 0, 0x0200_0000), // scvtf s0, w0 with a reserved scale
     ] {
         let mut machine = machine(El1h, &[raw]);
         machine.set("cpacr_el1", fpen);
@@ -635,6 +640,179 @@ fn a_structure_whose_last_element_faults_changes_nothing() {
             assert_eq!(values.0, values.1, "register {register} after {raw:#x}");
         }
         assert_eq!(machine.differing(&before), [], "{raw:#x}");
+    }
+}
+
+// Bits of FPCR.
+const AHP: u64 = 1 << 26;
+const DN: u64 = 1 << 25;
+const FZ: u64 = 1 << 24;
+const TO_LARGER: u64 = 1 << 22;
+const TO_SMALLER: u64 = 2 << 22;
+const TO_ZERO: u64 = 3 << 22;
+// Bits of FPSR.
+const IOC: u64 = 1;
+const OFC: u64 = 1 << 2;
+const UFC: u64 = 1 << 3;
+const IXC: u64 = 1 << 4;
+const IDC: u64 = 1 << 7;
+
+const X0: u8 = 0;
+const X1: u8 = 1;
+const V0: u8 = 32;
+const V1: u8 = 34;
+const V1_HI: u8 = 35;
+const V2: u8 = 36;
+const V3: u8 = 38;
+
+/// The bits of a single in a register. What is above must not matter.
+const fn single(bits: u32) -> u64 {
+    0xdead_beef << 32 | bits as u64
+}
+
+const fn s(value: f32) -> u64 {
+    single(value.to_bits())
+}
+
+const fn d(value: f64) -> u64 {
+    value.to_bits()
+}
+
+/// An instruction, the registers that it reads, FPCR, the register that it changes with
+/// its value, and FPSR. Of a vector register that is the low half; the high one is 0.
+type Computation = (u32, &'static [(u8, u64)], u64, (u8, u64), u64);
+/// The values follow from Arm's pseudocode, such as `FPRoundBase`, `FPProcessNaNs`,
+/// `FPMulAdd`, `FPConvert`, `FPRoundInt`, `FPToFixed` and `FixedToFP`.
+#[rustfmt::skip]
+const COMPUTATIONS: &[Computation] = &[
+    // fdiv s0, s1, s2
+    (0x1e22_1820, &[(V1, s(1.0)), (V2, s(3.0))], 0, (V0, 0x3eaa_aaab), IXC),
+    (0x1e22_1820, &[(V1, s(1.0)), (V2, s(3.0))], TO_LARGER, (V0, 0x3eaa_aaab), IXC),
+    (0x1e22_1820, &[(V1, s(1.0)), (V2, s(3.0))], TO_SMALLER, (V0, 0x3eaa_aaaa), IXC),
+    (0x1e22_1820, &[(V1, s(1.0)), (V2, s(3.0))], TO_ZERO, (V0, 0x3eaa_aaaa), IXC),
+    // fsub d0, d1, d2
+    (0x1e62_3820, &[(V1, d(1.0)), (V2, d(1.0))], TO_SMALLER, (V0, 1 << 63), 0),
+    // fmul s0, s1, s2
+    (0x1e22_0820, &[(V1, single(1)), (V2, s(1.0))], FZ, (V0, 0), IDC),
+    (0x1e22_0820, &[(V1, single(0x0080_0000)), (V2, s(0.5))], FZ, (V0, 0), UFC),
+    (0x1e22_0820, &[(V1, single(0x0080_0000)), (V2, s(0.5))], 0, (V0, 0x0040_0000), 0),
+    // fnmul s0, s1, s2
+    (0x1e22_8820, &[(V1, single(0x7fc0_0022)), (V2, s(3.0))], DN, (V0, 0xffc0_0000), 0),
+    // fmadd, fmsub, fnmadd and fnmsub s0, s1, s2, s3
+    (0x1f02_0c20, &[(V1, s(2.0)), (V2, s(3.0)), (V3, s(1.0))], 0, (V0, 0x40e0_0000), 0),
+    (0x1f02_8c20, &[(V1, s(2.0)), (V2, s(3.0)), (V3, s(1.0))], 0, (V0, 0xc0a0_0000), 0),
+    (0x1f22_0c20, &[(V1, s(2.0)), (V2, s(3.0)), (V3, s(1.0))], 0, (V0, 0xc0e0_0000), 0),
+    (0x1f22_8c20, &[(V1, s(2.0)), (V2, s(3.0)), (V3, s(1.0))], 0, (V0, 0x40a0_0000), 0),
+    (0x1f02_8c20, &[(V1, single(0x7fc0_0022)), (V2, s(3.0)), (V3, s(1.0))], 0, (V0, 0xffc0_0022), 0),
+    // fmax and fmaxnm s0, s1, s2
+    (0x1e22_4820, &[(V1, single(0x7fc0_0001)), (V2, s(1.0))], 0, (V0, 0x7fc0_0001), 0),
+    (0x1e22_6820, &[(V1, single(0x7fc0_0001)), (V2, s(1.0))], 0, (V0, 0x3f80_0000), 0),
+    // fabs s0, s1
+    (0x1e20_c020, &[(V1, single(0xff80_0001))], FZ | DN, (V0, 0x7f80_0001), 0),
+    // fsqrt d0, d1
+    (0x1e61_c020, &[(V1, d(-1.0))], 0, (V0, 0x7ff8_0000_0000_0000), IOC),
+    // frintx, frinti and frinta d0, d1
+    (0x1e67_4020, &[(V1, d(2.5))], 0, (V0, d(2.0)), IXC),
+    (0x1e67_c020, &[(V1, d(2.5))], TO_LARGER, (V0, d(3.0)), 0),
+    (0x1e66_4020, &[(V1, d(2.5))], 0, (V0, d(3.0)), 0),
+    // fcvt h0, s1
+    (0x1e23_c020, &[(V1, s(65536.0))], 0, (V0, 0x7c00), OFC | IXC),
+    (0x1e23_c020, &[(V1, s(65536.0))], AHP, (V0, 0x7c00), 0),
+    // fcvt s0, h1
+    (0x1ee2_4020, &[(V1, single(0xffff_7c00))], AHP, (V0, 0x4780_0000), 0),
+    (0x1ee2_4020, &[(V1, single(0xffff_0001))], FZ, (V0, 0x3380_0000), 0),
+    // fcvtas and fcvtzs w0, s1
+    (0x1e24_0020, &[(V1, s(-2.5))], 0, (X0, 0xffff_fffd), IXC),
+    (0x1e38_0020, &[(V1, s(-3e9))], 0, (X0, 0x8000_0000), IOC),
+    // fcvtzs w0, d1, #32
+    (0x1e58_8020, &[(V1, d(0.5))], 0, (X0, 0x7fff_ffff), IOC),
+    // scvtf d0, x1, #64
+    (0x9e42_0020, &[(X1, 1 << 63)], 0, (V0, d(-0.5)), 0),
+    // ucvtf s0, w1
+    (0x1e23_0020, &[(X1, 0xdead_beef_ffff_ffff)], 0, (V0, 0x4f80_0000), IXC),
+    // fmov s0, s1
+    (0x1e20_4020, &[(V1, 0xdead_beef_1234_5678)], 0, (V0, 0x1234_5678), 0),
+    // fmov d0, #-0.1328125
+    (0x1e78_3000, &[], 0, (V0, 0xbfc1_0000_0000_0000), 0),
+    // fmov x0, v1.d[1]
+    (0x9eae_0020, &[(V1_HI, 5)], 0, (X0, 5), 0),
+];
+
+/// A machine that may compute and is about to execute these instructions. The first
+/// registers of both kinds have ones in all bits.
+fn computer(program: &[u32], operands: &[(u8, u64)], fpcr: u64) -> Machine {
+    let mut machine = machine(El1h, program);
+    machine.set("cpacr_el1", FPEN);
+    machine.set("fpcr", fpcr);
+    for register in (0..4).chain(V0..V0 + 8) {
+        machine.set_register(register, u64::MAX);
+    }
+    for &(register, value) in operands {
+        machine.set_register(register, value);
+    }
+    machine
+}
+
+/// What an instruction has changed besides its address and FPSR, which has to be as
+/// expected.
+fn assert_changed(raw: u32, before: &Machine, changed: &[(u8, u64)], fpsr: u64) {
+    let mut machine = before.clone();
+    machine.step().unwrap();
+    let what = format!("{raw:#x} with FPCR {:#x}", before.get("fpcr"));
+    assert_eq!(machine.pc(), CODE + 4, "{what}");
+    for register in 0..96 {
+        let new = changed.iter().find(|change| change.0 == register);
+        let expected = new.map_or(before.register(register), |change| change.1);
+        let found = machine.register(register);
+        assert_eq!(
+            found, expected,
+            "register {register} after {what}: {found:#x}"
+        );
+    }
+    assert_eq!(machine.get("fpsr"), fpsr, "{what}");
+}
+
+#[test]
+fn a_computation_has_the_result_and_the_flags_of_arm() {
+    for &(raw, operands, fpcr, (register, value), fpsr) in COMPUTATIONS {
+        let before = computer(&[raw], operands, fpcr);
+        let changed = [(register, value), (V0 + 1, 0)];
+        let count = if register == V0 { 2 } else { 1 };
+        assert_changed(raw, &before, &changed[..count], fpsr);
+    }
+    // fmov v0.d[1], x1, which keeps the low half.
+    let before = computer(&[0x9eaf_0020], &[(X1, 7)], 0);
+    assert_changed(0x9eaf_0020, &before, &[(V0 + 1, 7)], 0);
+}
+
+#[test]
+fn a_comparison_sets_the_flags_and_no_register() {
+    const FCMP: u32 = 0x1e22_2020; // fcmp s1, s2
+    const FCMPE: u32 = 0x1e22_2030; // fcmpe s1, s2
+    const WITH_ZERO: u32 = 0x1e20_2028; // fcmp s1, #0.0
+    const IF_EQUAL: u32 = 0x1e22_0435; // fccmpe s1, s2, #5, eq
+    const QUIET: u64 = single(0x7fc0_0000);
+    const SIGNALING: u64 = single(0x7f80_0001);
+    const Z: u64 = 0b0100;
+    for (raw, a, b, fpcr, old, nzcv, fpsr) in [
+        (FCMP, s(1.0), s(2.0), 0, 0, 0b1000, 0),
+        (FCMP, s(-0.0), s(0.0), 0, 0, 0b0110, 0),
+        (FCMP, s(1.0), s(-2.0), 0, 0, 0b0010, 0),
+        (FCMP, QUIET, s(1.0), 0, 0, 0b0011, 0),
+        (FCMPE, QUIET, s(1.0), 0, 0, 0b0011, IOC),
+        (FCMP, s(1.0), SIGNALING, 0, 0, 0b0011, IOC),
+        (WITH_ZERO, single(1), 0, FZ, 0, 0b0110, IDC),
+        (WITH_ZERO, single(1), 0, 0, 0, 0b0010, 0),
+        // The bits of `Rm` should be 0 there, and make no difference.
+        (WITH_ZERO | 5 << 16, single(1), 0, FZ, 0, 0b0110, IDC),
+        (IF_EQUAL, SIGNALING, s(1.0), 0, 0, 5, 0),
+        (IF_EQUAL, SIGNALING, s(1.0), 0, Z, 0b0011, IOC),
+    ] {
+        let mut before = computer(&[raw], &[(V1, a), (V2, b)], fpcr);
+        before.set("nzcv", old << 28);
+        assert_changed(raw, &before, &[], fpsr);
+        before.step().unwrap();
+        assert_eq!(before.get("nzcv"), nzcv << 28, "{raw:#x} of {a:#x}, {b:#x}");
     }
 }
 
@@ -1145,6 +1323,118 @@ fn a_loaded_lane_leaves_the_others_as_they_were() {
             (high, Derivation::Computed(vec![byte, high])),
         ]
     );
+}
+
+#[test]
+fn only_a_step_that_sets_a_flag_of_fpsr_reports_it() {
+    const FDIV: u32 = 0x1e22_1820; // fdiv s0, s1, s2
+    let start = computer(&[FDIV; 2], &[(V1, s(1.0)), (V2, s(3.0))], 0);
+    let register = |index| Location::Register { hart: 0, index };
+    let control = |name| Location::Control {
+        hart: 0,
+        index: start.number(name),
+    };
+    let (fpcr, fpsr) = (control("fpcr"), control("fpsr"));
+    let operands = vec![register(V1), register(V2), fpcr];
+
+    let mut machine = start.clone();
+    for changes_fpsr in [true, false] {
+        let before = machine.clone();
+        let step = Step::take(&mut machine).unwrap();
+        let reported = changes_fpsr.then_some((start.number("fpsr"), IXC));
+        assert_eq!(step.controls, Vec::from_iter(reported));
+        let explanation = before.explain(&step, &|_| None);
+        assert_eq!(explanation.reads, [register(V1), register(V2), fpcr, fpsr]);
+        let status = [&operands[..], &[fpsr]].concat();
+        let status = changes_fpsr.then_some((fpsr, Derivation::Computed(status)));
+        let results = [
+            (register(V0), Derivation::Computed(operands.clone())),
+            (register(V0 + 1), Derivation::Constant),
+        ];
+        assert_eq!(
+            explanation.results,
+            Vec::from_iter(status.into_iter().chain(results))
+        );
+    }
+
+    let mut run = Execution::new(start);
+    assert_eq!(run.run(2), Stop::Limit);
+    let trace = Trace::new(run.recording(), 0..2, Arc::default()).unwrap();
+    for (location, step) in [(fpsr, 0), (register(V0), 1)] {
+        let written = Some(WrittenBy::Step(step));
+        assert_eq!(trace.last_write(location, trace.end()), written);
+        assert_eq!(run.recording().last_write(location, 2), written);
+    }
+}
+
+#[test]
+fn the_past_of_a_number_leads_through_registers_of_both_kinds() {
+    let program = [
+        0xfd40_0001, // ldr d1, [x0]
+        0x9e66_0022, // fmov x2, d1
+        0x9e67_0043, // fmov d3, x2
+        0xfd00_0023, // str d3, [x1]
+    ];
+    let mut start = machine(El1h, &program);
+    start.set("cpacr_el1", FPEN);
+    assert!(start.write(DATA, &7_u64.to_le_bytes()));
+    let mut run = Execution::new(start);
+    assert_eq!(run.run(4), Stop::Limit);
+    let memory = |addr| Location::Memory { addr, size: 8 };
+    let register = |index| Location::Register { hart: 0, index };
+    let trace = Trace::new(run.recording(), 0..4, Arc::default()).unwrap();
+    let path = trace.origin(memory(DATA + 0x80), trace.end());
+    let path: Vec<_> = path
+        .iter()
+        .map(|hop| (hop.location, hop.step, hop.value))
+        .collect();
+    assert_eq!(
+        path,
+        [
+            (memory(DATA + 0x80), Some(3), 7),
+            (register(V3), Some(2), 7),
+            (register(2), Some(1), 7),
+            (register(V1), Some(0), 7),
+            (memory(DATA), None, 7),
+        ]
+    );
+}
+
+#[test]
+fn a_moved_number_depends_on_nothing_else() {
+    let register = |index| Location::Register { hart: 0, index };
+    for (raw, reads, results) in [
+        // fmov v0.d[1], x1
+        (
+            0x9eaf_0020,
+            [X1, V0],
+            [
+                (V0, Derivation::Copy(register(V0))),
+                (V0 + 1, Derivation::Copy(register(X1))),
+            ],
+        ),
+        // fabs s0, s1
+        (
+            0x1e20_c020,
+            [V1, V1],
+            [
+                (V0, Derivation::Computed(vec![register(V1)])),
+                (V0 + 1, Derivation::Constant),
+            ],
+        ),
+    ] {
+        let before = computer(&[raw], &[], 0);
+        let step = Step::take(&mut before.clone()).unwrap();
+        let explanation = before.explain(&step, &|_| None);
+        let mut expected = reads.map(register).to_vec();
+        expected.dedup();
+        assert_eq!(explanation.reads, expected, "{raw:#x}");
+        assert_eq!(
+            explanation.results,
+            results.map(|(index, origin)| (register(index), origin)),
+            "{raw:#x}"
+        );
+    }
 }
 
 #[test]

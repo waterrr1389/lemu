@@ -16,6 +16,7 @@
 
 #[path = "../lockstep/gdb.rs"]
 mod gdb;
+mod numbers;
 mod program;
 mod qemu;
 #[path = "../lockstep/random.rs"]
@@ -31,6 +32,7 @@ use lemu::{
         inst::{Inst, Lanes, Mode, Op, Structure, TABLE},
     },
 };
+use numbers::{Happened, clears_status};
 use program::{
     BASE, CODE, CODE_SIZE, Control, Model, Program, SIZE, TABLES, TRANSLATION, WORDS_OF_SETUP,
     control,
@@ -254,12 +256,15 @@ fn width(inst: &Inst) -> u64 {
 
 /// The vector registers that an instruction names.
 fn named_vectors(inst: &Inst) -> impl Iterator<Item = u8> {
-    let count = match inst.op {
-        Op::LoadVector { .. } | Op::StoreVector { .. } => 1,
-        Op::LoadVectorPair { .. } | Op::StoreVectorPair { .. } => 2,
-        _ => 0,
+    let is_named = match inst.op {
+        Op::LoadVector { .. } | Op::StoreVector { .. } => [true, false, false, false],
+        Op::LoadVectorPair { .. } | Op::StoreVectorPair { .. } => [true, false, false, true],
+        Op::Float(float) => float.numbers().map(|number| number.is_some()),
+        _ => [false; 4],
     };
-    let registers = [inst.rd, inst.ra].into_iter().take(count);
+    let registers = [inst.rd, inst.rn, inst.rm, inst.ra].into_iter();
+    let registers = registers.zip(is_named).filter(|(_, is_named)| *is_named);
+    let registers = registers.map(|(register, _)| register);
     registers.chain(inst.structure_registers())
 }
 
@@ -312,6 +317,17 @@ enum Kind {
     Store,
 }
 
+/// Ways to use floating point and vectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Use {
+    /// `MRS` and `MSR` of `FPCR` and `FPSR`.
+    Control,
+    /// A load or store.
+    Memory,
+    /// An instruction with numbers in registers.
+    Numbers,
+}
+
 /// One program on both machines.
 struct Round<'a> {
     model: Model,
@@ -331,9 +347,11 @@ struct Counts {
     /// How often there were aborts, by the kind of access and the status.
     aborts: BTreeMap<(Kind, u64), usize>,
     /// How often floating point and vectors were used at an exception level, with a
-    /// value of `FPEN` in `CPACR_EL1`, by an access to memory or else by `MRS` and
-    /// `MSR`: trapped where that value says so, and completed where it does not.
-    uses: BTreeMap<(u8, u64, bool), usize>,
+    /// value of `FPEN` in `CPACR_EL1`: trapped where that value says so, and completed
+    /// where it does not.
+    uses: BTreeMap<(u8, u64, Use), usize>,
+    /// What the instructions did that compute with numbers.
+    happened: Happened,
     /// Aborts because an address of 16 bytes is only a multiple of 8.
     half_aligned: usize,
     /// How often each row that moves the base of a structure completed, by the size of
@@ -354,6 +372,7 @@ impl Counts {
             completed: vec![0; TABLE.len()],
             aborts: BTreeMap::new(),
             uses: BTreeMap::new(),
+            happened: Happened::default(),
             half_aligned: 0,
             moved: vec![[0; 2]; TABLE.len()],
             half_loaded: 0,
@@ -372,6 +391,7 @@ impl Counts {
         for (&case, count) in &other.uses {
             *self.uses.entry(case).or_default() += count;
         }
+        self.happened.add(&other.happened);
         self.half_aligned += other.half_aligned;
         let moved = self.moved.as_flattened_mut().iter_mut();
         for (sum, count) in moved.zip(other.moved.as_flattened()) {
@@ -603,10 +623,15 @@ impl<'a> Round<'a> {
             self.go_on_at(pc);
             return Ok(());
         }
-        if self.upcoming().is_none() {
+        let Some(upcoming) = self.upcoming() else {
             self.counts.skipped += 1;
             self.go_on_at(pc + 4);
             return Ok(());
+        };
+        let inst = Inst::decode(upcoming);
+        if inst.is_some_and(|inst| clears_status(&mut self.random, &inst)) {
+            assert!(self.machine.set_control(program::FPSR, 0));
+            self.qemu.set_fpsr(0);
         }
         let before = self.machine.clone();
         let mut last = Last::default();
@@ -717,12 +742,16 @@ impl<'a> Round<'a> {
 
     /// Counts uses of floating point and vectors, and what only they can cause.
     fn count_vectors(&mut self, before: &Machine, inst: &Inst, trap: Option<Trap>) {
-        let is_access = named_vectors(inst).next().is_some();
-        let is_control = matches!(inst.op, Op::ReadControl | Op::WriteControl)
-            && matches!(inst.imm as u16, program::FPCR | program::FPSR);
-        if !is_access && !is_control {
-            return;
-        }
+        let kind = match inst.op {
+            Op::ReadControl | Op::WriteControl
+                if matches!(inst.imm as u16, program::FPCR | program::FPSR) =>
+            {
+                Use::Control
+            }
+            Op::Float(_) => Use::Numbers,
+            _ if named_vectors(inst).next().is_some() => Use::Memory,
+            _ => return,
+        };
         let level = before.exception_level();
         let allowed = before.control(program::CPACR).unwrap() >> 20 & 3;
         let is_trapped = match allowed {
@@ -735,7 +764,7 @@ impl<'a> Round<'a> {
             None => !is_trapped,
         };
         if happened {
-            let case = (level, allowed, is_access);
+            let case = (level, allowed, kind);
             *self.counts.uses.entry(case).or_default() += 1;
         }
         let is_half_aligned = trap.is_some_and(|trap| {
@@ -753,6 +782,7 @@ impl<'a> Round<'a> {
             .position(|row| std::ptr::eq(row, inst.encoding()));
         let row = row.expect("it is a row of the table");
         self.counts.completed[row] += 1;
+        self.counts.happened.count(before, &self.machine, &inst);
         if inst.op.structure().is_some_and(|s| s.moves_base) {
             self.counts.moved[row][usize::from(inst.rm != 31)] += 1;
         }
@@ -1021,9 +1051,11 @@ fn random_programs() {
     }
     println!("aborts: {:x?}", counts.aborts);
     println!(
-        "uses of vectors by level, FPEN and access to memory: {:?}",
+        "uses of floating point and vectors by level and FPEN: {:?}",
         counts.uses
     );
+    let happened = [counts.happened.flags(), counts.happened.others()].concat();
+    println!("instructions with numbers: {happened:?}");
     println!(
         "aborts of 16 bytes at a multiple of 8: {}",
         counts.half_aligned
@@ -1052,6 +1084,10 @@ fn random_programs() {
     let rare: Vec<_> = rare
         .map(|(row, count)| format!("{} {:#010x}: {count}", row.name, row.bits))
         .collect();
+    let completed = TABLE.iter().zip(&counts.completed);
+    let least = completed.filter(|(row, _)| !may_be_rare(row.op));
+    let least = least.map(|(_, count)| count).min().unwrap();
+    println!("each row that can complete did so at least {least} times");
     assert!(rare.is_empty(), "seldom completed:\n{}", rare.join("\n"));
 
     let mut rare = vec![];
@@ -1065,16 +1101,17 @@ fn random_programs() {
     }
     for level in 0..2 {
         for allowed in 0..4 {
-            for is_access in [false, true] {
-                let case = (level, allowed, is_access);
+            for kind in [Use::Control, Use::Memory, Use::Numbers] {
+                let case = (level, allowed, kind);
                 let count = counts.uses.get(&case).copied().unwrap_or(0);
                 if rounds >= 1000 && count < 20 {
-                    rare.push(format!(
-                        "EL{level} with FPEN {allowed}, memory {is_access}: {count}"
-                    ));
+                    rare.push(format!("EL{level} with FPEN {allowed}, {kind:?}: {count}"));
                 }
             }
         }
+    }
+    if rounds >= 1000 {
+        rare.extend(numbers::rare(&happened, 20));
     }
     if rounds >= 1000 && counts.half_aligned < 20 {
         rare.push(format!(
