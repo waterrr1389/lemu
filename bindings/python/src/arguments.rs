@@ -7,7 +7,7 @@ use pyo3::{
 };
 use std::path::PathBuf;
 
-/// A program, as a path or as the contents of the file.
+/// A program, or what one is given, as a path or as the contents of the file.
 #[derive(FromPyObject)]
 pub enum File {
     Contents(Vec<u8>),

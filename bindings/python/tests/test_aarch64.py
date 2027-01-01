@@ -10,6 +10,14 @@ PROGRAMS = ROOT / "crates/lemu/tests/aarch64-programs"
 # Prints the sums that calls to `add` give, each through a system call, and ends
 # with the last one. The third call gets 10 where 9 is right.
 CALLS = PROGRAMS / "calls.elf"
+# Copies 16 bytes twice through V0, each time in `copy`, whose first instruction loads it.
+COPY = PROGRAMS / "copy.elf"
+FIRST = {"v0.lo": 0x1122334455667788, "v0.hi": 0x99AABBCCDDEEFF00}
+SECOND = {"v0.lo": 0x0123456789ABCDEF, "v0.hi": 0xFEDCBA9876543210}
+# Prints what a boot loader has passed on: for these two what `image.txt` has.
+KERNEL = PROGRAMS / "image.bin"
+INITRD = b"a text from the RAM disk\nand its last line\n"
+COMMAND_LINE = 'console=ttyAMA0 name="two words"'
 XV6 = ROOT / "crates/lemu/tests/aarch64-xv6"
 # The class of an exception, in bits 31 to 26 of its cause, that `SVC` has.
 SYSTEM_CALL = 0x15
@@ -77,6 +85,56 @@ def test_a_step_is_taken_back():
     assert machine != before
     assert machine.fork(at=machine.position - 1) == before
     assert machine.step_at(step.position) == step
+
+
+def test_a_step_over_a_load_of_a_vector_register_is_taken_back():
+    def halves(machine):
+        return {name: machine.registers[name] for name in FIRST}
+
+    machine = lemu.Machine(COPY)
+    for _ in range(2):
+        assert machine.run(code="copy").kind == "breakpoint"
+    assert halves(machine) == FIRST
+    before = copy.copy(machine)
+    step = machine.step()
+    assert step.text == "ldr q0, [x1]"
+    assert halves(machine) == SECOND == step.registers
+    earlier = machine.fork(at=machine.position - 1)
+    assert halves(earlier) == FIRST and earlier == before
+    write = machine.last_write("v0.hi")
+    assert (write.kind, write.position) == ("step", step.position)
+
+
+def test_a_kernel_gets_a_ram_disk_and_a_command_line(tmp_path):
+    def printed(machine):
+        stop = machine.run()
+        assert (stop.kind, stop.code) == ("ended", 0)
+        return machine.output
+
+    path = tmp_path / "initrd"
+    path.write_bytes(INITRD)
+    expected = (PROGRAMS / "image.txt").read_bytes()
+    for initrd in (INITRD, path, str(path)):
+        machine = lemu.Machine(KERNEL, initrd=initrd, append=COMMAND_LINE)
+        assert (machine.instruction_set, machine.board) == ("aarch64", "virt")
+        assert printed(machine) == expected
+        opened = lemu.Machine.open(machine.save())
+        assert opened == machine and opened.output == expected
+    alone = printed(lemu.Machine(KERNEL))
+    assert b"bootargs = none\n" in alone and b"no RAM disk\n" in alone
+
+
+def test_a_ram_disk_and_a_command_line_that_cannot_be_are_refused(tmp_path):
+    for program, options, message in [
+        (SYSTEM, {"board": "nemu", "initrd": INITRD}, "the board nemu takes no RAM disk"),
+        (SYSTEM, {"board": "nemu", "append": "x"}, "the board nemu takes no command line"),
+        (KERNEL, {"initrd": b""}, "the RAM disk is empty"),
+        (KERNEL, {"append": "a\0b"}, "a command line cannot have a NUL character"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            lemu.Machine(program, **options)
+    with pytest.raises(OSError, match="missing"):
+        lemu.Machine(KERNEL, initrd=tmp_path / "missing")
 
 
 def test_a_wrong_argument_is_followed_back_and_corrected():

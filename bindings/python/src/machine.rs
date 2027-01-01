@@ -74,7 +74,7 @@ impl Machine {
 impl Machine {
     #[new]
     #[pyo3(signature = (program, *, name=None, board=None, rv64=false, memory=None, disk=None,
-                        harts=1, turns=None, seed=None))]
+                        initrd=None, append=None, harts=1, turns=None, seed=None))]
     #[allow(clippy::too_many_arguments, reason = "Python names them")]
     fn new(
         program: File,
@@ -83,6 +83,8 @@ impl Machine {
         rv64: bool,
         memory: Option<u64>,
         disk: Option<File>,
+        initrd: Option<File>,
+        append: Option<String>,
         harts: u8,
         turns: Option<u32>,
         seed: Option<u64>,
@@ -100,6 +102,7 @@ impl Machine {
         };
         let file = program.read()?;
         let disk = disk.map(File::read).transpose()?;
+        let initrd = initrd.map(File::read).transpose()?;
         let name = name.unwrap_or(own_name);
         let program = Program::load(&name, &file).map_err(refuse)?;
         let has_disk = disk.is_some();
@@ -110,8 +113,8 @@ impl Machine {
             rv64,
             memory,
             disk,
-            initrd: None,
-            arguments: None,
+            initrd,
+            arguments: append,
             harts,
             turns,
         };

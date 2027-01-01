@@ -36,13 +36,20 @@ _Range = _Address | tuple[_Address, int]
 class Machine:
     """A computer that remembers its past.
 
-    `program` is the path of an ELF file for RISC-V or AArch64, or of a flat
-    image for RISC-V, or its contents. The kind of machine follows from it.
+    `program` is the path of an ELF file for RISC-V or AArch64, of the `Image`
+    of a Linux kernel for AArch64, or of a flat image for RISC-V, or its
+    contents. The kind of machine follows from it.
     Without a `board`, the one that a RISC-V program seems to be built for is
     taken; for AArch64 it is `virt`, and `virt-gicv3` is the same with a GICv3.
     A board of the other instruction set is refused. `disk` is what the disk of
     the board contains, which `virt` and `virt-gicv3` have a place for; the file
     itself is never changed. `rv64` makes a flat image a 64-bit program.
+
+    `initrd` is the RAM disk that a kernel for AArch64 finds in memory, a path or
+    its contents, and `append` its command line, such as "console=ttyAMA0". Any
+    program for AArch64 can have them, and the devicetree tells it of both.
+    ValueError for RISC-V, for an empty RAM disk, and for a command line with a
+    NUL character.
 
     A machine has 1 to 8 `harts`, which share its memory and take turns, one step
     at a time. `turns` is how many steps a turn has on average, 300 if not given.
@@ -62,6 +69,8 @@ class Machine:
         rv64: bool = False,
         memory: int | None = None,
         disk: str | PathLike[str] | bytes | None = None,
+        initrd: str | PathLike[str] | bytes | None = None,
+        append: str | None = None,
         harts: int = 1,
         turns: int | None = None,
         seed: int | None = None,

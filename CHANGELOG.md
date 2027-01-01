@@ -74,9 +74,11 @@ may change the interface.
   from its serial line.
 - The Python bindings take programs for AArch64 and saved executions of them.
   `lemu.Machine` makes the kind of machine that its program is for, for AArch64 on
-  the board `virt`, and `Machine.instruction_set` tells which: `riscv` or
-  `aarch64`. Of a machine for AArch64 the registers are `x0` to `x30`, `sp` and the
-  halves of the vector registers, `v0.lo` to `v31.hi`,
+  the board `virt`, or on `virt-gicv3` if `board` says so, and
+  `Machine.instruction_set` tells which: `riscv` or `aarch64`. The program can be a
+  kernel image, and `initrd` and `append` give it a RAM disk and a command line. Of a
+  machine for AArch64 the registers are `x0` to `x30`, `sp` and the
+  halves of the vector registers, `v0.lo` to `v31.hi`, as numbers of 64 bits,
   `controls` are its system registers by name, `Hart.privilege` is the exception
   level, and `send_interrupt` takes the number of a shared peripheral interrupt
   and no hart.
