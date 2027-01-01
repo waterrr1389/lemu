@@ -281,7 +281,7 @@ const WITHOUT_ROW: &[(&str, Without)] = &[
 
 #[test]
 fn the_table_has_the_encodings_of_arm() {
-    assert_eq!(ENCODINGS.len(), 1102);
+    assert_eq!(ENCODINGS.len(), 1215);
     let encoding = |name: &str| ENCODINGS.iter().find(|e| e.name == name).unwrap();
     for (name, why) in WITHOUT_ROW {
         let (mask, bits) = (encoding(name).mask, encoding(name).bits);
@@ -315,7 +315,7 @@ fn the_table_has_the_encodings_of_arm() {
         missing.is_empty() && extra.is_empty(),
         "missing: {missing:#?}\nextra: {extra:#?}"
     );
-    assert_eq!(TABLE.len(), 1034, "a row is there twice");
+    assert_eq!(TABLE.len(), 1147, "a row is there twice");
 }
 
 /// Every bitmask immediate by its fields `N:immr:imms`, made from what it means:
@@ -361,7 +361,7 @@ fn bitmask_immediates() {
 /// the manual says so elsewhere.
 struct Refusal {
     reason: &'static str,
-    /// Which encodings it is about, by a part of their names.
+    /// Which encodings it is about, by how their names begin, or end if that is with `_`.
     names: &'static [&'static str],
     refuses: fn(u32) -> bool,
 }
@@ -425,16 +425,17 @@ const REFUSALS: &[Refusal] = &[
     Refusal {
         reason: "binary point below an integer of 32 bits",
         names: &[
-            "CVTF_S32_float2fix",
-            "CVTF_D32_float2fix",
+            "SCVTF_S32_float2fix",
+            "SCVTF_D32_float2fix",
+            "UCVTF_S32_float2fix",
+            "UCVTF_D32_float2fix",
             "_32S_float2fix",
             "_32D_float2fix",
         ],
         refuses: |raw| field(raw, 15, 15) == 0,
     },
     // `decode_add_advsimd_aarch64_instrs_vector_arithmetic_binary_uniform_add_wrapping_single_simd`
-    // and its kin in the same. Where a name here is a part of another one, this is reserved
-    // there too.
+    // and its kin in the same.
     Refusal {
         reason: "a lane of 64 bits in a vector of 64",
         names: &[
@@ -570,9 +571,11 @@ const REFUSALS: &[Refusal] = &[
             "SQDMULL_asimddiff_L",
             "SQDMLAL_asimddiff_L",
             "SQDMLSL_asimddiff_L",
-            "_asisddiff_",
-            "_asimdelem_",
-            "_asisdelem_",
+            "_asisddiff_only",
+            "_asimdelem_L",
+            "_asimdelem_R",
+            "_asisdelem_L",
+            "_asisdelem_R",
         ],
         refuses: |raw| matches!(field(raw, 23, 22), 0 | 3),
     },
@@ -646,10 +649,10 @@ const REFUSALS: &[Refusal] = &[
         names: &["SMOV_asimdins_X_x", "UMOV_asimdins_W_w"],
         refuses: |raw| field(raw, 19, 16) == 8,
     },
-    // `decode_sshr_advsimd_…_simd` and its kin.
+    // `decode_sshr_advsimd_…_simd`, `decode_scvtf_advsimd_fix_…_simd` and their kin.
     Refusal {
-        reason: "a shift of a lane of 64 bits in a vector of 64",
-        names: &["_asimdshf_R"],
+        reason: "a shift or a conversion with fixed point of a lane of 64 bits in a vector of 64",
+        names: &["_asimdshf_R", "_asimdshf_C"],
         refuses: |raw| field(raw, 22, 22) == 1 && field(raw, 30, 30) == 0,
     },
     // `decode_shrn_advsimd_…`, `decode_sshll_advsimd_…` and their kin.
@@ -657,6 +660,83 @@ const REFUSALS: &[Refusal] = &[
         reason: "a shift between lanes of 64 bits and larger ones",
         names: &["_asimdshf_N", "_asimdshf_L", "_asisdshf_N"],
         refuses: |raw| field(raw, 22, 22) == 1,
+    },
+    // `decode_scvtf_advsimd_fix_…` and its kin. With 16 bits it is FEAT_FP16.
+    Refusal {
+        reason: "a conversion with fixed point of lanes that have neither 32 nor 64 bits",
+        names: &["_asimdshf_C", "_asisdshf_C"],
+        refuses: |raw| field(raw, 22, 21) == 0,
+    },
+    // `decode_fadd_advsimd_…_fp`, `decode_fabs_advsimd_…`, `decode_fmla_advsimd_elt_…_fp_simd`
+    // and their kin.
+    Refusal {
+        reason: "a number of 64 bits in a vector of 64",
+        names: &[
+            "FMAXNM_asimdsame_only",
+            "FMLA_asimdsame_only",
+            "FADD_asimdsame_only",
+            "FMULX_asimdsame_only",
+            "FCMEQ_asimdsame_only",
+            "FMAX_asimdsame_only",
+            "FRECPS_asimdsame_only",
+            "FMINNM_asimdsame_only",
+            "FMLS_asimdsame_only",
+            "FSUB_asimdsame_only",
+            "FMIN_asimdsame_only",
+            "FRSQRTS_asimdsame_only",
+            "FMAXNMP_asimdsame_only",
+            "FADDP_asimdsame_only",
+            "FMUL_asimdsame_only",
+            "FCMGE_asimdsame_only",
+            "FACGE_asimdsame_only",
+            "FMAXP_asimdsame_only",
+            "FDIV_asimdsame_only",
+            "FMINNMP_asimdsame_only",
+            "FABD_asimdsame_only",
+            "FCMGT_asimdsame_only",
+            "FACGT_asimdsame_only",
+            "FMINP_asimdsame_only",
+            "FRINTN_asimdmisc_R",
+            "FRINTM_asimdmisc_R",
+            "FCVTNS_asimdmisc_R",
+            "FCVTMS_asimdmisc_R",
+            "FCVTAS_asimdmisc_R",
+            "SCVTF_asimdmisc_R",
+            "FCMGT_asimdmisc_FZ",
+            "FCMEQ_asimdmisc_FZ",
+            "FCMLT_asimdmisc_FZ",
+            "FABS_asimdmisc_R",
+            "FRINTP_asimdmisc_R",
+            "FRINTZ_asimdmisc_R",
+            "FCVTPS_asimdmisc_R",
+            "FCVTZS_asimdmisc_R",
+            "FRECPE_asimdmisc_R",
+            "FRINTA_asimdmisc_R",
+            "FRINTX_asimdmisc_R",
+            "FCVTNU_asimdmisc_R",
+            "FCVTMU_asimdmisc_R",
+            "FCVTAU_asimdmisc_R",
+            "UCVTF_asimdmisc_R",
+            "FCMGE_asimdmisc_FZ",
+            "FCMLE_asimdmisc_FZ",
+            "FNEG_asimdmisc_R",
+            "FRINTI_asimdmisc_R",
+            "FCVTPU_asimdmisc_R",
+            "FCVTZU_asimdmisc_R",
+            "FRSQRTE_asimdmisc_R",
+            "FSQRT_asimdmisc_R",
+            "FMLA_asimdelem_R_SD",
+            "FMLS_asimdelem_R_SD",
+            "FMUL_asimdelem_R_SD",
+            "FMULX_asimdelem_R_SD",
+        ],
+        refuses: |raw| field(raw, 30, 30) == 0 && field(raw, 22, 22) == 1,
+    },
+    // `decode_fmla_advsimd_elt_…_fp_sisd` and `…_fp_simd`, and their kin.
+    Refusal {
+        reason: "the number of an element of 64 bits with a bit too many",
+        names: &["_asimdelem_R_SD", "_asisdelem_R_SD"],
+        refuses: |raw| field(raw, 22, 21) == 3,
     },
 ];
 
@@ -669,7 +749,10 @@ fn index() -> Index {
     let refusals = |encoding: &Encoding| {
         let about = |refusal: &&Refusal| {
             let mut names = refusal.names.iter();
-            names.any(|name| encoding.name.contains(name))
+            names.any(|name| match name.starts_with('_') {
+                true => encoding.name.ends_with(name),
+                false => encoding.name.starts_with(name),
+            })
         };
         REFUSALS.iter().filter(about).collect()
     };
@@ -780,7 +863,7 @@ fn words() -> Vec<u32> {
             Format::LaneToLane => 11..=20,
             Format::BytesExtract => 11..=14,
             // The number and its shift, with fixed bits between them.
-            Format::LanesImmediate => 5..=18,
+            Format::LanesImmediate | Format::LanesNumber => 5..=18,
             Format::LanesShift => 16..=22,
             Format::Hint
             | Format::Domain
@@ -972,16 +1055,6 @@ const RULES: &[Rule] = &[
             starts(&case.ours, "prfm #")
                 && starts(&case.objdump, "rprfm ")
                 && starts(&case.llvm, "rprfm ")
-        },
-    },
-    Rule {
-        reason: "an instruction of floating point or vectors that LeMU does not have yet, which \
-                 is one of those that `aarch64/extract.py` leaves out",
-        allows: |case| {
-            case.ours.is_none()
-                && case.llvm.is_some()
-                && is_for_vectors(case.raw)
-                && ENCODINGS.iter().all(|e| !e.matches(case.raw))
         },
     },
     Rule {

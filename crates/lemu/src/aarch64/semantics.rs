@@ -8,8 +8,8 @@
 use super::{
     inst::{
         Accumulation, Alu, Arithmetic, Choice, Exception, Float, Inst, Jump, Lanes, Mode, Modifier,
-        Narrowing, NewSign, Op, Other, Part, Permutation, ROWS, Rest, Second, Shift, Structure,
-        Update, Vector, Width,
+        Narrowing, NewSign, OfNumber, Op, Other, Part, Permutation, ROWS, Relation, Rest, Second,
+        Shift, Structure, Update, Vector, Width,
     },
     lanes,
     sysreg::{DAIF, SPSEL},
@@ -106,6 +106,13 @@ pub trait Hart {
         &mut self,
         operands: [[Self::Value; N]; M],
         f: impl Fn(u8, [u64; N]) -> (u64, bool),
+    ) -> [Self::Value; M];
+    /// The same for numbers for floating point: `f` also gets `FPCR`, and gives the bits that it
+    /// sets in `FPSR` for a half. Those of all halves are set together.
+    fn compute_float_halves<const N: usize, const M: usize>(
+        &mut self,
+        operands: [[Self::Value; N]; M],
+        f: impl Fn(u8, [u64; N], u64) -> (u64, u64),
     ) -> [Self::Value; M];
     /// Where execution goes on: at `offset` from this instruction if `taken` is
     /// not zero, or behind it.
@@ -1013,7 +1020,9 @@ fn compute_numbers<H: Hart>(hart: &mut H, inst: &Inst, float: Float) -> Result<(
         }
         Float::Convert { from, to } => {
             let operand = hart.vector(low(rn));
-            hart.compute_float([operand], |[a], fpcr| convert(from, to, fpcr, cut(from, a)))
+            hart.compute_float([operand], |[a], fpcr| {
+                convert(from, to, fpcr, rounding_of(fpcr), cut(from, a))
+            })
         }
         Float::Compare {
             zero,
@@ -1359,6 +1368,84 @@ fn compute_lanes<H: Hart>(hart: &mut H, inst: &Inst, vector: Vector) -> Result<(
             hart.constant(if inverted { !imm } else { imm })
         }),
         Vector::BitwiseConstant(f) => halves(hart, inst, [rd], |[old]| f.on(Width::X, old, imm)),
+        Vector::OneNumber {
+            f: OfNumber::Sign(sign),
+            ..
+        } => halves(hart, inst, [rn], |[a]| {
+            lanes::new_signs(sign, size, count, a)
+        }),
+        Vector::OneNumber { f, .. } => {
+            let fraction_bits = distance;
+            float_halves(hart, is_whole, same([rn]), |_, [a], fpcr| {
+                lanes::of_number(f, fraction_bits, size, count, fpcr, a)
+            })
+        }
+        Vector::TwoNumbers { f, by_element, .. } => {
+            let element = by_element.then(|| place_of(lane, size));
+            let operands = |hart: &mut H, half| {
+                let second = element.map_or(half, |(half, _)| half);
+                [2 * rn + half, 2 * rm + second].map(|half| hart.vector(half))
+            };
+            float_halves(hart, is_whole, operands, |_, [a, b], fpcr| {
+                let b = element.map_or(b, |(_, place)| lanes::repeat(size, b >> place));
+                lanes::of_numbers(f, size, count, fpcr, a, b)
+            })
+        }
+        Vector::MultiplyAddNumbers {
+            negates_factor,
+            by_element,
+            ..
+        } => {
+            let element = by_element.then(|| place_of(lane, size));
+            let operands = |hart: &mut H, half| {
+                let second = element.map_or(half, |(half, _)| half);
+                [2 * rn + half, 2 * rm + second, 2 * rd + half].map(|half| hart.vector(half))
+            };
+            float_halves(hart, is_whole, operands, |_, [a, b, old], fpcr| {
+                let b = element.map_or(b, |(_, place)| lanes::repeat(size, b >> place));
+                lanes::multiply_add_numbers(negates_factor, size, count, fpcr, [a, b, old])
+            })
+        }
+        Vector::NumberPairs(f) => {
+            let operands =
+                |hart: &mut H, half| neighbours(inst, half).map(|half| hart.vector(half));
+            float_halves(hart, is_whole, operands, |_, halves, fpcr| {
+                lanes::number_pairs(f, size, fpcr, halves)
+            })
+        }
+        Vector::ReduceNumbers { f, .. } => {
+            let low = hart.vector(2 * rn);
+            let value = if is_whole {
+                let operands = [low, hart.vector(2 * rn + 1)];
+                hart.compute_float(operands, |halves, fpcr| {
+                    lanes::reduce_numbers(f, size, fpcr, &halves)
+                })
+            } else {
+                hart.compute_float([low], |halves, fpcr| {
+                    lanes::reduce_numbers(f, size, fpcr, &halves)
+                })
+            };
+            [value, hart.constant(0)]
+        }
+        Vector::WidenNumbers => {
+            // Both halves of the result come from the same one.
+            let source = 2 * rn + u8::from(is_whole);
+            let operands = |hart: &mut H, _| [hart.vector(source)];
+            float_halves(hart, true, operands, |half, [a], fpcr| {
+                lanes::widen_numbers(size, half == 1, fpcr, a)
+            })
+        }
+        Vector::NarrowNumbers { to_odd, scalar } => {
+            let low = hart.vector(2 * rn);
+            let high = match scalar {
+                true => hart.constant(0),
+                false => hart.vector(2 * rn + 1),
+            };
+            let value = hart.compute_float([low, high], |halves, fpcr| {
+                lanes::narrow_numbers(to_odd, size, count, fpcr, halves)
+            });
+            in_one_half(hart, inst, value)
+        }
     };
     set_vectors(hart, rd, result);
     Ok(())
@@ -1419,6 +1506,23 @@ fn either_half<H: Hart, const N: usize>(
         return hart.compute_saturated([low, high], f);
     }
     let [low] = hart.compute_saturated([low], f);
+    [low, hart.constant(0)]
+}
+
+/// The same for an instruction on numbers for floating point. `f` also gets `FPCR`, and gives
+/// the bits of `FPSR` that it sets. Both halves are one computation here, too.
+fn float_halves<H: Hart, const N: usize>(
+    hart: &mut H,
+    is_whole: bool,
+    mut operands: impl FnMut(&mut H, u8) -> [H::Value; N],
+    f: impl Fn(u8, [u64; N], u64) -> (u64, u64),
+) -> [H::Value; 2] {
+    let low = operands(hart, 0);
+    if is_whole {
+        let high = operands(hart, 1);
+        return hart.compute_float_halves([low, high], f);
+    }
+    let [low] = hart.compute_float_halves([low], f);
     [low, hart.constant(0)]
 }
 
@@ -1577,7 +1681,7 @@ const OFC: u64 = 1 << 2;
 /// Underflow.
 const UFC: u64 = 1 << 3;
 /// Inexact.
-const IXC: u64 = 1 << 4;
+pub const IXC: u64 = 1 << 4;
 /// A subnormal operand was flushed to zero.
 const IDC: u64 = 1 << 7;
 /// A lane has saturated.
@@ -1604,7 +1708,7 @@ fn rules_of(fpcr: u64) -> Rules {
 }
 
 /// The rounding that RMode tells.
-fn rounding_of(fpcr: u64) -> Rounding {
+pub fn rounding_of(fpcr: u64) -> Rounding {
     match fpcr >> 22 & 3 {
         0 => Rounding::NearestEven,
         1 => Rounding::Up,
@@ -1636,7 +1740,7 @@ fn with_status((value, raised): Rounded) -> (u64, u64) {
 // nothing of them gets into the loop of the interpreter.
 
 #[inline(never)]
-fn arithmetic(f: Arithmetic, format: Format, fpcr: u64, a: u64, b: u64) -> (u64, u64) {
+pub fn arithmetic(f: Arithmetic, format: Format, fpcr: u64, a: u64, b: u64) -> (u64, u64) {
     let (rules, rounding) = (rules_of(fpcr), rounding_of(fpcr));
     with_status(match f {
         Arithmetic::Add => float::add(rules, format, rounding, a, b),
@@ -1651,25 +1755,54 @@ fn arithmetic(f: Arithmetic, format: Format, fpcr: u64, a: u64, b: u64) -> (u64,
         Arithmetic::Min => float::minimum_or_nan(rules, format, a, b),
         Arithmetic::MaxNum => float::max_num(rules, format, a, b),
         Arithmetic::MinNum => float::min_num(rules, format, a, b),
+        Arithmetic::Distance => {
+            let (difference, raised) = float::subtract(rules, format, rounding, a, b);
+            (difference & !format.sign_bit(), raised)
+        }
+        Arithmetic::MulExtended => float::multiply_extended(rules, format, rounding, a, b),
+        Arithmetic::ReciprocalStep => float::reciprocal_step(rules, format, rounding, a, b),
+        Arithmetic::ReciprocalSquareRootStep => {
+            float::reciprocal_square_root_step(rules, format, rounding, a, b)
+        }
     })
 }
 
 /// `a * b + c`, rounded once.
 #[inline(never)]
-fn multiply_add(format: Format, fpcr: u64, a: u64, b: u64, c: u64) -> (u64, u64) {
+pub fn multiply_add(format: Format, fpcr: u64, a: u64, b: u64, c: u64) -> (u64, u64) {
     let (rules, rounding) = (rules_of(fpcr), rounding_of(fpcr));
     with_status(float::multiply_add(rules, format, rounding, a, b, c))
 }
 
 #[inline(never)]
-fn square_root(format: Format, fpcr: u64, a: u64) -> (u64, u64) {
+pub fn square_root(format: Format, fpcr: u64, a: u64) -> (u64, u64) {
     let (rules, rounding) = (rules_of(fpcr), rounding_of(fpcr));
     with_status(float::square_root(rules, format, rounding, a))
 }
 
+/// An estimate of `1 / a`.
+#[inline(never)]
+pub fn reciprocal(format: Format, fpcr: u64, a: u64) -> (u64, u64) {
+    let (rules, rounding) = (rules_of(fpcr), rounding_of(fpcr));
+    with_status(float::reciprocal_estimate(rules, format, rounding, a))
+}
+
+/// An estimate of the reciprocal of the square root of `a`.
+#[inline(never)]
+pub fn reciprocal_square_root(format: Format, fpcr: u64, a: u64) -> (u64, u64) {
+    let rules = rules_of(fpcr);
+    with_status(float::reciprocal_square_root_estimate(rules, format, a))
+}
+
+/// `a` with every bit of its exponent inverted, and no fraction.
+#[inline(never)]
+pub fn reciprocal_exponent(format: Format, fpcr: u64, a: u64) -> (u64, u64) {
+    with_status(float::reciprocal_exponent(rules_of(fpcr), format, a))
+}
+
 /// To an integer that is a number of the same format. Another number is inexact.
 #[inline(never)]
-fn round(format: Format, fpcr: u64, rounding: Rounding, a: u64) -> (u64, u64) {
+pub fn round(format: Format, fpcr: u64, rounding: Rounding, a: u64) -> (u64, u64) {
     with_status(float::round_to_integral(
         rules_of(fpcr),
         format,
@@ -1679,9 +1812,27 @@ fn round(format: Format, fpcr: u64, rounding: Rounding, a: u64) -> (u64, u64) {
 }
 
 #[inline(never)]
-fn convert(from: Format, to: Format, fpcr: u64, a: u64) -> (u64, u64) {
-    let (rules, rounding) = (rules_of(fpcr), rounding_of(fpcr));
-    with_status(float::convert(rules, from, to, rounding, a))
+pub fn convert(from: Format, to: Format, fpcr: u64, rounding: Rounding, a: u64) -> (u64, u64) {
+    with_status(float::convert(rules_of(fpcr), from, to, rounding, a))
+}
+
+/// Ones in all bits if `a` compares with `b` like this, else 0. A quiet NaN is invalid if the
+/// order of the numbers counts.
+#[inline(never)]
+pub fn related(relation: Relation, format: Format, fpcr: u64, a: u64, b: u64) -> (u64, u64) {
+    let rules = rules_of(fpcr);
+    let (order, raised) = match relation {
+        Relation::Equal => float::compare_quiet(rules, format, a, b),
+        _ => float::compare_signaling(rules, format, a, b),
+    };
+    let holds = order.is_some_and(|order| match relation {
+        Relation::Equal => order.is_eq(),
+        Relation::Greater => order.is_gt(),
+        Relation::GreaterOrEqual => order.is_ge(),
+        Relation::Less => order.is_lt(),
+        Relation::LessOrEqual => order.is_le(),
+    });
+    (if holds { u64::MAX } else { 0 }, status_of(raised))
 }
 
 /// The flags N, Z, C and V for two numbers. A quiet NaN is only invalid if `signaling`.
@@ -1703,7 +1854,7 @@ fn compare(signaling: bool, format: Format, fpcr: u64, a: u64, b: u64) -> (u64, 
 
 /// The integer of which `fraction_bits` are behind the binary point.
 #[inline(never)]
-fn to_fixed(
+pub fn to_fixed(
     format: Format,
     fpcr: u64,
     rounding: Rounding,
@@ -1724,7 +1875,7 @@ fn to_fixed(
 
 /// The number for such an integer.
 #[inline(never)]
-fn from_fixed(
+pub fn from_fixed(
     format: Format,
     fpcr: u64,
     from: Integer,
@@ -1742,8 +1893,8 @@ fn from_fixed(
     ))
 }
 
-/// The integers of a general register.
-fn integer(signed: bool, width: Width) -> Integer {
+/// The integers of a general register, or of a lane that is as large as one.
+pub fn integer(signed: bool, width: Width) -> Integer {
     match (signed, width) {
         (true, Width::W) => Integer::I32,
         (false, Width::W) => Integer::U32,

@@ -5,6 +5,7 @@
 //! manual (DDI 0487): `Rd` or `Rt` is [`Inst::rd`], `Rm` or `Rs` is
 //! [`Inst::rm`], and so on.
 
+use super::lanes;
 use crate::float;
 use std::sync::OnceLock;
 
@@ -247,6 +248,14 @@ pub enum Arithmetic {
     MaxNum,
     /// The smaller one, where a number counts more than a quiet NaN.
     MinNum,
+    /// The magnitude of `a - b`, without a sign also if it is a NaN.
+    Distance,
+    /// `a * b`, where infinity times zero is 2 with the sign of the product.
+    MulExtended,
+    /// `2 - a * b`, rounded once: a step towards a reciprocal.
+    ReciprocalStep,
+    /// `(3 - a * b) / 2`, rounded once: a step towards the reciprocal of a square root.
+    ReciprocalSquareRootStep,
 }
 
 /// What a number gets for its sign.
@@ -550,6 +559,69 @@ pub enum Narrowing {
     SignedToUnsigned,
 }
 
+/// How one number for floating point compares with another one. None of these holds for a NaN.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Relation {
+    /// `a == b`. Only a signaling NaN is invalid, where for the others any NaN is.
+    Equal,
+    /// `a > b`
+    Greater,
+    /// `a >= b`
+    GreaterOrEqual,
+    /// `a < b`
+    Less,
+    /// `a <= b`
+    LessOrEqual,
+}
+
+/// Functions of a lane with a number for floating point. An integer that is converted has the
+/// size of the number, and the immediate says how many of its bits are behind the binary point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OfNumber {
+    /// The same number with this sign, also if it is a NaN. This does not depend on `FPCR`.
+    Sign(NewSign),
+    /// The square root.
+    SquareRoot,
+    /// The number rounded to an integer, which is a number of the same format.
+    Round {
+        /// To which one. `None` is as `FPCR` tells.
+        rounding: Option<float::Rounding>,
+        /// Whether another number is inexact. Otherwise nothing tells that it is another one.
+        raises_inexact: bool,
+    },
+    /// An estimate of the reciprocal.
+    Reciprocal,
+    /// The same of the reciprocal of its square root.
+    ReciprocalSquareRoot,
+    /// A power of two about as large as the reciprocal, with the same sign.
+    ReciprocalExponent,
+    /// The integer for the number.
+    ToInteger {
+        /// To which one it is rounded.
+        rounding: float::Rounding,
+        /// Whether it is signed.
+        signed: bool,
+    },
+    /// The number for an integer.
+    FromInteger {
+        /// Whether that is signed.
+        signed: bool,
+    },
+    /// Ones in all bits if the number compares like this with zero, else 0.
+    CompareZero(Relation),
+}
+
+/// Functions of two lanes with numbers for floating point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OfNumbers {
+    /// A number.
+    Arithmetic(Arithmetic),
+    /// Ones in all bits if the numbers compare like this, else 0.
+    Compare(Relation),
+    /// The same for their magnitudes.
+    CompareMagnitudes(Relation),
+}
+
 /// Orders of lanes of `rn` and `rm`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Permutation {
@@ -572,7 +644,8 @@ pub enum Choice {
     IfClear,
 }
 
-/// What an instruction does with the lanes of vector registers, as bits and integers.
+/// What an instruction does with the lanes of vector registers, as bits, integers and numbers
+/// for floating point.
 ///
 /// [`Inst::lane_size`] tells how large they are, and [`Inst::amount`] has the number of a lane
 /// and how many bytes of each register are used: 8 or 16. What is above these in `rd` gets
@@ -581,6 +654,7 @@ pub enum Choice {
 /// or with 16 bytes its high one.
 /// A result that does not fit its lane loses its upper bits. One that saturates is the
 /// nearest number that fits instead, and sets QC of `FPSR` if that is another one.
+/// Numbers for floating point depend on `FPCR`, and what any lane raises sets flags of `FPSR`.
 ///
 /// If it is `scalar`, only the lowest lane of each register is used, or the one that the
 /// instruction names.
@@ -772,9 +846,78 @@ pub enum Vector {
     },
     /// Each half of `rd` gets a function of itself and the immediate.
     BitwiseConstant(Alu),
+    /// Each lane of `rd` gets a function of that of `rn`, which is a number for floating point.
+    OneNumber {
+        /// The function.
+        f: OfNumber,
+        /// Whether there is only one.
+        scalar: bool,
+    },
+    /// Each lane of `rd` gets a function of such numbers in `rn` and `rm`.
+    TwoNumbers {
+        /// The function.
+        f: OfNumbers,
+        /// Whether the number of `rm` is the one that the instruction names, for every lane.
+        by_element: bool,
+        /// Whether there is only one.
+        scalar: bool,
+    },
+    /// Each lane of `rd` gets the product of such numbers in `rn` and `rm` added, and is rounded
+    /// once.
+    MultiplyAddNumbers {
+        /// Whether that of `rn` gets the other sign before, also if it is a NaN.
+        negates_factor: bool,
+        /// Whether the number of `rm` is the one that the instruction names, for every lane.
+        by_element: bool,
+        /// Whether there is only one.
+        scalar: bool,
+    },
+    /// The lanes of `rd` get a function of each two neighbours in `rn`, and then in `rm`.
+    NumberPairs(Arithmetic),
+    /// `rd` gets one number, a function of all those that are used of `rn`. With four it is that
+    /// of the lower two and the upper two, and then of both results.
+    ReduceNumbers {
+        /// The function of two.
+        f: Arithmetic,
+        /// Whether two are used, or four.
+        is_pair: bool,
+    },
+    /// The lanes of `rd`, which are twice as large, get the numbers of `rn` in their format.
+    WidenNumbers,
+    /// The lanes of `rd` get the numbers of `rn`, which are twice as large, in their format. In
+    /// the high half of `rd`, the low one stays.
+    NarrowNumbers {
+        /// Whether they are rounded to odd, or as `FPCR` tells.
+        to_odd: bool,
+        /// Whether there is only one.
+        scalar: bool,
+    },
 }
 
 impl Vector {
+    /// Whether it computes with numbers for floating point as `FPCR` tells, and can set the
+    /// flags of `FPSR` for that.
+    pub const fn depends_on_settings(self) -> bool {
+        match self {
+            Self::OneNumber { f, .. } => !matches!(f, OfNumber::Sign(_)),
+            _ => self.has_numbers(),
+        }
+    }
+
+    /// Whether its lanes are numbers for floating point. Those of an immediate are only bits.
+    pub(super) const fn has_numbers(self) -> bool {
+        matches!(
+            self,
+            Self::OneNumber { .. }
+                | Self::TwoNumbers { .. }
+                | Self::MultiplyAddNumbers { .. }
+                | Self::NumberPairs(_)
+                | Self::ReduceNumbers { .. }
+                | Self::WidenNumbers
+                | Self::NarrowNumbers { .. }
+        )
+    }
+
     /// Whether it sets QC if a lane saturates.
     pub const fn saturates(self) -> bool {
         match self {
@@ -813,6 +956,10 @@ impl Vector {
                 | Self::ShiftRight { scalar: true, .. }
                 | Self::ShiftInsert { scalar: true, .. }
                 | Self::Duplicate { scalar: true }
+                | Self::OneNumber { scalar: true, .. }
+                | Self::TwoNumbers { scalar: true, .. }
+                | Self::MultiplyAddNumbers { scalar: true, .. }
+                | Self::NarrowNumbers { scalar: true, .. }
         )
     }
 
@@ -876,6 +1023,12 @@ impl Vector {
             | Self::Table { .. }
             | Self::Constant { .. }
             | Self::BitwiseConstant(_) => (0, 0),
+            Self::OneNumber { .. }
+            | Self::TwoNumbers { .. }
+            | Self::MultiplyAddNumbers { .. }
+            | Self::NumberPairs(_)
+            | Self::ReduceNumbers { .. } => (2, 3),
+            Self::WidenNumbers | Self::NarrowNumbers { .. } => (1, 2),
         }
     }
 }
@@ -1376,9 +1529,10 @@ pub enum Format {
     LanesThree,
     /// `rd, rn, rm[lane]`, where `rd` and `rn` are written like that.
     LanesElement,
-    /// `rd, rn, #imm`, written like that, the immediate being the distance of a shift.
+    /// `rd, rn, #imm`, written like that, the immediate being the distance of a shift, or how
+    /// many bits of an integer are behind the binary point.
     LanesShift,
-    /// `rd, rn, #0`, written like that.
+    /// `rd, rn, #0`, written like that, or `#0.0` for numbers for floating point.
     LanesZero,
     /// `rd, rn, #size`, written like that, with the size of a lane of `rn` in bits.
     LanesSize,
@@ -1401,6 +1555,9 @@ pub enum Format {
     /// `rd, #imm`, made of 8 bits that are shifted left in each lane of `rd`, or of ones and
     /// zeros in whole bytes. `rd` is written with its lanes.
     LanesImmediate,
+    /// `rd, #imm`, made of 8 bits and written as a decimal number for floating point. `rd` is
+    /// written with its lanes.
+    LanesNumber,
 }
 
 /// One row of the table.
@@ -1449,7 +1606,8 @@ pub struct Inst {
     /// sign-extended to 64 bits. An operand of 32 bits has zeros above, and so has a
     /// number for floating point, of which it is the bits. Of a structure it is the size.
     /// For the lanes of vector registers it is what each half gets, the number of the
-    /// second lane that the instruction names, or the distance of a shift, from 0 to 64.
+    /// second lane that the instruction names, the distance of a shift, from 0 to 64, or how
+    /// many bits of an integer are behind the binary point, which is as many.
     pub imm: u64,
     /// A second, small number: an amount to shift by, or see [`Op`] and [`Float`]. Where
     /// these speak of bits behind the binary point, an integer has 0. Of a structure and of
@@ -1763,6 +1921,41 @@ const fn table(registers: u8, keeps: bool) -> Op {
     Op::Vector(Vector::Table { registers, keeps })
 }
 
+const fn number(f: OfNumber) -> Op {
+    Op::Vector(Vector::OneNumber { f, scalar: false })
+}
+
+const fn numbers(f: OfNumbers, by_element: bool) -> Op {
+    Op::Vector(Vector::TwoNumbers {
+        f,
+        by_element,
+        scalar: false,
+    })
+}
+
+const fn multiply_add_numbers(negates_factor: bool, by_element: bool) -> Op {
+    Op::Vector(Vector::MultiplyAddNumbers {
+        negates_factor,
+        by_element,
+        scalar: false,
+    })
+}
+
+const fn number_pairs(f: Arithmetic) -> Op {
+    Op::Vector(Vector::NumberPairs(f))
+}
+
+const fn reduce_numbers(f: Arithmetic, is_pair: bool) -> Op {
+    Op::Vector(Vector::ReduceNumbers { f, is_pair })
+}
+
+const fn narrow_numbers(to_odd: bool) -> Op {
+    Op::Vector(Vector::NarrowNumbers {
+        to_odd,
+        scalar: false,
+    })
+}
+
 const fn to_general(signed: bool, width: Width) -> Op {
     Op::Vector(Vector::ToGeneral { signed, width })
 }
@@ -1780,7 +1973,11 @@ const fn scalar(mut op: Op) -> Op {
             | Vector::ShiftLeft { scalar, .. }
             | Vector::ShiftRight { scalar, .. }
             | Vector::ShiftInsert { scalar, .. }
-            | Vector::Duplicate { scalar },
+            | Vector::Duplicate { scalar }
+            | Vector::OneNumber { scalar, .. }
+            | Vector::TwoNumbers { scalar, .. }
+            | Vector::MultiplyAddNumbers { scalar, .. }
+            | Vector::NarrowNumbers { scalar, .. },
         ) => *scalar = true,
         _ => panic!("no operation on lanes that can be about one"),
     }
@@ -1867,6 +2064,15 @@ const LANE_SHIFT: u32 = 0xff80_fc00;
 const LANE_SHIFT_D: u32 = 0xffc0_fc00;
 /// The part of the immediate whose highest 1 tells the size of a lane.
 const SIZE_OF_SHIFT: u32 = 0xf << 19;
+/// Lanes with numbers for floating point, in two registers, in three, and with one lane of the
+/// third one. Bit 22 is their size, and bit 23 belongs to the operation. The last ones are for
+/// the lowest lane only.
+const NUMBERS2: u32 = 0xbfbf_fc00;
+const NUMBERS3: u32 = 0xbfa0_fc00;
+const NUMBERS_ELEMENT: u32 = 0xbf80_f400;
+const NUMBER2: u32 = 0xffbf_fc00;
+const NUMBER3: u32 = 0xffa0_fc00;
+const NUMBER_ELEMENT: u32 = 0xff80_f400;
 const EXT: u32 = 0xbfe0_8400;
 const INS: u32 = 0xffe0_8400;
 /// A move to a general register of 64 bits, whose lane has 64 bits.
@@ -2961,6 +3167,120 @@ pub(super) const ROWS: &[Encoding] = {
         row("mls",       ELEMENT, 0x2f00_4000, LanesElement, by_element(OfTwo::Mul, SUBTRACTS)),
         row("umlsl",     ELEMENT, 0x2f00_6000, LanesElement, long_by_element(LongOfTwo::Mul, false, SUBTRACTS)),
         row("umull",     ELEMENT, 0x2f00_a000, LanesElement, long_by_element(LongOfTwo::Mul, false, REPLACES)),
+        // Advanced SIMD: numbers for floating point in lanes.
+        row("fcvtns",   NUMBER2, 0x5e21_a800, LanesTwo, scalar(number(OfNumber::ToInteger { rounding: NearestEven, signed: true }))),
+        row("fcvtms",   NUMBER2, 0x5e21_b800, LanesTwo, scalar(number(OfNumber::ToInteger { rounding: Down, signed: true }))),
+        row("fcvtas",   NUMBER2, 0x5e21_c800, LanesTwo, scalar(number(OfNumber::ToInteger { rounding: NearestAway, signed: true }))),
+        row("scvtf",    NUMBER2, 0x5e21_d800, LanesTwo, scalar(number(OfNumber::FromInteger { signed: true }))),
+        row("fcmgt",    NUMBER2, 0x5ea0_c800, LanesZero, scalar(number(OfNumber::CompareZero(Relation::Greater)))),
+        row("fcmeq",    NUMBER2, 0x5ea0_d800, LanesZero, scalar(number(OfNumber::CompareZero(Relation::Equal)))),
+        row("fcmlt",    NUMBER2, 0x5ea0_e800, LanesZero, scalar(number(OfNumber::CompareZero(Relation::Less)))),
+        row("fcvtps",   NUMBER2, 0x5ea1_a800, LanesTwo, scalar(number(OfNumber::ToInteger { rounding: Up, signed: true }))),
+        row("fcvtzs",   NUMBER2, 0x5ea1_b800, LanesTwo, scalar(number(OfNumber::ToInteger { rounding: TowardZero, signed: true }))),
+        row("frecpe",   NUMBER2, 0x5ea1_d800, LanesTwo, scalar(number(OfNumber::Reciprocal))),
+        row("frecpx",   NUMBER2, 0x5ea1_f800, LanesTwo, scalar(number(OfNumber::ReciprocalExponent))),
+        row("fcvtxn",   R2, 0x7e61_6800, LanesTwo, scalar(narrow_numbers(true))),
+        row("fcvtnu",   NUMBER2, 0x7e21_a800, LanesTwo, scalar(number(OfNumber::ToInteger { rounding: NearestEven, signed: false }))),
+        row("fcvtmu",   NUMBER2, 0x7e21_b800, LanesTwo, scalar(number(OfNumber::ToInteger { rounding: Down, signed: false }))),
+        row("fcvtau",   NUMBER2, 0x7e21_c800, LanesTwo, scalar(number(OfNumber::ToInteger { rounding: NearestAway, signed: false }))),
+        row("ucvtf",    NUMBER2, 0x7e21_d800, LanesTwo, scalar(number(OfNumber::FromInteger { signed: false }))),
+        row("fcmge",    NUMBER2, 0x7ea0_c800, LanesZero, scalar(number(OfNumber::CompareZero(Relation::GreaterOrEqual)))),
+        row("fcmle",    NUMBER2, 0x7ea0_d800, LanesZero, scalar(number(OfNumber::CompareZero(Relation::LessOrEqual)))),
+        row("fcvtpu",   NUMBER2, 0x7ea1_a800, LanesTwo, scalar(number(OfNumber::ToInteger { rounding: Up, signed: false }))),
+        row("fcvtzu",   NUMBER2, 0x7ea1_b800, LanesTwo, scalar(number(OfNumber::ToInteger { rounding: TowardZero, signed: false }))),
+        row("frsqrte",  NUMBER2, 0x7ea1_d800, LanesTwo, scalar(number(OfNumber::ReciprocalSquareRoot))),
+        row("fmaxnmp",  NUMBER2, 0x7e30_c800, LanesTwo, reduce_numbers(Arithmetic::MaxNum, true)),
+        row("faddp",    NUMBER2, 0x7e30_d800, LanesTwo, reduce_numbers(Arithmetic::Add, true)),
+        row("fmaxp",    NUMBER2, 0x7e30_f800, LanesTwo, reduce_numbers(Arithmetic::Max, true)),
+        row("fminnmp",  NUMBER2, 0x7eb0_c800, LanesTwo, reduce_numbers(Arithmetic::MinNum, true)),
+        row("fminp",    NUMBER2, 0x7eb0_f800, LanesTwo, reduce_numbers(Arithmetic::Min, true)),
+        row("fmulx",    NUMBER3, 0x5e20_dc00, LanesThree, scalar(numbers(OfNumbers::Arithmetic(Arithmetic::MulExtended), false))),
+        row("fcmeq",    NUMBER3, 0x5e20_e400, LanesThree, scalar(numbers(OfNumbers::Compare(Relation::Equal), false))),
+        row("frecps",   NUMBER3, 0x5e20_fc00, LanesThree, scalar(numbers(OfNumbers::Arithmetic(Arithmetic::ReciprocalStep), false))),
+        row("frsqrts",  NUMBER3, 0x5ea0_fc00, LanesThree, scalar(numbers(OfNumbers::Arithmetic(Arithmetic::ReciprocalSquareRootStep), false))),
+        row("fcmge",    NUMBER3, 0x7e20_e400, LanesThree, scalar(numbers(OfNumbers::Compare(Relation::GreaterOrEqual), false))),
+        row("facge",    NUMBER3, 0x7e20_ec00, LanesThree, scalar(numbers(OfNumbers::CompareMagnitudes(Relation::GreaterOrEqual), false))),
+        row("fabd",     NUMBER3, 0x7ea0_d400, LanesThree, scalar(numbers(OfNumbers::Arithmetic(Arithmetic::Distance), false))),
+        row("fcmgt",    NUMBER3, 0x7ea0_e400, LanesThree, scalar(numbers(OfNumbers::Compare(Relation::Greater), false))),
+        row("facgt",    NUMBER3, 0x7ea0_ec00, LanesThree, scalar(numbers(OfNumbers::CompareMagnitudes(Relation::Greater), false))),
+        row("scvtf",    LANE_SHIFT, 0x5f00_e400, LanesShift, scalar(number(OfNumber::FromInteger { signed: true }))),
+        row("fcvtzs",   LANE_SHIFT, 0x5f00_fc00, LanesShift, scalar(number(OfNumber::ToInteger { rounding: TowardZero, signed: true }))),
+        row("ucvtf",    LANE_SHIFT, 0x7f00_e400, LanesShift, scalar(number(OfNumber::FromInteger { signed: false }))),
+        row("fcvtzu",   LANE_SHIFT, 0x7f00_fc00, LanesShift, scalar(number(OfNumber::ToInteger { rounding: TowardZero, signed: false }))),
+        row("fmla",     NUMBER_ELEMENT, 0x5f80_1000, LanesElement, scalar(multiply_add_numbers(false, true))),
+        row("fmls",     NUMBER_ELEMENT, 0x5f80_5000, LanesElement, scalar(multiply_add_numbers(true, true))),
+        row("fmul",     NUMBER_ELEMENT, 0x5f80_9000, LanesElement, scalar(numbers(OfNumbers::Arithmetic(Arithmetic::Mul), true))),
+        row("fmulx",    NUMBER_ELEMENT, 0x7f80_9000, LanesElement, scalar(numbers(OfNumbers::Arithmetic(Arithmetic::MulExtended), true))),
+        row("fcvtn",    NUMBERS2, 0x0e21_6800, LanesTwo, narrow_numbers(false)),
+        row("fcvtl",    NUMBERS2, 0x0e21_7800, LanesTwo, Op::Vector(Vector::WidenNumbers)),
+        row("frintn",   NUMBERS2, 0x0e21_8800, LanesTwo, number(OfNumber::Round { rounding: Some(NearestEven), raises_inexact: false })),
+        row("frintm",   NUMBERS2, 0x0e21_9800, LanesTwo, number(OfNumber::Round { rounding: Some(Down), raises_inexact: false })),
+        row("fcvtns",   NUMBERS2, 0x0e21_a800, LanesTwo, number(OfNumber::ToInteger { rounding: NearestEven, signed: true })),
+        row("fcvtms",   NUMBERS2, 0x0e21_b800, LanesTwo, number(OfNumber::ToInteger { rounding: Down, signed: true })),
+        row("fcvtas",   NUMBERS2, 0x0e21_c800, LanesTwo, number(OfNumber::ToInteger { rounding: NearestAway, signed: true })),
+        row("scvtf",    NUMBERS2, 0x0e21_d800, LanesTwo, number(OfNumber::FromInteger { signed: true })),
+        row("fcmgt",    NUMBERS2, 0x0ea0_c800, LanesZero, number(OfNumber::CompareZero(Relation::Greater))),
+        row("fcmeq",    NUMBERS2, 0x0ea0_d800, LanesZero, number(OfNumber::CompareZero(Relation::Equal))),
+        row("fcmlt",    NUMBERS2, 0x0ea0_e800, LanesZero, number(OfNumber::CompareZero(Relation::Less))),
+        row("fabs",     NUMBERS2, 0x0ea0_f800, LanesTwo, number(OfNumber::Sign(NewSign::Cleared))),
+        row("frintp",   NUMBERS2, 0x0ea1_8800, LanesTwo, number(OfNumber::Round { rounding: Some(Up), raises_inexact: false })),
+        row("frintz",   NUMBERS2, 0x0ea1_9800, LanesTwo, number(OfNumber::Round { rounding: Some(TowardZero), raises_inexact: false })),
+        row("fcvtps",   NUMBERS2, 0x0ea1_a800, LanesTwo, number(OfNumber::ToInteger { rounding: Up, signed: true })),
+        row("fcvtzs",   NUMBERS2, 0x0ea1_b800, LanesTwo, number(OfNumber::ToInteger { rounding: TowardZero, signed: true })),
+        row("frecpe",   NUMBERS2, 0x0ea1_d800, LanesTwo, number(OfNumber::Reciprocal)),
+        row("fcvtxn",   WHOLE2, 0x2e61_6800, LanesTwo, narrow_numbers(true)),
+        row("frinta",   NUMBERS2, 0x2e21_8800, LanesTwo, number(OfNumber::Round { rounding: Some(NearestAway), raises_inexact: false })),
+        row("frintx",   NUMBERS2, 0x2e21_9800, LanesTwo, number(OfNumber::Round { rounding: CURRENT, raises_inexact: true })),
+        row("fcvtnu",   NUMBERS2, 0x2e21_a800, LanesTwo, number(OfNumber::ToInteger { rounding: NearestEven, signed: false })),
+        row("fcvtmu",   NUMBERS2, 0x2e21_b800, LanesTwo, number(OfNumber::ToInteger { rounding: Down, signed: false })),
+        row("fcvtau",   NUMBERS2, 0x2e21_c800, LanesTwo, number(OfNumber::ToInteger { rounding: NearestAway, signed: false })),
+        row("ucvtf",    NUMBERS2, 0x2e21_d800, LanesTwo, number(OfNumber::FromInteger { signed: false })),
+        row("fcmge",    NUMBERS2, 0x2ea0_c800, LanesZero, number(OfNumber::CompareZero(Relation::GreaterOrEqual))),
+        row("fcmle",    NUMBERS2, 0x2ea0_d800, LanesZero, number(OfNumber::CompareZero(Relation::LessOrEqual))),
+        row("fneg",     NUMBERS2, 0x2ea0_f800, LanesTwo, number(OfNumber::Sign(NewSign::Inverted))),
+        row("frinti",   NUMBERS2, 0x2ea1_9800, LanesTwo, number(OfNumber::Round { rounding: CURRENT, raises_inexact: false })),
+        row("fcvtpu",   NUMBERS2, 0x2ea1_a800, LanesTwo, number(OfNumber::ToInteger { rounding: Up, signed: false })),
+        row("fcvtzu",   NUMBERS2, 0x2ea1_b800, LanesTwo, number(OfNumber::ToInteger { rounding: TowardZero, signed: false })),
+        row("frsqrte",  NUMBERS2, 0x2ea1_d800, LanesTwo, number(OfNumber::ReciprocalSquareRoot)),
+        row("fsqrt",    NUMBERS2, 0x2ea1_f800, LanesTwo, number(OfNumber::SquareRoot)),
+        row("fmaxnmv",  R2, 0x6e30_c800, LanesTwo, reduce_numbers(Arithmetic::MaxNum, false)),
+        row("fmaxv",    R2, 0x6e30_f800, LanesTwo, reduce_numbers(Arithmetic::Max, false)),
+        row("fminnmv",  R2, 0x6eb0_c800, LanesTwo, reduce_numbers(Arithmetic::MinNum, false)),
+        row("fminv",    R2, 0x6eb0_f800, LanesTwo, reduce_numbers(Arithmetic::Min, false)),
+        row("fmaxnm",   NUMBERS3, 0x0e20_c400, LanesThree, numbers(OfNumbers::Arithmetic(Arithmetic::MaxNum), false)),
+        row("fmla",     NUMBERS3, 0x0e20_cc00, LanesThree, multiply_add_numbers(false, false)),
+        row("fadd",     NUMBERS3, 0x0e20_d400, LanesThree, numbers(OfNumbers::Arithmetic(Arithmetic::Add), false)),
+        row("fmulx",    NUMBERS3, 0x0e20_dc00, LanesThree, numbers(OfNumbers::Arithmetic(Arithmetic::MulExtended), false)),
+        row("fcmeq",    NUMBERS3, 0x0e20_e400, LanesThree, numbers(OfNumbers::Compare(Relation::Equal), false)),
+        row("fmax",     NUMBERS3, 0x0e20_f400, LanesThree, numbers(OfNumbers::Arithmetic(Arithmetic::Max), false)),
+        row("frecps",   NUMBERS3, 0x0e20_fc00, LanesThree, numbers(OfNumbers::Arithmetic(Arithmetic::ReciprocalStep), false)),
+        row("fminnm",   NUMBERS3, 0x0ea0_c400, LanesThree, numbers(OfNumbers::Arithmetic(Arithmetic::MinNum), false)),
+        row("fmls",     NUMBERS3, 0x0ea0_cc00, LanesThree, multiply_add_numbers(true, false)),
+        row("fsub",     NUMBERS3, 0x0ea0_d400, LanesThree, numbers(OfNumbers::Arithmetic(Arithmetic::Sub), false)),
+        row("fmin",     NUMBERS3, 0x0ea0_f400, LanesThree, numbers(OfNumbers::Arithmetic(Arithmetic::Min), false)),
+        row("frsqrts",  NUMBERS3, 0x0ea0_fc00, LanesThree, numbers(OfNumbers::Arithmetic(Arithmetic::ReciprocalSquareRootStep), false)),
+        row("fmaxnmp",  NUMBERS3, 0x2e20_c400, LanesThree, number_pairs(Arithmetic::MaxNum)),
+        row("faddp",    NUMBERS3, 0x2e20_d400, LanesThree, number_pairs(Arithmetic::Add)),
+        row("fmul",     NUMBERS3, 0x2e20_dc00, LanesThree, numbers(OfNumbers::Arithmetic(Arithmetic::Mul), false)),
+        row("fcmge",    NUMBERS3, 0x2e20_e400, LanesThree, numbers(OfNumbers::Compare(Relation::GreaterOrEqual), false)),
+        row("facge",    NUMBERS3, 0x2e20_ec00, LanesThree, numbers(OfNumbers::CompareMagnitudes(Relation::GreaterOrEqual), false)),
+        row("fmaxp",    NUMBERS3, 0x2e20_f400, LanesThree, number_pairs(Arithmetic::Max)),
+        row("fdiv",     NUMBERS3, 0x2e20_fc00, LanesThree, numbers(OfNumbers::Arithmetic(Arithmetic::Div), false)),
+        row("fminnmp",  NUMBERS3, 0x2ea0_c400, LanesThree, number_pairs(Arithmetic::MinNum)),
+        row("fabd",     NUMBERS3, 0x2ea0_d400, LanesThree, numbers(OfNumbers::Arithmetic(Arithmetic::Distance), false)),
+        row("fcmgt",    NUMBERS3, 0x2ea0_e400, LanesThree, numbers(OfNumbers::Compare(Relation::Greater), false)),
+        row("facgt",    NUMBERS3, 0x2ea0_ec00, LanesThree, numbers(OfNumbers::CompareMagnitudes(Relation::Greater), false)),
+        row("fminp",    NUMBERS3, 0x2ea0_f400, LanesThree, number_pairs(Arithmetic::Min)),
+        row("fmov",     BYTES, 0x0f00_f400, LanesNumber, Op::Vector(Vector::Constant { inverted: false })),
+        row("fmov",     MASK, 0x6f00_f400, LanesNumber, Op::Vector(Vector::Constant { inverted: false })),
+        row("scvtf",    LANES_SHIFT, 0x0f00_e400, LanesShift, number(OfNumber::FromInteger { signed: true })),
+        row("fcvtzs",   LANES_SHIFT, 0x0f00_fc00, LanesShift, number(OfNumber::ToInteger { rounding: TowardZero, signed: true })),
+        row("ucvtf",    LANES_SHIFT, 0x2f00_e400, LanesShift, number(OfNumber::FromInteger { signed: false })),
+        row("fcvtzu",   LANES_SHIFT, 0x2f00_fc00, LanesShift, number(OfNumber::ToInteger { rounding: TowardZero, signed: false })),
+        row("fmla",     NUMBERS_ELEMENT, 0x0f80_1000, LanesElement, multiply_add_numbers(false, true)),
+        row("fmls",     NUMBERS_ELEMENT, 0x0f80_5000, LanesElement, multiply_add_numbers(true, true)),
+        row("fmul",     NUMBERS_ELEMENT, 0x0f80_9000, LanesElement, numbers(OfNumbers::Arithmetic(Arithmetic::Mul), true)),
+        row("fmulx",    NUMBERS_ELEMENT, 0x2f80_9000, LanesElement, numbers(OfNumbers::Arithmetic(Arithmetic::MulExtended), true)),
     ]
 };
 
@@ -3072,8 +3392,7 @@ impl Inst {
     /// word unallocated or its fields make it UNDEFINED, in a machine whose
     /// optional features are FEAT_CRC32 and FEAT_LSE.
     ///
-    /// The instructions for floating point on vectors count as unallocated, and so do the
-    /// optional ones of floating point and of Advanced SIMD.
+    /// The optional instructions of floating point and of Advanced SIMD count as unallocated.
     ///
     /// Words whose behaviour is CONSTRAINED UNPREDICTABLE do decode, such as a
     /// load of the same register twice, and so do system registers, operations
@@ -3404,7 +3723,8 @@ impl Inst {
             | Format::ToLanes
             | Format::ToLane
             | Format::LaneToLane
-            | Format::LanesImmediate => {
+            | Format::LanesImmediate
+            | Format::LanesNumber => {
                 let Op::Vector(vector) = op else {
                     unreachable!("the row has such a format");
                 };
@@ -3418,6 +3738,7 @@ impl Inst {
                     _ => 0,
                 };
                 let mut imm = 0;
+                let (least, largest) = vector.lane_sizes();
                 let (size, lane) = match encoding.format {
                     Format::FromLane | Format::ToLanes | Format::ToLane | Format::LaneToLane => {
                         let (size, lane) = lane_of(field(raw, 20, 16))?;
@@ -3442,14 +3763,27 @@ impl Inst {
                         };
                         (size, bytes)
                     }
+                    Format::LanesNumber => {
+                        let bits = field(raw, 18, 16) << 5 | field(raw, 9, 5);
+                        let size = 2 + field(raw, 29, 29) as u8;
+                        let number = small_number(lanes::format_of(1 << size), bits);
+                        imm = lanes::repeat(1 << size, number);
+                        (size, 0)
+                    }
                     Format::LanesElement => {
                         let size = field(raw, 23, 22) as u8;
                         // H, L and M. The last one is a part of the register for lanes of 32
-                        // bits.
+                        // bits and more.
                         let mut lane = (field(raw, 11, 11) << 1 | field(raw, 21, 21)) as u8;
-                        if size == 1 {
-                            lane = lane << 1 | rm >> 4;
-                            rm &= 15;
+                        match size {
+                            1 => {
+                                lane = lane << 1 | rm >> 4;
+                                rm &= 15;
+                            }
+                            // Only H, and L has to be 0.
+                            3 if lane & 1 == 1 => return None,
+                            3 => lane >>= 1,
+                            _ => {}
                         }
                         (size, lane)
                     }
@@ -3474,9 +3808,10 @@ impl Inst {
                     }
                     Format::BytesExtract => (0, field(raw, 14, 11) as u8),
                     Format::BytesTwo | Format::BytesThree | Format::Table => (0, 0),
+                    // `sz`: single or double for the larger one of two formats.
+                    _ if vector.has_numbers() => (least + field(raw, 22, 22) as u8, 0),
                     _ => (field(raw, 23, 22) as u8, 0),
                 };
-                let (least, largest) = vector.lane_sizes();
                 let is_reserved = match vector {
                     Vector::Constant { .. } | Vector::BitwiseConstant(_) => false,
                     // A lane of 64 bits in a general register needs no other one beside it.
@@ -3493,14 +3828,17 @@ impl Inst {
                 if is_reserved {
                     return None;
                 }
-                // There bit 30 is a part of the name.
-                let is_whole = if vector.is_scalar() { 0 } else { is_whole };
+                // In these bit 30 is a part of the name.
+                let is_whole = match vector {
+                    Vector::ReduceNumbers { is_pair: true, .. } => u8::from(size == 3),
+                    _ if vector.is_scalar() => 0,
+                    _ => is_whole,
+                };
                 Self {
                     rd,
-                    rn: if encoding.format == Format::LanesImmediate {
-                        0
-                    } else {
-                        rn
+                    rn: match encoding.format {
+                        Format::LanesImmediate | Format::LanesNumber => 0,
+                        _ => rn,
                     },
                     rm,
                     imm,
@@ -3594,12 +3932,15 @@ impl Inst {
                 | Vector::Widen { .. }
                 | Vector::ShiftLeft { .. }
                 | Vector::Duplicate { .. }
-                | Vector::ToGeneral { .. } => (0, [false, true, false, false]),
+                | Vector::ToGeneral { .. }
+                | Vector::OneNumber { .. }
+                | Vector::ReduceNumbers { .. }
+                | Vector::WidenNumbers => (0, [false, true, false, false]),
                 Vector::PairSums { accumulates, .. } | Vector::ShiftRight { accumulates, .. } => {
                     (0, [accumulates, true, false, false])
                 }
                 // The low half stays.
-                Vector::Narrow { .. } => {
+                Vector::Narrow { .. } | Vector::NarrowNumbers { .. } => {
                     let keeps = self.register_size() == 16;
                     (0, [keeps, true, false, false])
                 }
@@ -3619,8 +3960,12 @@ impl Inst {
                 | Vector::Wide { .. }
                 | Vector::Bitwise(_)
                 | Vector::Permute { .. }
-                | Vector::Extract => (0, [false, true, true, false]),
-                Vector::Accumulate { .. } | Vector::Choose(_) => (0, [true, true, true, false]),
+                | Vector::Extract
+                | Vector::TwoNumbers { .. }
+                | Vector::NumberPairs(_) => (0, [false, true, true, false]),
+                Vector::Accumulate { .. }
+                | Vector::Choose(_)
+                | Vector::MultiplyAddNumbers { .. } => (0, [true, true, true, false]),
                 Vector::InsertGeneral | Vector::BitwiseConstant(_) => {
                     (0, [true, false, false, false])
                 }

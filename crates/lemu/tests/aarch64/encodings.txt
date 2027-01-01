@@ -1,7 +1,7 @@
 # Made by extract.py from Arm's Instructions.json; see LICENSE.
 # Release 2026-12_rel, SHA-256
 # ff4fc8bb82e15ffa1831bfb234b20b445643ccd2c4656eabdd42e72bbef2fcd4
-# 1102 encodings: NAME MASK BITS, then !MASK:BITS for what is not part of one.
+# 1215 encodings: NAME MASK BITS, then !MASK:BITS for what is not part of one.
 UDF_only_perm_undef ffff0000 00000000
 EXTR_32_extract ffe08000 13800000
 EXTR_64_extract ffe00000 93c00000
@@ -716,6 +716,17 @@ CMEQ_asisdmisc_Z fffffc00 5ee09800
 CMLT_asisdmisc_Z fffffc00 5ee0a800
 ABS_asisdmisc_R fffffc00 5ee0b800
 SQXTN_asisdmisc_N ff3ffc00 5e214800
+FCVTNS_asisdmisc_R ffbffc00 5e21a800
+FCVTMS_asisdmisc_R ffbffc00 5e21b800
+FCVTAS_asisdmisc_R ffbffc00 5e21c800
+SCVTF_asisdmisc_R ffbffc00 5e21d800
+FCMGT_asisdmisc_FZ ffbffc00 5ea0c800
+FCMEQ_asisdmisc_FZ ffbffc00 5ea0d800
+FCMLT_asisdmisc_FZ ffbffc00 5ea0e800
+FCVTPS_asisdmisc_R ffbffc00 5ea1a800
+FCVTZS_asisdmisc_R ffbffc00 5ea1b800
+FRECPE_asisdmisc_R ffbffc00 5ea1d800
+FRECPX_asisdmisc_R ffbffc00 5ea1f800
 USQADD_asisdmisc_R ff3ffc00 7e203800
 SQNEG_asisdmisc_R ff3ffc00 7e207800
 CMGE_asisdmisc_Z fffffc00 7ee08800
@@ -723,7 +734,22 @@ CMLE_asisdmisc_Z fffffc00 7ee09800
 NEG_asisdmisc_R fffffc00 7ee0b800
 SQXTUN_asisdmisc_N ff3ffc00 7e212800
 UQXTN_asisdmisc_N ff3ffc00 7e214800
+FCVTXN_asisdmisc_N fffffc00 7e616800
+FCVTNU_asisdmisc_R ffbffc00 7e21a800
+FCVTMU_asisdmisc_R ffbffc00 7e21b800
+FCVTAU_asisdmisc_R ffbffc00 7e21c800
+UCVTF_asisdmisc_R ffbffc00 7e21d800
+FCMGE_asisdmisc_FZ ffbffc00 7ea0c800
+FCMLE_asisdmisc_FZ ffbffc00 7ea0d800
+FCVTPU_asisdmisc_R ffbffc00 7ea1a800
+FCVTZU_asisdmisc_R ffbffc00 7ea1b800
+FRSQRTE_asisdmisc_R ffbffc00 7ea1d800
 ADDP_asisdpair_only fffffc00 5ef1b800
+FMAXNMP_asisdpair_only_SD ffbffc00 7e30c800
+FADDP_asisdpair_only_SD ffbffc00 7e30d800
+FMAXP_asisdpair_only_SD ffbffc00 7e30f800
+FMINNMP_asisdpair_only_SD ffbffc00 7eb0c800
+FMINP_asisdpair_only_SD ffbffc00 7eb0f800
 SQDMLAL_asisddiff_only ff20fc00 5e209000
 SQDMLSL_asisddiff_only ff20fc00 5e20b000
 SQDMULL_asisddiff_only ff20fc00 5e20d000
@@ -738,6 +764,10 @@ SQRSHL_asisdsame_only ff20fc00 5e205c00
 ADD_asisdsame_only ffe0fc00 5ee08400
 CMTST_asisdsame_only ffe0fc00 5ee08c00
 SQDMULH_asisdsame_only ff20fc00 5e20b400
+FMULX_asisdsame_only ffa0fc00 5e20dc00
+FCMEQ_asisdsame_only ffa0fc00 5e20e400
+FRECPS_asisdsame_only ffa0fc00 5e20fc00
+FRSQRTS_asisdsame_only ffa0fc00 5ea0fc00
 UQADD_asisdsame_only ff20fc00 7e200c00
 UQSUB_asisdsame_only ff20fc00 7e202c00
 CMHI_asisdsame_only ffe0fc00 7ee03400
@@ -749,6 +779,11 @@ UQRSHL_asisdsame_only ff20fc00 7e205c00
 SUB_asisdsame_only ffe0fc00 7ee08400
 CMEQ_asisdsame_only ffe0fc00 7ee08c00
 SQRDMULH_asisdsame_only ff20fc00 7e20b400
+FCMGE_asisdsame_only ffa0fc00 7e20e400
+FACGE_asisdsame_only ffa0fc00 7e20ec00
+FABD_asisdsame_only ffa0fc00 7ea0d400
+FCMGT_asisdsame_only ffa0fc00 7ea0e400
+FACGT_asisdsame_only ffa0fc00 7ea0ec00
 SSHR_asisdshf_R ffc0fc00 5f400400
 SSRA_asisdshf_R ffc0fc00 5f401400
 SRSHR_asisdshf_R ffc0fc00 5f402400
@@ -757,6 +792,8 @@ SHL_asisdshf_R ffc0fc00 5f405400
 SQSHL_asisdshf_R ff80fc00 5f007400 !00780000:00000000
 SQSHRN_asisdshf_N ff80fc00 5f009400 !00780000:00000000
 SQRSHRN_asisdshf_N ff80fc00 5f009c00 !00780000:00000000
+SCVTF_asisdshf_C ff80fc00 5f00e400 !00780000:00000000
+FCVTZS_asisdshf_C ff80fc00 5f00fc00 !00780000:00000000
 USHR_asisdshf_R ffc0fc00 7f400400
 USRA_asisdshf_R ffc0fc00 7f401400
 URSHR_asisdshf_R ffc0fc00 7f402400
@@ -769,11 +806,17 @@ SQSHRUN_asisdshf_N ff80fc00 7f008400 !00780000:00000000
 SQRSHRUN_asisdshf_N ff80fc00 7f008c00 !00780000:00000000
 UQSHRN_asisdshf_N ff80fc00 7f009400 !00780000:00000000
 UQRSHRN_asisdshf_N ff80fc00 7f009c00 !00780000:00000000
+UCVTF_asisdshf_C ff80fc00 7f00e400 !00780000:00000000
+FCVTZU_asisdshf_C ff80fc00 7f00fc00 !00780000:00000000
 SQDMLAL_asisdelem_L ff00f400 5f003000
 SQDMLSL_asisdelem_L ff00f400 5f007000
 SQDMULL_asisdelem_L ff00f400 5f00b000
 SQDMULH_asisdelem_R ff00f400 5f00c000
 SQRDMULH_asisdelem_R ff00f400 5f00d000
+FMLA_asisdelem_R_SD ff80f400 5f801000
+FMLS_asisdelem_R_SD ff80f400 5f805000
+FMUL_asisdelem_R_SD ff80f400 5f809000
+FMULX_asisdelem_R_SD ff80f400 7f809000
 TBL_asimdtbl_L1_1 bfe0fc00 0e000000
 TBX_asimdtbl_L1_1 bfe0fc00 0e001000
 TBL_asimdtbl_L2_2 bfe0fc00 0e002000
@@ -811,7 +854,24 @@ CMLT_asimdmisc_Z bf3ffc00 0e20a800
 ABS_asimdmisc_R bf3ffc00 0e20b800
 XTN_asimdmisc_N bf3ffc00 0e212800
 SQXTN_asimdmisc_N bf3ffc00 0e214800
+FCVTN_asimdmisc_N bfbffc00 0e216800
+FCVTL_asimdmisc_L bfbffc00 0e217800
+FRINTN_asimdmisc_R bfbffc00 0e218800
+FRINTM_asimdmisc_R bfbffc00 0e219800
+FCVTNS_asimdmisc_R bfbffc00 0e21a800
+FCVTMS_asimdmisc_R bfbffc00 0e21b800
+FCVTAS_asimdmisc_R bfbffc00 0e21c800
+SCVTF_asimdmisc_R bfbffc00 0e21d800
+FCMGT_asimdmisc_FZ bfbffc00 0ea0c800
+FCMEQ_asimdmisc_FZ bfbffc00 0ea0d800
+FCMLT_asimdmisc_FZ bfbffc00 0ea0e800
+FABS_asimdmisc_R bfbffc00 0ea0f800
+FRINTP_asimdmisc_R bfbffc00 0ea18800
+FRINTZ_asimdmisc_R bfbffc00 0ea19800
+FCVTPS_asimdmisc_R bfbffc00 0ea1a800
+FCVTZS_asimdmisc_R bfbffc00 0ea1b800
 URECPE_asimdmisc_R bfbffc00 0ea1c800
+FRECPE_asimdmisc_R bfbffc00 0ea1d800
 REV32_asimdmisc_R bf3ffc00 2e200800
 UADDLP_asimdmisc_P bf3ffc00 2e202800
 USQADD_asimdmisc_R bf3ffc00 2e203800
@@ -824,9 +884,24 @@ NEG_asimdmisc_R bf3ffc00 2e20b800
 SQXTUN_asimdmisc_N bf3ffc00 2e212800
 SHLL_asimdmisc_S bf3ffc00 2e213800
 UQXTN_asimdmisc_N bf3ffc00 2e214800
+FCVTXN_asimdmisc_N bffffc00 2e616800
+FRINTA_asimdmisc_R bfbffc00 2e218800
+FRINTX_asimdmisc_R bfbffc00 2e219800
+FCVTNU_asimdmisc_R bfbffc00 2e21a800
+FCVTMU_asimdmisc_R bfbffc00 2e21b800
+FCVTAU_asimdmisc_R bfbffc00 2e21c800
+UCVTF_asimdmisc_R bfbffc00 2e21d800
 NOT_asimdmisc_R bffffc00 2e205800
 RBIT_asimdmisc_R bffffc00 2e605800
+FCMGE_asimdmisc_FZ bfbffc00 2ea0c800
+FCMLE_asimdmisc_FZ bfbffc00 2ea0d800
+FNEG_asimdmisc_R bfbffc00 2ea0f800
+FRINTI_asimdmisc_R bfbffc00 2ea19800
+FCVTPU_asimdmisc_R bfbffc00 2ea1a800
+FCVTZU_asimdmisc_R bfbffc00 2ea1b800
 URSQRTE_asimdmisc_R bfbffc00 2ea1c800
+FRSQRTE_asimdmisc_R bfbffc00 2ea1d800
+FSQRT_asimdmisc_R bfbffc00 2ea1f800
 SADDLV_asimdall_only bf3ffc00 0e303800
 SMAXV_asimdall_only bf3ffc00 0e30a800
 SMINV_asimdall_only bf3ffc00 0e31a800
@@ -834,6 +909,10 @@ ADDV_asimdall_only bf3ffc00 0e31b800
 UADDLV_asimdall_only bf3ffc00 2e303800
 UMAXV_asimdall_only bf3ffc00 2e30a800
 UMINV_asimdall_only bf3ffc00 2e31a800
+FMAXNMV_asimdall_only_SD fffffc00 6e30c800
+FMAXV_asimdall_only_SD fffffc00 6e30f800
+FMINNMV_asimdall_only_SD fffffc00 6eb0c800
+FMINV_asimdall_only_SD fffffc00 6eb0f800
 SADDL_asimddiff_L bf20fc00 0e200000
 SADDW_asimddiff_W bf20fc00 0e201000
 SSUBL_asimddiff_L bf20fc00 0e202000
@@ -883,8 +962,20 @@ SMAXP_asimdsame_only bf20fc00 0e20a400
 SMINP_asimdsame_only bf20fc00 0e20ac00
 SQDMULH_asimdsame_only bf20fc00 0e20b400
 ADDP_asimdsame_only bf20fc00 0e20bc00
+FMAXNM_asimdsame_only bfa0fc00 0e20c400
+FMLA_asimdsame_only bfa0fc00 0e20cc00
+FADD_asimdsame_only bfa0fc00 0e20d400
+FMULX_asimdsame_only bfa0fc00 0e20dc00
+FCMEQ_asimdsame_only bfa0fc00 0e20e400
+FMAX_asimdsame_only bfa0fc00 0e20f400
+FRECPS_asimdsame_only bfa0fc00 0e20fc00
 AND_asimdsame_only bfe0fc00 0e201c00
 BIC_asimdsame_only bfe0fc00 0e601c00
+FMINNM_asimdsame_only bfa0fc00 0ea0c400
+FMLS_asimdsame_only bfa0fc00 0ea0cc00
+FSUB_asimdsame_only bfa0fc00 0ea0d400
+FMIN_asimdsame_only bfa0fc00 0ea0f400
+FRSQRTS_asimdsame_only bfa0fc00 0ea0fc00
 ORR_asimdsame_only bfe0fc00 0ea01c00
 ORN_asimdsame_only bfe0fc00 0ee01c00
 UHADD_asimdsame_only bf20fc00 2e200400
@@ -909,8 +1000,20 @@ PMUL_asimdsame_only bf20fc00 2e209c00
 UMAXP_asimdsame_only bf20fc00 2e20a400
 UMINP_asimdsame_only bf20fc00 2e20ac00
 SQRDMULH_asimdsame_only bf20fc00 2e20b400
+FMAXNMP_asimdsame_only bfa0fc00 2e20c400
+FADDP_asimdsame_only bfa0fc00 2e20d400
+FMUL_asimdsame_only bfa0fc00 2e20dc00
+FCMGE_asimdsame_only bfa0fc00 2e20e400
+FACGE_asimdsame_only bfa0fc00 2e20ec00
+FMAXP_asimdsame_only bfa0fc00 2e20f400
+FDIV_asimdsame_only bfa0fc00 2e20fc00
 EOR_asimdsame_only bfe0fc00 2e201c00
 BSL_asimdsame_only bfe0fc00 2e601c00
+FMINNMP_asimdsame_only bfa0fc00 2ea0c400
+FABD_asimdsame_only bfa0fc00 2ea0d400
+FCMGT_asimdsame_only bfa0fc00 2ea0e400
+FACGT_asimdsame_only bfa0fc00 2ea0ec00
+FMINP_asimdsame_only bfa0fc00 2ea0f400
 BIT_asimdsame_only bfe0fc00 2ea01c00
 BIF_asimdsame_only bfe0fc00 2ee01c00
 MOVI_asimdimm_L_sl bff89c00 0f000400
@@ -919,6 +1022,7 @@ MOVI_asimdimm_L_hl bff8dc00 0f008400
 ORR_asimdimm_L_hl bff8dc00 0f009400
 MOVI_asimdimm_M_sm bff8ec00 0f00c400
 MOVI_asimdimm_N_b bff8fc00 0f00e400
+FMOV_asimdimm_S_s bff8fc00 0f00f400
 MVNI_asimdimm_L_sl bff89c00 2f000400
 BIC_asimdimm_L_sl bff89c00 2f001400
 MVNI_asimdimm_L_hl bff8dc00 2f008400
@@ -926,6 +1030,7 @@ BIC_asimdimm_L_hl bff8dc00 2f009400
 MVNI_asimdimm_M_sm bff8ec00 2f00c400
 MOVI_asimdimm_D_ds fff8fc00 2f00e400
 MOVI_asimdimm_D2_d fff8fc00 6f00e400
+FMOV_asimdimm_D2_d fff8fc00 6f00f400
 SSHR_asimdshf_R bf80fc00 0f000400 !00780000:00000000
 SSRA_asimdshf_R bf80fc00 0f001400 !00780000:00000000
 SRSHR_asimdshf_R bf80fc00 0f002400 !00780000:00000000
@@ -937,6 +1042,8 @@ RSHRN_asimdshf_N bf80fc00 0f008c00 !00780000:00000000
 SQSHRN_asimdshf_N bf80fc00 0f009400 !00780000:00000000
 SQRSHRN_asimdshf_N bf80fc00 0f009c00 !00780000:00000000
 SSHLL_asimdshf_L bf80fc00 0f00a400 !00780000:00000000
+SCVTF_asimdshf_C bf80fc00 0f00e400 !00780000:00000000
+FCVTZS_asimdshf_C bf80fc00 0f00fc00 !00780000:00000000
 USHR_asimdshf_R bf80fc00 2f000400 !00780000:00000000
 USRA_asimdshf_R bf80fc00 2f001400 !00780000:00000000
 URSHR_asimdshf_R bf80fc00 2f002400 !00780000:00000000
@@ -950,6 +1057,8 @@ SQRSHRUN_asimdshf_N bf80fc00 2f008c00 !00780000:00000000
 UQSHRN_asimdshf_N bf80fc00 2f009400 !00780000:00000000
 UQRSHRN_asimdshf_N bf80fc00 2f009c00 !00780000:00000000
 USHLL_asimdshf_L bf80fc00 2f00a400 !00780000:00000000
+UCVTF_asimdshf_C bf80fc00 2f00e400 !00780000:00000000
+FCVTZU_asimdshf_C bf80fc00 2f00fc00 !00780000:00000000
 SMLAL_asimdelem_L bf00f400 0f002000
 SQDMLAL_asimdelem_L bf00f400 0f003000
 SMLSL_asimdelem_L bf00f400 0f006000
@@ -959,11 +1068,15 @@ SMULL_asimdelem_L bf00f400 0f00a000
 SQDMULL_asimdelem_L bf00f400 0f00b000
 SQDMULH_asimdelem_R bf00f400 0f00c000
 SQRDMULH_asimdelem_R bf00f400 0f00d000
+FMLA_asimdelem_R_SD bf80f400 0f801000
+FMLS_asimdelem_R_SD bf80f400 0f805000
+FMUL_asimdelem_R_SD bf80f400 0f809000
 MLA_asimdelem_R bf00f400 2f000000
 UMLAL_asimdelem_L bf00f400 2f002000
 MLS_asimdelem_R bf00f400 2f004000
 UMLSL_asimdelem_L bf00f400 2f006000
 UMULL_asimdelem_L bf00f400 2f00a000
+FMULX_asimdelem_R_SD bf80f400 2f809000
 SCVTF_S32_float2fix ffff0000 1e020000
 UCVTF_S32_float2fix ffff0000 1e030000
 FCVTZS_32S_float2fix ffff0000 1e180000

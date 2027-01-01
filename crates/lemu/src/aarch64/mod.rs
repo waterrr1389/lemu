@@ -1,7 +1,6 @@
-//! The AArch64 machine: the integer instructions of Armv8.0, FEAT_CRC32 and
-//! FEAT_LSE, scalar floating point, and Advanced SIMD except for floating point on vectors,
-//! at EL0 and EL1 with translated addresses, on up to eight cores, with timers and
-//! interrupts, a serial line, disks, PSCI and semihosting.
+//! The AArch64 machine: the integer instructions of Armv8.0, FEAT_CRC32, FEAT_LSE, FEAT_FP and
+//! FEAT_AdvSIMD, at EL0 and EL1 with translated addresses, on up to eight cores, with timers
+//! and interrupts, a serial line, disks, PSCI and semihosting.
 
 mod assembly;
 mod board;

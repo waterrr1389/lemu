@@ -51,7 +51,7 @@ use space::Space;
 use std::{collections::BTreeMap, fmt, ops::Range};
 
 /// How many instructions of a program are attempted.
-const STEPS: usize = 300;
+const STEPS: usize = 450;
 const PAGE: u64 = 0x1000;
 const CODE_AT: u64 = BASE + CODE;
 const DATA_AT: u64 = BASE + DATA;
@@ -674,9 +674,9 @@ fn programs_reach_every_instruction() {
         counts.add(&round.counts);
     }
     println!("{:?}, not executed: {:?}", counts.faults, counts.rules);
-    println!("flags of FPSR: {:?}", counts.happened.flags());
+    println!("flags of FPSR: {:?}", counts.happened.flags(false));
     let lanes = counts.happened.lanes();
-    assert_eq!(lanes.len(), 2 * 68 + 2 * 22);
+    assert_eq!(lanes.len(), 2 * 68 + 2 * 22 + 2 * 109 + 2 * 20);
     println!(
         "instructions on lanes, {} cases:\n{}",
         lanes.len(),
@@ -1044,7 +1044,7 @@ mod native {
         );
         println!("not executed: {:?}", counts.rules);
         println!("signals: {:?}", counts.faults);
-        let flags = counts.happened.flags();
+        let flags = counts.happened.flags(false);
         println!("flags of FPSR: {flags:?}");
         let lanes = counts.happened.lanes();
         println!(

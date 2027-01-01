@@ -5,13 +5,17 @@
 //! nothing of them gets into the loop of the interpreter.
 //!
 //! A half is a number of 64 bits with the lowest lane in the lowest bits. Sizes are in bytes.
-//! A function that can saturate also tells whether it did, in any lane.
+//! A function that can saturate also tells whether it did, in any lane. One of numbers for
+//! floating point gets `FPCR`, and gives the bits that its lanes set in `FPSR`.
 
 use super::{
-    inst::{Accumulation, LongOfTwo, Narrowing, OfOne, OfTwo, Permutation},
-    semantics::extend,
+    inst::{
+        Accumulation, Arithmetic, LongOfTwo, Narrowing, NewSign, OfNumber, OfNumbers, OfOne, OfTwo,
+        Permutation, Width,
+    },
+    semantics::{self, IXC, extend, rounding_of},
 };
-use crate::float;
+use crate::float::{self, Format, Rounding};
 
 /// All bits of a lane.
 const fn ones(size: u8) -> u64 {
@@ -37,6 +41,17 @@ fn join_saturated(size: u8, count: u8, mut lane: impl FnMut(u8) -> (u64, bool)) 
         value
     });
     (half, saturated)
+}
+
+/// The same where a lane can set bits of `FPSR`.
+fn join_raised(size: u8, count: u8, mut lane: impl FnMut(u8) -> (u64, u64)) -> (u64, u64) {
+    let mut raised = 0;
+    let half = join(size, count, |i| {
+        let (value, status) = lane(i);
+        raised |= status;
+        value
+    });
+    (half, raised)
 }
 
 /// The number in the low `size` bytes. Any sum or product of two of them fits, except for a
@@ -432,4 +447,165 @@ pub fn repeat(size: u8, a: u64) -> u64 {
 /// `old` with the low lane of `a` at bit `place`.
 pub fn insert(size: u8, place: u32, a: u64, old: u64) -> u64 {
     old & !(ones(size) << place) | (a & ones(size)) << place
+}
+
+/// The format of a number for floating point that fills a lane.
+pub const fn format_of(size: u8) -> Format {
+    match size {
+        2 => Format::Half,
+        4 => Format::Single,
+        _ => Format::Double,
+    }
+}
+
+/// The first `count` numbers of `a` with other signs.
+#[inline(never)]
+pub fn new_signs(sign: NewSign, size: u8, count: u8, a: u64) -> u64 {
+    let format = format_of(size);
+    join(size, count, |i| {
+        let a = lane(a, size, i);
+        match sign {
+            NewSign::Kept => a,
+            NewSign::Cleared => a & !format.sign_bit(),
+            NewSign::Inverted => float::negate(format, a),
+        }
+    })
+}
+
+/// Half of the function `f` of one number. An integer that it converts has `fraction_bits` bits
+/// behind the binary point.
+#[inline(never)]
+pub fn of_number(
+    f: OfNumber,
+    fraction_bits: u8,
+    size: u8,
+    count: u8,
+    fpcr: u64,
+    a: u64,
+) -> (u64, u64) {
+    let format = format_of(size);
+    let width = if size == 4 { Width::W } else { Width::X };
+    join_raised(size, count, |i| {
+        let a = lane(a, size, i);
+        match f {
+            OfNumber::Sign(sign) => (new_signs(sign, size, 1, a), 0),
+            OfNumber::SquareRoot => semantics::square_root(format, fpcr, a),
+            OfNumber::Round {
+                rounding,
+                raises_inexact,
+            } => {
+                let rounding = rounding.unwrap_or(rounding_of(fpcr));
+                let (value, status) = semantics::round(format, fpcr, rounding, a);
+                let silent = if raises_inexact { 0 } else { IXC };
+                (value, status & !silent)
+            }
+            OfNumber::Reciprocal => semantics::reciprocal(format, fpcr, a),
+            OfNumber::ReciprocalSquareRoot => semantics::reciprocal_square_root(format, fpcr, a),
+            OfNumber::ReciprocalExponent => semantics::reciprocal_exponent(format, fpcr, a),
+            OfNumber::ToInteger { rounding, signed } => {
+                let to = semantics::integer(signed, width);
+                semantics::to_fixed(format, fpcr, rounding, to, fraction_bits, a)
+            }
+            OfNumber::FromInteger { signed } => {
+                let from = semantics::integer(signed, width);
+                semantics::from_fixed(format, fpcr, from, fraction_bits, a)
+            }
+            OfNumber::CompareZero(relation) => semantics::related(relation, format, fpcr, a, 0),
+        }
+    })
+}
+
+/// Half of the function `f` of two numbers.
+#[inline(never)]
+pub fn of_numbers(f: OfNumbers, size: u8, count: u8, fpcr: u64, a: u64, b: u64) -> (u64, u64) {
+    let format = format_of(size);
+    join_raised(size, count, |i| {
+        let (a, b) = (lane(a, size, i), lane(b, size, i));
+        match f {
+            OfNumbers::Arithmetic(f) => semantics::arithmetic(f, format, fpcr, a, b),
+            OfNumbers::Compare(relation) => semantics::related(relation, format, fpcr, a, b),
+            OfNumbers::CompareMagnitudes(relation) => {
+                let [a, b] = [a, b].map(|number| number & !format.sign_bit());
+                semantics::related(relation, format, fpcr, a, b)
+            }
+        }
+    })
+}
+
+/// Half of `a * b + c`, or of `-a * b + c`, where each lane is rounded once.
+#[inline(never)]
+pub fn multiply_add_numbers(
+    negates_factor: bool,
+    size: u8,
+    count: u8,
+    fpcr: u64,
+    halves: [u64; 3],
+) -> (u64, u64) {
+    let format = format_of(size);
+    join_raised(size, count, |i| {
+        let [a, b, c] = halves.map(|half| lane(half, size, i));
+        let a = match negates_factor {
+            true => float::negate(format, a),
+            false => a,
+        };
+        semantics::multiply_add(format, fpcr, a, b, c)
+    })
+}
+
+/// The function `f` of each two neighbours in two halves.
+#[inline(never)]
+pub fn number_pairs(f: Arithmetic, size: u8, fpcr: u64, [first, second]: [u64; 2]) -> (u64, u64) {
+    join_raised(size, 8 / size, |i| {
+        let [a, b] = [2 * i, 2 * i + 1].map(|i| lane_of_both(first, second, size, i));
+        semantics::arithmetic(f, format_of(size), fpcr, a, b)
+    })
+}
+
+/// The function `f` of the two numbers in these halves, or of four: first of the lower two and
+/// the upper two, and then of both results. The order decides which NaN is the result. The Arm
+/// manual computes it in `Reduce`.
+#[inline(never)]
+pub fn reduce_numbers(f: Arithmetic, size: u8, fpcr: u64, halves: &[u64]) -> (u64, u64) {
+    let on = |a, b| semantics::arithmetic(f, format_of(size), fpcr, a, b);
+    let within = |half| on(lane(half, size, 0), lane(half, size, 1));
+    match *halves {
+        [low, high] if size == 8 => on(low, high),
+        [low, high] => {
+            let ((a, raised_low), (b, raised_high)) = (within(low), within(high));
+            let (value, raised) = on(a, b);
+            (value, raised_low | raised_high | raised)
+        }
+        _ => within(halves[0]),
+    }
+}
+
+/// The numbers in the lower or upper part of `a` in the format of twice their size.
+#[inline(never)]
+pub fn widen_numbers(size: u8, upper: bool, fpcr: u64, a: u64) -> (u64, u64) {
+    let (first, to) = (first_of(upper, size), 2 * size);
+    join_raised(to, 4 / size, |i| {
+        let a = lane(a, size, first + i);
+        // Every number has an equal one there.
+        let rounding = Rounding::NearestEven;
+        semantics::convert(format_of(size), format_of(to), fpcr, rounding, a)
+    })
+}
+
+/// The first `count` of the numbers of `2 * size` bytes in two halves in the format of `size`.
+#[inline(never)]
+pub fn narrow_numbers(
+    to_odd: bool,
+    size: u8,
+    count: u8,
+    fpcr: u64,
+    [first, second]: [u64; 2],
+) -> (u64, u64) {
+    let rounding = match to_odd {
+        true => Rounding::Odd,
+        false => rounding_of(fpcr),
+    };
+    join_raised(size, count, |i| {
+        let wide = lane_of_both(first, second, 2 * size, i);
+        semantics::convert(format_of(2 * size), format_of(size), fpcr, rounding, wide)
+    })
 }

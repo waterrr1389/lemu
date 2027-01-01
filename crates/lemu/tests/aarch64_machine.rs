@@ -3,7 +3,7 @@
 //! Arm Architecture Reference Manual (DDI 0487) and its pseudocode.
 
 use lemu::{
-    Computer, Derivation, Execution, Location, Step, Stop, Trace, Trap, WrittenBy,
+    Computer, Derivation, Execution, Location, Step, Stop, Trace, Trap, Via, WrittenBy,
     aarch64::{Config, Exception, Machine, RAM_BASE},
 };
 use std::sync::Arc;
@@ -248,6 +248,17 @@ fn floating_point_and_vectors_are_trapped_as_fpen_says() {
         0x5f0f_9420,     // sqshrn b0, h1, #1
         0x0f52_8820,     // mul v0.4h, v1.4h, v2.h[5]
         0x5f72_c820,     // sqdmulh h0, h1, v2.h[7]
+        0x4e22_d420,     // fadd v0.4s, v1.4s, v2.4s
+        0x7ee2_d420,     // fabd d0, d1, d2
+        0x6ea1_f820,     // fsqrt v0.4s, v1.4s
+        0x5ea1_d820,     // frecpe s0, s1
+        0x6e30_f820,     // fmaxv s0, v1.4s
+        0x7e30_d820,     // faddp s0, v1.2s
+        0x4fa2_1820,     // fmla v0.4s, v1.4s, v2.s[3]
+        0x5fa2_1820,     // fmla s0, s1, v2.s[3]
+        0x4f20_fc20,     // fcvtzs v0.4s, v1.4s, #32
+        0x5f40_e420,     // scvtf d0, d1, #64
+        0x6f03_f600,     // fmov v0.2d, #1.0
     ];
     for (mode, fpen, allowed) in [
         (El0, 0b00, false),
@@ -315,6 +326,23 @@ fn an_undefined_instruction_comes_before_the_trap_and_the_stack_pointer_after_it
         (0x0f40_8420, 0, 0x0200_0000),
         (0x0f02_8020, 0, 0x0200_0000),
         (0x0f00_8c20, 0, 0x0200_0000), // rshrn of lanes without a size
+        // Reserved: fadd and fsqrt of one lane of 64 bits, fmul by an element of 64 bits with
+        // one, and with a bit too many in the number of the element.
+        (0x0e62_d420, 0, 0x0200_0000),
+        (0x2ee1_f820, 0, 0x0200_0000),
+        (0x0fc2_9020, 0, 0x0200_0000),
+        (0x4fe2_9020, 0, 0x0200_0000),
+        (0x5fe2_9020, 0, 0x0200_0000),
+        // Conversions with fixed point: one lane of 64 bits, lanes of 8 bits and of 16.
+        (0x0f40_fc20, 0, 0x0200_0000),
+        (0x0f08_fc20, 0, 0x0200_0000),
+        (0x4f10_e420, 0, 0x0200_0000),
+        // Features that are not there: FEAT_FP16 twice, FEAT_RDM, FEAT_AES and FEAT_PMULL.
+        (0x0f00_fc20, 0, 0x0200_0000),
+        (0x0e42_1420, 0, 0x0200_0000),
+        (0x2e42_8420, 0, 0x0200_0000),
+        (0x4e28_4820, 0, 0x0200_0000),
+        (0x0ee2_e020, 0, 0x0200_0000),
     ] {
         let mut machine = machine(El1h, &[raw]);
         machine.set("cpacr_el1", fpen);
@@ -677,6 +705,7 @@ const TO_SMALLER: u64 = 2 << 22;
 const TO_ZERO: u64 = 3 << 22;
 // Bits of FPSR.
 const IOC: u64 = 1;
+const DZC: u64 = 1 << 1;
 const OFC: u64 = 1 << 2;
 const UFC: u64 = 1 << 3;
 const IXC: u64 = 1 << 4;
@@ -1071,6 +1100,201 @@ fn an_instruction_on_lanes_has_the_result_of_arm() {
     }
 }
 
+/// An instruction, V1 and V2, FPCR, what V0 has afterwards, and FPSR, which was 0.
+type OnNumbers = (u32, Halves, Halves, u64, Halves, u64);
+/// Before, V0 has ones in all bits. The values follow from Arm's pseudocode, such as `Reduce`,
+/// `FPProcessNaNs`, `FPMaxNum`, `FPRecipEstimate`, `FPRecipStepFused`, `FPConvertNaN` and
+/// `FPToFixed`.
+#[rustfmt::skip]
+const ON_NUMBERS: &[OnNumbers] = &[
+    // fadd v0.2s, v1.2s, v2.2s
+    (0x0e22_d420, [0x4000_0000_3f80_0000, 0x9_0000_0009], [0xc000_0000_4000_0000, 0x9_0000_0009], 0, [0x4040_0000, 0], 0),
+    // fsub v0.4s, v1.4s, v2.4s
+    (0x4ea2_d420, [0x4040_0000_3f80_0000, 0x7f7f_ffff], [0x3f80_0000_3f80_0000, 0x1_ff7f_ffff], 0, [0x4000_0000_0000_0000, 0x8000_0001_7f80_0000], OFC | IXC),
+    (0x4ea2_d420, [0x4040_0000_3f80_0000, 0x7f7f_ffff], [0x3f80_0000_3f80_0000, 0x1_ff7f_ffff], FZ | TO_SMALLER, [0x4000_0000_8000_0000, 0x8000_0000_7f7f_ffff], OFC | IXC | IDC),
+    // fmul v0.2d, v1.2d, v2.2d
+    (0x6e62_dc20, [0x4008_0000_0000_0000, 1], [0x3fe0_0000_0000_0000, 0x3fe0_0000_0000_0000], 0, [0x3ff8_0000_0000_0000, 0], UFC | IXC),
+    // fdiv v0.4s, v1.4s, v2.4s
+    (0x6e22_fc20, [0x3f80_0000, 0x40c0_0000_3f80_0000], [0, 0x4000_0000_4040_0000], 0, [0x7fc0_0000_7f80_0000, 0x4040_0000_3eaa_aaab], IOC | DZC | IXC),
+    // fabd v0.4s, v1.4s, v2.4s
+    (0x6ea2_d420, [0x3f80_0000_ffc0_0002, 0x40a0_0000], [0x4040_0000_3f80_0000, 0x8000_0000_4000_0000], 0, [0x4000_0000_7fc0_0002, 0x4040_0000], 0),
+    // fmla v0.4s, v1.4s, v2.4s
+    (0x4e22_cc20, [0x7f80_0000_4000_0000, 0x7fc0_0001_3f80_0000], [0x4040_0000, 0x3f80_0000_3f80_0000], 0, [0x7fc0_0000_ffff_ffff, 0xffff_ffff_ffff_ffff], IOC),
+    // fmulx s0, s1, v2.s[0]
+    (0x7f82_9020, [0x7f80_0000, 0], [0x8000_0000, 0], 0, [0xc000_0000, 0], 0),
+    // fmulx v0.2d, v1.2d, v2.d[0]
+    (0x6fc2_9020, [0x4008_0000_0000_0000, 0x7ff0_0000_0000_0000], [0, 0], 0, [0, 0x4000_0000_0000_0000], 0),
+    // frecps s0, s1, s2
+    (0x5e22_fc20, [0x4040_0000, 0], [0x3f00_0000, 0], 0, [0x3f00_0000, 0], 0),
+    (0x5e22_fc20, [0x7fc0_0001, 0], [0x3f80_0000, 0], 0, [0xffc0_0001, 0], 0),
+    // frsqrts v0.4s, v1.4s, v2.4s
+    (0x4ea2_fc20, [0x7f80_0000_3f80_0000, 0x4080_0000_3f80_0000], [0x3f80_0000, 0x3f80_0000_4040_0000], 0, [0x3fc0_0000_3f80_0000, 0xbf00_0000_0000_0000], 0),
+    // fmaxnm v0.4s, v1.4s, v2.4s
+    (0x4e22_c420, [0x7fc0_0001_7fc0_0001, 0x8000_0000_7f80_0003], [0xffc0_0002_3f80_0000, 0x3f80_0000], 0, [0x7fc0_0001_3f80_0000, 0x7fc0_0003], IOC),
+    // fmin v0.4s, v1.4s, v2.4s
+    (0x4ea2_f420, [0xbf80_0000_7fc0_0001, 0x7f80_0000_0000_0000], [0x3f80_0000_3f80_0000, 0x4000_0000_8000_0000], 0, [0xbf80_0000_7fc0_0001, 0x4000_0000_8000_0000], 0),
+    // faddp v0.4s, v1.4s, v2.4s
+    (0x6e22_d420, [0x4000_0000_3f80_0000, 0x4080_0000_4040_0000], [0x40c0_0000_40a0_0000, 0x4100_0000_40e0_0000], 0, [0x40e0_0000_4040_0000, 0x4170_0000_4130_0000], 0),
+    // fmaxp v0.2s, v1.2s, v2.2s
+    (0x2e22_f420, [0x4000_0000_3f80_0000, 0x9_0000_0009], [0x40c0_0000_7f80_0003, 0x9_0000_0009], 0, [0x7fc0_0003_4000_0000, 0], IOC),
+    // fminnmp v0.4s, v1.4s, v2.4s
+    (0x6ea2_c420, [0x7fc0_0001_3f80_0000, 0xffc0_0002_7fc0_0001], [0x4080_0000_40a0_0000, 0x8000_0000_0000_0000], 0, [0x7fc0_0001_3f80_0000, 0x8000_0000_4080_0000], 0),
+    // faddp s0, v1.2s
+    (0x7e30_d820, [0x4000_0000_3f80_0000, 0x1_0000_0001], [0, 0], 0, [0x4040_0000, 0], 0),
+    // fminnmp s0, v1.2s
+    (0x7eb0_c820, [0x4040_0000_7fc0_0001, 0], [0, 0], 0, [0x4040_0000, 0], 0),
+    // fmaxv s0, v1.4s
+    (0x6e30_f820, [0x3f80_0000_7fc0_0001, 0x3f80_0000_7f80_0003], [0, 0], 0, [0x7fc0_0001, 0], IOC),
+    // fmaxnmv s0, v1.4s
+    (0x6e30_c820, [0xc000_0000_7fc0_0001, 0xbf80_0000_ffc0_0002], [0, 0], 0, [0xbf80_0000, 0], 0),
+    // fminv s0, v1.4s
+    (0x6eb0_f820, [0xc040_0000_3f80_0000, 0x4000_0000_ff80_0000], [0, 0], 0, [0xff80_0000, 0], 0),
+    // fcmeq v0.4s, v1.4s, v2.4s
+    (0x4e22_e420, [0x7fc0_0001_3f80_0000, 0x7f80_0003_0000_0000], [0x7fc0_0001_3f80_0000, 0x3f80_0000_8000_0000], 0, [0xffff_ffff, 0xffff_ffff], IOC),
+    // fcmge v0.4s, v1.4s, v2.4s
+    (0x6e22_e420, [0x7fc0_0001_3f80_0000, 0x3f80_0000_4000_0000], [0x3f80_0000_3f80_0000, 0x4000_0000_3f80_0000], 0, [0xffff_ffff, 0xffff_ffff], IOC),
+    // fcmgt s0, s1, s2
+    (0x7ea2_e420, [0x4000_0000, 0], [0x3f80_0000, 0], 0, [0xffff_ffff, 0], 0),
+    // facge v0.4s, v1.4s, v2.4s
+    (0x6e22_ec20, [0x3f80_0000_c000_0000, 0x1_0000_0000], [0xc000_0000_3f80_0000, 0x8000_0001_0000_0000], FZ, [0xffff_ffff, 0xffff_ffff_ffff_ffff], IDC),
+    // facgt d0, d1, d2
+    (0x7ee2_ec20, [0xc000_0000_0000_0000, 0], [0x3ff0_0000_0000_0000, 0], 0, [0xffff_ffff_ffff_ffff, 0], 0),
+    // fcmeq v0.4s, v1.4s, #0.0
+    (0x4ea0_d820, [0x8000_0000_0000_0000, 0x7fc0_0001_0000_0001], [0, 0], 0, [0xffff_ffff_ffff_ffff, 0], 0),
+    (0x4ea0_d820, [0x8000_0000_0000_0000, 0x7fc0_0001_0000_0001], [0, 0], FZ, [0xffff_ffff_ffff_ffff, 0xffff_ffff], IDC),
+    // fcmle v0.4s, v1.4s, #0.0
+    (0x6ea0_d820, [0x8000_0000_bf80_0000, 0x7fc0_0001_3f80_0000], [0, 0], 0, [0xffff_ffff_ffff_ffff, 0], IOC),
+    // fcmlt d0, d1, #0.0
+    (0x5ee0_e820, [0xbff0_0000_0000_0000, 0], [0, 0], 0, [0xffff_ffff_ffff_ffff, 0], 0),
+    // fcvtl v0.4s, v1.4h
+    (0x0e21_7820, [0x7c00_7e01_0001_3c00, 5], [0, 0], FZ, [0x3380_0000_3f80_0000, 0x7f80_0000_7fc0_2000], 0),
+    (0x0e21_7820, [0x7c00_7d01_0001_3c00, 5], [0, 0], AHP, [0x3380_0000_3f80_0000, 0x4780_0000_47a0_2000], 0),
+    // fcvtl2 v0.2d, v1.4s
+    (0x4e61_7820, [0x9_0000_0009, 0x1_3fc0_0000], [0, 0], 0, [0x3ff8_0000_0000_0000, 0x36a0_0000_0000_0000], 0),
+    // fcvtn v0.4h, v1.4s
+    (0x0e21_6820, [0x4780_0000_3f80_0000, 0x3300_0000_7f80_0003], [0, 0], 0, [0x7e00_7c00_3c00, 0], IOC | OFC | UFC | IXC),
+    // fcvtn2 v0.8h, v1.4s
+    (0x4e21_6820, [0x4780_0000_3f80_0000, 0x7f80_0000_7fc0_0001], [0, 0], AHP, [0xffff_ffff_ffff_ffff, 0x7fff_0000_7c00_3c00], IOC),
+    // fcvtxn v0.2s, v1.2d
+    (0x2e61_6820, [0x3ff0_0000_0000_0001, 0x7e37_e43c_8800_759c], [0, 0], 0, [0x7f7f_ffff_3f80_0001, 0], OFC | IXC),
+    // fcvtxn2 v0.4s, v1.2d
+    (0x6e61_6820, [0x3ff0_0000_0000_0000, 0x3ff0_0000_1000_0000], [0, 0], 0, [0xffff_ffff_ffff_ffff, 0x3f80_0001_3f80_0000], IXC),
+    // fcvtxn s0, d1
+    (0x7e61_6820, [1, 0], [0, 0], 0, [1, 0], UFC | IXC),
+    // fcvtns v0.2s, v1.2s
+    (0x0e21_a820, [0xcf32_d05e_4020_0000, 0], [0, 0], 0, [0x8000_0000_0000_0002, 0], IOC | IXC),
+    // fcvtas v0.2s, v1.2s
+    (0x0e21_c820, [0xc020_0000_4020_0000, 0], [0, 0], 0, [0xffff_fffd_0000_0003, 0], IXC),
+    // fcvtpu v0.4s, v1.4s
+    (0x6ea1_a820, [0xbf00_0000_3dcc_cccd, 0x7fc0_0001_4f95_02f9], [0, 0], 0, [1, 0xffff_ffff], IOC | IXC),
+    // fcvtms v0.2d, v1.2d
+    (0x4e61_b820, [0xbff8_0000_0000_0000, 0x43e1_58e4_6091_3d00], [0, 0], 0, [0xffff_ffff_ffff_fffe, 0x7fff_ffff_ffff_ffff], IOC | IXC),
+    // fcvtzu d0, d1
+    (0x7ee1_b820, [0xbff8_0000_0000_0000, 0], [0, 0], 0, [0, 0], IOC),
+    // fcvtzs v0.2s, v1.2s, #1
+    (0x0f3f_fc20, [0xbe80_0000_3fe0_0000, 0], [0, 0], 0, [3, 0], IXC),
+    // fcvtzs d0, d1, #64
+    (0x5f40_fc20, [0x3fd0_0000_0000_0000, 0], [0, 0], 0, [0x4000_0000_0000_0000, 0], 0),
+    // scvtf v0.4s, v1.4s
+    (0x4e21_d820, [0xffff_ffff_0000_0001, 0x8000_0000_0100_0001], [0, 0], TO_LARGER, [0xbf80_0000_3f80_0000, 0xcf00_0000_4b80_0001], IXC),
+    // ucvtf d0, d1
+    (0x7e61_d820, [0xffff_ffff_ffff_ffff, 0], [0, 0], TO_ZERO, [0x43ef_ffff_ffff_ffff, 0], IXC),
+    // ucvtf v0.2s, v1.2s, #32
+    (0x2f20_e420, [0x1_8000_0000, 0], [0, 0], 0, [0x2f80_0000_3f00_0000, 0], 0),
+    // scvtf d0, d1, #64
+    (0x5f40_e420, [0x8000_0000_0000_0000, 0], [0, 0], 0, [0xbfe0_0000_0000_0000, 0], 0),
+    // fabs v0.4s, v1.4s
+    (0x4ea0_f820, [0xbf80_0000_7f80_0003, 0x8000_0001_ffc0_0001], [0, 0], DN | FZ, [0x3f80_0000_7f80_0003, 0x1_7fc0_0001], 0),
+    // fneg v0.4s, v1.4s
+    (0x6ea0_f820, [0xbf80_0000_7f80_0003, 0x1_0000_0000], [0, 0], DN | FZ, [0x3f80_0000_ff80_0003, 0x8000_0001_8000_0000], 0),
+    // fsqrt v0.4s, v1.4s
+    (0x6ea1_f820, [0x4000_0000_4080_0000, 0x8000_0000_bf80_0000], [0, 0], 0, [0x3fb5_04f3_4000_0000, 0x8000_0000_7fc0_0000], IOC | IXC),
+    // frintx v0.4s, v1.4s
+    (0x6e21_9820, [0xbecc_cccd_4020_0000, 0x5015_02f9_4040_0000], [0, 0], 0, [0x8000_0000_4000_0000, 0x5015_02f9_4040_0000], IXC),
+    // frinti v0.4s, v1.4s
+    (0x6ea1_9820, [0xbecc_cccd_4020_0000, 0x7f80_0003_4040_0000], [0, 0], TO_LARGER, [0x8000_0000_4040_0000, 0x7fc0_0003_4040_0000], IOC),
+    // frinta v0.4s, v1.4s
+    (0x6e21_8820, [0xbf00_0000_4020_0000, 0x7f80_0000_3ecc_cccd], [0, 0], 0, [0xbf80_0000_4040_0000, 0x7f80_0000_0000_0000], 0),
+    // frecpe v0.4s, v1.4s
+    (0x4ea1_d820, [0x4040_0000_3f80_0000, 0x1_0000_0000], [0, 0], 0, [0x3eaa_8000_3f7f_8000, 0x7f80_0000_7f80_0000], DZC | OFC | IXC),
+    (0x4ea1_d820, [0xff80_0000_7f00_0000, 0x1_0020_0000], [0, 0], TO_ZERO, [0x8000_0000_003f_e000, 0x7f7f_ffff_7f7f_8000], OFC | IXC),
+    // frecpe s0, s1
+    (0x5ea1_d820, [0x7f00_0000, 0], [0, 0], FZ, [0, 0], UFC),
+    // frsqrte v0.4s, v1.4s
+    (0x6ea1_d820, [0x4000_0000_3f80_0000, 0xbf80_0000_8000_0000], [0, 0], 0, [0x3f34_8000_3f7f_8000, 0x7fc0_0000_ff80_0000], IOC | DZC),
+    // frecpx s0, s1
+    (0x5ea1_f820, [0xbf80_0000, 0], [0, 0], 0, [0xc000_0000, 0], 0),
+    (0x5ea1_f820, [1, 0], [0, 0], FZ, [0x7f00_0000, 0], IDC),
+    // fmov v0.2s, #-1.0
+    (0x0f07_f600, [0, 0], [0, 0], 0, [0xbf80_0000_bf80_0000, 0], 0),
+    // fmov v0.2d, #1.0
+    (0x6f03_f600, [0, 0], [0, 0], 0, [0x3ff0_0000_0000_0000, 0x3ff0_0000_0000_0000], 0),
+    // movi v0.8b, #0x1 and movi d0, #0xff, whose words are those of conversions without a size
+    (0x0f00_e420, [0, 0], [0, 0], 0, [0x0101_0101_0101_0101, 0], 0),
+    (0x2f00_e420, [0, 0], [0, 0], 0, [0xff, 0], 0),
+];
+/// The same where V0 has 1.0 in each lane.
+#[rustfmt::skip]
+const ON_ONES: &[OnNumbers] = &[
+    // fmls v0.4s, v1.4s, v2.4s
+    (0x4ea2_cc20, [0x7fc0_0001_4000_0000, 0x3f80_0000], [0x3f80_0000_4040_0000, 0x3f80_0000], 0, [0xffc0_0001_c0a0_0000, 0x3f80_0000_0000_0000], 0),
+    // fmla v0.2s, v1.2s, v2.s[1]
+    (0x0fa2_1020, [0x4040_0000_4000_0000, 0], [0x40a0_0000_0000_0000, 0], 0, [0x4180_0000_4130_0000, 0], 0),
+    // fmls v0.2d, v1.2d, v2.d[1]
+    (0x4fc2_5820, [0x4000_0000_0000_0000, 0x4008_0000_0000_0000], [9, 0x4010_0000_0000_0000], 0, [0xc01c_0000_0000_0000, 0xc026_0000_0000_0000], 0),
+    // fmla s0, s1, v2.s[3]
+    (0x5fa2_1820, [0x4040_0000, 0], [0, 0x4000_0000_0000_0000], 0, [0x40e0_0000, 0], 0),
+];
+
+#[test]
+fn an_instruction_on_numbers_in_lanes_has_the_result_and_the_flags_of_arm() {
+    for (rows, adds_to_one) in [(ON_NUMBERS, false), (ON_ONES, true)] {
+        for &(raw, v1, v2, fpcr, [low, high], fpsr) in rows {
+            // Bit 22 is the size of a number.
+            let v0 = match (adds_to_one, raw >> 22 & 1) {
+                (false, _) => u64::MAX,
+                (true, 0) => 0x3f80_0000_3f80_0000,
+                (true, _) => d(1.0),
+            };
+            let mut before = with_vectors(&[raw], &[(0, [v0; 2]), (1, v1), (2, v2)]);
+            before.set("fpcr", fpcr);
+            assert_changed(raw, &before, &[(V0, low), (V0 + 1, high)], fpsr);
+        }
+    }
+}
+
+#[test]
+fn a_destination_of_numbers_can_be_an_operand() {
+    const FIRST: Halves = [0x4000_0000_3f80_0000, 0x4080_0000_4040_0000];
+    const SECOND: Halves = [0x40c0_0000_40a0_0000, 0x4100_0000_40e0_0000];
+    for (raw, [low, high]) in [
+        // fmla v1.4s, v1.4s, v1.s[0]
+        (0x4f81_1021, [0x4080_0000_4000_0000, 0x4100_0000_40c0_0000]),
+        // fmla v1.4s, v1.4s, v2.4s
+        (0x4e22_cc21, [0x4160_0000_40c0_0000, 0x4210_0000_41c0_0000]),
+        // faddp v1.4s, v1.4s, v2.4s
+        (0x6e22_d421, [0x40e0_0000_4040_0000, 0x4170_0000_4130_0000]),
+        // fcvtl v1.2d, v1.2s
+        (0x0e61_7821, [0x3ff0_0000_0000_0000, 0x4000_0000_0000_0000]),
+        // fcvtn2 v1.8h, v1.4s
+        (0x4e21_6821, [0x4000_0000_3f80_0000, 0x4400_4200_4000_3c00]),
+    ] {
+        let before = with_vectors(&[raw], &[(1, FIRST), (2, SECOND)]);
+        assert_changed(raw, &before, &[(V1, low), (V1_HI, high)], 0);
+    }
+}
+
+#[test]
+fn flags_that_are_set_stay_where_lanes_raise_none() {
+    const FADD: u32 = 0x4e22_d420; // fadd v0.4s, v1.4s, v2.4s
+    const ONES: u64 = 0x3f80_0000_3f80_0000;
+    const TWOS: u64 = 0x4000_0000_4000_0000;
+    const ALL: u64 = QC | IDC | IXC | UFC | OFC | DZC | IOC;
+    let mut before = with_vectors(&[FADD], &[(1, [ONES; 2]), (2, [ONES; 2])]);
+    before.set("fpsr", ALL);
+    assert_changed(FADD, &before, &[(V0, TWOS), (V0 + 1, TWOS)], ALL);
+}
+
 #[test]
 fn a_destination_on_lanes_can_be_an_operand() {
     const BYTES: Halves = [0x1716_1514_1312_1110, 0x1f1e_1d1c_1b1a_1918];
@@ -1186,6 +1410,13 @@ fn an_element_is_in_one_of_32_registers_or_of_16() {
             0x2_0003,
             [(15, 0x0007_0000_0000_0000), (31, 0x0009_0000_0000_0000)],
             0xe_0015,
+        ),
+        // fmul v0.2s, v1.2s, v18.s[3]: 2.0 and 3.0 by 7.0, and not by 9.0
+        (
+            0x0fb2_9820,
+            0x4040_0000_4000_0000,
+            [(18, 0x40e0_0000_0000_0000), (2, 0x4110_0000_0000_0000)],
+            0x41a8_0000_4160_0000,
         ),
     ] {
         let [a, b] = elements.map(|(register, high)| (register, [0, high]));
@@ -1987,6 +2218,106 @@ fn only_a_step_that_saturates_first_reports_it() {
 }
 
 #[test]
+fn numbers_in_both_halves_report_their_flags_together() {
+    const FDIV: u32 = 0x6e62_fc20; // fdiv v0.2d, v1.2d, v2.2d
+    let register = |index| Location::Register { hart: 0, index };
+    for (divisors, fpsr) in [
+        ([3.0, 1.0], IXC),
+        ([1.0, 3.0], IXC),
+        ([0.0, 3.0], DZC | IXC),
+    ] {
+        let ones = [d(1.0); 2];
+        let start = with_vectors(&[FDIV; 2], &[(1, ones), (2, divisors.map(d))]);
+        let control = |name| Location::Control {
+            hart: 0,
+            index: start.number(name),
+        };
+        let (settings, status) = (control("fpcr"), control("fpsr"));
+        let sources = [[V1, V2], [V1_HI, V2 + 1]].map(|half| half.map(register));
+        let all = [&sources.concat()[..], &[settings, status]].concat();
+        let mut machine = start.clone();
+        for is_first in [true, false] {
+            let before = machine.clone();
+            let step = Step::take(&mut machine).unwrap();
+            let reported = is_first.then_some((start.number("fpsr"), fpsr));
+            assert_eq!(step.controls, Vec::from_iter(reported));
+            let explanation = before.explain(&step, &|_| None);
+            assert_eq!(explanation.reads, all);
+            let changed = is_first.then(|| (status, Derivation::Computed(all.clone())));
+            let halves = (V0..).zip(sources).map(|(half, from)| {
+                let from = [&from[..], &[settings]].concat();
+                (register(half), Derivation::Computed(from))
+            });
+            assert_eq!(
+                explanation.results,
+                Vec::from_iter(changed.into_iter().chain(halves))
+            );
+        }
+
+        let mut run = Execution::new(start);
+        assert_eq!(run.run(2), Stop::Limit);
+        let trace = Trace::new(run.recording(), 0..2, Arc::default()).unwrap();
+        for (location, step) in [(status, 0), (register(V0), 1), (register(V0 + 1), 1)] {
+            let written = Some(WrittenBy::Step(step));
+            assert_eq!(trace.last_write(location, trace.end()), written);
+            assert_eq!(run.recording().last_write(location, 2), written);
+        }
+    }
+}
+
+#[test]
+fn the_past_of_a_sum_leads_to_the_halves_of_its_operands() {
+    let program = [
+        0x3dc0_0001, // ldr q1, [x0]
+        0x3dc0_0402, // ldr q2, [x0, #16]
+        0x4e62_d420, // fadd v0.2d, v1.2d, v2.2d
+        0x3d80_0020, // str q0, [x1]
+    ];
+    let mut start = machine(El1h, &program);
+    start.set("cpacr_el1", FPEN);
+    let numbers = [1.0, 2.0, 30.0, 40.0];
+    for (addr, number) in (DATA..).step_by(8).zip(numbers) {
+        assert!(start.write(addr, &d(number).to_le_bytes()));
+    }
+    let settings = Location::Control {
+        hart: 0,
+        index: start.number("fpcr"),
+    };
+    let mut run = Execution::new(start);
+    assert_eq!(run.run(4), Stop::Limit);
+    let memory = |addr| Location::Memory { addr, size: 8 };
+    let register = |index| Location::Register { hart: 0, index };
+    let trace = Trace::new(run.recording(), 0..4, Arc::default()).unwrap();
+    for half in [0, 1] {
+        let place = 8 * u64::from(half);
+        let path = trace.origin(memory(DATA + 0x80 + place), trace.end());
+        let places: Vec<_> = path.iter().map(|hop| (hop.location, hop.step)).collect();
+        assert_eq!(
+            places,
+            [
+                (memory(DATA + 0x80 + place), Some(3)),
+                (register(V0 + half), Some(2)),
+            ]
+        );
+        let Via::Computed { at, sources } = &path[1].via else {
+            panic!("{:?}", path[1].via);
+        };
+        let operands = [V1, V2].map(|operand| register(operand + half));
+        let from: Vec<_> = sources.iter().map(|source| source.0).collect();
+        assert_eq!(from, [operands[0], operands[1], settings]);
+        for (step, operand) in (0..).zip(operands) {
+            let loaded = memory(DATA + 16 * step + place);
+            let path = trace.origin(operand, *at);
+            let places: Vec<_> = path.iter().map(|hop| (hop.location, hop.step)).collect();
+            assert_eq!(places, [(operand, Some(step)), (loaded, None)]);
+            let load = Some(WrittenBy::Step(step));
+            assert_eq!(trace.last_write(operand, *at), load);
+            assert_eq!(run.recording().last_write(operand, *at), load);
+        }
+    }
+}
+
+#[test]
 fn the_past_of_a_lane_leads_through_registers_of_both_kinds() {
     let program = [
         0x3dc0_0001, // ldr q1, [x0]
@@ -2200,6 +2531,67 @@ fn a_half_is_made_of_what_its_instruction_names() {
         assert_eq!(explanation.reads, reads, "{raw:#x}");
         let results = results.into_iter().map(|(i, origin)| (register(i), origin));
         assert_eq!(explanation.results, Vec::from_iter(results), "{raw:#x}");
+    }
+}
+
+#[test]
+fn a_half_of_numbers_is_made_of_what_its_instruction_names() {
+    use Derivation::{Computed, Constant, Copy};
+    let (v0_hi, v2_hi) = (V0 + 1, V2 + 1);
+    let location = |index| Location::Register { hart: 0, index };
+    // What each half of V0 is computed from. An empty list is a constant, and V0 alone a copy.
+    for (raw, low, high, depends_on_settings) in [
+        // faddp v0.4s, v1.4s, v2.4s
+        (0x6e22_d420, &[V1, V1_HI][..], &[V2, v2_hi][..], true),
+        // fmla v0.4s, v1.4s, v2.s[3]
+        (0x4fa2_1820, &[V1, v2_hi, V0], &[V1_HI, v2_hi, v0_hi], true),
+        // fcvtl2 v0.2d, v1.4s
+        (0x4e61_7820, &[V1_HI], &[V1_HI], true),
+        // fcvtn2 v0.4s, v1.2d
+        (0x4e61_6820, &[V0], &[V1, V1_HI], true),
+        // fmaxv s0, v1.4s
+        (0x6e30_f820, &[V1, V1_HI], &[], true),
+        // faddp s0, v1.2s
+        (0x7e30_d820, &[V1], &[], true),
+        // faddp d0, v1.2d
+        (0x7e70_d820, &[V1, V1_HI], &[], true),
+        // fneg v0.4s, v1.4s
+        (0x6ea0_f820, &[V1], &[V1_HI], false),
+        // fmov v0.2d, #1.0
+        (0x6f03_f600, &[], &[], false),
+    ] {
+        let before = computer(&[raw], &[], 0);
+        let control = |name| Location::Control {
+            hart: 0,
+            index: before.number(name),
+        };
+        let (settings, status) = (control("fpcr"), control("fpsr"));
+        let step = Step::take(&mut before.clone()).unwrap();
+        let explanation = before.explain(&step, &|_| None);
+        let made = |from: &[u8]| match from {
+            [] => Constant,
+            [V0] => Copy(location(V0)),
+            _ => {
+                let settings = depends_on_settings.then_some(settings);
+                Computed(from.iter().copied().map(location).chain(settings).collect())
+            }
+        };
+        let results = explanation.results.iter().filter(|(to, _)| *to != status);
+        let expected = [(location(V0), made(low)), (location(v0_hi), made(high))];
+        assert_eq!(Vec::from_iter(results.cloned()), expected, "{raw:#x}");
+        let controls = [settings, status].map(|control| (control, depends_on_settings));
+        for (control, is_read) in controls {
+            assert_eq!(explanation.reads.contains(&control), is_read, "{raw:#x}");
+        }
+        let registers = [low, high].concat().into_iter().map(location);
+        let registers = Vec::from_iter(registers);
+        for read in &explanation.reads {
+            let is_named = registers.contains(read) || [settings, status].contains(read);
+            assert!(is_named, "{raw:#x} reads {read:?}");
+        }
+        for register in &registers {
+            assert!(explanation.reads.contains(register), "{raw:#x}");
+        }
     }
 }
 

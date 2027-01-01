@@ -1217,6 +1217,24 @@ impl<O: Observer<Machine>> Active<'_, O> {
         }
     }
 
+    /// The results of `f` for some halves, each with its number and its operands. The bits of
+    /// `FPSR` that it gives for all of them are set together.
+    fn compute_halves<const N: usize, const M: usize>(
+        &mut self,
+        operands: [[u64; N]; M],
+        f: impl Fn(u8, [u64; N]) -> (u64, u64),
+    ) -> [u64; M] {
+        let (mut raised, mut halves) = (0, 0..);
+        let results = operands.map(|operands| {
+            let half = halves.next().expect("it counts on");
+            let (value, status) = f(half, operands);
+            raised |= status;
+            value
+        });
+        self.add_status(raised);
+        results
+    }
+
     /// The encoding of the instruction that is being executed.
     fn encoding(&self) -> u32 {
         match self.decoded(self.machine.core.pc) {
@@ -1346,15 +1364,18 @@ impl<O: Observer<Machine>> Hart for Active<'_, O> {
         operands: [[u64; N]; M],
         f: impl Fn(u8, [u64; N]) -> (u64, bool),
     ) -> [u64; M] {
-        let (mut raised, mut halves) = (0, 0..);
-        let results = operands.map(|operands| {
-            let half = halves.next().expect("it counts on");
+        self.compute_halves(operands, |half, operands| {
             let (value, is_saturated) = f(half, operands);
-            raised |= if is_saturated { QC } else { 0 };
-            value
-        });
-        self.add_status(raised);
-        results
+            (value, if is_saturated { QC } else { 0 })
+        })
+    }
+    fn compute_float_halves<const N: usize, const M: usize>(
+        &mut self,
+        operands: [[u64; N]; M],
+        f: impl Fn(u8, [u64; N], u64) -> (u64, u64),
+    ) -> [u64; M] {
+        let settings = self.machine.core.control::<FPCR>();
+        self.compute_halves(operands, |half, operands| f(half, operands, settings))
     }
     #[inline(always)]
     fn branch(&mut self, taken: u64, offset: u64) -> Option<u64> {

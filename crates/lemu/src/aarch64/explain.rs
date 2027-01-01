@@ -329,6 +329,19 @@ impl Hart for Tracker<'_> {
         self.add_status(sources(operands.iter().flatten()));
         operands.map(|operands| Derivation::Computed(sources(&operands)).into())
     }
+    /// The same, and each result also depends on `FPCR`.
+    fn compute_float_halves<const N: usize, const M: usize>(
+        &mut self,
+        operands: [[Value; N]; M],
+        _: impl Fn(u8, [u64; N], u64) -> (u64, u64),
+    ) -> [Value; M] {
+        let settings = self.read(self.control_at(FPCR));
+        self.add_status(sources(operands.iter().flatten().chain([&settings])));
+        operands.map(|operands| {
+            let from = sources(operands.iter().chain([&settings]));
+            Derivation::Computed(from).into()
+        })
+    }
     fn branch(&mut self, _: Value, _: u64) -> Option<Value> {
         None
     }

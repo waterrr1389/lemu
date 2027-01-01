@@ -508,11 +508,18 @@ impl Writer<'_> {
         if random.one_in(40) {
             return noise;
         }
-        // Few numbers are zero, and only a division has a flag for that. Atomic instructions
-        // are compared on one model only.
+        // Few numbers are zero, and only a division has a flag for that. Two instructions on
+        // lanes convert half precision, and have to do so with each meaning of it. Atomic
+        // instructions are compared on one model only.
         let is_division = |op: Op| match op {
             Op::Float(Float::Arithmetic { f, .. }) => f == Arithmetic::Div,
             _ => false,
+        };
+        let is_conversion = |op: Op| {
+            matches!(
+                op,
+                Op::Vector(Vector::WidenNumbers | Vector::NarrowNumbers { to_odd: false, .. })
+            )
         };
         let is_atomic = |op: Op| matches!(op, Op::Atomic { .. } | Op::CompareSwap { .. });
         let share = random.below(100);
@@ -520,6 +527,7 @@ impl Writer<'_> {
         let rows = TABLE.iter().filter(|row| match share {
             0 => is_division(row.op),
             1..=8 if has_atomics => is_atomic(row.op),
+            99 => is_conversion(row.op),
             _ => true,
         });
         let row = random.pick(&rows.collect::<Vec<_>>());
@@ -599,7 +607,9 @@ impl Writer<'_> {
             }
             // A part of an immediate or of the number of a lane is in the same place.
             let (has_rn, has_rm) = match row.format {
-                Format::FloatImmediate | Format::LanesImmediate => (false, false),
+                Format::FloatImmediate | Format::LanesImmediate | Format::LanesNumber => {
+                    (false, false)
+                }
                 Format::FromLane
                 | Format::ToLanes
                 | Format::ToLane

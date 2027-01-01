@@ -6,7 +6,7 @@ use super::{
         Alu, Barrier, Float, Format, Inst, Jump, Lanes, Mode, Modifier, OfOne, Op, Other, Rest,
         Second, Shift, Update, Vector, Width,
     },
-    sysreg,
+    lanes, sysreg,
 };
 use crate::{Asm, float};
 
@@ -410,11 +410,25 @@ impl Inst {
             Vector::Constant { .. } if size == 8 && bytes == 8 => {
                 (self::vector(self.rd, size), String::new())
             }
+            Vector::ReduceNumbers { .. } => (self::vector(self.rd, size), named(self.rn, size)),
+            Vector::WidenNumbers => (with_lanes(self.rd, 2 * size, 16), named(self.rn, size)),
+            Vector::NarrowNumbers { scalar: true, .. } => {
+                (named(self.rd, size), named(self.rn, 2 * size))
+            }
+            Vector::NarrowNumbers { .. } => {
+                (named(self.rd, size), with_lanes(self.rn, 2 * size, 16))
+            }
             _ => (named(self.rd, size), named(self.rn, size)),
         };
         let rm = match vector {
             Vector::ByElement { .. }
             | Vector::Long {
+                by_element: true, ..
+            }
+            | Vector::TwoNumbers {
+                by_element: true, ..
+            }
+            | Vector::MultiplyAddNumbers {
                 by_element: true, ..
             } => one(self.rm, self.lane().into()),
             Vector::HighHalf { .. } => with_lanes(self.rm, 2 * size, 16),
@@ -626,7 +640,10 @@ impl Inst {
             Format::LanesThree | Format::LanesElement | Format::BytesThree => {
                 format!("{rd}, {rn}, {rm}")
             }
-            Format::LanesZero => format!("{rd}, {rn}, #0"),
+            Format::LanesZero => match self.op {
+                Op::Vector(vector) if vector.has_numbers() => format!("{rd}, {rn}, #0.0"),
+                _ => format!("{rd}, {rn}, #0"),
+            },
             Format::LanesShift | Format::LanesSize => format!("{rd}, {rn}, #{}", self.imm),
             Format::BytesExtract => format!("{rd}, {rn}, {rm}, #{}", self.lane()),
             Format::Table => {
@@ -637,6 +654,11 @@ impl Inst {
                 format!("{rd}, {}, {rm}", range(&table.collect::<Vec<_>>()))
             }
             Format::LanesImmediate => format!("{rd}, {}", self.lanes_immediate()),
+            Format::LanesNumber => {
+                let size = self.lane_size();
+                let number = decimal(lanes::format_of(size), lanes::lane(imm, size, 0));
+                format!("{rd}, #{number}")
+            }
         };
         // These use the upper half of the narrower register.
         format!("{}{} {operands}", encoding.name, self.half())
@@ -651,7 +673,9 @@ impl Inst {
                 | Vector::Widen { .. }
                 | Vector::Long { .. }
                 | Vector::Wide { .. }
-                | Vector::HighHalf { .. },
+                | Vector::HighHalf { .. }
+                | Vector::WidenNumbers
+                | Vector::NarrowNumbers { .. },
             ) if self.register_size() == 16 => "2",
             _ => "",
         }

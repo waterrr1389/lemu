@@ -5,10 +5,7 @@ Usage: python3 -I extract.py Instructions.json > encodings.txt
 Instructions.json is a part of Arm's machine-readable architecture specification,
 "Features, Registers, A64, A32/T32", under the BSD 3-Clause licence (see LICENSE).
 It is too large to keep here. An encoding is taken unless its conditions need a
-feature that is not in FEATURES. Of those that need one in VECTORS only the classes
-in CLASSES are taken, and of these not the ones of Advanced SIMD that compute with
-floating point, because LeMU does not have all of them yet. Their names begin as one of
-FLOATING does.
+feature that is not in FEATURES.
 
 Each line is NAME MASK BITS, then !MASK:BITS for every pattern that Arm's conditions
 on fields take out of the encoding. Bits that only "should be" 0 or 1 are not part of
@@ -19,56 +16,7 @@ import hashlib
 import json
 import sys
 
-VECTORS = {"FEAT_FP", "FEAT_AdvSIMD"}
-FEATURES = {"FEAT_CRC32", "FEAT_LSE"} | VECTORS
-# The part of a name that tells the class, as in LDR_B_ldst_regoff.
-CLASSES = {
-    "ldst_unscaled",
-    "ldst_immpost",
-    "ldst_immpre",
-    "ldst_regoff",
-    "ldst_pos",
-    "ldstpair_off",
-    "ldstpair_post",
-    "ldstpair_pre",
-    "ldstnapair_offs",
-    "loadlit",
-    "asisdlse",
-    "asisdlsep",
-    "asisdlso",
-    "asisdlsop",
-    "floatdp1",
-    "floatdp2",
-    "floatdp3",
-    "floatcmp",
-    "floatccmp",
-    "floatsel",
-    "floatimm",
-    "float2int",
-    "float2fix",
-    "asimdins",
-    "asimdperm",
-    "asimdtbl",
-    "asimdext",
-    "asimdimm",
-    "asisdone",
-    "asimdall",
-    "asimdsame",
-    "asisdsame",
-    "asimdmisc",
-    "asisdmisc",
-    "asisdpair",
-    "asimddiff",
-    "asisddiff",
-    "asimdshf",
-    "asisdshf",
-    "asimdelem",
-    "asisdelem",
-}
-
-# How the names of instructions for floating point begin, in the classes of Advanced SIMD.
-FLOATING = ("F", "SCVTF", "UCVTF")
-
+FEATURES = {"FEAT_CRC32", "FEAT_LSE", "FEAT_FP", "FEAT_AdvSIMD"}
 EVERYTHING = (0, 0)
 
 
@@ -146,20 +94,12 @@ def encodings(node, features, conditions=(), fields={}):
         yield node["name"], mask, bits, refused
 
 
-def is_wanted(name):
-    """Whether an encoding that needs one of VECTORS is one of those that LeMU has."""
-    groups = [group for group in CLASSES if f"_{group}_" in f"{name}_"]
-    is_vector = any(group.startswith(("asimd", "asisd")) for group in groups)
-    return bool(groups) and not (is_vector and name.startswith(FLOATING))
-
-
 def main():
     with open(sys.argv[1], "rb") as file:
         data = file.read()
     specification = json.loads(data)
     (a64,) = [s for s in specification["instructions"] if s["name"] == "A64"]
-    others = {name for name, *_ in encodings(a64, FEATURES - VECTORS)}
-    rows = [row for row in encodings(a64, FEATURES) if row[0] in others or is_wanted(row[0])]
+    rows = list(encodings(a64, FEATURES))
     print("# Made by extract.py from Arm's Instructions.json; see LICENSE.")
     print(f"# Release {specification['_meta']['version']['ref']}, SHA-256")
     print(f"# {hashlib.sha256(data).hexdigest()}")

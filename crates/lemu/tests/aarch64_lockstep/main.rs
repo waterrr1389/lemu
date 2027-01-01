@@ -43,7 +43,7 @@ use space::{ABSENT, Space};
 use std::{collections::BTreeMap, ops::Range};
 
 /// How many steps of a program are compared.
-const STEPS: usize = 300;
+const STEPS: usize = 600;
 
 /// What the step did, as our machine reports it.
 #[derive(Default, Debug)]
@@ -1060,8 +1060,12 @@ fn random_programs() {
         "uses of floating point and vectors by level and FPEN: {:?}",
         counts.uses
     );
-    let happened = [counts.happened.flags(), counts.happened.others()].concat();
-    println!("instructions with numbers: {happened:?}");
+    let happened = [false, true].map(|lanes| {
+        let (flags, others) = (counts.happened.flags(lanes), counts.happened.others(lanes));
+        [flags, others].concat()
+    });
+    println!("instructions with numbers: {:?}", happened[0]);
+    println!("instructions with numbers in lanes: {:?}", happened[1]);
     let lanes = counts.happened.lanes();
     println!(
         "instructions on lanes, {} cases:\n{}",
@@ -1123,7 +1127,7 @@ fn random_programs() {
         }
     }
     if rounds >= 1000 {
-        rare.extend(numbers::rare(&happened, 20));
+        rare.extend(numbers::rare(&happened.concat(), 20));
         rare.extend(numbers::rare(&lanes, 20));
     }
     if rounds >= 1000 && counts.half_aligned < 20 {

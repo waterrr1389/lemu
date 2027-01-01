@@ -21,7 +21,9 @@ may change the interface.
   moves of lanes, permutations, tables, immediates, logic, and arithmetic, comparison,
   shifts by a register or an immediate and reductions of integers, also with lanes of two
   sizes, which it widens or narrows, and multiplication by one element. They set QC of FPSR
-  where they saturate. Of Advanced SIMD only floating point is still UNDEFINED. It
+  where they saturate. Lanes of singles and doubles have what scalars have, and also pairs,
+  reductions, comparisons that give masks, estimates and steps of reciprocals, and
+  multiplication by one element. So it has all of FEAT_FP and FEAT_AdvSIMD of Armv8.0. It
   has up to eight cores, which take turns as harts of RISC-V do. `Computer` and
   everything written against it, such as history, work with it.
 - Its board `virt` has a GICv2 interrupt controller, a PL011 serial line, places for
@@ -94,7 +96,7 @@ may change the interface.
   `multiply_extended`; `round_to_integral`; `to_fixed` and `from_fixed`;
   `reciprocal_estimate`, `reciprocal_square_root_estimate` and both
   `_of_integer`; `reciprocal_step`, `reciprocal_square_root_step` and
-  `reciprocal_exponent`. No instruction for AArch64 uses them yet.
+  `reciprocal_exponent`.
 
 ### Changed
 

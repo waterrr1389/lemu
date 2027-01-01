@@ -144,13 +144,17 @@ For AArch64 also:
   registers or only their lowest lane, the rest of the result is zero. Only those that put
   one lane into a register (`INS`) or smaller lanes into its upper half keep the other lanes,
   and a half that stays is reported as a copy of itself. The latter are `XTN2` and its kin,
-  the shifts that narrow, such as `SHRN2`, and the upper halves of sums, such as `ADDHN2`.
+  the shifts that narrow, such as `SHRN2`, the upper halves of sums, such as `ADDHN2`, and
+  the conversions `FCVTN2` and `FCVTXN2`.
+- `FMAXV`, `FMINV`, `FMAXNMV` and `FMINNMV` combine the lower two lanes, then the upper two,
+  and then both results. This decides which NaN is the result if there are several.
 - `SLI` and `SRI` shift a lane into `Rd` and keep the bits of `Rd` that the shift leaves free,
   so each half of the result depends on both registers, even if the distance is 0.
 - FPSR is reported by an instruction that changes it, so not if the flags that it raises
   were set before. An instruction for floating point that can raise one always depends on
-  FPCR and FPSR. One on lanes that can saturate depends on FPSR, whose QC it sets, and not
-  on FPCR; FPSR is then one result of both halves together.
+  FPCR and FPSR, also if it is one on lanes: all of these but `FABS`, `FNEG` and `FMOV`. One
+  on lanes that can saturate depends on FPSR, whose QC it sets, and not on FPCR. What all
+  lanes raise changes FPSR once, which is then one result of both halves together.
 - A Q register in memory is reported as two accesses of 8 bytes, the lower address
   first, but aligned as one: where alignment is required, the address is a multiple of
   16, for each register of a pair as well. A load or store of two vector registers that
