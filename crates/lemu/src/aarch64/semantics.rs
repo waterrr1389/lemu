@@ -227,7 +227,7 @@ pub fn execute<H: Hart>(hart: &mut H, inst: &Inst) -> Result<Option<H::Value>, H
     macro_rules! rows {
         ($($row:literal)*) => {
             match inst.row {
-                $($row => perform(hart, inst, const { ROWS[$row].op }),)*
+                $($row => perform(hart, inst, const { &ROWS[$row].op }),)*
                 // Atomic instructions, of which there are many and few are
                 // executed, and those with vector registers.
                 _ => execute_any(hart, inst),
@@ -242,16 +242,20 @@ pub fn execute<H: Hart>(hart: &mut H, inst: &Inst) -> Result<Option<H::Value>, H
 /// The same for an instruction that is not worth a copy of its own.
 #[inline(never)]
 pub fn execute_any<H: Hart>(hart: &mut H, inst: &Inst) -> Result<Option<H::Value>, H::Stop> {
-    perform(hart, inst, inst.op)
+    perform(hart, inst, &inst.op)
 }
 
 // Without optimization every copy would have its own place on the stack, which
 // takes more than a megabyte.
+//
+// The operation is a reference to a constant. By value, WebAssembly would get it as a copy in
+// memory. The compiler does not see through that while it inlines, so every copy would have
+// what all other operations do, and the web page would take many minutes to compile.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: Op) -> Result<Option<H::Value>, H::Stop> {
+fn perform<H: Hart>(hart: &mut H, inst: &Inst, op: &Op) -> Result<Option<H::Value>, H::Stop> {
     let Inst { rd, rn, rm, ra, .. } = *inst;
     let (imm, amount) = (inst.imm, inst.amount);
-    match op {
+    match *op {
         Op::Adr { page } => {
             let value = hart.relative(page, imm);
             hart.set_register(rd, value);
