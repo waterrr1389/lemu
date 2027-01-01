@@ -33,9 +33,11 @@ protection; traps and interrupts; up to eight harts. xv6, Linux and Alpine Linux
 run on it, with one hart or several.
 
 Supported for AArch64: the integer instructions of Armv8.0 with CRC32 and LSE;
-EL0 and EL1; address translation with pages of 4 KiB; exceptions, the Generic
-Timer and the interrupts of a GICv2; up to eight harts. A port of xv6 runs on
-it, with one hart or several.
+the loads and stores of vector registers; EL0 and EL1; address translation with
+pages of 4 KiB; exceptions, the Generic Timer and the interrupts of a GICv2 or a
+GICv3; up to eight harts. A port of xv6 and
+[a small Linux](/crates/lemu/tests/aarch64-linux/README.md) run on it, with one
+hart or several.
 
 > **Status.** All components are usable. Interfaces may change before 1.0. The
 > library and the command line are tested on Linux and macOS; the other
@@ -86,13 +88,20 @@ lists the available machines:
   [xv6](https://github.com/mit-pdos/xv6-riscv) and Linux. The disk is part of
   the machine: the image file is never modified, and every fork has its own.
 
-A program for AArch64 is an ELF file. Its machine is `virt`, with the devices
-and the memory map of QEMU's machine of that name for AArch64. `lemu run`,
+A program for AArch64 is an ELF file or the `Image` of a Linux kernel. Its machine
+is `virt`, with the devices and the memory map of QEMU's machine of that name for
+AArch64, or `virt-gicv3`, the same with a GICv3 instead of a GICv2. `lemu run`,
 `lemu debug`, `lemu serve` and `lemu gdb` take it as they take a program for
-RISC-V, with `--disk`, `--harts` and `--save` as well.
+RISC-V, with `--disk`, `--harts` and `--save` as well. `--initrd` gives a kernel its
+RAM disk, and `--append` its command line:
+
+```sh
+lemu run Image --initrd initrd.cpio --append console=ttyAMA0
+```
 
 Scripts to build [Linux](/crates/lemu/tests/linux/README.md) and
-[Alpine Linux](/crates/lemu/tests/alpine/README.md) are included. `lemu nemu`
+[Alpine Linux](/crates/lemu/tests/alpine/README.md) for RISC-V, and
+[Linux for AArch64](/crates/lemu/tests/aarch64-linux/README.md), are included. `lemu nemu`
 accepts the options of NEMU and can replace it in the Makefiles of AM; see
 [workbench/README.md](/workbench/README.md).
 
@@ -195,7 +204,8 @@ python bindings/python/examples/fuzz.py
 
 The example forks 400 machines from one position, sends each a different input,
 and reports the instruction that caused the failures. A machine is for RISC-V
-or for AArch64, as its program is. See
+or for AArch64, as its program is. A Linux kernel for AArch64 is a program, too, with
+its RAM disk as `initrd` and its command line as `append`. See
 [bindings/python/README.md](/bindings/python/README.md).
 
 ## Differential testing
@@ -249,12 +259,14 @@ cargo run --release --locked -- path/to/prog.elf
 cargo run --release --locked -- kernel fs.img      # an operating system and its disk
 cargo run --release --locked -- --harts 4 kernel fs.img
 cargo run --release --locked -- failed.lemu         # a run that `lemu run --save` wrote
+cargo run --release --locked -- Image --initrd initrd.cpio --append console=ttyAMA0
 cargo run --release --locked -- linux.elf disk.img --symbols vmlinux --user-symbols init
 ```
 
 The last command adds the symbols of a kernel that another file loads, and of a
-user program. Programs and saved runs for AArch64 open in the same way. A
-Vulkan driver is required on Linux.
+user program. Programs and saved runs for AArch64 open in the same way, and the one
+before starts a kernel for AArch64 with its RAM disk and its command line. A Vulkan
+driver is required on Linux.
 
 ## Testing
 
@@ -276,11 +288,12 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 ## Limitations
 
-- No vector extension.
+- No vector extension for RISC-V.
 - No network device.
 - The web page knows only one hart.
-- For AArch64: no floating point and no Advanced SIMD, so Linux does not run
-  on it. `virt` is its only machine.
+- For AArch64, only the loads and stores of floating point and Advanced SIMD. The
+  rest is planned: scalar floating point, and the arithmetic, permutations and
+  conversions of vectors. Until then the programs of Linux distributions do not run.
 - `lemu nemu` and differential testing are for RISC-V only.
 - Windows is not supported.
 

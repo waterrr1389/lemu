@@ -17,7 +17,7 @@ LeMU 是一个将计算机表示为普通值的库。机器可以在任意指令
 
 RISC-V 的支持范围：RV32 与 RV64；IMAFDC、Zicsr 与 Zifencei；机器模式、监管模式与用户模式；Sv32 与 Sv39 地址转换；物理内存保护；异常与中断；最多八个 hart。可运行 xv6、Linux 和 Alpine Linux，单个或多个 hart 均可。
 
-AArch64 的支持范围：Armv8.0 的整数指令以及 CRC32 与 LSE；EL0 与 EL1；4 KiB 页的地址转换；异常、Generic Timer 与 GICv2 的中断；最多八个 hart。可运行 xv6 的移植版，单个或多个 hart 均可。
+AArch64 的支持范围：Armv8.0 的整数指令以及 CRC32 与 LSE；向量寄存器的加载与存储；EL0 与 EL1；4 KiB 页的地址转换；异常、Generic Timer 与 GICv2 或 GICv3 的中断；最多八个 hart。可运行 xv6 的移植版和[一个小型 Linux](/crates/lemu/tests/aarch64-linux/README.md)，单个或多个 hart 均可。
 
 > **状态。** 各组件均已可用。1.0 之前接口可能变更。库和命令行工具已在 Linux 和 macOS 上经过测试，其他组件仅在 Linux 上经过测试。参见[限制](#限制)。
 
@@ -58,9 +58,13 @@ lemu run kernel/kernel --disk fs.img --harts 4 --save run.lemu
 - `nemu` 与 `npc` 用于运行为 [Abstract Machine](https://github.com/NJU-ProjectN/abstract-machine) 构建的程序。
 - `virt` 提供与 QEMU 同名机器一致的设备和内存布局，用于运行 [xv6](https://github.com/mit-pdos/xv6-riscv)、Linux 等操作系统。磁盘是机器的一部分：映像文件不会被修改，每个分支拥有各自的磁盘。
 
-AArch64 程序为 ELF 文件，其机器为 `virt`，提供与 QEMU 的 AArch64 同名机器一致的设备和内存布局。`lemu run`、`lemu debug`、`lemu serve` 和 `lemu gdb` 像接受 RISC-V 程序一样接受它，`--disk`、`--harts` 和 `--save` 同样可用。
+AArch64 程序为 ELF 文件或 Linux 内核的 `Image`。其机器为 `virt`，提供与 QEMU 的 AArch64 同名机器一致的设备和内存布局；`virt-gicv3` 与之相同，但以 GICv3 代替 GICv2。`lemu run`、`lemu debug`、`lemu serve` 和 `lemu gdb` 像接受 RISC-V 程序一样接受它，`--disk`、`--harts` 和 `--save` 同样可用。`--initrd` 指定内核的 RAM 磁盘，`--append` 指定内核的命令行：
 
-仓库提供 [Linux](/crates/lemu/tests/linux/README.md) 和 [Alpine Linux](/crates/lemu/tests/alpine/README.md) 的构建脚本。`lemu nemu` 接受 NEMU 的命令行选项，可在 AM 的 Makefile 中替代 NEMU，参见 [workbench/README.md](/workbench/README.md)。
+```sh
+lemu run Image --initrd initrd.cpio --append console=ttyAMA0
+```
+
+仓库提供 RISC-V 的 [Linux](/crates/lemu/tests/linux/README.md) 和 [Alpine Linux](/crates/lemu/tests/alpine/README.md)，以及 [AArch64 的 Linux](/crates/lemu/tests/aarch64-linux/README.md) 的构建脚本。`lemu nemu` 接受 NEMU 的命令行选项，可在 AM 的 Makefile 中替代 NEMU，参见 [workbench/README.md](/workbench/README.md)。
 
 ## 调试
 
@@ -143,7 +147,7 @@ pip install ./bindings/python
 python bindings/python/examples/fuzz.py
 ```
 
-该示例从同一位置创建 400 个分支，分别发送不同的输入，并报告导致故障的指令。机器是 RISC-V 的还是 AArch64 的，取决于其程序。参见 [bindings/python/README.md](/bindings/python/README.md)。
+该示例从同一位置创建 400 个分支，分别发送不同的输入，并报告导致故障的指令。机器是 RISC-V 的还是 AArch64 的，取决于其程序。AArch64 的 Linux 内核同样可以作为程序打开，RAM 磁盘由 `initrd` 给出，命令行由 `append` 给出。参见 [bindings/python/README.md](/bindings/python/README.md)。
 
 ## 差分测试
 
@@ -189,10 +193,11 @@ cargo run --release --locked -- path/to/prog.elf
 cargo run --release --locked -- kernel fs.img      # an operating system and its disk
 cargo run --release --locked -- --harts 4 kernel fs.img
 cargo run --release --locked -- failed.lemu         # a run that `lemu run --save` wrote
+cargo run --release --locked -- Image --initrd initrd.cpio --append console=ttyAMA0
 cargo run --release --locked -- linux.elf disk.img --symbols vmlinux --user-symbols init
 ```
 
-最后一条命令添加由另一文件加载的内核以及用户程序的符号。AArch64 的程序和保存的运行记录以同样的方式打开。在 Linux 上需要 Vulkan 驱动。
+最后一条命令添加由另一文件加载的内核以及用户程序的符号。AArch64 的程序和保存的运行记录以同样的方式打开；倒数第二条命令启动 AArch64 的内核，并指定其 RAM 磁盘和命令行。在 Linux 上需要 Vulkan 驱动。
 
 ## 测试
 
@@ -211,10 +216,10 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 ## 限制
 
-- 不支持向量扩展。
+- 不支持 RISC-V 的向量扩展。
 - 不支持网络设备。
 - 网页只支持一个 hart。
-- AArch64 不支持浮点和 Advanced SIMD，因此无法运行 Linux；其机器只有 `virt`。
+- 在 AArch64 的浮点和 Advanced SIMD 中，目前只支持加载与存储。其余部分已在计划中：标量浮点，以及向量的算术运算、重排和转换。在此之前，Linux 发行版的程序无法运行。
 - `lemu nemu` 和差分测试仅支持 RISC-V。
 - 不支持 Windows。
 

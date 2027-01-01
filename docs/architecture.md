@@ -168,6 +168,11 @@ For AArch64 also:
   One that faults changes nothing, neither registers nor memory, whichever element caused
   it. The architecture does not require that: it lets the elements before have been loaded
   or stored.
+- Of the instructions for floating point and vectors there are only the loads and
+  stores, and `MRS` and `MSR` of FPCR and FPSR. The rest is planned: scalar floating
+  point, and the arithmetic, permutations and conversions of vectors. For now they are
+  UNDEFINED, and `ID_AA64PFR0_EL1` says that there is neither floating point nor
+  Advanced SIMD, so that a program which asks does without.
 - FPCR keeps AHP, DN, FZ and RMode, and FPSR keeps QC, IDC, IXC, UFC, OFC, DZC and IOC.
   The other bits read as zero: those of optional features and of AArch32, vectors of
   another length, and the enables for traps, since no exception for floating point is

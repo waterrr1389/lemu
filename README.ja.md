@@ -17,7 +17,7 @@ LeMU は、コンピュータを通常の値として表現するライブラリ
 
 RISC-V の対応範囲は、RV32 と RV64、IMAFDC、Zicsr、Zifencei、マシンモード、スーパーバイザモード、ユーザモード、Sv32 と Sv39 のアドレス変換、物理メモリ保護、トラップと割り込み、最大 8 つの hart です。xv6、Linux、Alpine Linux が、1 つまたは複数の hart で動作します。
 
-AArch64 の対応範囲は、Armv8.0 の整数命令と CRC32、LSE、EL0 と EL1、4 KiB ページのアドレス変換、例外、Generic Timer、GICv2 の割り込み、最大 8 つの hart です。xv6 の移植版が、1 つまたは複数の hart で動作します。
+AArch64 の対応範囲は、Armv8.0 の整数命令と CRC32、LSE、ベクトルレジスタのロードとストア、EL0 と EL1、4 KiB ページのアドレス変換、例外、Generic Timer、GICv2 または GICv3 の割り込み、最大 8 つの hart です。xv6 の移植版と[小さな Linux](/crates/lemu/tests/aarch64-linux/README.md)が、1 つまたは複数の hart で動作します。
 
 > **開発状況。** すべてのコンポーネントが利用可能です。1.0 より前はインターフェースが変更される場合があります。ライブラリとコマンドラインは Linux と macOS で、その他のコンポーネントは Linux のみでテストしています。[制限事項](#制限事項)を参照してください。
 
@@ -58,9 +58,13 @@ lemu run kernel/kernel --disk fs.img --harts 4 --save run.lemu
 - `nemu` と `npc` は、[Abstract Machine](https://github.com/NJU-ProjectN/abstract-machine) 向けにビルドされたプログラムを実行します。
 - `virt` は、QEMU の同名のマシンと同じデバイスとメモリマップを備え、[xv6](https://github.com/mit-pdos/xv6-riscv) や Linux などのオペレーティングシステムを実行します。ディスクはマシンの一部です。イメージファイルは変更されず、分岐したマシンはそれぞれ独自のディスクを持ちます。
 
-AArch64 向けのプログラムは ELF ファイルです。マシンは `virt` で、QEMU の AArch64 向けの同名のマシンと同じデバイスとメモリマップを備えます。`lemu run`、`lemu debug`、`lemu serve`、`lemu gdb` は、RISC-V 向けのプログラムと同じようにこれを受け付け、`--disk`、`--harts`、`--save` も使用できます。
+AArch64 向けのプログラムは、ELF ファイルまたは Linux カーネルの `Image` です。マシンは `virt` で、QEMU の AArch64 向けの同名のマシンと同じデバイスとメモリマップを備えます。`virt-gicv3` は、GICv2 の代わりに GICv3 を備えた同じマシンです。`lemu run`、`lemu debug`、`lemu serve`、`lemu gdb` は、RISC-V 向けのプログラムと同じようにこれを受け付け、`--disk`、`--harts`、`--save` も使用できます。カーネルの RAM ディスクは `--initrd` で、コマンドラインは `--append` で指定します。
 
-[Linux](/crates/lemu/tests/linux/README.md) と [Alpine Linux](/crates/lemu/tests/alpine/README.md) をビルドするスクリプトが含まれています。`lemu nemu` は NEMU のオプションを受け付け、AM の Makefile で NEMU の代わりに使用できます。詳細は [workbench/README.md](/workbench/README.md) を参照してください。
+```sh
+lemu run Image --initrd initrd.cpio --append console=ttyAMA0
+```
+
+RISC-V 向けの [Linux](/crates/lemu/tests/linux/README.md) と [Alpine Linux](/crates/lemu/tests/alpine/README.md)、および [AArch64 向けの Linux](/crates/lemu/tests/aarch64-linux/README.md) をビルドするスクリプトが含まれています。`lemu nemu` は NEMU のオプションを受け付け、AM の Makefile で NEMU の代わりに使用できます。詳細は [workbench/README.md](/workbench/README.md) を参照してください。
 
 ## デバッグ
 
@@ -143,7 +147,7 @@ pip install ./bindings/python
 python bindings/python/examples/fuzz.py
 ```
 
-この例では、同じ位置から 400 台のマシンを分岐させ、それぞれに異なる入力を送り、障害の原因となった命令を報告します。マシンは、プログラムに応じて RISC-V 用または AArch64 用になります。詳細は [bindings/python/README.md](/bindings/python/README.md) を参照してください。
+この例では、同じ位置から 400 台のマシンを分岐させ、それぞれに異なる入力を送り、障害の原因となった命令を報告します。マシンは、プログラムに応じて RISC-V 用または AArch64 用になります。AArch64 向けの Linux カーネルもプログラムとして開け、RAM ディスクは `initrd`、コマンドラインは `append` で渡します。詳細は [bindings/python/README.md](/bindings/python/README.md) を参照してください。
 
 ## 差分テスト
 
@@ -189,10 +193,11 @@ cargo run --release --locked -- path/to/prog.elf
 cargo run --release --locked -- kernel fs.img      # an operating system and its disk
 cargo run --release --locked -- --harts 4 kernel fs.img
 cargo run --release --locked -- failed.lemu         # a run that `lemu run --save` wrote
+cargo run --release --locked -- Image --initrd initrd.cpio --append console=ttyAMA0
 cargo run --release --locked -- linux.elf disk.img --symbols vmlinux --user-symbols init
 ```
 
-最後のコマンドは、別のファイルが読み込むカーネルと、ユーザプログラムのシンボルを追加します。AArch64 向けのプログラムと保存された実行も、同じように開けます。Linux では Vulkan ドライバが必要です。
+最後のコマンドは、別のファイルが読み込むカーネルと、ユーザプログラムのシンボルを追加します。AArch64 向けのプログラムと保存された実行も、同じように開けます。その一つ前のコマンドは、AArch64 向けのカーネルを RAM ディスクとコマンドラインを指定して起動します。Linux では Vulkan ドライバが必要です。
 
 ## テスト
 
@@ -211,10 +216,10 @@ cargo test --release --test long_run -- --ignored --nocapture
 
 ## 制限事項
 
-- ベクトル拡張には対応していません。
+- RISC-V のベクトル拡張には対応していません。
 - ネットワークデバイスには対応していません。
 - Web ページで使える hart は 1 つだけです。
-- AArch64 では、浮動小数点と Advanced SIMD に対応していないため、Linux は動作しません。マシンは `virt` のみです。
+- AArch64 では、浮動小数点と Advanced SIMD のうち、ロードとストアのみに対応しています。スカラー浮動小数点命令と、ベクトルの算術演算、並べ替え、変換は今後対応する予定です。それまでは、Linux ディストリビューションのプログラムは動作しません。
 - `lemu nemu` と差分テストは RISC-V のみに対応しています。
 - Windows には対応していません。
 
